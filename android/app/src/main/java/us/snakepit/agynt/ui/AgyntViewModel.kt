@@ -268,6 +268,21 @@ class AgyntViewModel internal constructor(
     private val _quotaRefreshing = MutableStateFlow(false)
     val quotaRefreshing: StateFlow<Boolean> = _quotaRefreshing.asStateFlow()
 
+    private val _memoryZipExporting = MutableStateFlow(false)
+    val memoryZipExporting: StateFlow<Boolean> = _memoryZipExporting.asStateFlow()
+
+    private val _memoryZipImporting = MutableStateFlow(false)
+    val memoryZipImporting: StateFlow<Boolean> = _memoryZipImporting.asStateFlow()
+
+    private val _updatingAgyCli = MutableStateFlow(false)
+    val updatingAgyCli: StateFlow<Boolean> = _updatingAgyCli.asStateFlow()
+
+    private val _pruningBackups = MutableStateFlow(false)
+    val pruningBackups: StateFlow<Boolean> = _pruningBackups.asStateFlow()
+
+    private val _compactingConversations = MutableStateFlow(false)
+    val compactingConversations: StateFlow<Boolean> = _compactingConversations.asStateFlow()
+
     private val _hasNtfyToken = MutableStateFlow(false)
     val hasNtfyToken: StateFlow<Boolean> = _hasNtfyToken.asStateFlow()
 
@@ -300,6 +315,9 @@ class AgyntViewModel internal constructor(
 
     private val _currentTab = MutableStateFlow(AgyntTab.CHAT)
     val currentTab: StateFlow<AgyntTab> = _currentTab.asStateFlow()
+
+    private val _selectedMindSection = MutableStateFlow(MindSection.MEMORY)
+    val selectedMindSection: StateFlow<MindSection> = _selectedMindSection.asStateFlow()
 
     private val _conversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val conversations: StateFlow<List<ConversationRecord>> = _conversations.asStateFlow()
@@ -624,6 +642,15 @@ class AgyntViewModel internal constructor(
     fun submitAuthCode(code: String) { viewModelScope.launch { authFlow.submitCode(code) } }
     fun cancelSignIn() = authFlow.cancel()
 
+    fun selectMindSection(section: MindSection) {
+        _selectedMindSection.value = section
+    }
+
+    fun openMindSection(section: MindSection) {
+        _selectedMindSection.value = section
+        selectTab(AgyntTab.MIND)
+    }
+
     fun selectTab(tab: AgyntTab) {
         if (_currentTab.value != tab) {
             _statusMessage.value = null
@@ -708,6 +735,7 @@ class AgyntViewModel internal constructor(
             payload.shareId?.let { shareInboxStore.markSavedToNote(it, created.relativePath) }
             _memoryFiles.value = workspaceManager.listFiles()
             _statusMessage.value = "Saved to ${created.relativePath}"
+            _selectedMindSection.value = MindSection.MEMORY
             _currentTab.value = AgyntTab.MIND
         }
     }
@@ -2946,35 +2974,47 @@ class AgyntViewModel internal constructor(
     }
 
     fun exportMemoryZip(uri: Uri) {
+        if (_memoryZipExporting.value) return
+        _memoryZipExporting.value = true
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val count = app.contentResolver.openOutputStream(uri)?.use { workspaceManager.exportZip(it) }
-                    ?: throw IllegalStateException("Could not open export destination.")
-                _statusMessage.value = "Exported $count memory file(s)."
-            }.onFailure { _statusMessage.value = it.message ?: "Export failed." }
+            try {
+                runCatching {
+                    val count = app.contentResolver.openOutputStream(uri)?.use { workspaceManager.exportZip(it) }
+                        ?: throw IllegalStateException("Could not open export destination.")
+                    _statusMessage.value = "Exported $count memory file(s)."
+                }.onFailure { _statusMessage.value = it.message ?: "Export failed." }
+            } finally {
+                _memoryZipExporting.value = false
+            }
         }
     }
 
     fun importMemoryZip(uri: Uri) {
+        if (_memoryZipImporting.value) return
+        _memoryZipImporting.value = true
         viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                val result = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZipDetailed(it) }
-                    ?: throw IllegalStateException("Could not open selected zip file.")
-                _memoryFiles.value = workspaceManager.listFiles()
-                syncSkillsList()
-                if (result.includesSoul) {
-                    val soulContent = runCatching { workspaceManager.readFile("SOUL.md") }.getOrNull()
-                    if (soulContent != null) {
-                        val agyntPersona = personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
-                            ?: BuiltinPersonas.defaults().first()
-                        runCatching { workspaceManager.writePersonaAndSyncAgent(agyntPersona, soulContent) }
+            try {
+                runCatching {
+                    val result = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZipDetailed(it) }
+                        ?: throw IllegalStateException("Could not open selected zip file.")
+                    _memoryFiles.value = workspaceManager.listFiles()
+                    syncSkillsList()
+                    if (result.includesSoul) {
+                        val soulContent = runCatching { workspaceManager.readFile("SOUL.md") }.getOrNull()
+                        if (soulContent != null) {
+                            val agyntPersona = personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
+                                ?: BuiltinPersonas.defaults().first()
+                            runCatching { workspaceManager.writePersonaAndSyncAgent(agyntPersona, soulContent) }
+                        }
+                        app.syncPersonasToWorkspace()
+                        refreshPersonasSync()
+                        _backupSoulRestoreCount.value += 1
                     }
-                    app.syncPersonasToWorkspace()
-                    refreshPersonasSync()
-                    _backupSoulRestoreCount.value += 1
-                }
-                _statusMessage.value = "Imported ${result.fileCount} memory file(s)."
-            }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
+                    _statusMessage.value = "Imported ${result.fileCount} memory file(s)."
+                }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
+            } finally {
+                _memoryZipImporting.value = false
+            }
         }
     }
 
@@ -3783,18 +3823,30 @@ class AgyntViewModel internal constructor(
     }
 
     fun updateAgyCli() {
+        if (_updatingAgyCli.value) return
+        _updatingAgyCli.value = true
         viewModelScope.launch {
-            _statusMessage.value = "Updating Antigravity CLI..."
-            localController.disconnectPreservingView()
-            val res = runtimeManager.updateAgyCli()
-            _statusMessage.value = if (res.exitCode == 0) "Antigravity CLI updated." else "Update exited ${res.exitCode}."
+            try {
+                _statusMessage.value = "Updating Antigravity CLI..."
+                localController.disconnectPreservingView()
+                val res = runtimeManager.updateAgyCli()
+                _statusMessage.value = if (res.exitCode == 0) "Antigravity CLI updated." else "Update exited ${res.exitCode}."
+            } finally {
+                _updatingAgyCli.value = false
+            }
         }
     }
 
     fun pruneOldBackups() {
+        if (_pruningBackups.value) return
+        _pruningBackups.value = true
         viewModelScope.launch {
-            val removed = runtimeManager.pruneOldBackups()
-            _statusMessage.value = "Pruned $removed old backup file(s)."
+            try {
+                val removed = runtimeManager.pruneOldBackups()
+                _statusMessage.value = "Pruned $removed old backup file(s)."
+            } finally {
+                _pruningBackups.value = false
+            }
         }
     }
 
@@ -3835,9 +3887,19 @@ class AgyntViewModel internal constructor(
     }
 
     fun compactConversations() {
+        if (_compactingConversations.value) return
+        _compactingConversations.value = true
         viewModelScope.launch {
-            val res = runtimeManager.compactConversations()
-            _statusMessage.value = if (res.exitCode == 0) "Conversations compacted." else "Compaction exited ${res.exitCode}."
+            try {
+                val res = runCatching { runtimeManager.compactConversations() }
+                res.onSuccess {
+                    _statusMessage.value = if (it.exitCode == 0) "Conversations compacted." else "Compaction exited ${it.exitCode}."
+                }.onFailure { err ->
+                    _statusMessage.value = "Compaction failed: ${err.message ?: "unknown error"}"
+                }
+            } finally {
+                _compactingConversations.value = false
+            }
         }
     }
 

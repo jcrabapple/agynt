@@ -195,7 +195,7 @@ class MainActivity : ComponentActivity() {
                             startVoiceWithPermission()
                         }
                         LAUNCH_ACTION_INBOX -> {
-                            vm.selectTab(AgyntTab.MIND)
+                            vm.openMindSection(us.snakepit.agynt.ui.MindSection.INBOX)
                         }
                     }
                 }
