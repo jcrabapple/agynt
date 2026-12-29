@@ -48,6 +48,8 @@ class MainActivity : ComponentActivity() {
             val bootstrapState by vm.bootstrapState.collectAsState()
             val authState by vm.authState.collectAsState()
             val bootstrapLogs by vm.bootstrapLogs.collectAsState()
+            val doctorReport by vm.doctorReport.collectAsState()
+            val doctorRunning by vm.doctorRunning.collectAsState()
             val sessionState by vm.sessionState.collectAsState()
             val disableSeccomp by vm.disableSeccomp.collectAsState()
             val themePreset by vm.themePreset.collectAsState()
@@ -198,6 +200,8 @@ class MainActivity : ComponentActivity() {
                         memorySearchResults = memorySearchResults,
                         statusMessage = statusMessage,
                         bootstrapLogs = bootstrapLogs,
+                        doctorReport = doctorReport,
+                        doctorRunning = doctorRunning,
                         themePreset = themePreset,
                         keepaliveEnabled = keepaliveEnabled,
                         idleTimeoutMinutes = idleTimeoutMinutes,
@@ -323,6 +327,8 @@ class MainActivity : ComponentActivity() {
                         onSleepRuntimeNow = vm::sleepRuntimeNow,
                         onUpdateAgy = vm::updateAgyCli,
                         onPruneBackups = vm::pruneOldBackups,
+                        onRunSystemDoctor = vm::runSystemDoctor,
+                        onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
                         onCompactConversations = vm::compactConversations,
                         onSignOut = vm::signOut,
                         onClearStatusMessage = vm::clearStatusMessage,
@@ -341,6 +347,8 @@ class MainActivity : ComponentActivity() {
                         bootstrapState = bootstrapState,
                         authState = authState,
                         bootstrapLogs = bootstrapLogs,
+                        doctorReport = doctorReport,
+                        doctorRunning = doctorRunning,
                         disableSeccomp = disableSeccomp,
                         onToggleDisableSeccomp = vm::setDisableSeccomp,
                         onBeginSetup = vm::startBootstrap,
@@ -348,6 +356,8 @@ class MainActivity : ComponentActivity() {
                         onStartSignIn = vm::startSignIn,
                         onSubmitAuthCode = vm::submitAuthCode,
                         onCancelSignIn = vm::cancelSignIn,
+                        onRunSystemDoctor = vm::runSystemDoctor,
+                        onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
                     )
                 }
             }

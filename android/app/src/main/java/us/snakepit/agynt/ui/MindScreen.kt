@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -99,6 +100,7 @@ import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.QuotaBucketSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
 import androidx.compose.foundation.shape.CircleShape
@@ -121,6 +123,8 @@ fun MindScreen(
     statusMessage: String?,
     bootstrapLogs: List<String>,
     stderrTail: List<String>,
+    doctorReport: DoctorReport?,
+    doctorRunning: Boolean,
     themePreset: AgyntThemePreset,
     keepaliveEnabled: Boolean,
     idleTimeoutMinutes: Int,
@@ -170,6 +174,8 @@ fun MindScreen(
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
+    onRunSystemDoctor: () -> Unit,
+    onBuildRedactedBundle: () -> String,
     onCompactConversations: () -> Unit,
     onSignOut: () -> Unit,
     onClearStatusMessage: () -> Unit,
@@ -219,6 +225,7 @@ fun MindScreen(
     var ntfyTokenDraft by remember { mutableStateOf("") }
     var showUpdateConfirm by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showDoctorSheet by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
@@ -1302,6 +1309,20 @@ fun MindScreen(
                     }
                 }
 
+                OutlinedButton(
+                    onClick = {
+                        showDoctorSheet = true
+                        onRunSystemDoctor()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("System Doctor")
+                }
+
                 // Expandable redacted logs
                 Row(
                     modifier = Modifier
@@ -1326,25 +1347,35 @@ fun MindScreen(
                     )
                 }
                 AnimatedVisibility(visible = showDiagnostics) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumWell)
-                                .padding(12.dp),
-                        ) {
-                            Text(
-                                text = (stderrTail + bootstrapLogs.takeLast(15))
-                                    .joinToString("\n")
-                                    .ifBlank { "No diagnostic logs." },
-                                style = AgyntTextStyles.monoCode,
-                                color = colors.inkSecondary,
-                            )
-                        }
-                    }
+                    RedactedLogBox(
+                        title = "ACP stderr & bootstrap logs",
+                        logLines = stderrTail + bootstrapLogs.takeLast(15),
+                        emptyMessage = "No diagnostic logs.",
+                        shareBundleProvider = onBuildRedactedBundle,
+                    )
                 }
             }
+        }
+    }
+
+    if (showDoctorSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDoctorSheet = false },
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            SystemDoctorSheet(
+                report = doctorReport,
+                isRunning = doctorRunning,
+                logLines = stderrTail.takeLast(12) + bootstrapLogs.takeLast(12),
+                onRunDoctor = onRunSystemDoctor,
+                onBuildRedactedBundle = onBuildRedactedBundle,
+                onPruneBackups = onPruneBackups,
+                onSignOut = {
+                    showDoctorSheet = false
+                    onSignOut()
+                },
+            )
         }
     }
 

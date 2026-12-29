@@ -41,6 +41,7 @@ import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
@@ -80,6 +81,8 @@ fun AgyntShellScreen(
     memorySearchResults: List<MemorySearchHit>,
     statusMessage: String?,
     bootstrapLogs: List<String>,
+    doctorReport: DoctorReport?,
+    doctorRunning: Boolean,
     themePreset: AgyntThemePreset,
     keepaliveEnabled: Boolean,
     idleTimeoutMinutes: Int,
@@ -191,6 +194,8 @@ fun AgyntShellScreen(
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
+    onRunSystemDoctor: () -> Unit,
+    onBuildRedactedBundle: () -> String,
     onCompactConversations: () -> Unit,
     onSignOut: () -> Unit,
     onClearStatusMessage: () -> Unit,
@@ -210,6 +215,8 @@ fun AgyntShellScreen(
             runtimeAwake = runtimeAwake,
             draftText = activeDraft,
             bootstrapLogs = bootstrapLogs,
+            doctorReport = doctorReport,
+            doctorRunning = doctorRunning,
             pendingActionGuard = pendingActionGuard,
             remoteDiffText = remoteDiffText,
             remoteDiffLoading = remoteDiffLoading,
@@ -244,6 +251,8 @@ fun AgyntShellScreen(
             onVoiceRecoveryAction = onVoiceRecoveryAction,
             onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
             onPruneBackups = onPruneBackups,
+            onRunSystemDoctor = onRunSystemDoctor,
+            onBuildRedactedBundle = onBuildRedactedBundle,
             onSignOut = onSignOut,
             onOpenMind = {
                 onBackToHub()
@@ -314,6 +323,8 @@ fun AgyntShellScreen(
                 statusMessage = statusMessage,
                 bootstrapLogs = bootstrapLogs,
                 stderrTail = sessionState.stderrTail,
+                doctorReport = doctorReport,
+                doctorRunning = doctorRunning,
                 themePreset = themePreset,
                 keepaliveEnabled = keepaliveEnabled,
                 idleTimeoutMinutes = idleTimeoutMinutes,
@@ -363,6 +374,8 @@ fun AgyntShellScreen(
                 onSleepRuntimeNow = onSleepRuntimeNow,
                 onUpdateAgy = onUpdateAgy,
                 onPruneBackups = onPruneBackups,
+                onRunSystemDoctor = onRunSystemDoctor,
+                onBuildRedactedBundle = onBuildRedactedBundle,
                 onCompactConversations = onCompactConversations,
                 onSignOut = onSignOut,
                 onClearStatusMessage = onClearStatusMessage,

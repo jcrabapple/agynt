@@ -575,6 +575,22 @@ class ProotRuntimeManager(private val context: Context) {
         return ProcessResult(proc.exitValue(), stdoutBuf.toString(), stderrBuf.toString())
     }
 
+    fun probeInstallState(): InstallProbeResult =
+        RuntimeInstallProbe.evaluate(rootfsMarker, agyBinary)
+
+    fun hasAgyBinary(): Boolean = agyBinary.isFile && agyBinary.length() > 0L
+
+    fun missingNativeLibs(): List<String> =
+        AgyCliContract.REQUIRED_NATIVE_LIBS.filterNot { File(paths.nativeLibDir, it).isFile }
+
+    fun missingNativeSymlinks(): List<String> =
+        AgyCliContract.VERSIONED_LIB_SYMLINKS.keys.filterNot { name ->
+            val linkFile = File(paths.prootLibDir, name)
+            linkFile.exists() || isSymlink(linkFile)
+        }
+
+    fun usableStorageBytes(): Long = context.filesDir.usableSpace
+
     fun measureStorageUsage(): StorageMetrics {
         val agyBytes = if (agyBinary.isFile) agyBinary.length() else 0L
         val oldBackups = localBinDir.listFiles { _, name -> Regex("""^agy\..+\.old$""").matches(name) }

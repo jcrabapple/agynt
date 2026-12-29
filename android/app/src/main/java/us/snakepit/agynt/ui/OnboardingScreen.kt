@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -40,11 +41,13 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -65,16 +68,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OnboardingScreen(
     bootstrapState: BootstrapState,
     authState: AuthUiState,
     bootstrapLogs: List<String>,
+    doctorReport: DoctorReport?,
+    doctorRunning: Boolean,
     disableSeccomp: Boolean,
     onToggleDisableSeccomp: (Boolean) -> Unit,
     onBeginSetup: () -> Unit,
@@ -82,10 +88,13 @@ fun OnboardingScreen(
     onStartSignIn: () -> Unit,
     onSubmitAuthCode: (String) -> Unit,
     onCancelSignIn: () -> Unit,
+    onRunSystemDoctor: () -> Unit,
+    onBuildRedactedBundle: () -> String,
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showDoctorSheet by rememberSaveable { mutableStateOf(false) }
     var authCode by rememberSaveable { mutableStateOf("") }
     var lastOpenedUrl by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -524,21 +533,43 @@ fun OnboardingScreen(
                             onCheckedChange = onToggleDisableSeccomp,
                         )
                     }
-                    Box(
+                    OutlinedButton(
+                        onClick = {
+                            showDoctorSheet = true
+                            onRunSystemDoctor()
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.stratumWell)
-                            .padding(12.dp),
+                            .heightIn(min = 48.dp),
                     ) {
-                        Text(
-                            text = bootstrapLogs.takeLast(24).joinToString("\n").ifBlank { "No log output yet." },
-                            style = AgyntTextStyles.monoCode,
-                            color = colors.inkSecondary,
-                        )
+                        Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Run System Doctor")
                     }
+                    RedactedLogBox(
+                        title = "Bootstrap log (redacted)",
+                        logLines = bootstrapLogs.takeLast(24),
+                        emptyMessage = "No log output yet.",
+                        shareBundleProvider = onBuildRedactedBundle,
+                    )
                 }
             }
+        }
+    }
+
+    if (showDoctorSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDoctorSheet = false },
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            SystemDoctorSheet(
+                report = doctorReport,
+                isRunning = doctorRunning,
+                logLines = bootstrapLogs.takeLast(24),
+                onRunDoctor = onRunSystemDoctor,
+                onBuildRedactedBundle = onBuildRedactedBundle,
+            )
         }
     }
 }

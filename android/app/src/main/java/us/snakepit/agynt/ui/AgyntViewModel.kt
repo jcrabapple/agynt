@@ -2,6 +2,7 @@ package us.snakepit.agynt.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -41,9 +42,12 @@ import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
+import us.snakepit.agynt.runtime.AndroidSystemDoctorProbe
 import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.IdleProcessReaper
+import us.snakepit.agynt.runtime.SystemDoctor
 import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
@@ -174,6 +178,21 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
+
+    private val systemDoctor = SystemDoctor(
+        AndroidSystemDoctorProbe(
+            runtimeManager = runtimeManager,
+            mcpServer = app.mcpServer,
+            workspaceManager = workspaceManager,
+        ),
+    )
+    private val _doctorReport = MutableStateFlow<DoctorReport?>(null)
+    val doctorReport: StateFlow<DoctorReport?> = _doctorReport.asStateFlow()
+
+    private val _doctorRunning = MutableStateFlow(false)
+    val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
+
+    private var doctorJob: Job? = null
 
     val mcpPort: Int
         get() = app.mcpServer.port
@@ -1700,6 +1719,41 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             val removed = runtimeManager.pruneOldBackups()
             _statusMessage.value = "Pruned $removed old backup file(s)."
         }
+    }
+
+    fun runSystemDoctor() {
+        if (_doctorRunning.value) return
+        doctorJob?.cancel()
+        doctorJob = viewModelScope.launch {
+            _doctorRunning.value = true
+            try {
+                _doctorReport.value = systemDoctor.runChecks()
+            } finally {
+                _doctorRunning.value = false
+            }
+        }
+    }
+
+    fun buildRedactedDiagnosticsBundle(): String {
+        val bState = bootstrapState.value
+        val sState = sessionState.value
+        val agyVer = (bState as? BootstrapState.Ready)?.agyVersion ?: _doctorReport.value?.agyVersion
+        val stateSummary = when (bState) {
+            is BootstrapState.Ready -> "Ready (agy ${bState.agyVersion})"
+            is BootstrapState.Failed -> "Failed at ${bState.step}: ${bState.message}"
+            is BootstrapState.AwaitingConsent -> if (bState.isPartialInstall) "AwaitingConsent (partial)" else "AwaitingConsent (fresh)"
+            else -> bState::class.java.simpleName
+        }
+        return SystemDoctor.buildRedactedBundle(
+            report = _doctorReport.value,
+            bootstrapStateSummary = stateSummary,
+            agyVersion = agyVer,
+            acpServerVersion = sState.agyServerVersion,
+            stderrTail = sState.stderrTail,
+            bootstrapLogs = bootstrapLogs.value,
+            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            deviceSummary = "Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}, ABIs: ${Build.SUPPORTED_ABIS.joinToString()})",
+        )
     }
 
     fun compactConversations() {
