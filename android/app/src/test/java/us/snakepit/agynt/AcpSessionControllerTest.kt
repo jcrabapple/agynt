@@ -1,0 +1,394 @@
+package us.snakepit.agynt
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import us.snakepit.agynt.acp.AcpSessionController
+import us.snakepit.agynt.acp.AcpTransport
+import us.snakepit.agynt.acp.ExecutionTarget
+import us.snakepit.agynt.acp.PermissionDecision
+import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.acp.TransportState
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpSessionControllerTest {
+
+    private class FakeAcpTransport : AcpTransport {
+        private val _state = MutableStateFlow<TransportState>(TransportState.Disconnected)
+        override val state: StateFlow<TransportState> = _state.asStateFlow()
+
+        private val _incoming = MutableSharedFlow<JsonObject>(extraBufferCapacity = 64)
+        override val incomingFrames: SharedFlow<JsonObject> = _incoming.asSharedFlow()
+
+        private val _stderr = MutableStateFlow<List<String>>(emptyList())
+        override val stderrTail: StateFlow<List<String>> = _stderr.asStateFlow()
+
+        val sentFrames = mutableListOf<JsonObject>()
+        var onSend: (suspend (JsonObject) -> Unit)? = null
+
+        override suspend fun connect() {
+            _state.value = TransportState.Connected
+        }
+
+        override suspend fun send(frame: JsonObject) {
+            sentFrames.add(frame)
+            onSend?.invoke(frame)
+        }
+
+        override suspend fun disconnect(graceful: Boolean) {
+            _state.value = TransportState.Disconnected
+        }
+
+        suspend fun emitFromServer(frame: JsonObject) {
+            _incoming.emit(frame)
+        }
+    }
+
+    @Test
+    fun fullLifecycleStreamsUpdatesAndHandlesPermissionElicitationAndCancel() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        var permResponse: JsonObject? = null
+        var questionResponse: JsonObject? = null
+        var cancelSeen = false
+        val promptReqId = CompletableDeferred<Int>()
+
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put(
+                            "result",
+                            buildJsonObject {
+                                put("protocolVersion", 1)
+                                put("agentInfo", buildJsonObject { put("name", "Antigravity"); put("version", "1.6.5") })
+                            },
+                        )
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put(
+                            "result",
+                            buildJsonObject {
+                                put("sessionId", "sess-123")
+                                put(
+                                    "configOptions",
+                                    buildJsonArray {
+                                        add(
+                                            buildJsonObject {
+                                                put("id", "model")
+                                                put("name", "Model")
+                                                put("category", "model")
+                                                put("currentValue", "gemini-helium")
+                                                put("options", buildJsonArray {})
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+                "session/load" -> {
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("method", "session/update")
+                            put(
+                                "params",
+                                buildJsonObject {
+                                    put("sessionId", "sess-123")
+                                    put(
+                                        "update",
+                                        buildJsonObject {
+                                            put("sessionUpdate", "agent_message_chunk")
+                                            put("content", buildJsonObject { put("type", "text"); put("text", "Loaded reply") })
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id!!)
+                            put("result", buildJsonObject {})
+                        },
+                    )
+                }
+                "session/prompt" -> {
+                    promptReqId.complete(id!!)
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("method", "session/update")
+                            put(
+                                "params",
+                                buildJsonObject {
+                                    put("sessionId", "sess-123")
+                                    put(
+                                        "update",
+                                        buildJsonObject {
+                                            put("sessionUpdate", "agent_thought_chunk")
+                                            put("content", buildJsonObject { put("type", "text"); put("text", "Checking ") })
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("method", "session/update")
+                            put(
+                                "params",
+                                buildJsonObject {
+                                    put("sessionId", "sess-123")
+                                    put(
+                                        "update",
+                                        buildJsonObject {
+                                            put("sessionUpdate", "tool_call")
+                                            put("toolCallId", "tc-1")
+                                            put("title", "Read notes")
+                                            put("kind", "read")
+                                            put("status", "pending")
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    // Server-initiated permission request
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", 900)
+                            put("method", "session/request_permission")
+                            put(
+                                "params",
+                                buildJsonObject {
+                                    put("sessionId", "sess-123")
+                                    put(
+                                        "toolCall",
+                                        buildJsonObject {
+                                            put("toolCallId", "tc-1")
+                                            put("title", "Run command")
+                                            put("kind", "execute")
+                                            put("rawInput", buildJsonObject { put("CommandLine", "ls -la") })
+                                        },
+                                    )
+                                    put(
+                                        "options",
+                                        buildJsonArray {
+                                            add(buildJsonObject { put("optionId", "opt-allow-once"); put("name", "Allow once"); put("kind", "allow_once") })
+                                            add(buildJsonObject { put("optionId", "opt-reject"); put("name", "Reject"); put("kind", "reject_once") })
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                }
+                "session/cancel" -> {
+                    cancelSeen = true
+                }
+                null -> {
+                    // Client response to server-initiated request
+                    when (id) {
+                        900 -> permResponse = frame["result"] as? JsonObject
+                        901 -> questionResponse = frame["result"] as? JsonObject
+                    }
+                }
+            }
+        }
+
+        // initialize + session/new
+        controller.initialize()
+        assertEquals("1.6.5", controller.state.value.agyServerVersion)
+        val sid = controller.newSession("/root/agynt")
+        assertEquals("sess-123", sid)
+
+        // Start prompt turn
+        val promptJob = controllerScope.launch { controller.sendPrompt("Hello") }
+        val pid = promptReqId.await()
+
+        val perm = controller.state.value.pendingPermission
+        assertNotNull(perm)
+        assertEquals("awaiting_approval", controller.state.value.status)
+
+        // Verify exact nested ACP permission outcome shape
+        controller.resolvePermission(perm!!.requestId, PermissionDecision.ALLOW_ONCE)
+        assertEquals(
+            "selected",
+            permResponse?.get("outcome")?.jsonObject?.get("outcome")?.jsonPrimitive?.contentOrNull,
+        )
+        assertEquals(
+            "opt-allow-once",
+            permResponse?.get("outcome")?.jsonObject?.get("optionId")?.jsonPrimitive?.contentOrNull,
+        )
+
+        // Trigger elicitation/create
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", 901)
+                put("method", "elicitation/create")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", "sess-123")
+                        put("message", "Pick one")
+                        put(
+                            "requestedSchema",
+                            buildJsonObject {
+                                put("type", "object")
+                                put(
+                                    "properties",
+                                    buildJsonObject {
+                                        put(
+                                            "q_0",
+                                            buildJsonObject {
+                                                put("type", "string")
+                                                put("title", "Color")
+                                                put("enum", buildJsonArray { add(JsonPrimitive("Blue")) })
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        val q = controller.state.value.pendingQuestion
+        assertNotNull(q)
+        controller.resolveQuestion(q!!.requestId, "accept", mapOf("q_0" to JsonPrimitive("Blue")))
+        assertEquals("accept", questionResponse?.get("action")?.jsonPrimitive?.contentOrNull)
+        assertEquals("Blue", questionResponse?.get("content")?.jsonObject?.get("q_0")?.jsonPrimitive?.contentOrNull)
+
+        // Stream prose + usage + title update, then complete turn
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", "sess-123")
+                        put(
+                            "update",
+                            buildJsonObject {
+                                put("sessionUpdate", "agent_message_chunk")
+                                put("content", buildJsonObject { put("type", "text"); put("text", "Hi there!") })
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", "sess-123")
+                        put("update", buildJsonObject { put("sessionUpdate", "usage_update"); put("used", 42); put("size", 1000) })
+                    },
+                )
+            },
+        )
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", "sess-123")
+                        put("update", buildJsonObject { put("sessionUpdate", "session_info_update"); put("title", "Greeting") })
+                    },
+                )
+            },
+        )
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", pid)
+                put("result", buildJsonObject { put("stopReason", "end_turn") })
+            },
+        )
+        promptJob.join()
+
+        val st = controller.state.value
+        assertEquals("idle", st.status)
+        assertEquals("Greeting", st.title)
+        assertEquals(42L, st.usage.used)
+        assertTrue(st.items.any { it is TimelineItem.ThoughtBlock })
+        assertTrue(st.items.any { it is TimelineItem.ToolCallBlock })
+        assertTrue(st.items.any { it is TimelineItem.AssistantMessage && it.text == "Hi there!" })
+        assertNull(st.pendingPermission)
+        assertNull(st.pendingQuestion)
+
+        // Cancel emits session/cancel
+        controller.cancelTurn()
+        assertTrue(cancelSeen)
+
+        // Load session replays history
+        controller.loadSession("sess-123", "/root/agynt")
+        assertTrue(controller.state.value.items.any { it is TimelineItem.AssistantMessage && it.text == "Loaded reply" })
+    }
+
+    @Test
+    fun buildPermissionOutcomeFallsBackToCancelledWhenNoRejectOptionExists() {
+        val outcome = AcpSessionController.buildPermissionOutcome(
+            decision = PermissionDecision.DENY,
+            options = emptyList(),
+        )
+        assertEquals(
+            "cancelled",
+            outcome["outcome"]?.jsonObject?.get("outcome")?.jsonPrimitive?.contentOrNull,
+        )
+    }
+}

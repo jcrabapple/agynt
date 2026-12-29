@@ -1,0 +1,38 @@
+# Gradle / Android
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.hprof
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+*~
+
+# Signing & Secrets
+*.jks
+*.keystore
+key.properties
+vault.json
+
+# Downloaded / Runtime Artifacts (NEVER commit agy or rootfs tarballs)
+rootfs/
+*.tar.gz
+*.tar.xz
+agy
+agy.*
+
+# OS
+.DS_Store
+Thumbs.db

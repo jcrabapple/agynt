@@ -1,0 +1,605 @@
+package us.snakepit.agynt.runtime
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.Build
+import android.system.Os
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+data class StorageMetrics(
+    val rootfsBytes: Long,
+    val agyBinaryBytes: Long,
+    val oldBackupsBytes: Long,
+    val homeBytes: Long,
+    val cacheBytes: Long,
+) {
+    val totalBytes: Long
+        get() = rootfsBytes + homeBytes + cacheBytes
+}
+
+data class ProcessResult(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+    val timedOut: Boolean = false,
+)
+
+sealed interface BootstrapState {
+    data object NotStarted : BootstrapState
+    data class AwaitingConsent(val isPartialInstall: Boolean = false) : BootstrapState
+    data object Checking : BootstrapState
+    data class DownloadingRootfs(val progress: Float, val distroName: String) : BootstrapState
+    data class ExtractingRootfs(val progress: Float) : BootstrapState
+    data class InstallingAgy(val logTail: String) : BootstrapState
+    data object SeedingWorkspace : BootstrapState
+    data object AwaitingSignIn : BootstrapState
+    data class Ready(
+        val agyVersion: String,
+        val storage: StorageMetrics,
+        val bootstrapElapsedMs: Long?,
+    ) : BootstrapState
+    data class Failed(
+        val step: String,
+        val message: String,
+        val redactedLog: String,
+    ) : BootstrapState
+}
+
+enum class InstallProbeResult {
+    FRESH,
+    PARTIAL,
+    READY_TO_RESUME,
+}
+
+/**
+ * Pure JVM helper deciding whether launch should pause on the first-run
+ * consent screen or auto-resume straight into runtime verification/chat.
+ */
+object RuntimeInstallProbe {
+    fun evaluate(rootfsMarker: File, agyBinary: File): InstallProbeResult {
+        val hasRootfs = rootfsMarker.isFile
+        val hasAgy = agyBinary.isFile && agyBinary.length() > 0L
+        return when {
+            hasRootfs && hasAgy -> InstallProbeResult.READY_TO_RESUME
+            hasRootfs || hasAgy -> InstallProbeResult.PARTIAL
+            else -> InstallProbeResult.FRESH
+        }
+    }
+}
+
+/**
+ * Pure JVM helper kept outside Android API dependencies so backup pruning
+ * safety rules are unit-testable.
+ */
+object AgyBackupPruner {
+    private val backupRegex = Regex("""^agy\..+\.old$""")
+
+    fun pruneOldAgyBackups(binDir: File, currentAgyValid: Boolean): Int {
+        if (!currentAgyValid) return 0
+        val currentAgy = File(binDir, "agy")
+        if (!currentAgy.isFile || currentAgy.length() == 0L) return 0
+        val candidates = binDir.listFiles { _, name -> backupRegex.matches(name) } ?: return 0
+        var removed = 0
+        for (file in candidates) {
+            if (file.isFile && file.delete()) {
+                removed++
+            }
+        }
+        return removed
+    }
+}
+
+class ProotRuntimeManager(private val context: Context) {
+
+    val paths = ProotPaths(
+        nativeLibDir = File(context.applicationInfo.nativeLibraryDir),
+        prootLibDir = File(context.filesDir, "proot-lib"),
+        rootfsDir = File(context.filesDir, "rootfs"),
+        homeDir = File(context.filesDir, "home"),
+        tmpDir = File(context.cacheDir, "tmp"),
+    )
+
+    private val rootfsMarker = File(paths.rootfsDir, ".rootfs_ready")
+    private val localBinDir = File(paths.homeDir, ".local/bin")
+    private val agyBinary = File(localBinDir, "agy")
+    private val workspaceDir = File(paths.homeDir, "agynt")
+    private val agentFile = File(paths.homeDir, ".gemini/antigravity-cli/agents/agynt.md")
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val _state = MutableStateFlow<BootstrapState>(BootstrapState.NotStarted)
+    val state: StateFlow<BootstrapState> = _state.asStateFlow()
+
+    private val _logLines = MutableStateFlow<List<String>>(emptyList())
+    val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
+
+    @Volatile
+    var disableSeccomp: Boolean = true
+
+    @Volatile
+    var lastBootstrapElapsedMs: Long? = null
+        private set
+
+    private val androidSymlinkOps = object : TarXzExtractor.SymlinkOps {
+        override fun createSymlink(link: File, target: String) {
+            if (link.exists() || isSymlink(link)) {
+                link.delete()
+            }
+            Os.symlink(target, link.absolutePath)
+        }
+    }
+
+    private fun isSymlink(file: File): Boolean = try {
+        val stat = Os.lstat(file.absolutePath)
+        (stat.st_mode and 0xF000) == 0xA000
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun appendLog(line: String) {
+        val clean = SecretRedactor.redact(line.trimEnd())
+        if (clean.isEmpty()) return
+        val next = (_logLines.value + clean).takeLast(120)
+        _logLines.value = next
+    }
+
+    private fun currentLogTail(): String = _logLines.value.takeLast(12).joinToString("\n")
+
+    fun ensureDirectories() {
+        paths.prootLibDir.mkdirs()
+        paths.rootfsDir.mkdirs()
+        paths.homeDir.mkdirs()
+        paths.tmpDir.mkdirs()
+        localBinDir.mkdirs()
+        workspaceDir.mkdirs()
+    }
+
+    fun prepareNativeSymlinks() {
+        ensureDirectories()
+        val missing = AgyCliContract.REQUIRED_NATIVE_LIBS.filterNot {
+            File(paths.nativeLibDir, it).isFile
+        }
+        if (missing.isNotEmpty()) {
+            throw IOException(
+                "Missing native proot libraries in ${paths.nativeLibDir.absolutePath}: ${missing.joinToString()}",
+            )
+        }
+        for ((symlinkName, targetName) in AgyCliContract.VERSIONED_LIB_SYMLINKS) {
+            val linkFile = File(paths.prootLibDir, symlinkName)
+            val targetFile = File(paths.nativeLibDir, targetName)
+            if (linkFile.exists() || isSymlink(linkFile)) {
+                linkFile.delete()
+            }
+            Os.symlink(targetFile.absolutePath, linkFile.absolutePath)
+        }
+        appendLog("Prepared proot native libraries and symlinks.")
+    }
+
+    fun syncResolvConf() {
+        val etcDir = File(paths.rootfsDir, "etc")
+        etcDir.mkdirs()
+        val dnsServers = mutableListOf<String>()
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            val props = if (active != null) cm.getLinkProperties(active) else null
+            props?.dnsServers?.forEach { addr ->
+                val host = addr.hostAddress?.substringBefore('%')
+                if (!host.isNullOrBlank()) {
+                    dnsServers.add(host)
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to public resolvers below.
+        }
+        if (dnsServers.isEmpty()) {
+            dnsServers.add(AgyCliContract.FALLBACK_DNS_PRIMARY)
+            dnsServers.add(AgyCliContract.FALLBACK_DNS_SECONDARY)
+        }
+        val content = dnsServers.distinct().joinToString("\n") { "nameserver $it" } + "\n"
+        File(etcDir, "resolv.conf").writeText(content)
+    }
+
+    suspend fun initializeOnLaunch(): Unit = withContext(Dispatchers.IO) {
+        when (RuntimeInstallProbe.evaluate(rootfsMarker, agyBinary)) {
+            InstallProbeResult.READY_TO_RESUME -> bootstrap()
+            InstallProbeResult.PARTIAL -> {
+                _state.value = BootstrapState.AwaitingConsent(isPartialInstall = true)
+            }
+            InstallProbeResult.FRESH -> {
+                _state.value = BootstrapState.AwaitingConsent(isPartialInstall = false)
+            }
+        }
+    }
+
+    suspend fun bootstrap(): Unit = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        var currentStep = "checking"
+        try {
+            _state.value = BootstrapState.Checking
+            appendLog("Starting runtime check (ABIs: ${Build.SUPPORTED_ABIS.joinToString()}).")
+
+            currentStep = "native_libs"
+            prepareNativeSymlinks()
+
+            if (!rootfsMarker.isFile) {
+                currentStep = "download_rootfs"
+                val spec = AgyCliContract.rootfsForAbis(Build.SUPPORTED_ABIS)
+                    ?: throw IOException("Unsupported CPU ABI: ${Build.SUPPORTED_ABIS.joinToString()}. Requires arm64-v8a or x86_64.")
+                val archive = File(context.cacheDir, "rootfs.tar.xz.part")
+                downloadAndVerifyRootfs(spec, archive)
+
+                currentStep = "extract_rootfs"
+                _state.value = BootstrapState.ExtractingRootfs(0f)
+                appendLog("Extracting ${spec.distroName}...")
+                val stats = TarXzExtractor.extract(
+                    archiveFile = archive,
+                    destDir = paths.rootfsDir,
+                    stripTopLevelDir = spec.stripTopLevelDir,
+                    symlinkOps = androidSymlinkOps,
+                    onProgress = { read, total ->
+                        _state.value = BootstrapState.ExtractingRootfs(
+                            (read.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                        )
+                    },
+                )
+                archive.delete()
+                rootfsMarker.writeText("${spec.distroName}\nsha256=${spec.sha256}\n")
+                appendLog("Extracted ${stats.files} files, ${stats.directories} dirs, ${stats.symlinks} symlinks.")
+            }
+
+            currentStep = "rootfs_prereqs"
+            syncResolvConf()
+            ensureCurlAndCerts()
+
+            currentStep = "install_agy"
+            val existingVersion = readAgyVersion()
+            if (existingVersion == null) {
+                installAgyCli()
+            } else {
+                appendLog("Found existing agy $existingVersion.")
+            }
+
+            val verifiedVersion = readAgyVersion()
+                ?: throw IOException("agy installation finished, but `agy --version` failed.")
+            val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
+            if (pruned > 0) {
+                appendLog("Pruned $pruned old agy backup file(s).")
+            }
+
+            currentStep = "seed_workspace"
+            _state.value = BootstrapState.SeedingWorkspace
+            seedWorkspaceAndAgent()
+
+            currentStep = "auth_status"
+            val signedIn = checkAuthStatus()
+            lastBootstrapElapsedMs = System.currentTimeMillis() - startedAt
+            if (signedIn) {
+                _state.value = BootstrapState.Ready(
+                    agyVersion = verifiedVersion,
+                    storage = measureStorageUsage(),
+                    bootstrapElapsedMs = lastBootstrapElapsedMs,
+                )
+                appendLog("Runtime ready (agy $verifiedVersion) in ${lastBootstrapElapsedMs}ms.")
+            } else {
+                _state.value = BootstrapState.AwaitingSignIn
+                appendLog("Runtime ready; waiting for Google sign-in.")
+            }
+        } catch (t: Throwable) {
+            val msg = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
+            appendLog("FAILED [$currentStep]: $msg")
+            _state.value = BootstrapState.Failed(
+                step = currentStep,
+                message = msg,
+                redactedLog = currentLogTail(),
+            )
+        }
+    }
+
+    suspend fun refreshReadyState(): Unit = withContext(Dispatchers.IO) {
+        val ver = readAgyVersion()
+        if (ver == null) {
+            _state.value = BootstrapState.NotStarted
+            return@withContext
+        }
+        val signedIn = checkAuthStatus()
+        if (signedIn) {
+            _state.value = BootstrapState.Ready(
+                agyVersion = ver,
+                storage = measureStorageUsage(),
+                bootstrapElapsedMs = lastBootstrapElapsedMs,
+            )
+        } else {
+            _state.value = BootstrapState.AwaitingSignIn
+        }
+    }
+
+    suspend fun checkAuthStatus(): Boolean = withContext(Dispatchers.IO) {
+        if (!agyBinary.isFile) return@withContext false
+        syncResolvConf()
+        val res = runProotOneShot(
+            command = listOf(AgyCliContract.GUEST_AGY_BIN, "login", "--status"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 20_000L,
+        )
+        res.exitCode == 0
+    }
+
+    suspend fun readAgyVersion(): String? = withContext(Dispatchers.IO) {
+        if (!agyBinary.isFile) return@withContext null
+        val res = runProotOneShot(
+            command = listOf(AgyCliContract.GUEST_AGY_BIN, "--version"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 15_000L,
+        )
+        if (res.exitCode == 0) {
+            res.stdout.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+        } else {
+            null
+        }
+    }
+
+    suspend fun pruneOldBackups(): Int = withContext(Dispatchers.IO) {
+        val valid = readAgyVersion() != null
+        val removed = AgyBackupPruner.pruneOldAgyBackups(localBinDir, valid)
+        appendLog("Manual prune removed $removed backup file(s).")
+        if (valid) {
+            val ver = readAgyVersion() ?: "unknown"
+            if (_state.value is BootstrapState.Ready) {
+                _state.value = BootstrapState.Ready(ver, measureStorageUsage(), lastBootstrapElapsedMs)
+            }
+        }
+        removed
+    }
+
+    suspend fun signOut(): Unit = withContext(Dispatchers.IO) {
+        runProotOneShot(
+            command = listOf(AgyCliContract.GUEST_AGY_BIN, "logout"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 15_000L,
+        )
+        appendLog("Signed out of Antigravity CLI.")
+        _state.value = BootstrapState.AwaitingSignIn
+    }
+
+    private fun downloadAndVerifyRootfs(spec: AgyCliContract.RootfsSpec, destFile: File) {
+        _state.value = BootstrapState.DownloadingRootfs(0f, spec.distroName)
+        appendLog("Downloading ${spec.distroName}...")
+        val req = Request.Builder().url(spec.url).build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Rootfs download failed: HTTP ${resp.code}")
+            }
+            val body = resp.body
+            val total = body.contentLength()
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
+            var lastPct = -1
+
+            body.byteStream().use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        digest.update(buf, 0, n)
+                        downloaded += n
+                        if (total > 0) {
+                            val pct = ((downloaded * 100L) / total).toInt()
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                _state.value = BootstrapState.DownloadingRootfs(
+                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                    spec.distroName,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualHex.equals(spec.sha256, ignoreCase = true)) {
+                destFile.delete()
+                throw SecurityException(
+                    "Rootfs SHA-256 mismatch: expected ${spec.sha256}, got $actualHex",
+                )
+            }
+            appendLog("Rootfs downloaded and SHA-256 verified ($downloaded bytes).")
+        }
+    }
+
+    private fun ensureCurlAndCerts() {
+        val check = runProotOneShot(
+            command = listOf("/bin/sh", "-c", "command -v curl >/dev/null 2>&1 && test -f /etc/ssl/certs/ca-certificates.crt"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 15_000L,
+        )
+        if (check.exitCode == 0) {
+            appendLog("curl and ca-certificates already present in Debian rootfs.")
+            return
+        }
+        _state.value = BootstrapState.InstallingAgy("Installing curl and CA certificates...")
+        appendLog("Installing curl and ca-certificates inside Debian rootfs...")
+        val install = runProotOneShot(
+            command = listOf(
+                "/bin/bash",
+                "-lc",
+                "DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends curl ca-certificates",
+            ),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 240_000L,
+        )
+        if (install.exitCode != 0) {
+            throw IOException("Failed to install curl/ca-certificates (exit ${install.exitCode}): ${install.stderr.takeLast(300)}")
+        }
+    }
+
+    private fun installAgyCli() {
+        _state.value = BootstrapState.InstallingAgy("Downloading official Antigravity CLI...")
+        appendLog("Running official installer: ${AgyCliContract.AGY_INSTALLER_URL}")
+        val cmd = "curl -fsSL ${AgyCliContract.AGY_INSTALLER_URL} | bash"
+        val pb = ProotCommandBuilder.createProcessBuilder(
+            paths = paths,
+            config = ProotLaunchConfig(
+                guestCommand = listOf("/bin/bash", "-lc", cmd),
+                guestCwd = AgyCliContract.GUEST_HOME,
+                disableSeccomp = disableSeccomp,
+            ),
+        )
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val lines = mutableListOf<String>()
+        proc.inputStream.bufferedReader().useLines { seq ->
+            for (line in seq) {
+                val clean = SecretRedactor.redact(line)
+                lines.add(clean)
+                appendLog(clean)
+                _state.value = BootstrapState.InstallingAgy(lines.takeLast(8).joinToString("\n"))
+            }
+        }
+        val rc = proc.waitFor()
+        if (rc != 0) {
+            throw IOException("Official agy installer failed (exit $rc): ${lines.takeLast(8).joinToString("\n")}")
+        }
+    }
+
+    private fun seedWorkspaceAndAgent() {
+        workspaceDir.mkdirs()
+        File(workspaceDir, "daily").mkdirs()
+        File(workspaceDir, "notes").mkdirs()
+        agentFile.parentFile?.mkdirs()
+
+        val soul = File(workspaceDir, "SOUL.md")
+        if (!soul.exists()) {
+            soul.writeText(
+                """
+                # Agynt Persona
+
+                You are **Agynt**, a calm, concise, practical personal assistant running on the user's phone via Google Antigravity.
+
+                - Lead with clear, direct answers.
+                - Respect privacy and confirm before external or destructive actions.
+                - Remember durable preferences and facts inside `MEMORY.md` and `USER.md`.
+                """.trimIndent() + "\n",
+            )
+        }
+        val user = File(workspaceDir, "USER.md")
+        if (!user.exists()) {
+            user.writeText("# User Profile\n\nAdd preferences, timezone, and context here.\n")
+        }
+        val memory = File(workspaceDir, "MEMORY.md")
+        if (!memory.exists()) {
+            memory.writeText("# Memory\n\nDurable facts learned over time.\n")
+        }
+        if (!agentFile.exists()) {
+            agentFile.writeText(
+                """
+                ---
+                name: agynt
+                description: Calm personal assistant running on-device via Agynt.
+                ---
+
+                You are Agynt, a personal AI assistant running directly on the user's Android phone.
+                At the start of conversations involving personal context, read `/root/agynt/SOUL.md`, `/root/agynt/USER.md`, and `/root/agynt/MEMORY.md` if relevant.
+                Keep replies concise, warm, and well-suited to a mobile screen.
+                """.trimIndent() + "\n",
+            )
+        }
+    }
+
+    fun runProotOneShot(
+        command: List<String>,
+        guestCwd: String = AgyCliContract.GUEST_WORKSPACE,
+        timeoutMs: Long = 30_000L,
+    ): ProcessResult {
+        syncResolvConf()
+        val pb = ProotCommandBuilder.createProcessBuilder(
+            paths = paths,
+            config = ProotLaunchConfig(
+                guestCommand = command,
+                guestCwd = guestCwd,
+                disableSeccomp = disableSeccomp,
+            ),
+        )
+        val proc = pb.start()
+        val stdoutBuf = StringBuilder()
+        val stderrBuf = StringBuilder()
+
+        val stdoutThread = Thread {
+            proc.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach {
+                    if (stdoutBuf.length < 256 * 1024) {
+                        stdoutBuf.append(it).append('\n')
+                    }
+                }
+            }
+        }
+        val stderrThread = Thread {
+            proc.errorStream.bufferedReader().useLines { lines ->
+                lines.forEach {
+                    if (stderrBuf.length < 256 * 1024) {
+                        stderrBuf.append(it).append('\n')
+                    }
+                }
+            }
+        }
+        stdoutThread.start()
+        stderrThread.start()
+
+        val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            stdoutThread.join(1000)
+            stderrThread.join(1000)
+            return ProcessResult(-1, stdoutBuf.toString(), stderrBuf.toString(), timedOut = true)
+        }
+        stdoutThread.join(2000)
+        stderrThread.join(2000)
+        return ProcessResult(proc.exitValue(), stdoutBuf.toString(), stderrBuf.toString())
+    }
+
+    fun measureStorageUsage(): StorageMetrics {
+        val oldBackups = localBinDir.listFiles { _, name -> Regex("""^agy\..+\.old$""").matches(name) }
+            ?.sumOf { it.length() } ?: 0L
+        return StorageMetrics(
+            rootfsBytes = dirSize(paths.rootfsDir),
+            agyBinaryBytes = if (agyBinary.isFile) agyBinary.length() else 0L,
+            oldBackupsBytes = oldBackups,
+            homeBytes = dirSize(paths.homeDir),
+            cacheBytes = dirSize(context.cacheDir),
+        )
+    }
+
+    private fun dirSize(root: File): Long {
+        if (!root.exists()) return 0L
+        var total = 0L
+        val stack = ArrayDeque<File>()
+        stack.add(root)
+        while (stack.isNotEmpty()) {
+            val f = stack.removeLast()
+            if (isSymlink(f)) continue
+            if (f.isDirectory) {
+                f.listFiles()?.forEach { stack.add(it) }
+            } else {
+                total += f.length()
+            }
+        }
+        return total
+    }
+}

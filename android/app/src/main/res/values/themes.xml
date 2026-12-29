@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Agynt" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/chassis_void</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash</item>
+        <item name="postSplashScreenTheme">@style/Theme.Agynt.Main</item>
+    </style>
+
+    <style name="Theme.Agynt.Main" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/chassis_void</item>
+        <item name="android:colorBackground">@color/chassis_void</item>
+    </style>
+</resources>

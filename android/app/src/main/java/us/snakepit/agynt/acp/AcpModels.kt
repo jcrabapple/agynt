@@ -1,0 +1,128 @@
+package us.snakepit.agynt.acp
+
+import kotlinx.serialization.json.JsonObject
+
+sealed interface ExecutionTarget {
+    data class LocalAssistant(val workspacePath: String) : ExecutionTarget
+    data class RemoteSsh(val hostId: String, val workspacePath: String) : ExecutionTarget
+    data class CloudRemoteAgent(val projectName: String?) : ExecutionTarget
+}
+
+sealed interface TransportState {
+    data object Disconnected : TransportState
+    data object Connecting : TransportState
+    data object Connected : TransportState
+    data object Closing : TransportState
+    data class Error(val message: String) : TransportState
+}
+
+data class ConfigChoice(
+    val value: String,
+    val name: String,
+)
+
+data class ConfigOption(
+    val id: String,
+    val name: String,
+    val category: String,
+    val currentValue: String,
+    val options: List<ConfigChoice>,
+)
+
+data class AvailableCommand(
+    val name: String,
+    val description: String,
+)
+
+data class PermissionOption(
+    val optionId: String,
+    val name: String,
+    val kind: String,
+)
+
+data class PendingPermission(
+    val requestId: String,
+    val toolCallId: String?,
+    val title: String,
+    val kind: String,
+    val summary: String,
+    val rawInputJson: String?,
+    val options: List<PermissionOption>,
+)
+
+data class QuestionField(
+    val key: String,
+    val title: String,
+    val isArray: Boolean,
+    val choices: List<Pair<String, String>>,
+    val required: Boolean,
+)
+
+data class PendingQuestion(
+    val requestId: String,
+    val message: String,
+    val fields: List<QuestionField>,
+    val requestedSchema: JsonObject,
+)
+
+data class TokenUsage(
+    val used: Long = 0L,
+    val size: Long = 0L,
+)
+
+sealed interface TimelineItem {
+    val id: String
+
+    data class UserMessage(
+        override val id: String,
+        val text: String,
+    ) : TimelineItem
+
+    data class AssistantMessage(
+        override val id: String,
+        val text: String,
+    ) : TimelineItem
+
+    data class ThoughtBlock(
+        override val id: String,
+        val text: String,
+    ) : TimelineItem
+
+    data class ToolCallBlock(
+        override val id: String,
+        val toolCallId: String,
+        val title: String,
+        val kind: String,
+        val status: String,
+        val detail: String = "",
+    ) : TimelineItem
+
+    data class SystemNotice(
+        override val id: String,
+        val message: String,
+        val isError: Boolean = false,
+    ) : TimelineItem
+}
+
+enum class PermissionDecision {
+    ALLOW_ONCE,
+    ALLOW_ALWAYS,
+    DENY,
+}
+
+data class SessionUiState(
+    val sessionId: String? = null,
+    val target: ExecutionTarget? = null,
+    val transportState: TransportState = TransportState.Disconnected,
+    val status: String = "idle", // idle | connecting | streaming | awaiting_approval | error
+    val title: String = "New Chat",
+    val agyServerVersion: String? = null,
+    val items: List<TimelineItem> = emptyList(),
+    val configOptions: List<ConfigOption> = emptyList(),
+    val availableCommands: List<AvailableCommand> = emptyList(),
+    val usage: TokenUsage = TokenUsage(),
+    val pendingPermission: PendingPermission? = null,
+    val pendingQuestion: PendingQuestion? = null,
+    val errorMessage: String? = null,
+    val stderrTail: List<String> = emptyList(),
+)
