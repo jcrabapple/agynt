@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.UUID
 
@@ -78,6 +79,27 @@ class AgyntPreferences internal constructor(
         prefs.getBoolean(KEY_PERSONALIZATION_COMPLETED, false),
     )
     val hasCompletedPersonalization: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
+
+    private val _webdavServerUrl = MutableStateFlow(prefs.getString(KEY_WEBDAV_SERVER_URL, "").orEmpty())
+    val webdavServerUrl: StateFlow<String> = _webdavServerUrl.asStateFlow()
+
+    private val _webdavRemotePath = MutableStateFlow(
+        prefs.getString(KEY_WEBDAV_REMOTE_PATH, PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH)
+            ?: PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
+    )
+    val webdavRemotePath: StateFlow<String> = _webdavRemotePath.asStateFlow()
+
+    private val _webdavAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_WEBDAV_AUTO_SYNC, false))
+    val webdavAutoSyncEnabled: StateFlow<Boolean> = _webdavAutoSyncEnabled.asStateFlow()
+
+    private val _webdavSyncIntervalHours = MutableStateFlow(
+        prefs.getInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
+            .coerceAtLeast(1),
+    )
+    val webdavSyncIntervalHours: StateFlow<Int> = _webdavSyncIntervalHours.asStateFlow()
+
+    private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
+    val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
 
     fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
@@ -210,6 +232,101 @@ class AgyntPreferences internal constructor(
         _hasCompletedPersonalization.value = completed
     }
 
+    fun setWebDavConfig(
+        serverUrl: String,
+        remotePath: String,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) {
+        val cleanUrl = serverUrl.trim().trimEnd('/')
+        val cleanPath = remotePath.trim().trim('/').ifEmpty { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }
+        val cleanInterval = syncIntervalHours.coerceAtLeast(1)
+        prefs.edit()
+            .putString(KEY_WEBDAV_SERVER_URL, cleanUrl)
+            .putString(KEY_WEBDAV_REMOTE_PATH, cleanPath)
+            .putBoolean(KEY_WEBDAV_AUTO_SYNC, autoSyncEnabled)
+            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, cleanInterval)
+            .apply()
+        _webdavServerUrl.value = cleanUrl
+        _webdavRemotePath.value = cleanPath
+        _webdavAutoSyncEnabled.value = autoSyncEnabled
+        _webdavSyncIntervalHours.value = cleanInterval
+    }
+
+    fun markBackupSynced(timestampMs: Long) {
+        prefs.edit().putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs).apply()
+        _lastBackupSyncedAtMs.value = timestampMs
+    }
+
+    /**
+     * Exports only portable user settings. Excludes device-specific UnifiedPush
+     * registration tokens/endpoints/errors, transient quota caches, and one-time prompt flags.
+     */
+    fun exportPortablePreferences(): PortablePreferences = PortablePreferences(
+        themePreset = _themePreset.value.storageValue,
+        keepaliveEnabled = _keepaliveEnabled.value,
+        idleTimeoutMinutes = _idleTimeoutMinutes.value,
+        enabledToolGroups = _enabledToolGroups.value.map { it.storageKey }.sorted(),
+        ntfyEnabled = _ntfyEnabled.value,
+        ntfyServerUrl = _ntfyServerUrl.value,
+        ntfyTopic = _ntfyTopic.value,
+        voiceSpeed = _voiceSpeed.value,
+        voiceId = _voiceId.value,
+        webdavServerUrl = _webdavServerUrl.value,
+        webdavRemotePath = _webdavRemotePath.value,
+        webdavAutoSyncEnabled = _webdavAutoSyncEnabled.value,
+        webdavSyncIntervalHours = _webdavSyncIntervalHours.value,
+    )
+
+    /**
+     * Applies portable settings from a backup without touching device-bound
+     * UnifiedPush registration tokens/endpoints or local quota caches.
+     */
+    fun applyPortablePreferences(portable: PortablePreferences) {
+        val preset = AgyntThemePreset.entries.firstOrNull { it.storageValue == portable.themePreset }
+            ?: AgyntThemePreset.OBSIDIAN
+        val clampedIdle = portable.idleTimeoutMinutes.coerceAtLeast(0)
+        val restoredGroups = portable.enabledToolGroups
+            .mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }
+            .toSet()
+        val cleanNtfyUrl = portable.ntfyServerUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
+        val cleanNtfyTopic = portable.ntfyTopic.trim().trim('/')
+        val clampedVoiceSpeed = portable.voiceSpeed.coerceIn(0.75f, 2.0f)
+        val cleanWebdavUrl = portable.webdavServerUrl.trim().trimEnd('/')
+        val cleanWebdavPath = portable.webdavRemotePath.trim().trim('/').ifEmpty { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }
+        val clampedSyncInterval = portable.webdavSyncIntervalHours.coerceAtLeast(1)
+
+        prefs.edit()
+            .putString(KEY_THEME, preset.storageValue)
+            .putBoolean(KEY_KEEPALIVE, portable.keepaliveEnabled)
+            .putInt(KEY_IDLE_MINUTES, clampedIdle)
+            .putStringSet(KEY_TOOL_GROUPS, restoredGroups.map { it.storageKey }.toSet())
+            .putBoolean(KEY_NTFY_ENABLED, portable.ntfyEnabled)
+            .putString(KEY_NTFY_SERVER_URL, cleanNtfyUrl)
+            .putString(KEY_NTFY_TOPIC, cleanNtfyTopic)
+            .putFloat(KEY_VOICE_SPEED, clampedVoiceSpeed)
+            .putString(KEY_VOICE_ID, portable.voiceId)
+            .putString(KEY_WEBDAV_SERVER_URL, cleanWebdavUrl)
+            .putString(KEY_WEBDAV_REMOTE_PATH, cleanWebdavPath)
+            .putBoolean(KEY_WEBDAV_AUTO_SYNC, portable.webdavAutoSyncEnabled)
+            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, clampedSyncInterval)
+            .apply()
+
+        _themePreset.value = preset
+        _keepaliveEnabled.value = portable.keepaliveEnabled
+        _idleTimeoutMinutes.value = clampedIdle
+        _enabledToolGroups.value = restoredGroups
+        _ntfyEnabled.value = portable.ntfyEnabled
+        _ntfyServerUrl.value = cleanNtfyUrl
+        _ntfyTopic.value = cleanNtfyTopic
+        _voiceSpeed.value = clampedVoiceSpeed
+        _voiceId.value = portable.voiceId
+        _webdavServerUrl.value = cleanWebdavUrl
+        _webdavRemotePath.value = cleanWebdavPath
+        _webdavAutoSyncEnabled.value = portable.webdavAutoSyncEnabled
+        _webdavSyncIntervalHours.value = clampedSyncInterval
+    }
+
     private fun readEnabledToolGroups(): Set<PhoneToolGroup> {
         val raw = prefs.getStringSet(KEY_TOOL_GROUPS, null) ?: return DEFAULT_TOOL_GROUPS
         return raw.mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }.toSet()
@@ -241,9 +358,16 @@ class AgyntPreferences internal constructor(
         private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
+        private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"
+        private const val KEY_WEBDAV_REMOTE_PATH = "webdav_remote_path"
+        private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"
+        private const val KEY_WEBDAV_SYNC_INTERVAL_HOURS = "webdav_sync_interval_hours"
+        private const val KEY_LAST_BACKUP_SYNCED_MS = "last_backup_synced_ms"
         const val DEFAULT_IDLE_MINUTES = 10
         const val DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh"
         const val NTFY_VAULT_KEY_REF = "ntfy_bearer_token"
+        const val WEBDAV_VAULT_KEY_REF = "webdav_credentials"
+        const val BACKUP_PASSPHRASE_VAULT_KEY_REF = "backup_passphrase"
         val DEFAULT_TOOL_GROUPS: Set<PhoneToolGroup> = setOf(
             PhoneToolGroup.DEVICE_AND_NOTES,
             PhoneToolGroup.CLIPBOARD,

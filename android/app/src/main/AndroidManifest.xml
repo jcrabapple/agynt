@@ -83,6 +83,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".backup.BackupSyncService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <receiver
             android:name=".service.ReminderReceiver"
             android:enabled="true"
@@ -110,6 +116,11 @@
 
         <receiver
             android:name=".service.RoutineReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
+            android:name=".backup.BackupSyncReceiver"
             android:enabled="true"
             android:exported="false" />
 

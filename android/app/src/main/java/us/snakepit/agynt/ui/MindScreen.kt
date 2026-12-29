@@ -43,7 +43,6 @@ import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -101,6 +100,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.backup.RemoteBackupEntry
+import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
@@ -179,6 +180,7 @@ fun MindScreen(
     upEndpoint: String?,
     upRegistrationError: String?,
     detectedPushDistributor: UnifiedPushDistributor?,
+    backupUiState: BackupUiState,
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: suspend (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
@@ -189,8 +191,6 @@ fun MindScreen(
     onDuplicatePersona: (String) -> Unit = {},
     onDeletePersona: (String) -> Unit = {},
     onStartChatWithPersona: (String) -> Unit = {},
-    onExportMemoryZip: (Uri) -> Unit,
-    onImportMemoryZip: (Uri) -> Unit,
     onReadSkill: suspend (String) -> String,
     onCreateSkill: (String, String, String) -> Unit,
     onSaveSkill: (String, String) -> Unit,
@@ -199,6 +199,15 @@ fun MindScreen(
     onImportSkillMarkdown: (String) -> Unit,
     onImportSkillFile: (Uri) -> Unit,
     onImportSkillFromGitHub: (String) -> Unit,
+    onSaveWebDavConfig: (String, String, String, String?, String?, Boolean, Int) -> Unit,
+    onTestWebDavConnection: (String, String, String, String?) -> Unit,
+    onBackupNow: (String?) -> Unit,
+    onRefreshRemoteBackups: () -> Unit,
+    onRestoreFromWebDav: (RemoteBackupEntry, String, RestoreMode) -> Unit,
+    onExportEncryptedBackup: (Uri, String) -> Unit,
+    onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit,
+    onRollbackSnapshot: (String) -> Unit,
+    onDismissRestoredSshNotice: () -> Unit,
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
@@ -310,16 +319,6 @@ fun MindScreen(
     var openPersonaJob by remember { mutableStateOf<Job?>(null) }
     var pendingDeletePersona by remember { mutableStateOf<PersonaRecord?>(null) }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/zip"),
-    ) { uri ->
-        if (uri != null) onExportMemoryZip(uri)
-    }
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) onImportMemoryZip(uri)
-    }
     val skillFileImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -397,7 +396,8 @@ fun MindScreen(
                     }
                 }
             }
-            val enabledCount = skills.count { it.enabled }            Column(
+            val enabledCount = skills.count { it.enabled }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.cardExpressive)
@@ -855,32 +855,23 @@ fun MindScreen(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { exportLauncher.launch("agynt-memory.zip") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Export zip")
-                    }
-                    OutlinedButton(
-                        onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import zip")
-                    }
-                }
             }
+        }
+
+        // Backup & Sync
+        item(key = "backup_sync_card") {
+            BackupSyncCard(
+                state = backupUiState,
+                onSaveWebDavConfig = onSaveWebDavConfig,
+                onTestWebDavConnection = onTestWebDavConnection,
+                onBackupNow = onBackupNow,
+                onRefreshRemoteBackups = onRefreshRemoteBackups,
+                onRestoreFromWebDav = onRestoreFromWebDav,
+                onExportEncryptedBackup = onExportEncryptedBackup,
+                onRestoreFromLocalUri = onRestoreFromLocalUri,
+                onRollbackSnapshot = onRollbackSnapshot,
+                onDismissSshNotice = onDismissRestoredSshNotice,
+            )
         }
 
         // Account Quota

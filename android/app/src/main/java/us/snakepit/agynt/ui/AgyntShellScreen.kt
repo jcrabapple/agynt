@@ -667,6 +667,7 @@ private fun MindRoute(
     val upEndpoint by vm.upEndpoint.collectAsState()
     val upRegistrationError by vm.upRegistrationError.collectAsState()
     val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
+    val backupUiState by vm.backupUiState.collectAsState()
 
     MindScreen(
         bootstrapState = bootstrapState,
@@ -709,13 +710,21 @@ private fun MindRoute(
         upEndpoint = upEndpoint,
         upRegistrationError = upRegistrationError,
         detectedPushDistributor = detectedPushDistributor,
+        backupUiState = backupUiState,
         onSearchMemory = vm::searchMemory,
         onReadMemoryFile = vm::readMemoryFile,
         onSaveMemoryFile = vm::saveMemoryFile,
         onCreateNote = vm::createNote,
         onDeleteMemoryFile = vm::deleteMemoryFile,
-        onExportMemoryZip = vm::exportMemoryZip,
-        onImportMemoryZip = vm::importMemoryZip,
+        onSaveWebDavConfig = vm::saveWebDavConfig,
+        onTestWebDavConnection = vm::testWebDavConnection,
+        onBackupNow = vm::backupNowToWebDav,
+        onRefreshRemoteBackups = vm::refreshRemoteBackups,
+        onRestoreFromWebDav = vm::restoreFromWebDav,
+        onExportEncryptedBackup = vm::exportEncryptedBackup,
+        onRestoreFromLocalUri = vm::restoreFromLocalUri,
+        onRollbackSnapshot = vm::rollbackToSnapshot,
+        onDismissRestoredSshNotice = vm::dismissRestoredSshNotice,
         onReadSkill = vm::readSkill,
         onCreateSkill = vm::createSkill,
         onSaveSkill = vm::saveSkill,

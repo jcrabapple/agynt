@@ -8,6 +8,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import us.snakepit.agynt.backup.BackupSyncScheduler
+import us.snakepit.agynt.backup.WebDavClient
+import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
@@ -80,6 +83,13 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServer: AgyntAndroidMcpServer
         private set
+    lateinit var workspaceBackupManager: WorkspaceBackupManager
+        private set
+    lateinit var webDavClient: WebDavClient
+        private set
+
+    @Volatile
+    var onBackupSyncFinished: (() -> Unit)? = null
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -142,6 +152,18 @@ class AgyntApp : Application() {
         sshClientManager = SshClientManager()
         workspaceManager = runtimeManager.workspaceManager
         preferences = AgyntPreferences(this)
+        workspaceBackupManager = WorkspaceBackupManager(
+            context = this,
+            dbHelper = dbHelper,
+            workspaceManager = workspaceManager,
+            preferences = preferences,
+            sshKeyVault = sshKeyVault,
+            mcpSecretVault = mcpSecretVault,
+        )
+        webDavClient = WebDavClient()
+        appScope.launch(Dispatchers.IO) {
+            BackupSyncScheduler.syncSchedule(this@AgyntApp, preferences)
+        }
         ntfyPushSubscriber = NtfyPushSubscriber(
             context = this,
             preferences = preferences,
