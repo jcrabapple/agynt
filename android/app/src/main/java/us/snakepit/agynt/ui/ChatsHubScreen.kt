@@ -67,12 +67,6 @@ import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
-private val starterPrompts = listOf(
-    "Summarize what's in my memory files",
-    "Help me plan a focused afternoon",
-    "Draft a quick note about today's priorities",
-)
-
 @Composable
 fun ChatsHubScreen(
     agyVersion: String,
@@ -446,33 +440,7 @@ fun ChatsHubScreen(
                         color = colors.inkMuted,
                     )
                     Spacer(Modifier.height(24.dp))
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        starterPrompts.forEach { prompt ->
-                            Surface(
-                                onClick = { onStartWithPrompt(prompt) },
-                                shape = AgyntShapes.cardRow,
-                                color = colors.stratumBase,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
-                                    .border(1.dp, colors.hairline, AgyntShapes.cardRow),
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.CenterStart,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                ) {
-                                    Text(
-                                        text = prompt,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.inkPrimary,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    StarterPromptChips(onSelectPrompt = onStartWithPrompt)
                 }
                 Spacer(Modifier.height(80.dp))
             }

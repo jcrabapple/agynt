@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val bootstrapState by vm.bootstrapState.collectAsState()
             val themePreset by vm.themePreset.collectAsState()
+            val hasCompletedPersonalization by vm.hasCompletedPersonalization.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
 
             LaunchedEffect(themePreset.isLight) {
@@ -159,9 +160,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(bootstrapState is BootstrapState.Ready) {
+            val isAppReady = bootstrapState is BootstrapState.Ready && hasCompletedPersonalization
+
+            LaunchedEffect(isAppReady) {
                 if (
-                    bootstrapState is BootstrapState.Ready &&
+                    isAppReady &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     !AgyntNotifications.hasNotificationPermission(this@MainActivity) &&
                     !vm.hasPromptedNotifications
@@ -171,8 +174,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(bootstrapState is BootstrapState.Ready, pendingLaunchAction, pendingOpenConversationId) {
-                if (bootstrapState !is BootstrapState.Ready) return@LaunchedEffect
+            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId) {
+                if (!isAppReady) return@LaunchedEffect
                 val convId = pendingOpenConversationId
                 if (!convId.isNullOrBlank()) {
                     pendingOpenConversationId = null
@@ -199,7 +202,7 @@ class MainActivity : ComponentActivity() {
             }
 
             AgyntTheme(preset = themePreset) {
-                if (bootstrapState is BootstrapState.Ready) {
+                if (isAppReady) {
                     AgyntShellRoute(
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         vm = vm,

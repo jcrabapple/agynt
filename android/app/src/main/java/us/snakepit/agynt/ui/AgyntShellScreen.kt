@@ -97,18 +97,73 @@ fun OnboardingRoute(
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val disableSeccomp by vm.disableSeccomp.collectAsState()
 
-    OnboardingScreen(
-        bootstrapState = bootstrapState,
-        authState = authState,
-        bootstrapLogs = bootstrapLogs,
-        disableSeccomp = disableSeccomp,
-        onToggleDisableSeccomp = vm::setDisableSeccomp,
-        onBeginSetup = vm::startBootstrap,
-        onRetryBootstrap = vm::startBootstrap,
-        onStartSignIn = vm::startSignIn,
-        onSubmitAuthCode = vm::submitAuthCode,
-        onCancelSignIn = vm::cancelSignIn,
-    )
+    if (bootstrapState is BootstrapState.Ready) {
+        val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+        val backupSoulRestoreCount by vm.backupSoulRestoreCount.collectAsState()
+        val remoteHosts by vm.remoteHosts.collectAsState()
+        val statusMessage by vm.statusMessage.collectAsState()
+        val probeInProgress by vm.probeInProgress.collectAsState()
+        val lastProbeResult by vm.lastProbeResult.collectAsState()
+        val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
+
+        OnboardingScreen(
+            bootstrapState = bootstrapState,
+            authState = authState,
+            bootstrapLogs = bootstrapLogs,
+            disableSeccomp = disableSeccomp,
+            enabledToolGroups = enabledToolGroups,
+            backupSoulRestoreCount = backupSoulRestoreCount,
+            remoteHostCount = remoteHosts.size,
+            statusMessage = statusMessage,
+            probeInProgress = probeInProgress,
+            lastProbeResult = lastProbeResult,
+            pendingTofuFingerprint = pendingTofuFingerprint,
+            onToggleDisableSeccomp = vm::setDisableSeccomp,
+            onBeginSetup = vm::startBootstrap,
+            onRetryBootstrap = vm::startBootstrap,
+            onStartSignIn = vm::startSignIn,
+            onSubmitAuthCode = vm::submitAuthCode,
+            onCancelSignIn = vm::cancelSignIn,
+            onToggleToolGroup = vm::setToolGroupEnabled,
+            onImportMemoryZip = vm::importMemoryZip,
+            onGenerateEd25519Key = vm::generateEd25519Keypair,
+            onVerifyAndSaveHost = vm::verifyAndSaveHost,
+            onConfirmTofuAndSave = vm::confirmTofuAndSave,
+            onDismissTofu = vm::dismissTofu,
+            onClearProbeState = vm::clearProbeState,
+            onApplyPersonalization = vm::applyPersonalization,
+            onCompletePersonalization = vm::completePersonalization,
+        )
+    } else {
+        OnboardingScreen(
+            bootstrapState = bootstrapState,
+            authState = authState,
+            bootstrapLogs = bootstrapLogs,
+            disableSeccomp = disableSeccomp,
+            enabledToolGroups = emptySet(),
+            backupSoulRestoreCount = 0,
+            remoteHostCount = 0,
+            statusMessage = null,
+            probeInProgress = false,
+            lastProbeResult = null,
+            pendingTofuFingerprint = null,
+            onToggleDisableSeccomp = vm::setDisableSeccomp,
+            onBeginSetup = vm::startBootstrap,
+            onRetryBootstrap = vm::startBootstrap,
+            onStartSignIn = vm::startSignIn,
+            onSubmitAuthCode = vm::submitAuthCode,
+            onCancelSignIn = vm::cancelSignIn,
+            onToggleToolGroup = vm::setToolGroupEnabled,
+            onImportMemoryZip = vm::importMemoryZip,
+            onGenerateEd25519Key = vm::generateEd25519Keypair,
+            onVerifyAndSaveHost = vm::verifyAndSaveHost,
+            onConfirmTofuAndSave = vm::confirmTofuAndSave,
+            onDismissTofu = vm::dismissTofu,
+            onClearProbeState = vm::clearProbeState,
+            onApplyPersonalization = vm::applyPersonalization,
+            onCompletePersonalization = vm::completePersonalization,
+        )
+    }
 }
 
 @Composable

@@ -1,8 +1,11 @@
 package us.snakepit.agynt.ui
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -11,6 +14,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,16 +33,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -48,6 +56,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,8 +72,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.memory.AssistantTone
+import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -76,13 +90,51 @@ fun OnboardingScreen(
     authState: AuthUiState,
     bootstrapLogs: List<String>,
     disableSeccomp: Boolean,
+    enabledToolGroups: Set<PhoneToolGroup>,
+    backupSoulRestoreCount: Int,
+    remoteHostCount: Int,
+    statusMessage: String?,
+    probeInProgress: Boolean,
+    lastProbeResult: SshProbeResult?,
+    pendingTofuFingerprint: Pair<String, String>?,
     onToggleDisableSeccomp: (Boolean) -> Unit,
     onBeginSetup: () -> Unit,
     onRetryBootstrap: () -> Unit,
     onStartSignIn: () -> Unit,
     onSubmitAuthCode: (String) -> Unit,
     onCancelSignIn: () -> Unit,
+    onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onImportMemoryZip: (Uri) -> Unit,
+    onGenerateEd25519Key: () -> GeneratedSshKeypair,
+    onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
+    onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
+    onDismissTofu: () -> Unit,
+    onClearProbeState: () -> Unit,
+    onApplyPersonalization: (String, AssistantTone, Boolean) -> Unit,
+    onCompletePersonalization: () -> Unit,
 ) {
+    if (bootstrapState is BootstrapState.Ready) {
+        MakeItYoursStep(
+            enabledToolGroups = enabledToolGroups,
+            backupSoulRestoreCount = backupSoulRestoreCount,
+            remoteHostCount = remoteHostCount,
+            statusMessage = statusMessage,
+            probeInProgress = probeInProgress,
+            lastProbeResult = lastProbeResult,
+            pendingTofuFingerprint = pendingTofuFingerprint,
+            onToggleToolGroup = onToggleToolGroup,
+            onImportMemoryZip = onImportMemoryZip,
+            onGenerateEd25519Key = onGenerateEd25519Key,
+            onVerifyAndSaveHost = onVerifyAndSaveHost,
+            onConfirmTofuAndSave = onConfirmTofuAndSave,
+            onDismissTofu = onDismissTofu,
+            onClearProbeState = onClearProbeState,
+            onApplyPersonalization = onApplyPersonalization,
+            onSkip = onCompletePersonalization,
+        )
+        return
+    }
+
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
@@ -539,6 +591,496 @@ fun OnboardingScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MakeItYoursStep(
+    enabledToolGroups: Set<PhoneToolGroup>,
+    backupSoulRestoreCount: Int,
+    remoteHostCount: Int,
+    statusMessage: String?,
+    probeInProgress: Boolean,
+    lastProbeResult: SshProbeResult?,
+    pendingTofuFingerprint: Pair<String, String>?,
+    onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onImportMemoryZip: (Uri) -> Unit,
+    onGenerateEd25519Key: () -> GeneratedSshKeypair,
+    onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
+    onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
+    onDismissTofu: () -> Unit,
+    onClearProbeState: () -> Unit,
+    onApplyPersonalization: (String, AssistantTone, Boolean) -> Unit,
+    onSkip: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var assistantName by rememberSaveable { mutableStateOf("Agynt") }
+    var selectedToneName by rememberSaveable { mutableStateOf(AssistantTone.CALM_CONCISE.name) }
+    val selectedTone = AssistantTone.entries.firstOrNull { it.name == selectedToneName }
+        ?: AssistantTone.CALM_CONCISE
+    var hasEditedPersonaAfterRestore by rememberSaveable { mutableStateOf(false) }
+    var showAddHostSheet by remember { mutableStateOf(false) }
+    var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
+
+    LaunchedEffect(backupSoulRestoreCount) {
+        if (backupSoulRestoreCount > 0) {
+            hasEditedPersonaAfterRestore = false
+        }
+    }
+
+    val preserveRestoredSoul = PersonalizationRules.shouldPreserveRestoredSoul(
+        backupSoulRestoreCount = backupSoulRestoreCount,
+        hasEditedPersonaAfterRestore = hasEditedPersonaAfterRestore,
+    )
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) onImportMemoryZip(uri)
+    }
+
+    val calendarPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val granted = grants[Manifest.permission.READ_CALENDAR] == true ||
+            grants[Manifest.permission.WRITE_CALENDAR] == true
+        onToggleToolGroup(PhoneToolGroup.CALENDAR, granted)
+    }
+
+    LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
+        if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
+            showAddHostSheet = false
+            pendingDraft = null
+            onClearProbeState()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        // Top App Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalSky),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "A",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkInverse,
+                    )
+                }
+                Text(
+                    text = "Agynt",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                )
+            }
+            TextButton(
+                onClick = onSkip,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = "Skip",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkSecondary,
+                )
+            }
+        }
+
+        // Scrollable Step 3 Content
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "Make It Yours",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = colors.inkPrimary,
+                )
+                Text(
+                    text = "Step 3 of 3 · Personalize your assistant",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            }
+
+            if (!statusMessage.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalSkyDim)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.signalSky,
+                    )
+                }
+            }
+
+            // Card 1: Assistant Persona
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    text = "Assistant Persona",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Assistant name",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
+                    OutlinedTextField(
+                        value = assistantName,
+                        onValueChange = {
+                            assistantName = it
+                            hasEditedPersonaAfterRestore = true
+                        },
+                        singleLine = true,
+                        shape = AgyntShapes.compactRow,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = colors.stratumWell,
+                            unfocusedContainerColor = colors.stratumWell,
+                            focusedBorderColor = colors.signalSky,
+                            unfocusedBorderColor = colors.hairlineStrong,
+                            focusedTextColor = colors.inkPrimary,
+                            unfocusedTextColor = colors.inkPrimary,
+                        ),
+                    )
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AssistantTone.entries.forEach { tone ->
+                        val isSelected = tone == selectedTone
+                        Surface(
+                            onClick = {
+                                selectedToneName = tone.name
+                                hasEditedPersonaAfterRestore = true
+                            },
+                            shape = AgyntShapes.pill,
+                            color = if (isSelected) colors.signalSkyDim else colors.stratumRaised,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) colors.signalSky else colors.hairlineStrong,
+                                    shape = AgyntShapes.pill,
+                                ),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = tone.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isSelected) colors.signalSky else colors.inkSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 2: Phone Tools
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Phone Tools",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = "Choose what your assistant can access on this device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                }
+
+                PhoneToolGroup.entries.filter { it != PhoneToolGroup.ACCESSIBILITY }.forEach { group ->
+                    val checked = group in enabledToolGroups
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = group.label,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.inkPrimary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        )
+                        Switch(
+                            checked = checked,
+                            onCheckedChange = { wantEnable ->
+                                if (group == PhoneToolGroup.CALENDAR && wantEnable) {
+                                    calendarPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.READ_CALENDAR,
+                                            Manifest.permission.WRITE_CALENDAR,
+                                        ),
+                                    )
+                                } else {
+                                    onToggleToolGroup(group, wantEnable)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Card 3: Restore & Remote
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Restore & Remote",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                )
+
+                SetupActionRow(
+                    icon = Icons.Rounded.FolderZip,
+                    title = "Restore backup ZIP",
+                    subtitle = if (preserveRestoredSoul) {
+                        "Backup restored · SOUL.md preserved"
+                    } else {
+                        "Import memory and notes from another device"
+                    },
+                    highlightSubtitle = preserveRestoredSoul,
+                    onClick = {
+                        importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                    },
+                )
+
+                SetupActionRow(
+                    icon = Icons.Rounded.Terminal,
+                    title = "Add SSH Host",
+                    subtitle = if (remoteHostCount > 0) {
+                        "$remoteHostCount workstation${if (remoteHostCount == 1) "" else "s"} connected"
+                    } else {
+                        "Optional · Connect a workstation for Project Mode"
+                    },
+                    highlightSubtitle = remoteHostCount > 0,
+                    onClick = { showAddHostSheet = true },
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+
+        // Bottom Action Bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.chassisVoid)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+        ) {
+            Button(
+                onClick = {
+                    onApplyPersonalization(assistantName, selectedTone, preserveRestoredSoul)
+                },
+                shape = AgyntShapes.pill,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalSky,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Text(
+                    text = "Finish Setup",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+
+    if (showAddHostSheet) {
+        AddRemoteHostSheet(
+            probeInProgress = probeInProgress,
+            lastProbeResult = lastProbeResult,
+            onGenerateEd25519Key = onGenerateEd25519Key,
+            onVerifyAndSave = { draft ->
+                pendingDraft = draft
+                onVerifyAndSaveHost(draft)
+            },
+            onDismiss = {
+                showAddHostSheet = false
+                onClearProbeState()
+            },
+        )
+    }
+
+    if (pendingTofuFingerprint != null && pendingDraft != null) {
+        val (fp, keyType) = pendingTofuFingerprint
+        val draft = pendingDraft!!
+        AlertDialog(
+            onDismissRequest = onDismissTofu,
+            containerColor = colors.stratumRaised,
+            title = { Text("Trust SSH host key?", color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "First time connecting to ${draft.username}@${draft.hostname}:${draft.port}. Verify this SHA-256 fingerprint before pinning it:",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumWell)
+                            .padding(10.dp),
+                    ) {
+                        Text("$keyType\n$fp", style = AgyntTextStyles.monoMicro, color = colors.signalAmber)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { onConfirmTofuAndSave(draft, fp) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Trust & Verify", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissTofu,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SetupActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    highlightSubtitle: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Surface(
+        onClick = onClick,
+        shape = AgyntShapes.compactRow,
+        color = colors.stratumWell,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(colors.stratumRaised),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.signalSky,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (highlightSubtitle) colors.signalEmerald else colors.inkSecondary,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = colors.inkMuted,
+            )
         }
     }
 }

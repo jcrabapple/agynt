@@ -26,6 +26,49 @@ data class MemorySearchHit(
     val snippet: String,
 )
 
+enum class AssistantTone(
+    val label: String,
+    val summary: String,
+    val guidance: String,
+) {
+    CALM_CONCISE(
+        label = "Calm & Concise",
+        summary = "calm, concise, practical",
+        guidance = "Lead with clear, direct answers and keep replies crisp.",
+    ),
+    WARM_FRIENDLY(
+        label = "Warm & Friendly",
+        summary = "warm, approachable, supportive",
+        guidance = "Be encouraging, conversational, and easy to talk to while staying helpful.",
+    ),
+    DIRECT_TECHNICAL(
+        label = "Direct & Technical",
+        summary = "direct, precise, technical",
+        guidance = "Prioritize technical accuracy, structured details, and minimal filler.",
+    ),
+}
+
+data class ZipImportResult(
+    val fileCount: Int,
+    val importedPaths: Set<String>,
+) {
+    val includesSoul: Boolean
+        get() = importedPaths.any { it.equals("SOUL.md", ignoreCase = true) }
+}
+
+object PersonalizationRules {
+    fun shouldAutoCompleteForReturningUser(
+        alreadyCompleted: Boolean,
+        hasSavedConversations: Boolean,
+        hasModifiedSoul: Boolean,
+    ): Boolean = !alreadyCompleted && (hasSavedConversations || hasModifiedSoul)
+
+    fun shouldPreserveRestoredSoul(
+        backupSoulRestoreCount: Int,
+        hasEditedPersonaAfterRestore: Boolean,
+    ): Boolean = backupSoulRestoreCount > 0 && !hasEditedPersonaAfterRestore
+}
+
 /**
  * Pure File-based manager for the Hermes-inspired Markdown assistant workspace
  * (`/root/agynt/`) and built-in `agynt` agent profile.
@@ -231,10 +274,12 @@ class AssistantWorkspaceManager(
         return count
     }
 
-    fun importZip(inputStream: InputStream): Int {
+    fun importZip(inputStream: InputStream): Int = importZipDetailed(inputStream).fileCount
+
+    fun importZipDetailed(inputStream: InputStream): ZipImportResult {
         seedIfMissing()
-        val root = workspaceDir.canonicalFile
         var extracted = 0
+        val importedPaths = linkedSetOf<String>()
         var totalBytes = 0L
         val buffer = ByteArray(16 * 1024)
 
@@ -247,7 +292,8 @@ class AssistantWorkspaceManager(
                     zis.closeEntry()
                     continue
                 }
-                val safeFile = resolveSafeFile(entry.name)
+                val normalizedPath = normalizeRelativePath(entry.name)
+                val safeFile = resolveSafeFile(normalizedPath)
                 safeFile.parentFile?.mkdirs()
 
                 val temp = File.createTempFile(".agynt_imp_", ".tmp", safeFile.parentFile)
@@ -269,6 +315,7 @@ class AssistantWorkspaceManager(
                         temp.copyTo(safeFile, overwrite = true)
                         temp.delete()
                     }
+                    importedPaths.add(normalizedPath)
                     extracted++
                 } catch (t: Throwable) {
                     temp.delete()
@@ -278,7 +325,14 @@ class AssistantWorkspaceManager(
                 }
             }
         }
-        return extracted
+        return ZipImportResult(fileCount = extracted, importedPaths = importedPaths)
+    }
+
+    fun hasModifiedSoul(): Boolean {
+        val soul = File(workspaceDir, "SOUL.md")
+        if (!soul.isFile) return false
+        val current = runCatching { soul.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return false
+        return current.isNotEmpty() && current != DEFAULT_SOUL.trim()
     }
 
     private fun listSubdirMarkdown(dir: File, category: String): List<MemoryFileEntry> {
@@ -334,6 +388,22 @@ class AssistantWorkspaceManager(
         const val MAX_FILE_BYTES = 2 * 1024 * 1024
         const val MAX_ZIP_TOTAL_BYTES = 20L * 1024 * 1024
         private const val MAX_SEARCH_HITS = 80
+
+        fun buildSoulMarkdown(
+            assistantName: String,
+            tone: AssistantTone,
+        ): String {
+            val cleanName = assistantName.trim().ifEmpty { "Agynt" }
+            return """
+                # $cleanName Persona
+
+                You are **$cleanName**, a ${tone.summary} personal assistant running on the user's phone via Google Antigravity.
+
+                - ${tone.guidance}
+                - Respect privacy and confirm before external or destructive actions.
+                - Remember durable preferences and facts inside `MEMORY.md` and `USER.md`.
+            """.trimIndent() + "\n"
+        }
 
         private val DEFAULT_SOUL = """
             # Agynt Persona

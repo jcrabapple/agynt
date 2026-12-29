@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -147,6 +148,69 @@ class AssistantWorkspaceManagerTest {
         } finally {
             src.deleteRecursively()
             dst.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildsSoulMarkdownForNameAndToneAndDetectsModification() {
+        val dir = Files.createTempDirectory("agynt-soul-gen").toFile()
+        try {
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            mgr.seedIfMissing()
+            assertFalse(mgr.hasModifiedSoul())
+
+            val customSoul = AssistantWorkspaceManager.buildSoulMarkdown("Nova", AssistantTone.DIRECT_TECHNICAL)
+            assertTrue(customSoul.contains("# Nova Persona"))
+            assertTrue(customSoul.contains("**Nova**"))
+            assertTrue(customSoul.contains(AssistantTone.DIRECT_TECHNICAL.summary))
+            assertTrue(customSoul.contains(AssistantTone.DIRECT_TECHNICAL.guidance))
+
+            mgr.writeFile("SOUL.md", customSoul)
+            assertTrue(mgr.hasModifiedSoul())
+
+            val fallbackSoul = AssistantWorkspaceManager.buildSoulMarkdown("   ", AssistantTone.WARM_FRIENDLY)
+            assertTrue(fallbackSoul.contains("# Agynt Persona"))
+            assertTrue(fallbackSoul.contains(AssistantTone.WARM_FRIENDLY.summary))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importZipDetailedReportsSoulPresenceAndPreservesImportedSoul() {
+        val dir = Files.createTempDirectory("agynt-zip-soul").toFile()
+        try {
+            val importedSoulText = "# Custom Backup Persona\n\nImported from another phone.\n"
+            val zipWithSoul = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("SOUL.md"))
+                    zos.write(importedSoulText.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("notes/migrated.md"))
+                    zos.write("hello".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            val result = mgr.importZipDetailed(ByteArrayInputStream(zipWithSoul))
+            assertEquals(2, result.fileCount)
+            assertTrue(result.includesSoul)
+            assertEquals(importedSoulText, mgr.readFile("SOUL.md"))
+            assertTrue(mgr.hasModifiedSoul())
+
+            val zipWithoutSoul = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("notes/only-note.md"))
+                    zos.write("note".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val noteOnlyResult = mgr.importZipDetailed(ByteArrayInputStream(zipWithoutSoul))
+            assertEquals(1, noteOnlyResult.fileCount)
+            assertFalse(noteOnlyResult.includesSoul)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }
