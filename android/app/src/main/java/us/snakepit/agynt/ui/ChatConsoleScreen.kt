@@ -136,6 +136,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -158,6 +160,7 @@ import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
@@ -254,6 +257,8 @@ fun ChatConsoleScreen(
     draftText: String,
     stagedAttachments: List<ComposerAttachment> = emptyList(),
     composerNotice: String? = null,
+    skills: List<SkillEntry> = emptyList(),
+    stackedSkills: List<SkillEntry> = emptyList(),
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
@@ -286,6 +291,8 @@ fun ChatConsoleScreen(
     onReadAloudMessage: (String, String) -> Unit,
     onStopReadAloud: () -> Unit,
     onClearStatusMessage: () -> Unit,
+    onAddStackedSkill: (SkillEntry) -> Unit = {},
+    onRemoveStackedSkill: (String) -> Unit = {},
     onCancelTurn: () -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: (String) -> Unit,
@@ -392,6 +399,8 @@ fun ChatConsoleScreen(
                 draftText = draftText,
                 stagedAttachments = stagedAttachments,
                 composerNotice = composerNotice,
+                skills = skills,
+                stackedSkills = stackedSkills,
                 availableCommands = sessionState.availableCommands,
                 isProjectMode = isProjectMode,
                 isCloudMode = isCloudMode,
@@ -411,6 +420,9 @@ fun ChatConsoleScreen(
                 onClearComposerNotice = onClearComposerNotice,
                 onCreateQuickNote = onCreateQuickNote,
                 onOpenRemoteFilePicker = onOpenRemoteFilePicker,
+                onAddStackedSkill = onAddStackedSkill,
+                onRemoveStackedSkill = onRemoveStackedSkill,
+                onOpenMind = onOpenMind,
             )
         },
     )
@@ -1997,12 +2009,14 @@ private fun InlineEditBanner(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatComposerBar(
     draftText: String,
     stagedAttachments: List<ComposerAttachment> = emptyList(),
     composerNotice: String? = null,
+    skills: List<SkillEntry> = emptyList(),
+    stackedSkills: List<SkillEntry> = emptyList(),
     availableCommands: List<AvailableCommand> = emptyList(),
     isProjectMode: Boolean = false,
     isCloudMode: Boolean = false,
@@ -2022,11 +2036,15 @@ internal fun ChatComposerBar(
     onClearComposerNotice: () -> Unit = {},
     onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
     onOpenRemoteFilePicker: () -> Unit = {},
+    onAddStackedSkill: (SkillEntry) -> Unit = {},
+    onRemoveStackedSkill: (String) -> Unit = {},
+    onOpenMind: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     var showComposerSheet by remember { mutableStateOf(false) }
     var showQuickNoteDialog by remember { mutableStateOf(false) }
+    var manualSlashPickerOpen by remember { mutableStateOf(false) }
     var quickNoteTitle by remember { mutableStateOf("") }
     var quickNoteBody by remember { mutableStateOf("") }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -2090,14 +2108,29 @@ internal fun ChatComposerBar(
         }
     }
 
-    val slashSuggestions = remember(draftText, availableCommands, isEditing) {
-        if (isEditing) emptyList() else filterSlashCommands(draftText, availableCommands)
+    val isAssistantLocalMode = !isProjectMode && !isCloudMode
+    val slashQuery = remember(draftText, isEditing) {
+        if (isEditing) null else SlashPromptBuilder.extractSlashQuery(draftText)
     }
+    val showSlashPicker = !isEditing && (slashQuery != null || manualSlashPickerOpen)
+    val slashPickerItems = remember(skills, availableCommands, slashQuery, isAssistantLocalMode, showSlashPicker) {
+        if (!showSlashPicker) {
+            emptyList()
+        } else {
+            SlashPromptBuilder.filterItems(
+                skills = skills,
+                commands = availableCommands,
+                query = slashQuery.orEmpty(),
+                includeLocalSkills = isAssistantLocalMode,
+            )
+        }
+    }
+    val activeStackedSkills = if (!isEditing && isAssistantLocalMode) stackedSkills else emptyList()
     val visibleAttachments = if (isEditing) emptyList() else stagedAttachments
     val canSend = if (isEditing) {
         draftText.isNotBlank()
     } else {
-        draftText.isNotBlank() || visibleAttachments.isNotEmpty()
+        draftText.isNotBlank() || visibleAttachments.isNotEmpty() || activeStackedSkills.isNotEmpty()
     }
     val displayedNotice = composerNotice ?: localComposerNotice
 
@@ -2115,11 +2148,68 @@ internal fun ChatComposerBar(
             )
         }
 
-        if (slashSuggestions.isNotEmpty()) {
-            SlashCommandAutocompleteCard(
-                commands = slashSuggestions,
-                onSelect = { cmd -> onDraftChange(applySlashCommand(cmd)) },
+        AnimatedVisibility(visible = showSlashPicker) {
+            DockedSlashPickerPanel(
+                items = slashPickerItems,
+                stackedCount = activeStackedSkills.size,
+                maxStacked = SlashPromptBuilder.MAX_STACKED_SKILLS,
+                showManage = isAssistantLocalMode,
+                onManageClick = {
+                    manualSlashPickerOpen = false
+                    onOpenMind()
+                },
+                onSelectItem = { item ->
+                    when (item) {
+                        is SlashPickerItem.Skill -> {
+                            onAddStackedSkill(item.entry)
+                            if (slashQuery != null) {
+                                onDraftChange("")
+                            }
+                            manualSlashPickerOpen = false
+                        }
+                        is SlashPickerItem.Command -> {
+                            onDraftChange("${item.slashLabel} ")
+                            manualSlashPickerOpen = false
+                        }
+                    }
+                },
             )
+        }
+
+        if (activeStackedSkills.isNotEmpty()) {
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                activeStackedSkills.forEach { skill ->
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(colors.signalSkyDim)
+                            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
+                            .semantics { contentDescription = "Remove skill /${skill.slug}" }
+                            .clickable { onRemoveStackedSkill(skill.slug) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "/${skill.slug}",
+                            style = AgyntTextStyles.monoCode,
+                            color = colors.signalSky,
+                        )
+                        Text(
+                            text = "×",
+                            style = AgyntTextStyles.monoCode,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+            }
         }
 
         Column(
@@ -2241,6 +2331,7 @@ internal fun ChatComposerBar(
                         enabled = canSend,
                         onClick = {
                             if (canSend) {
+                                manualSlashPickerOpen = false
                                 onSendPrompt(draftText.trim())
                             }
                         },
@@ -2289,9 +2380,7 @@ internal fun ChatComposerBar(
                 },
                 onSlashCommands = {
                     showComposerSheet = false
-                    if (!draftText.startsWith("/")) {
-                        onDraftChange("/")
-                    }
+                    manualSlashPickerOpen = true
                 },
                 onProjectAtFile = {
                     showComposerSheet = false
@@ -2739,61 +2828,6 @@ private fun ComposerNoticeBanner(
 }
 
 @Composable
-private fun SlashCommandAutocompleteCard(
-    commands: List<AvailableCommand>,
-    onSelect: (AvailableCommand) -> Unit,
-) {
-    val colors = AgyntTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.cardRow)
-            .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
-            .padding(vertical = 4.dp)
-            .heightIn(max = 220.dp)
-            .verticalScroll(rememberScrollState()),
-    ) {
-        commands.forEach { cmd ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clickable { onSelect(cmd) }
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Terminal,
-                    contentDescription = null,
-                    tint = colors.signalViolet,
-                    modifier = Modifier.size(16.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "/${cmd.name.removePrefix("/")}",
-                        style = AgyntTextStyles.monoMicro,
-                        color = colors.signalSky,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (cmd.description.isNotBlank()) {
-                        Text(
-                            text = cmd.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun ComposerActionsSheet(
     isProjectMode: Boolean,
     availableCommands: List<AvailableCommand>,
@@ -2860,7 +2894,7 @@ private fun ComposerActionsSheet(
             )
             ComposerActionTile(
                 icon = Icons.Rounded.Terminal,
-                label = "Slash commands",
+                label = "Skills & Commands",
                 subtitle = slashPreview,
                 tint = colors.signalViolet,
                 onClick = onSlashCommands,
@@ -3629,6 +3663,130 @@ private fun ChatDiagnosticsSheet(
             )
         }
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun DockedSlashPickerPanel(
+    items: List<SlashPickerItem>,
+    stackedCount: Int,
+    maxStacked: Int,
+    showManage: Boolean,
+    onManageClick: () -> Unit,
+    onSelectItem: (SlashPickerItem) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Skills & Commands",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (showManage) {
+                    Text(
+                        text = "$stackedCount / $maxStacked stacked",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                    )
+                    TextButton(
+                        onClick = onManageClick,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Manage",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (items.isEmpty()) {
+            Text(
+                text = "No matching skills or commands.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .clickable { onSelectItem(item) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = item.slashLabel,
+                                style = AgyntTextStyles.monoCode,
+                                color = if (item is SlashPickerItem.Skill) colors.signalSky else colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(colors.stratumElevated)
+                                .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = item.badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

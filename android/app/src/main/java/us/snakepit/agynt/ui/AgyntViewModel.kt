@@ -52,11 +52,15 @@ import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import android.provider.OpenableColumns
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PersonalizationRules
+import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.memory.SkillGitHubImporter
+import java.io.IOException
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -113,6 +117,7 @@ class AgyntViewModel internal constructor(
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
     private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
+    private val skillGitHubImporter = SkillGitHubImporter()
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
@@ -307,6 +312,15 @@ class AgyntViewModel internal constructor(
 
     private val _memorySearchResults = MutableStateFlow<List<MemorySearchHit>>(emptyList())
     val memorySearchResults: StateFlow<List<MemorySearchHit>> = _memorySearchResults.asStateFlow()
+
+    private val _skills = MutableStateFlow<List<SkillEntry>>(emptyList())
+    val skills: StateFlow<List<SkillEntry>> = _skills.asStateFlow()
+
+    private val _stackedSkills = MutableStateFlow<List<SkillEntry>>(emptyList())
+    val stackedSkills: StateFlow<List<SkillEntry>> = _stackedSkills.asStateFlow()
+
+    private val _skillImporting = MutableStateFlow(false)
+    val skillImporting: StateFlow<Boolean> = _skillImporting.asStateFlow()
 
     private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
     val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
@@ -541,6 +555,7 @@ class AgyntViewModel internal constructor(
         _currentTab.value = tab
         if (tab == AgyntTab.MIND) {
             refreshMemoryFiles()
+            refreshSkills()
             viewModelScope.launch(ioDispatcher) { refreshPermissionRules() }
             refreshPushDistributor()
             viewModelScope.launch(ioDispatcher) { refreshRoutineData() }
@@ -901,6 +916,9 @@ class AgyntViewModel internal constructor(
         _activeDraft.value = ""
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
+        if (initialPrompt.isNullOrBlank()) {
+            _stackedSkills.value = emptyList()
+        }
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
@@ -1371,10 +1389,12 @@ class AgyntViewModel internal constructor(
                 _activeWorkspacePath.value = record.workspacePath
                 _activeDraft.value = draft.text
                 _activeAttachments.value = draft.attachments
+                _stackedSkills.value = emptyList()
                 _activeHostId.value = null
                 _activeHostLabel.value = null
                 localController.restoreCachedView(record.acpSessionId, record.title, messages)
                 _sessionState.value = localController.state.value
+                refreshSkills()
             }
             _pendingScrollToMessageSeq.value = targetMessageSeq
             _pendingInitialFindQuery.value = cleanFindQuery
@@ -1413,7 +1433,7 @@ class AgyntViewModel internal constructor(
             ChatRecoveryAction.RECONNECT -> reconnectRemote()
             ChatRecoveryAction.RETRY_SEND -> {
                 val prompt = _activeDraft.value.trim().ifEmpty { lastFailedPrompt.orEmpty() }
-                if (prompt.isNotEmpty() || _activeAttachments.value.isNotEmpty()) {
+                if (prompt.isNotEmpty() || _activeAttachments.value.isNotEmpty() || _stackedSkills.value.isNotEmpty()) {
                     sendPrompt(prompt)
                 } else {
                     _chatRecoveryState.value = null
@@ -1440,6 +1460,7 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         sentPrompt: String,
         sentAttachments: List<ComposerAttachment> = emptyList(),
+        sentSkills: List<SkillEntry> = emptyList(),
     ) {
         if (_activeConversationId.value == conversationId) {
             if (_activeDraft.value.trim() == sentPrompt.trim()) {
@@ -1448,6 +1469,10 @@ class AgyntViewModel internal constructor(
             if (sentAttachments.isNotEmpty()) {
                 val sentIds = sentAttachments.map { it.id }.toSet()
                 _activeAttachments.update { cur -> cur.filterNot { it.id in sentIds } }
+            }
+            if (sentSkills.isNotEmpty()) {
+                val sentSlugs = sentSkills.map { it.slug }.toSet()
+                _stackedSkills.update { cur -> cur.filterNot { it.slug in sentSlugs } }
             }
         }
         _chatRecoveryState.value = null
@@ -1463,12 +1488,16 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         prompt: String,
         attachments: List<ComposerAttachment> = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList(),
+        skills: List<SkillEntry> = if (_activeConversationId.value == conversationId) _stackedSkills.value else emptyList(),
     ) {
         lastFailedPrompt = prompt
         if (_activeConversationId.value == conversationId) {
             if (_activeDraft.value.isBlank()) _activeDraft.value = prompt
             if (_activeAttachments.value.isEmpty() && attachments.isNotEmpty()) {
                 _activeAttachments.value = attachments
+            }
+            if (_stackedSkills.value.isEmpty() && skills.isNotEmpty()) {
+                _stackedSkills.value = skills
             }
         }
         val toPersist = if (_activeConversationId.value == conversationId) {
@@ -1580,13 +1609,30 @@ class AgyntViewModel internal constructor(
         }
     }
 
+    fun addStackedSkill(skill: SkillEntry) {
+        if (!skill.enabled) return
+        val current = _stackedSkills.value
+        if (current.any { it.slug == skill.slug }) return
+        if (current.size >= SlashPromptBuilder.MAX_STACKED_SKILLS) {
+            _statusMessage.value = "You can stack up to ${SlashPromptBuilder.MAX_STACKED_SKILLS} skills per message."
+            return
+        }
+        _stackedSkills.value = SlashPromptBuilder.addStackedSkill(current, skill)
+    }
+
+    fun removeStackedSkill(slug: String) {
+        _stackedSkills.value = SlashPromptBuilder.removeStackedSkill(_stackedSkills.value, slug)
+    }
+
     fun sendPrompt(text: String) {
         if (voiceEngine.state.value.isDictating) {
             voiceEngine.stopDictation()
         }
         val trimmed = text.trim()
         val attachments = _activeAttachments.value
-        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        val isLocalMode = _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+        val selectedSkills = if (isLocalMode) _stackedSkills.value else emptyList()
+        if (trimmed.isEmpty() && attachments.isEmpty() && selectedSkills.isEmpty()) return
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
             return
@@ -1617,6 +1663,8 @@ class AgyntViewModel internal constructor(
             return
         }
 
+        val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
+        val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
         viewModelScope.launch {
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
             val existingItems = _sessionState.value.items
@@ -1624,9 +1672,9 @@ class AgyntViewModel internal constructor(
                 localController.state.value.sessionId.isNullOrBlank() &&
                 existingItems.isNotEmpty()
             val wirePrompt = if (needsSeed) {
-                MessageActionsHelper.buildSeededPrompt(existingItems, trimmed)
+                MessageActionsHelper.buildSeededPrompt(existingItems, assembledPrompt)
             } else {
-                trimmed
+                assembledPrompt
             }
             try {
                 val sid = localController.attachOrResume(
@@ -1641,14 +1689,14 @@ class AgyntViewModel internal constructor(
                     }
                 }
                 localController.sendPrompt(
-                    text = trimmed,
+                    text = displayPrompt,
                     wirePromptText = wirePrompt,
                     attachments = attachments,
-                    onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments) },
+                    onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments, selectedSkills) },
                 )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                preserveDraftOnFailure(activeId, trimmed, attachments)
+                preserveDraftOnFailure(activeId, trimmed, attachments, selectedSkills)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     throwable = t,
                     mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
@@ -2565,10 +2613,11 @@ class AgyntViewModel internal constructor(
                 val result = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZipDetailed(it) }
                     ?: throw IllegalStateException("Could not open selected zip file.")
                 _memoryFiles.value = workspaceManager.listFiles()
+                syncSkillsList()
                 if (result.includesSoul) {
                     _backupSoulRestoreCount.value += 1
                 }
-                _statusMessage.value = "Imported ${result.fileCount} memory file(s)."
+                _statusMessage.value = "Imported ${result.fileCount} memory file(s)." 
             }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
         }
     }
@@ -2605,6 +2654,177 @@ class AgyntViewModel internal constructor(
             }
         }
     }
+
+    // ── Portable SKILL.md Manager ────────────────────────────────────────────
+
+    fun refreshSkills() {
+        viewModelScope.launch(ioDispatcher) {
+            syncSkillsList()
+        }
+    }
+
+    private fun syncSkillsList() {
+        val list = runCatching { workspaceManager.listSkills() }.getOrDefault(emptyList())
+        _skills.value = list
+        val enabledBySlug = list.filter { it.enabled }.associateBy { it.slug }
+        _stackedSkills.value = _stackedSkills.value.mapNotNull { enabledBySlug[it.slug] }
+    }
+
+    suspend fun readSkill(slug: String): String = withContext(ioDispatcher) {
+        runCatching { workspaceManager.readSkill(slug) }.getOrDefault("")
+    }
+
+    fun createSkill(name: String, description: String, instructions: String = "") {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                val created = workspaceManager.createSkill(name, description, instructions)
+                syncSkillsList()
+                _statusMessage.value = "Created skill /${created.slug}"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not create skill." }
+        }
+    }
+
+    fun saveSkill(slug: String, markdown: String) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                val saved = workspaceManager.saveSkill(slug, markdown)
+                syncSkillsList()
+                _statusMessage.value = "Saved skill /${saved.slug}"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not save skill." }
+        }
+    }
+
+    fun setSkillEnabled(slug: String, enabled: Boolean) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                workspaceManager.setSkillEnabled(slug, enabled)
+                syncSkillsList()
+            }.onFailure { _statusMessage.value = it.message ?: "Could not update skill." }
+        }
+    }
+
+    fun deleteSkill(slug: String) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                workspaceManager.deleteSkill(slug)
+                syncSkillsList()
+                _statusMessage.value = "Deleted skill /$slug"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not delete skill." }
+        }
+    }
+
+    fun importSkillMarkdown(markdown: String) {
+        viewModelScope.launch(ioDispatcher) {
+            _skillImporting.value = true
+            try {
+                val imported = workspaceManager.importSkillMarkdown(markdown)
+                syncSkillsList()
+                _statusMessage.value = "Imported skill /${imported.slug}"
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Skill import failed."
+            } finally {
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    fun importSkillFile(uri: Uri) {
+        viewModelScope.launch(ioDispatcher) {
+            _skillImporting.value = true
+            val tempFile = java.io.File.createTempFile("agynt_skill_saf_", ".tmp", app.cacheDir)
+            try {
+                val displayName = queryUriDisplayName(uri)
+                val magic = ByteArray(4)
+                var magicLen = 0
+                var total = 0L
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    tempFile.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > AssistantWorkspaceManager.MAX_ZIP_TOTAL_BYTES) {
+                                throw IOException("Selected file exceeds safety size limit (${AssistantWorkspaceManager.MAX_ZIP_TOTAL_BYTES / (1024 * 1024)} MiB).")
+                            }
+                            if (magicLen < 4) {
+                                val copyLen = minOf(4 - magicLen, n)
+                                System.arraycopy(buf, 0, magic, magicLen, copyLen)
+                                magicLen += copyLen
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                } ?: throw IllegalStateException("Could not open selected skill file.")
+
+                val isZip = displayName?.endsWith(".zip", ignoreCase = true) == true ||
+                    (magicLen == 4 && SkillGitHubImporter.isZipMagic(magic))
+                if (isZip) {
+                    val imported = workspaceManager.importSkillZipFile(tempFile)
+                    syncSkillsList()
+                    _statusMessage.value = if (imported.size == 1) {
+                        "Imported skill /${imported.first().slug}"
+                    } else {
+                        "Imported ${imported.size} skills"
+                    }
+                } else {
+                    if (total > AssistantWorkspaceManager.MAX_FILE_BYTES) {
+                        throw IOException("SKILL.md exceeds 2 MiB size limit.")
+                    }
+                    val fallbackName = displayName?.removeSuffix(".md")?.removeSuffix(".markdown")
+                    val imported = workspaceManager.importSkillMarkdown(
+                        markdown = tempFile.readText(Charsets.UTF_8),
+                        fallbackName = fallbackName,
+                    )
+                    syncSkillsList()
+                    _statusMessage.value = "Imported skill /${imported.slug}"
+                }
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Skill file import failed."
+            } finally {
+                tempFile.delete()
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    fun importSkillFromGitHub(url: String) {
+        viewModelScope.launch(ioDispatcher) {
+            _skillImporting.value = true
+            var downloadedFile: java.io.File? = null
+            try {
+                val downloaded = skillGitHubImporter.downloadToTempFile(url)
+                downloadedFile = downloaded.file
+                if (downloaded.isZip) {
+                    val imported = workspaceManager.importSkillZipFile(downloaded.file)
+                    syncSkillsList()
+                    _statusMessage.value = if (imported.size == 1) {
+                        "Imported skill /${imported.first().slug} from GitHub"
+                    } else {
+                        "Imported ${imported.size} skills from GitHub"
+                    }
+                } else {
+                    val imported = workspaceManager.importSkillMarkdown(
+                        markdown = downloaded.file.readText(Charsets.UTF_8),
+                        fallbackName = downloaded.suggestedName,
+                    )
+                    syncSkillsList()
+                    _statusMessage.value = "Imported skill /${imported.slug} from GitHub"
+                }
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "GitHub skill import failed."
+            } finally {
+                downloadedFile?.delete()
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? = runCatching {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
 
@@ -3133,6 +3353,7 @@ class AgyntViewModel internal constructor(
         refreshRemoteData()
         refreshRoutineData(refreshWidgets = false)
         refreshMemoryFiles()
+        refreshSkills()
         refreshPermissionRules()
         refreshPushDistributor()
         _hasNtfyToken.value = runCatching {

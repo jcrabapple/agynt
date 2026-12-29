@@ -49,6 +49,7 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.security.GeneratedSshKeypair
@@ -411,6 +412,7 @@ private fun ChatConsoleRoute(
                 onStartVoiceMode = onStartVoiceMode,
                 onStartDictation = onStartDictation,
                 onOpenRemoteFilePicker = onOpenRemoteFilePicker,
+                onOpenMind = onOpenMind,
             )
         },
     )
@@ -428,10 +430,13 @@ private fun ChatComposerRoute(
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
     onOpenRemoteFilePicker: () -> Unit,
+    onOpenMind: () -> Unit,
 ) {
     val activeDraft by vm.activeDraft.collectAsState()
     val stagedAttachments by vm.activeAttachments.collectAsState()
     val composerNotice by vm.composerNotice.collectAsState()
+    val skills by vm.skills.collectAsState()
+    val stackedSkills by vm.stackedSkills.collectAsState()
     val voiceDictatingFlow = remember(vm) { vm.voiceState.map { it.isDictating }.distinctUntilChanged() }
     val isDictating by voiceDictatingFlow.collectAsState(initial = vm.voiceState.value.isDictating)
     val availableCommandsFlow = remember(vm) { vm.sessionState.map { it.availableCommands }.distinctUntilChanged() }
@@ -441,6 +446,8 @@ private fun ChatComposerRoute(
         draftText = activeDraft,
         stagedAttachments = stagedAttachments,
         composerNotice = composerNotice,
+        skills = skills,
+        stackedSkills = stackedSkills,
         availableCommands = availableCommands,
         isProjectMode = isProjectMode,
         isCloudMode = isCloudMode,
@@ -460,6 +467,9 @@ private fun ChatComposerRoute(
         onClearComposerNotice = vm::clearComposerNotice,
         onCreateQuickNote = vm::createQuickNote,
         onOpenRemoteFilePicker = onOpenRemoteFilePicker,
+        onAddStackedSkill = vm::addStackedSkill,
+        onRemoveStackedSkill = vm::removeStackedSkill,
+        onOpenMind = onOpenMind,
     )
 }
 
@@ -589,6 +599,8 @@ private fun MindRoute(
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val memoryFiles by vm.memoryFiles.collectAsState()
     val memorySearchResults by vm.memorySearchResults.collectAsState()
+    val skills by vm.skills.collectAsState()
+    val skillImporting by vm.skillImporting.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
@@ -621,6 +633,8 @@ private fun MindRoute(
         runtimeAwake = runtimeAwake,
         memoryFiles = memoryFiles,
         memorySearchResults = memorySearchResults,
+        skills = skills,
+        skillImporting = skillImporting,
         statusMessage = statusMessage,
         bootstrapLogs = bootstrapLogs,
         stderrTail = stderrTail,
@@ -654,6 +668,14 @@ private fun MindRoute(
         onDeleteMemoryFile = vm::deleteMemoryFile,
         onExportMemoryZip = vm::exportMemoryZip,
         onImportMemoryZip = vm::importMemoryZip,
+        onReadSkill = vm::readSkill,
+        onCreateSkill = vm::createSkill,
+        onSaveSkill = vm::saveSkill,
+        onToggleSkillEnabled = vm::setSkillEnabled,
+        onDeleteSkill = vm::deleteSkill,
+        onImportSkillMarkdown = vm::importSkillMarkdown,
+        onImportSkillFile = vm::importSkillFile,
+        onImportSkillFromGitHub = vm::importSkillFromGitHub,
         onSelectTheme = vm::setThemePreset,
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
