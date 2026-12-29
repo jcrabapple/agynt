@@ -1,0 +1,830 @@
+package us.snakepit.agynt.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshProbeResult
+import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.theme.AgyntTextStyles
+import us.snakepit.agynt.theme.AgyntTheme
+
+data class HostDraftRequest(
+    val hostId: String?,
+    val label: String,
+    val hostname: String,
+    val port: Int,
+    val username: String,
+    val authType: String,
+    val defaultWorkspace: String,
+    val generatedKeypair: GeneratedSshKeypair?,
+    val importedPrivateKeyPem: String?,
+    val importedPassphrase: String?,
+    val acceptFingerprint: String? = null,
+)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun ProjectsScreen(
+    hosts: List<RemoteHostRecord>,
+    pinnedProjects: List<PinnedProjectRecord>,
+    projectConversations: List<ConversationRecord>,
+    probeInProgress: Boolean,
+    lastProbeResult: SshProbeResult?,
+    pendingTofuFingerprint: Pair<String, String>?, // (sha256, keyType)
+    browsingHost: RemoteHostRecord?,
+    browsingPath: String,
+    browsingEntries: List<RemoteDirEntry>,
+    browsingLoading: Boolean,
+    browsingError: String?,
+    statusMessage: String?,
+    onGenerateEd25519Key: () -> GeneratedSshKeypair,
+    onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
+    onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
+    onDismissTofu: () -> Unit,
+    onClearProbeState: () -> Unit,
+    onReverifyHost: (RemoteHostRecord) -> Unit,
+    onDeleteHost: (RemoteHostRecord) -> Unit,
+    onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit,
+    onOpenPinnedProject: (PinnedProjectRecord) -> Unit,
+    onDeletePinnedProject: (String) -> Unit,
+    onOpenConversation: (String) -> Unit,
+    onOpenFolderBrowser: (RemoteHostRecord, String) -> Unit,
+    onNavigateFolder: (String) -> Unit,
+    onCloseFolderBrowser: () -> Unit,
+    onPinAndOpenFolder: (RemoteHostRecord, String, String) -> Unit,
+    onClearStatusMessage: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var showAddHostSheet by remember { mutableStateOf(false) }
+    var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
+    var deleteHostTarget by remember { mutableStateOf<RemoteHostRecord?>(null) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid)
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item(key = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Projects",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = "Zero-gateway SSH coding workspaces",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                }
+                Button(
+                    onClick = {
+                        onClearProbeState()
+                        showAddHostSheet = true
+                    },
+                    shape = AgyntShapes.pill,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add Host", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            item(key = "status") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalSkyDim)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.signalSky,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onClearStatusMessage) { Text("OK", color = colors.signalSky) }
+                }
+            }
+        }
+
+        // Remote Hosts
+        item(key = "hosts_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Remote Hosts",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+                if (hosts.isEmpty()) {
+                    Text(
+                        text = "Connect any Linux or macOS host with `agy` and SSH (OpenSSH or Tailscale SSH). No custom gateway needed.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    hosts.forEach { host ->
+                        RemoteHostCard(
+                            host = host,
+                            onBrowse = { onOpenFolderBrowser(host, host.defaultWorkspace) },
+                            onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
+                            onReverify = { onReverifyHost(host) },
+                            onDelete = { deleteHostTarget = host },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pinned Workspaces
+        if (pinnedProjects.isNotEmpty()) {
+            item(key = "pinned_card") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.cardExpressive)
+                        .background(colors.stratumBase)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Pinned Workspaces",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.inkPrimary,
+                    )
+                    pinnedProjects.forEach { proj ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .clickable { onOpenPinnedProject(proj) }
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(proj.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                                Text(proj.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(
+                                onClick = { onDeletePinnedProject(proj.projectId) },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Unpin", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recent Project Chats
+        if (projectConversations.isNotEmpty()) {
+            item(key = "recent_header") {
+                Text(
+                    text = "Recent Project Chats",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+            items(projectConversations, key = { it.conversationId }) { convo ->
+                Surface(
+                    onClick = { onOpenConversation(convo.conversationId) },
+                    shape = AgyntShapes.cardRow,
+                    color = colors.stratumBase,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(convo.title, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(convo.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (convo.preview.isNotBlank()) {
+                                Text(convo.preview, style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddHostSheet) {
+        AddRemoteHostSheet(
+            probeInProgress = probeInProgress,
+            lastProbeResult = lastProbeResult,
+            onGenerateEd25519Key = onGenerateEd25519Key,
+            onVerifyAndSave = { draft ->
+                pendingDraft = draft
+                onVerifyAndSaveHost(draft)
+            },
+            onDismiss = {
+                showAddHostSheet = false
+                onClearProbeState()
+            },
+        )
+    }
+
+    // Close sheet automatically once all 3 verification legs succeed
+    LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
+        if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
+            showAddHostSheet = false
+            pendingDraft = null
+            onClearProbeState()
+        }
+    }
+
+    if (pendingTofuFingerprint != null && pendingDraft != null) {
+        val (fp, keyType) = pendingTofuFingerprint
+        val draft = pendingDraft!!
+        AlertDialog(
+            onDismissRequest = onDismissTofu,
+            containerColor = colors.stratumRaised,
+            title = { Text("Trust SSH host key?", color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "First time connecting to ${draft.username}@${draft.hostname}:${draft.port}. Verify this SHA-256 fingerprint before pinning it:",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumWell)
+                            .padding(10.dp),
+                    ) {
+                        Text("$keyType\n$fp", style = AgyntTextStyles.monoMicro, color = colors.signalAmber)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onConfirmTofuAndSave(draft, fp) }) {
+                    Text("Trust & Verify", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissTofu) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (browsingHost != null) {
+        RemoteFolderPickerSheet(
+            host = browsingHost,
+            currentPath = browsingPath,
+            entries = browsingEntries,
+            isLoading = browsingLoading,
+            errorMessage = browsingError,
+            onNavigate = onNavigateFolder,
+            onPinAndOpen = { path ->
+                val label = path.trimEnd('/').substringAfterLast('/').ifEmpty { path }
+                onPinAndOpenFolder(browsingHost, label, path)
+            },
+            onDismiss = onCloseFolderBrowser,
+        )
+    }
+
+    deleteHostTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteHostTarget = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Remove ${target.label}?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Deletes host metadata, pinned workspaces, and any stored SSH key from Agynt's encrypted vault.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteHost(target)
+                        deleteHostTarget = null
+                    },
+                ) {
+                    Text("Remove", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteHostTarget = null }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RemoteHostCard(
+    host: RemoteHostRecord,
+    onBrowse: () -> Unit,
+    onNewChat: () -> Unit,
+    onReverify: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var menuOpen by remember { mutableStateOf(false) }
+    val authLabel = when (host.authType) {
+        RemoteHostRecord.AUTH_TAILSCALE_SSH -> "Tailscale SSH"
+        RemoteHostRecord.AUTH_ED25519_GENERATED -> "Ed25519"
+        else -> "Imported Key"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardRow)
+            .background(colors.stratumRaised)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(AgyntShapes.iconBox)
+                    .background(colors.signalEmeraldDim),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Computer, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(host.label, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                Text(
+                    "${host.username}@${host.hostname}:${host.port} · $authLabel",
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                host.agyVersion?.let {
+                    Text("agy $it", style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
+                }
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.MoreVert, contentDescription = "Host options", tint = colors.inkMuted)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = colors.stratumElevated) {
+                    DropdownMenuItem(
+                        text = { Text("Re-verify") },
+                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                        onClick = { menuOpen = false; onReverify() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Remove", color = colors.signalCrimson) },
+                        leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalCrimson) },
+                        onClick = { menuOpen = false; onDelete() },
+                    )
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onBrowse,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Browse")
+            }
+            Button(
+                onClick = onNewChat,
+                shape = AgyntShapes.pill,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.signalEmerald, contentColor = colors.inkInverse),
+            ) {
+                Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Code")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun AddRemoteHostSheet(
+    probeInProgress: Boolean,
+    lastProbeResult: SshProbeResult?,
+    onGenerateEd25519Key: () -> GeneratedSshKeypair,
+    onVerifyAndSave: (HostDraftRequest) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val context = LocalContext.current
+    var label by remember { mutableStateOf("") }
+    var hostname by remember { mutableStateOf("") }
+    var portStr by remember { mutableStateOf("22") }
+    var username by remember { mutableStateOf("") }
+    var defaultWorkspace by remember { mutableStateOf("~") }
+    var authType by remember { mutableStateOf(RemoteHostRecord.AUTH_ED25519_GENERATED) }
+    var generatedKp by remember { mutableStateOf<GeneratedSshKeypair?>(null) }
+    var importedPem by remember { mutableStateOf("") }
+    var importedPass by remember { mutableStateOf("") }
+
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Add Remote Host", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+            OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Label (e.g. Workstation)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(value = hostname, onValueChange = { hostname = it }, label = { Text("Hostname or IP") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(value = portStr, onValueChange = { portStr = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.width(88.dp))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(value = defaultWorkspace, onValueChange = { defaultWorkspace = it }, label = { Text("Default dir") }, singleLine = true, modifier = Modifier.weight(1f))
+            }
+
+            Text("Authentication", style = MaterialTheme.typography.labelLarge, color = colors.inkSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                FilterChip(
+                    selected = authType == RemoteHostRecord.AUTH_ED25519_GENERATED,
+                    onClick = { authType = RemoteHostRecord.AUTH_ED25519_GENERATED },
+                    label = { Text("Ed25519", maxLines = 1) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+                FilterChip(
+                    selected = authType == RemoteHostRecord.AUTH_IMPORTED_KEY,
+                    onClick = { authType = RemoteHostRecord.AUTH_IMPORTED_KEY },
+                    label = { Text("Import Key", maxLines = 1) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+                FilterChip(
+                    selected = authType == RemoteHostRecord.AUTH_TAILSCALE_SSH,
+                    onClick = { authType = RemoteHostRecord.AUTH_TAILSCALE_SSH },
+                    label = { Text("Tailscale", maxLines = 1) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+
+            when (authType) {
+                RemoteHostRecord.AUTH_ED25519_GENERATED -> {
+                    if (generatedKp == null) {
+                        OutlinedButton(
+                            onClick = { generatedKp = onGenerateEd25519Key() },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Generate Ed25519 Keypair")
+                        }
+                    } else {
+                        val kp = generatedKp!!
+                        val oneLiner = "mkdir -p ~/.ssh && echo '${kp.publicKeyOpenSsh}' >> ~/.ssh/authorized_keys"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumWell)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Add this public key to ~/.ssh/authorized_keys on the host:", style = MaterialTheme.typography.labelSmall, color = colors.inkSecondary)
+                            Text(kp.publicKeyOpenSsh, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { copyToClipboard(context, "SSH public key", kp.publicKeyOpenSsh) }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy key")
+                                }
+                                TextButton(onClick = { copyToClipboard(context, "authorized_keys command", oneLiner) }) {
+                                    Text("Copy setup cmd")
+                                }
+                            }
+                        }
+                    }
+                }
+                RemoteHostRecord.AUTH_IMPORTED_KEY -> {
+                    OutlinedTextField(
+                        value = importedPem,
+                        onValueChange = { importedPem = it },
+                        label = { Text("Private key PEM / OpenSSH") },
+                        minLines = 4,
+                        textStyle = AgyntTextStyles.monoMicro.copy(color = colors.inkPrimary),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = importedPass,
+                        onValueChange = { importedPass = it },
+                        label = { Text("Passphrase (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                RemoteHostRecord.AUTH_TAILSCALE_SSH -> {
+                    Text(
+                        "Uses Tailscale SSH (passwordless auth over your active Tailscale VPN on Android).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                }
+            }
+
+            if (lastProbeResult != null || probeInProgress) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ProbeLegRow("1. SSH handshake & host key", lastProbeResult?.leg1Ok == true, probeInProgress && lastProbeResult == null)
+                    ProbeLegRow("2. Locate agy & sign-in status", lastProbeResult?.leg2Ok == true, false)
+                    ProbeLegRow("3. ACP initialize handshake", lastProbeResult?.leg3Ok == true, false)
+                    if (!lastProbeResult?.errorMessage.isNullOrBlank()) {
+                        Text(lastProbeResult.errorMessage, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                    }
+                }
+            }
+
+            val canVerify = !probeInProgress &&
+                hostname.isNotBlank() &&
+                username.isNotBlank() &&
+                when (authType) {
+                    RemoteHostRecord.AUTH_ED25519_GENERATED -> generatedKp != null
+                    RemoteHostRecord.AUTH_IMPORTED_KEY -> importedPem.isNotBlank()
+                    else -> true
+                }
+
+            Button(
+                onClick = {
+                    val effectiveLabel = label.trim().ifEmpty { hostname.trim() }
+                    onVerifyAndSave(
+                        HostDraftRequest(
+                            hostId = null,
+                            label = effectiveLabel,
+                            hostname = hostname.trim(),
+                            port = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 22,
+                            username = username.trim(),
+                            authType = authType,
+                            defaultWorkspace = defaultWorkspace.trim().ifEmpty { "~" },
+                            generatedKeypair = generatedKp,
+                            importedPrivateKeyPem = importedPem.takeIf { it.isNotBlank() },
+                            importedPassphrase = importedPass.takeIf { it.isNotBlank() },
+                        ),
+                    )
+                },
+                enabled = canVerify,
+                shape = AgyntShapes.pill,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.signalSky, contentColor = colors.inkInverse),
+            ) {
+                if (probeInProgress) {
+                    LoadingIndicator(modifier = Modifier.size(20.dp), color = colors.inkInverse)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Verifying...")
+                } else {
+                    Text("Verify & Save (3-Leg Check)")
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun ProbeLegRow(label: String, ok: Boolean, active: Boolean) {
+    val colors = AgyntTheme.colors
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(
+            imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+            contentDescription = null,
+            tint = when {
+                ok -> colors.signalEmerald
+                active -> colors.signalSky
+                else -> colors.inkMuted
+            },
+            modifier = Modifier.size(16.dp),
+        )
+        Text(label, style = MaterialTheme.typography.labelSmall, color = if (ok) colors.inkPrimary else colors.inkSecondary)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteFolderPickerSheet(
+    host: RemoteHostRecord,
+    currentPath: String,
+    entries: List<RemoteDirEntry>,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onNavigate: (String) -> Unit,
+    onPinAndOpen: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val parentPath = remember(currentPath) {
+        val norm = currentPath.trimEnd('/')
+        if (norm.isEmpty() || norm == "/" || norm == "~") "/" else norm.substringBeforeLast('/').ifEmpty { "/" }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("${host.label} · Browse", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+            Text(currentPath, style = AgyntTextStyles.monoMicro, color = colors.signalSky)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { onNavigate(parentPath) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Up")
+                }
+                Button(
+                    onClick = { onPinAndOpen(currentPath) },
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.signalEmerald, contentColor = colors.inkInverse),
+                ) {
+                    Text("Pin & Open Chat")
+                }
+            }
+            when {
+                isLoading -> Text("Loading via SFTP...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                !errorMessage.isNullOrBlank() -> Text(errorMessage, style = MaterialTheme.typography.bodyMedium, color = colors.signalCrimson)
+                else -> Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    entries.forEach { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .clickable(enabled = entry.isDirectory) { onNavigate(entry.fullPath) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                contentDescription = null,
+                                tint = if (entry.isDirectory) colors.signalSky else colors.inkMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = entry.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (entry.isDirectory) colors.inkPrimary else colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}

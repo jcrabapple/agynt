@@ -43,6 +43,14 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+        resources {
+            excludes += setOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/BCKEY.*",
+                "META-INF/BC1024KE.*",
+                "META-INF/BC2048KE.*",
+            )
+        }
     }
 
     testOptions {
@@ -111,6 +119,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.commons.compress)
     implementation(libs.tukaani.xz)
+    implementation(libs.mwiede.jsch)
+    implementation(libs.bouncycastle.bcprov)
 
     debugImplementation(libs.compose.ui.tooling)
 
@@ -118,4 +128,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
+    testImplementation(libs.sshd.core)
+    testImplementation(libs.sshd.sftp)
+    testImplementation(libs.slf4j.nop)
 }

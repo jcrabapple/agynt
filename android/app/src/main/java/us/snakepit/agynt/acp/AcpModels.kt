@@ -1,10 +1,15 @@
 package us.snakepit.agynt.acp
 
 import kotlinx.serialization.json.JsonObject
+import us.snakepit.agynt.ssh.RemoteAttachMode
 
 sealed interface ExecutionTarget {
     data class LocalAssistant(val workspacePath: String) : ExecutionTarget
-    data class RemoteSsh(val hostId: String, val workspacePath: String) : ExecutionTarget
+    data class RemoteSsh(
+        val hostId: String,
+        val workspacePath: String,
+        val attachMode: RemoteAttachMode = RemoteAttachMode.ACP_DIRECT,
+    ) : ExecutionTarget
     data class CloudRemoteAgent(val projectName: String?) : ExecutionTarget
 }
 
@@ -101,6 +106,15 @@ sealed interface TimelineItem {
         override val id: String,
         val message: String,
         val isError: Boolean = false,
+    ) : TimelineItem
+
+    data class HandoffCard(
+        override val id: String,
+        val targetConversationId: String,
+        val hostLabel: String,
+        val workspacePath: String,
+        val promptPreview: String,
+        val status: String = "started",
     ) : TimelineItem
 }
 

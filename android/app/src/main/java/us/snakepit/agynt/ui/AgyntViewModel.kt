@@ -4,7 +4,10 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +28,8 @@ import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
@@ -33,8 +38,14 @@ import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.IdleProcessReaper
+import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
+import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshAuthConfig
+import us.snakepit.agynt.ssh.SshExecAcpTransport
+import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.UUID
 
@@ -44,25 +55,38 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val authFlow = app.authFlow
     private val conversationStore = app.conversationStore
     private val permissionRuleStore = app.permissionRuleStore
+    private val remoteHostStore = app.remoteHostStore
     private val shareInboxStore = app.shareInboxStore
+    private val sshKeyVault = app.sshKeyVault
+    private val sshClient = app.sshClientManager
     private val workspaceManager = app.workspaceManager
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
 
-    private val transport = LocalProotAcpTransport(
+    private val localTransport = LocalProotAcpTransport(
         runtimeManager = runtimeManager,
         agentName = AgyCliContract.GUEST_AGENT_NAME,
         guestCwd = AgyCliContract.GUEST_WORKSPACE,
         onBeforeConnect = { app.syncMcpConfig() },
     )
-    private val sessionController = AcpSessionController(
-        transport = transport,
+    private val localController = AcpSessionController(
+        transport = localTransport,
         target = ExecutionTarget.LocalAssistant(AgyCliContract.GUEST_WORKSPACE),
         clientName = "agynt-android",
         clientVersion = BuildConfig.VERSION_NAME,
         scope = viewModelScope,
     )
+
+    private var remoteController: AcpSessionController? = null
+    private var remoteTransport: SshExecAcpTransport? = null
+    private var remoteControllerConvId: String? = null
+    private var remoteHandoffJob: Job? = null
+    private var remoteStateObserverJob: Job? = null
+    private var remoteReconnectJob: Job? = null
+    private var detachedJob: Job? = null
+    private var detachedConvId: String? = null
+    private var lastBackgroundPersistSig: String = ""
 
     private val idleReaper = IdleProcessReaper(
         scope = viewModelScope,
@@ -73,12 +97,14 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     val bootstrapState: StateFlow<BootstrapState> = runtimeManager.state
     val authState: StateFlow<AuthUiState> = authFlow.state
     val bootstrapLogs: StateFlow<List<String>> = runtimeManager.logLines
-    val sessionState: StateFlow<SessionUiState> = sessionController.state
     val themePreset: StateFlow<AgyntThemePreset> = preferences.themePreset
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
     val pendingActionGuard: StateFlow<PendingActionGuard?> = actionGuardBroker.pendingGuard
+
+    private val _sessionState = MutableStateFlow(localController.state.value)
+    val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
     val mcpPort: Int
         get() = app.mcpServer.port
@@ -92,8 +118,33 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val _conversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val conversations: StateFlow<List<ConversationRecord>> = _conversations.asStateFlow()
 
+    private val _projectConversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
+    val projectConversations: StateFlow<List<ConversationRecord>> = _projectConversations.asStateFlow()
+
+    private val _remoteHosts = MutableStateFlow<List<RemoteHostRecord>>(emptyList())
+    val remoteHosts: StateFlow<List<RemoteHostRecord>> = _remoteHosts.asStateFlow()
+
+    private val _pinnedProjects = MutableStateFlow<List<PinnedProjectRecord>>(emptyList())
+    val pinnedProjects: StateFlow<List<PinnedProjectRecord>> = _pinnedProjects.asStateFlow()
+
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
+
+    private val _activeConversationMode = MutableStateFlow(ConversationRecord.MODE_ASSISTANT_LOCAL)
+    val activeConversationMode: StateFlow<String> = _activeConversationMode.asStateFlow()
+
+    private val _activeHostId = MutableStateFlow<String?>(null)
+    private val _activeHostLabel = MutableStateFlow<String?>(null)
+    val activeHostLabel: StateFlow<String?> = _activeHostLabel.asStateFlow()
+
+    private val _activeWorkspacePath = MutableStateFlow<String?>(null)
+    val activeWorkspacePath: StateFlow<String?> = _activeWorkspacePath.asStateFlow()
+
+    private val _activeAttachMode = MutableStateFlow(RemoteAttachMode.ACP_DIRECT)
+    val activeAttachMode: StateFlow<RemoteAttachMode> = _activeAttachMode.asStateFlow()
+
+    private val _isReconnecting = MutableStateFlow(false)
+    val isReconnecting: StateFlow<Boolean> = _isReconnecting.asStateFlow()
 
     private val _activeDraft = MutableStateFlow("")
     val activeDraft: StateFlow<String> = _activeDraft.asStateFlow()
@@ -116,29 +167,72 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    // Host onboarding / TOFU state
+    private val _probeInProgress = MutableStateFlow(false)
+    val probeInProgress: StateFlow<Boolean> = _probeInProgress.asStateFlow()
+    private val _lastProbeResult = MutableStateFlow<SshProbeResult?>(null)
+    val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
+    private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
+    val pendingTofuFingerprint: StateFlow<Pair<String, String>?> = _pendingTofuFingerprint.asStateFlow()
+
+    // Remote SFTP folder browser state
+    private val _browsingHost = MutableStateFlow<RemoteHostRecord?>(null)
+    val browsingHost: StateFlow<RemoteHostRecord?> = _browsingHost.asStateFlow()
+    private val _browsingPath = MutableStateFlow("~")
+    val browsingPath: StateFlow<String> = _browsingPath.asStateFlow()
+    private val _browsingEntries = MutableStateFlow<List<RemoteDirEntry>>(emptyList())
+    val browsingEntries: StateFlow<List<RemoteDirEntry>> = _browsingEntries.asStateFlow()
+    private val _browsingLoading = MutableStateFlow(false)
+    val browsingLoading: StateFlow<Boolean> = _browsingLoading.asStateFlow()
+    private val _browsingError = MutableStateFlow<String?>(null)
+    val browsingError: StateFlow<String?> = _browsingError.asStateFlow()
+
+    // Remote git diff & @file picker state
+    private val _remoteDiffText = MutableStateFlow("")
+    val remoteDiffText: StateFlow<String> = _remoteDiffText.asStateFlow()
+    private val _remoteDiffLoading = MutableStateFlow(false)
+    val remoteDiffLoading: StateFlow<Boolean> = _remoteDiffLoading.asStateFlow()
+    private val _remoteDiffError = MutableStateFlow<String?>(null)
+    val remoteDiffError: StateFlow<String?> = _remoteDiffError.asStateFlow()
+
+    private val _remoteFiles = MutableStateFlow<List<String>>(emptyList())
+    val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
+    private val _remoteFilesLoading = MutableStateFlow(false)
+    val remoteFilesLoading: StateFlow<Boolean> = _remoteFilesLoading.asStateFlow()
+
     private var lastPersistedSignature: String = ""
 
+    private fun currentController(): AcpSessionController =
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && remoteController != null) {
+            remoteController!!
+        } else {
+            localController
+        }
+
     init {
+        app.remoteTaskDispatcher = { hostId, workspacePath, prompt, background ->
+            handleMcpRemoteDispatch(hostId, workspacePath, prompt, background)
+        }
+
         viewModelScope.launch {
-            refreshConversations()
-            refreshMemoryFiles()
-            refreshPermissionRules()
+            refreshAllData()
         }
         viewModelScope.launch {
             bootstrapState.collect { state ->
-                if (state is BootstrapState.Ready) {
-                    refreshMemoryFiles()
-                    refreshConversations()
-                    refreshPermissionRules()
-                }
+                if (state is BootstrapState.Ready) refreshAllData()
             }
         }
         viewModelScope.launch {
-            combine(sessionState, pendingActionGuard) { st, guard -> st to guard }
+            localController.state.collect { st ->
+                if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH) {
+                    _sessionState.value = st
+                }
+                _runtimeAwake.value = st.transportState is TransportState.Connected
+            }
+        }
+        viewModelScope.launch {
+            combine(_sessionState, pendingActionGuard) { st, guard -> st to guard }
                 .collect { (st, guard) ->
-                    val connected = st.transportState is TransportState.Connected
-                    _runtimeAwake.value = connected
-
                     val activeId = _activeConversationId.value
                     val needsApproval = guard != null || st.status == "awaiting_approval"
                     val busy = needsApproval || st.status == "streaming" || st.status == "connecting"
@@ -148,12 +242,13 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         AgyntSessionService.startOrUpdate(
                             context = app,
                             title = st.title.ifBlank { "Agynt" },
-                            subtitle = if (needsApproval) "Waiting for your approval" else "Thinking on-device...",
+                            subtitle = if (needsApproval) "Waiting for your approval" else "Working...",
                             needsAttention = needsApproval,
                         )
                     } else {
                         AgyntSessionService.stop(app)
-                        if (connected && !foregroundTracker.isInForeground.value) {
+                        val localAwake = localController.state.value.transportState is TransportState.Connected
+                        if (localAwake && !foregroundTracker.isInForeground.value) {
                             idleReaper.markIdle()
                         } else {
                             idleReaper.markBusy()
@@ -167,14 +262,14 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             foregroundTracker.isInForeground.collect { inForeground ->
-                val st = sessionState.value
+                val st = _sessionState.value
                 val busy = pendingActionGuard.value != null ||
                     st.status == "streaming" ||
                     st.status == "connecting" ||
                     st.status == "awaiting_approval"
                 if (inForeground || busy) {
                     idleReaper.markBusy()
-                } else if (st.transportState is TransportState.Connected) {
+                } else if (localController.state.value.transportState is TransportState.Connected) {
                     idleReaper.markIdle()
                 }
             }
@@ -183,15 +278,11 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun initializeOnLaunch() {
-        viewModelScope.launch {
-            runtimeManager.initializeOnLaunch()
-        }
+        viewModelScope.launch { runtimeManager.initializeOnLaunch() }
     }
 
     fun startBootstrap() {
-        viewModelScope.launch {
-            runtimeManager.bootstrap()
-        }
+        viewModelScope.launch { runtimeManager.bootstrap() }
     }
 
     fun setDisableSeccomp(enabled: Boolean) {
@@ -199,19 +290,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _disableSeccomp.value = enabled
     }
 
-    fun startSignIn() {
-        authFlow.startLogin()
-    }
-
-    fun submitAuthCode(code: String) {
-        viewModelScope.launch {
-            authFlow.submitCode(code)
-        }
-    }
-
-    fun cancelSignIn() {
-        authFlow.cancel()
-    }
+    fun startSignIn() = authFlow.startLogin()
+    fun submitAuthCode(code: String) { viewModelScope.launch { authFlow.submitCode(code) } }
+    fun cancelSignIn() = authFlow.cancel()
 
     fun selectTab(tab: AgyntTab) {
         _currentTab.value = tab
@@ -219,8 +300,12 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             refreshMemoryFiles()
             refreshPermissionRules()
             viewModelScope.launch { runtimeManager.refreshReadyState() }
+        } else if (tab == AgyntTab.PROJECTS) {
+            viewModelScope.launch(Dispatchers.IO) { refreshRemoteData() }
         }
     }
+
+    // ── Share Sheet ──────────────────────────────────────────────────────────
 
     fun handleIncomingShare(payload: PendingSharePayload) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -234,23 +319,16 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissPendingShare() {
-        _pendingShare.value = null
-    }
+    fun dismissPendingShare() { _pendingShare.value = null }
 
     fun askAgyntAboutShare(payload: PendingSharePayload, instruction: String) {
         _pendingShare.value = null
         val content = payload.formattedText().ifBlank { payload.uris.joinToString("\n") { it.toString() } }
         val prompt = buildString {
-            if (instruction.isNotBlank()) {
-                appendLine(instruction.trim())
-                appendLine()
-            }
+            if (instruction.isNotBlank()) { appendLine(instruction.trim()); appendLine() }
             append(content)
         }
-        payload.shareId?.let { id ->
-            viewModelScope.launch(Dispatchers.IO) { shareInboxStore.markConsumed(id) }
-        }
+        payload.shareId?.let { id -> viewModelScope.launch(Dispatchers.IO) { shareInboxStore.markConsumed(id) } }
         _currentTab.value = AgyntTab.CHAT
         startNewConversation(prompt)
     }
@@ -260,14 +338,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val title = payload.subject?.ifBlank { null } ?: "Shared Clipping"
             val body = buildString {
-                appendLine("# $title")
-                appendLine()
+                appendLine("# $title"); appendLine()
                 val text = payload.formattedText()
                 if (text.isNotBlank()) appendLine(text)
-                if (payload.uris.isNotEmpty()) {
-                    appendLine()
-                    payload.uris.forEach { appendLine("- $it") }
-                }
+                if (payload.uris.isNotEmpty()) { appendLine(); payload.uris.forEach { appendLine("- $it") } }
             }
             val created = workspaceManager.createNote(title, body)
             payload.shareId?.let { shareInboxStore.markSavedToNote(it, created.relativePath) }
@@ -277,33 +351,477 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ── Remote Host Onboarding & SFTP Browser ────────────────────────────────
+
+    fun generateEd25519Keypair(): GeneratedSshKeypair = sshKeyVault.generateEd25519Keypair()
+
+    fun clearProbeState() {
+        _lastProbeResult.value = null
+        _pendingTofuFingerprint.value = null
+        _probeInProgress.value = false
+    }
+
+    fun dismissTofu() {
+        _pendingTofuFingerprint.value = null
+        _probeInProgress.value = false
+    }
+
+    fun confirmTofuAndSave(draft: HostDraftRequest, fingerprint: String) {
+        _pendingTofuFingerprint.value = null
+        verifyAndSaveHost(draft.copy(acceptFingerprint = fingerprint))
+    }
+
+    fun verifyAndSaveHost(draft: HostDraftRequest) {
+        viewModelScope.launch {
+            _probeInProgress.value = true
+            _lastProbeResult.value = null
+            val auth = resolveDraftAuth(draft)
+            if (auth == null) {
+                _probeInProgress.value = false
+                _lastProbeResult.value = SshProbeResult(false, errorLeg = 1, errorMessage = "Missing SSH key credentials.")
+                return@launch
+            }
+            val tempHost = RemoteHostRecord(
+                hostId = draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
+                label = draft.label,
+                hostname = draft.hostname,
+                port = draft.port,
+                username = draft.username,
+                authType = draft.authType,
+                defaultWorkspace = draft.defaultWorkspace,
+                createdAt = ConversationStore.nowIso(),
+            )
+            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint)
+            _lastProbeResult.value = result
+            _probeInProgress.value = false
+
+            if (!result.leg1Ok && result.hostKeySha256 != null && result.errorMessage?.startsWith("Unverified") == true) {
+                _pendingTofuFingerprint.value = result.hostKeySha256 to (result.hostKeyType ?: "ssh-host")
+                return@launch
+            }
+
+            if (result.allOk) {
+                withContext(Dispatchers.IO) {
+                    var keyRef: String? = null
+                    when (auth) {
+                        is SshAuthConfig.KeyAuth -> {
+                            keyRef = "ssh_${tempHost.hostId}"
+                            sshKeyVault.storeKey(
+                                keyRef = keyRef,
+                                privateKeyPem = auth.privateKeyPem,
+                                passphrase = auth.passphrase,
+                                publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
+                            )
+                        }
+                        SshAuthConfig.TailscaleSsh -> Unit
+                    }
+                    remoteHostStore.upsertHost(
+                        tempHost.copy(
+                            vaultKeyRef = keyRef,
+                            hostKeySha256 = result.hostKeySha256,
+                            agyBinPath = result.detectedAgyBin ?: tempHost.agyBinPath,
+                            agyVersion = result.agyVersion,
+                            lastVerifiedAt = ConversationStore.nowIso(),
+                        ),
+                    )
+                    refreshRemoteData()
+                }
+                _statusMessage.value = "Verified & saved ${tempHost.label} (agy ${result.agyVersion})."
+            }
+        }
+    }
+
+    fun reverifyHost(host: RemoteHostRecord) {
+        viewModelScope.launch {
+            val auth = loadAuthForHost(host) ?: run {
+                _statusMessage.value = "Missing stored key for ${host.label}."
+                return@launch
+            }
+            _statusMessage.value = "Verifying ${host.label}..."
+            val res = sshClient.verifyHost(host, auth)
+            if (res.allOk) {
+                withContext(Dispatchers.IO) {
+                    remoteHostStore.updateHostVerification(
+                        hostId = host.hostId,
+                        hostKeySha256 = res.hostKeySha256,
+                        agyBinPath = res.detectedAgyBin,
+                        agyVersion = res.agyVersion,
+                    )
+                    refreshRemoteData()
+                }
+                _statusMessage.value = "${host.label} ready (agy ${res.agyVersion})."
+            } else {
+                _statusMessage.value = res.errorMessage ?: "Verification failed on leg ${res.errorLeg}."
+            }
+        }
+    }
+
+    fun deleteHost(host: RemoteHostRecord) {
+        viewModelScope.launch(Dispatchers.IO) {
+            host.vaultKeyRef?.let { sshKeyVault.deleteKey(it) }
+            remoteHostStore.deleteHost(host.hostId)
+            refreshRemoteData()
+            _statusMessage.value = "Removed ${host.label}."
+        }
+    }
+
+    fun openFolderBrowser(host: RemoteHostRecord, initialPath: String) {
+        _browsingHost.value = host
+        navigateFolder(initialPath)
+    }
+
+    fun navigateFolder(path: String) {
+        val host = _browsingHost.value ?: return
+        _browsingPath.value = path
+        _browsingLoading.value = true
+        _browsingError.value = null
+        viewModelScope.launch {
+            val auth = loadAuthForHost(host) ?: run {
+                _browsingLoading.value = false
+                _browsingError.value = "Missing SSH key in vault."
+                return@launch
+            }
+            runCatching { sshClient.listDirectory(host, auth, path) }
+                .onSuccess { entries ->
+                    _browsingEntries.value = entries
+                    _browsingLoading.value = false
+                }
+                .onFailure { t ->
+                    _browsingError.value = t.message ?: "Failed to list directory."
+                    _browsingLoading.value = false
+                }
+        }
+    }
+
+    fun closeFolderBrowser() {
+        _browsingHost.value = null
+        _browsingEntries.value = emptyList()
+        _browsingError.value = null
+    }
+
+    fun pinAndOpenFolder(host: RemoteHostRecord, label: String, path: String) {
+        closeFolderBrowser()
+        viewModelScope.launch(Dispatchers.IO) {
+            val proj = PinnedProjectRecord(
+                projectId = "proj_${UUID.randomUUID().toString().take(8)}",
+                hostId = host.hostId,
+                label = label,
+                workspacePath = path,
+                defaultAttachMode = PinnedProjectRecord.ATTACH_ACP_DIRECT,
+                lastUsedAt = ConversationStore.nowIso(),
+            )
+            remoteHostStore.upsertProject(proj)
+            refreshRemoteData()
+            startHostChat(host, path, RemoteAttachMode.ACP_DIRECT, proj.projectId)
+        }
+    }
+
+    fun deletePinnedProject(projectId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            remoteHostStore.deleteProject(projectId)
+            refreshRemoteData()
+        }
+    }
+
+    fun openPinnedProject(project: PinnedProjectRecord) {
+        val hostId = project.hostId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val host = remoteHostStore.getHost(hostId) ?: return@launch
+            remoteHostStore.touchProject(project.projectId)
+            refreshRemoteData()
+            startHostChat(
+                host = host,
+                workspacePath = project.workspacePath,
+                attachMode = RemoteAttachMode.fromStorage(project.defaultAttachMode),
+                projectId = project.projectId,
+            )
+        }
+    }
+
+    // ── Conversations & Project Mode ─────────────────────────────────────────
+
     fun startNewConversation(initialPrompt: String? = null) {
+        detachRemoteController(force = false)
         val convId = "conv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
         val record = ConversationRecord(
             conversationId = convId,
+            mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
             title = "New Chat",
-            preview = "",
-            status = "idle",
             updatedAt = now,
             createdAt = now,
         )
         _activeConversationId.value = convId
+        _activeConversationMode.value = ConversationRecord.MODE_ASSISTANT_LOCAL
+        _activeHostId.value = null
+        _activeHostLabel.value = null
+        _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
+        _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
         lastPersistedSignature = ""
-        sessionController.restoreCachedView(
-            acpSessionId = null,
-            title = "New Chat",
-            items = emptyList(),
-        )
+        localController.restoreCachedView(null, "New Chat", emptyList())
+        _sessionState.value = localController.state.value
+
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.upsertConversation(record)
-            refreshConversations()
-            if (!initialPrompt.isNullOrBlank()) {
-                sendPrompt(initialPrompt)
+            refreshAllData()
+            if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
+        }
+    }
+
+    fun startHostChat(
+        host: RemoteHostRecord,
+        workspacePath: String,
+        attachMode: RemoteAttachMode,
+        projectId: String? = null,
+        initialPrompt: String? = null,
+    ) {
+        detachRemoteController(force = true)
+        val convId = "pconv_${UUID.randomUUID().toString().take(12)}"
+        val now = ConversationStore.nowIso()
+        val folderName = workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { host.label }
+        val record = ConversationRecord(
+            conversationId = convId,
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = host.hostId,
+            projectId = projectId,
+            workspacePath = workspacePath,
+            title = folderName,
+            updatedAt = now,
+            createdAt = now,
+        )
+        _activeConversationId.value = convId
+        _activeConversationMode.value = ConversationRecord.MODE_PROJECT_SSH
+        _activeHostId.value = host.hostId
+        _activeHostLabel.value = host.label
+        _activeWorkspacePath.value = workspacePath
+        _activeAttachMode.value = attachMode
+        _activeDraft.value = ""
+        lastPersistedSignature = ""
+        _sessionState.value = SessionUiState(
+            target = ExecutionTarget.RemoteSsh(host.hostId, workspacePath, attachMode),
+            title = folderName,
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.upsertConversation(record)
+            refreshAllData()
+            if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
+        }
+    }
+
+    private fun handleMcpRemoteDispatch(
+        hostId: String,
+        workspacePath: String,
+        prompt: String,
+        background: Boolean,
+    ): String {
+        val host = remoteHostStore.getHost(hostId)
+            ?: throw IllegalArgumentException("Unknown remote host: $hostId")
+        val parentConvId = _activeConversationId.value
+        val newConvId = "pconv_${UUID.randomUUID().toString().take(12)}"
+        val now = ConversationStore.nowIso()
+        val folderName = workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { host.label }
+
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = newConvId,
+                mode = ConversationRecord.MODE_PROJECT_SSH,
+                hostId = host.hostId,
+                workspacePath = workspacePath,
+                title = folderName,
+                preview = prompt.take(120),
+                status = "connecting",
+                parentConversationId = parentConvId,
+                updatedAt = now,
+                createdAt = now,
+            ),
+        )
+        val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
+        if (background) {
+            conversationStore.replaceMessages(newConvId, listOf(userMsg))
+        }
+
+        // Insert linked Project Mode card inside the active Assistant chat
+        if (parentConvId != null && _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+            localController.appendExternalItem(
+                TimelineItem.HandoffCard(
+                    id = "ho_${UUID.randomUUID().toString().take(8)}",
+                    targetConversationId = newConvId,
+                    hostLabel = host.label,
+                    workspacePath = workspacePath,
+                    promptPreview = prompt.take(160),
+                    status = if (background) "running (detached)" else "starting",
+                ),
+            )
+        }
+
+        if (background) {
+            detachedJob?.cancel()
+            detachedConvId = newConvId
+            detachedJob = viewModelScope.launch(Dispatchers.IO) {
+                refreshAllData()
+                val auth = loadAuthForHost(host)
+                if (auth == null) {
+                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
+                    conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
+                    conversationStore.getConversation(newConvId)?.let { existing ->
+                        conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
+                    }
+                    if (_activeConversationId.value == newConvId) {
+                        _sessionState.value = _sessionState.value.copy(items = listOf(userMsg, errItem), status = "error", errorMessage = errItem.message)
+                    }
+                    localController.updateHandoffCardStatus(newConvId, "error")
+                    refreshAllData()
+                    return@launch
+                }
+
+                var outText = ""
+                var convSid: String? = null
+                val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
+                val outcome = runCatching {
+                    sshClient.runDetachedServerTurn(
+                        host = host,
+                        auth = auth,
+                        workspacePath = workspacePath,
+                        acpSessionId = null,
+                        prompt = prompt,
+                        onTextDelta = { chunk ->
+                            outText += chunk
+                            if (_activeConversationId.value == newConvId) {
+                                _sessionState.value = _sessionState.value.copy(
+                                    sessionId = convSid,
+                                    items = listOf(userMsg, TimelineItem.AssistantMessage(assistantId, outText)),
+                                    status = "streaming",
+                                )
+                            }
+                        },
+                        onSessionId = { convSid = it },
+                    )
+                }
+                val finalItems = mutableListOf<TimelineItem>(userMsg)
+                if (outText.isNotBlank()) finalItems.add(TimelineItem.AssistantMessage(assistantId, outText))
+                var finalStatus = "idle"
+                outcome.onSuccess { res ->
+                    if (res.exitCode != 0 && outText.isBlank()) {
+                        finalStatus = "error"
+                        finalItems.add(
+                            TimelineItem.SystemNotice(
+                                "err_${UUID.randomUUID().toString().take(6)}",
+                                res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" },
+                                isError = true,
+                            ),
+                        )
+                    }
+                }.onFailure { t ->
+                    if (t is CancellationException) throw t
+                    finalStatus = "error"
+                    finalItems.add(
+                        TimelineItem.SystemNotice(
+                            "err_${UUID.randomUUID().toString().take(6)}",
+                            t.message ?: "Detached SSH error",
+                            isError = true,
+                        ),
+                    )
+                }
+                conversationStore.replaceMessages(newConvId, finalItems)
+                conversationStore.getConversation(newConvId)?.let { existing ->
+                    conversationStore.upsertConversation(
+                        existing.copy(
+                            acpSessionId = convSid ?: existing.acpSessionId,
+                            preview = outText.take(120).ifBlank { existing.preview },
+                            status = finalStatus,
+                            updatedAt = ConversationStore.nowIso(),
+                        ),
+                    )
+                }
+                if (_activeConversationId.value == newConvId) {
+                    _sessionState.value = _sessionState.value.copy(
+                        sessionId = convSid,
+                        items = finalItems,
+                        status = finalStatus,
+                    )
+                }
+                localController.updateHandoffCardStatus(newConvId, if (finalStatus == "error") "error" else "completed")
+                refreshAllData()
+            }
+        } else {
+            remoteHandoffJob?.cancel()
+            remoteHandoffJob = viewModelScope.launch {
+                withContext(Dispatchers.IO) { refreshAllData() }
+                val auth = loadAuthForHost(host)
+                if (auth == null) {
+                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
+                    withContext(Dispatchers.IO) {
+                        conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
+                        conversationStore.getConversation(newConvId)?.let { existing ->
+                            conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
+                        }
+                        refreshAllData()
+                    }
+                    if (_activeConversationId.value == newConvId) {
+                        _sessionState.value = _sessionState.value.copy(items = listOf(userMsg, errItem), status = "error", errorMessage = errItem.message)
+                    }
+                    localController.updateHandoffCardStatus(newConvId, "error")
+                    return@launch
+                }
+
+                var ctrl: AcpSessionController? = null
+                try {
+                    ctrl = ensureRemoteController(
+                        conversationId = newConvId,
+                        host = host,
+                        auth = auth,
+                        workspace = workspacePath,
+                        cachedSid = null,
+                        cancelHandoffJob = false,
+                    )
+                    ctrl.initialize()
+                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspacePath
+                    val sid = ctrl.attachOrResume(null, resolvedCwd)
+                    withContext(Dispatchers.IO) {
+                        conversationStore.getConversation(newConvId)?.let { existing ->
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    workspacePath = resolvedCwd,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                        }
+                    }
+                    if (_activeConversationId.value == newConvId) {
+                        _activeWorkspacePath.value = resolvedCwd
+                    }
+                    ctrl.sendPrompt(prompt)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    val errMsg = t.message ?: "Remote dispatch failed."
+                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
+                    if (ctrl != null) {
+                        if (ctrl.state.value.items.none { it is TimelineItem.UserMessage }) {
+                            ctrl.appendExternalItem(userMsg)
+                        }
+                        ctrl.appendExternalItem(errItem)
+                        persistRemoteBackgroundSnapshot(newConvId, host.hostId, workspacePath, ctrl.state.value.copy(status = "error", errorMessage = errMsg))
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
+                            conversationStore.getConversation(newConvId)?.let { existing ->
+                                conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
+                            }
+                            refreshAllData()
+                        }
+                        if (_activeConversationId.value == newConvId) {
+                            _sessionState.value = _sessionState.value.copy(items = listOf(userMsg, errItem), status = "error", errorMessage = errMsg)
+                        }
+                    }
+                    localController.updateHandoffCardStatus(newConvId, "error")
+                }
             }
         }
+        return "Dispatched task to ${host.label} ($workspacePath) as conversation $newConvId. A linked Project card has been added to chat."
     }
 
     fun openConversation(conversationId: String) {
@@ -316,14 +834,52 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (record == null) return@launch
-            _activeConversationId.value = record.conversationId
-            _activeDraft.value = draft
-            lastPersistedSignature = ""
-            sessionController.restoreCachedView(
-                acpSessionId = record.acpSessionId,
-                title = record.title,
-                items = messages,
-            )
+
+            if (record.mode == ConversationRecord.MODE_PROJECT_SSH && record.hostId != null) {
+                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(record.hostId) }
+                if (remoteControllerConvId == record.conversationId && remoteController != null) {
+                    _activeConversationId.value = record.conversationId
+                    _activeConversationMode.value = record.mode
+                    _activeHostId.value = host?.hostId ?: record.hostId
+                    _activeHostLabel.value = host?.label ?: "Remote"
+                    _activeWorkspacePath.value = remoteTransport?.resolvedWorkspacePath ?: record.workspacePath
+                    _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
+                    _activeDraft.value = draft
+                    lastPersistedSignature = ""
+                    _sessionState.value = remoteController!!.state.value
+                } else {
+                    detachRemoteController(force = true)
+                    _activeConversationId.value = record.conversationId
+                    _activeConversationMode.value = record.mode
+                    _activeHostId.value = host?.hostId ?: record.hostId
+                    _activeHostLabel.value = host?.label ?: "Remote"
+                    _activeWorkspacePath.value = record.workspacePath
+                    _activeAttachMode.value = if (detachedJob?.isActive == true && detachedConvId == record.conversationId) {
+                        RemoteAttachMode.SERVER_DETACHED
+                    } else {
+                        RemoteAttachMode.ACP_DIRECT
+                    }
+                    _activeDraft.value = draft
+                    lastPersistedSignature = ""
+                    _sessionState.value = SessionUiState(
+                        sessionId = record.acpSessionId,
+                        target = ExecutionTarget.RemoteSsh(record.hostId, record.workspacePath, _activeAttachMode.value),
+                        title = record.title,
+                        items = messages,
+                    )
+                }
+            } else {
+                detachRemoteController(force = false)
+                _activeConversationId.value = record.conversationId
+                _activeConversationMode.value = record.mode
+                _activeWorkspacePath.value = record.workspacePath
+                _activeDraft.value = draft
+                lastPersistedSignature = ""
+                _activeHostId.value = null
+                _activeHostLabel.value = null
+                localController.restoreCachedView(record.acpSessionId, record.title, messages)
+                _sessionState.value = localController.state.value
+            }
         }
     }
 
@@ -333,18 +889,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             val currentDraft = _activeDraft.value
             viewModelScope.launch(Dispatchers.IO) {
                 conversationStore.saveDraft(activeId, currentDraft)
-                refreshConversations()
+                refreshAllData()
             }
         }
+        detachRemoteController(force = false)
         _activeConversationId.value = null
     }
 
     fun onDraftChange(text: String) {
         _activeDraft.value = text
         val activeId = _activeConversationId.value ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            conversationStore.saveDraft(activeId, text)
-        }
+        viewModelScope.launch(Dispatchers.IO) { conversationStore.saveDraft(activeId, text) }
     }
 
     fun sendPrompt(text: String) {
@@ -355,51 +910,415 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _activeDraft.value = ""
+
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
+            sendRemotePrompt(activeId, trimmed)
+            return
+        }
+
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                conversationStore.clearDraft(activeId)
-            }
-            val record = withContext(Dispatchers.IO) {
-                conversationStore.getConversation(activeId)
-            }
+            withContext(Dispatchers.IO) { conversationStore.clearDraft(activeId) }
+            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
             try {
-                val sid = sessionController.attachOrResume(
-                    acpSessionId = record?.acpSessionId ?: sessionState.value.sessionId,
+                val sid = localController.attachOrResume(
+                    acpSessionId = record?.acpSessionId ?: localController.state.value.sessionId,
                     cwd = AgyCliContract.GUEST_WORKSPACE,
                 )
                 withContext(Dispatchers.IO) {
-                    val existing = conversationStore.getConversation(activeId)
-                    if (existing != null && existing.acpSessionId != sid) {
-                        conversationStore.upsertConversation(
-                            existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
-                        )
+                    conversationStore.getConversation(activeId)?.let { existing ->
+                        if (existing.acpSessionId != sid) {
+                            conversationStore.upsertConversation(existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()))
+                        }
                     }
                 }
-                sessionController.sendPrompt(trimmed)
+                localController.sendPrompt(trimmed)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to start local agy session."
             }
         }
     }
 
+    private fun sendRemotePrompt(conversationId: String, prompt: String) {
+        val hostId = _activeHostId.value ?: return
+        val workspace = _activeWorkspacePath.value ?: "~"
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { conversationStore.clearDraft(conversationId) }
+            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
+                _statusMessage.value = "Remote host no longer exists."
+                return@launch
+            }
+            val auth = loadAuthForHost(host) ?: run {
+                _statusMessage.value = "SSH key not found in vault."
+                return@launch
+            }
+            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
+
+            if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
+                runDetachedPrompt(conversationId, host, auth, workspace, record?.acpSessionId, prompt)
+                return@launch
+            }
+
+            try {
+                val ctrl = ensureRemoteController(conversationId, host, auth, workspace, record?.acpSessionId)
+                if (ctrl.state.value.transportState !is TransportState.Connected) {
+                    ctrl.initialize()
+                }
+                val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                val sid = ctrl.attachOrResume(record?.acpSessionId ?: ctrl.state.value.sessionId, resolvedCwd)
+                withContext(Dispatchers.IO) {
+                    conversationStore.getConversation(conversationId)?.let { existing ->
+                        if (existing.acpSessionId != sid || existing.workspacePath != resolvedCwd) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    workspacePath = resolvedCwd,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (_activeConversationId.value == conversationId) {
+                    _activeWorkspacePath.value = resolvedCwd
+                }
+                ctrl.sendPrompt(prompt)
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "SSH connection failed."
+            }
+        }
+    }
+
+    private fun runDetachedPrompt(
+        conversationId: String,
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspace: String,
+        existingSid: String?,
+        prompt: String,
+    ) {
+        detachedJob?.cancel()
+        detachedConvId = conversationId
+        val userItem = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(8)}", prompt)
+        val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
+        _sessionState.value = _sessionState.value.copy(
+            items = _sessionState.value.items + userItem,
+            status = "streaming",
+            errorMessage = null,
+        )
+        detachedJob = viewModelScope.launch {
+            var accum = ""
+            var sid = existingSid
+            runCatching {
+                sshClient.runDetachedServerTurn(
+                    host = host,
+                    auth = auth,
+                    workspacePath = workspace,
+                    acpSessionId = existingSid,
+                    prompt = prompt,
+                    onSessionId = { sid = it },
+                    onTextDelta = { chunk ->
+                        accum += chunk
+                        val cur = _sessionState.value.items.filterNot { it.id == assistantId }
+                        _sessionState.value = _sessionState.value.copy(
+                            sessionId = sid,
+                            items = cur + TimelineItem.AssistantMessage(assistantId, accum),
+                        )
+                    },
+                )
+            }.onSuccess { res ->
+                val notice = if (res.exitCode != 0 && accum.isBlank()) {
+                    listOf(TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }, isError = true))
+                } else emptyList()
+                _sessionState.value = _sessionState.value.copy(
+                    sessionId = sid,
+                    items = _sessionState.value.items + notice,
+                    status = "idle",
+                )
+            }.onFailure { t ->
+                _sessionState.value = _sessionState.value.copy(
+                    items = _sessionState.value.items + TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", t.message ?: "Detached SSH error", isError = true),
+                    status = "error",
+                )
+            }
+        }
+    }
+
+    private fun isRemoteSessionBusy(): Boolean {
+        val st = remoteController?.state?.value?.status
+        return st == "connecting" || st == "streaming" || st == "awaiting_approval" || detachedJob?.isActive == true
+    }
+
+    private fun ensureRemoteController(
+        conversationId: String,
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspace: String,
+        cachedSid: String?,
+        cancelHandoffJob: Boolean = true,
+    ): AcpSessionController {
+        val existing = remoteController
+        if (existing != null && remoteControllerConvId == conversationId) return existing
+        if (existing != null) detachRemoteController(force = true, cancelHandoffJob = cancelHandoffJob)
+        val transport = SshExecAcpTransport(
+            sshClient = sshClient,
+            host = host,
+            auth = auth,
+            workspacePath = workspace,
+        )
+        val ctrl = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.RemoteSsh(host.hostId, workspace, _activeAttachMode.value),
+            clientName = "agynt-android",
+            clientVersion = BuildConfig.VERSION_NAME,
+            scope = viewModelScope,
+        )
+        if (_activeConversationId.value == conversationId) {
+            ctrl.restoreCachedView(
+                acpSessionId = cachedSid ?: _sessionState.value.sessionId,
+                title = _sessionState.value.title,
+                items = _sessionState.value.items,
+            )
+        }
+        remoteTransport = transport
+        remoteController = ctrl
+        remoteControllerConvId = conversationId
+        remoteStateObserverJob?.cancel()
+        remoteStateObserverJob = viewModelScope.launch {
+            ctrl.state.collect { st ->
+                val isViewingThis = _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
+                    _activeConversationId.value == conversationId
+                if (isViewingThis) {
+                    _sessionState.value = st
+                }
+                if (st.items.isNotEmpty() || st.sessionId != null) {
+                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, transport.resolvedWorkspacePath, st)
+                }
+                val cardStatus = when (st.status) {
+                    "connecting" -> "starting"
+                    "streaming" -> "running"
+                    "awaiting_approval" -> "needs approval"
+                    "error" -> "error"
+                    "idle" -> if (st.items.any { it is TimelineItem.AssistantMessage || it is TimelineItem.ToolCallBlock }) "completed" else null
+                    else -> null
+                }
+                if (cardStatus != null) {
+                    localController.updateHandoffCardStatus(conversationId, cardStatus)
+                }
+                if (st.transportState is TransportState.Error &&
+                    _activeConversationId.value == conversationId &&
+                    !_isReconnecting.value &&
+                    _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT
+                ) {
+                    scheduleRemoteReconnect()
+                }
+            }
+        }
+        return ctrl
+    }
+
+    private fun persistRemoteBackgroundSnapshot(
+        conversationId: String,
+        hostId: String,
+        workspacePath: String,
+        st: SessionUiState,
+    ) {
+        val lastItemText = st.items.lastOrNull()?.let {
+            when (it) {
+                is TimelineItem.AssistantMessage -> it.text
+                is TimelineItem.UserMessage -> it.text
+                is TimelineItem.SystemNotice -> it.message
+                is TimelineItem.HandoffCard -> it.promptPreview
+                else -> ""
+            }
+        }.orEmpty()
+        val sig = "$conversationId|${st.sessionId}|${st.title}|${st.status}|${st.items.size}|${lastItemText.length}"
+        if (sig == lastBackgroundPersistSig) return
+        lastBackgroundPersistSig = sig
+
+        val preview = st.items.lastOrNull {
+            it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
+        }?.let {
+            when (it) {
+                is TimelineItem.AssistantMessage -> it.text
+                is TimelineItem.UserMessage -> it.text
+                else -> ""
+            }
+        }.orEmpty().replace('\n', ' ').trim().take(140)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = conversationStore.getConversation(conversationId)
+            val now = ConversationStore.nowIso()
+            val derivedTitle = when {
+                st.title.isNotBlank() && st.title != "New Chat" -> st.title
+                existing != null && existing.title != "New Chat" -> existing.title
+                else -> workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { "Remote Project" }
+            }
+            conversationStore.upsertConversation(
+                ConversationRecord(
+                    conversationId = conversationId,
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hostId = existing?.hostId ?: hostId,
+                    projectId = existing?.projectId,
+                    acpSessionId = st.sessionId ?: existing?.acpSessionId,
+                    workspacePath = workspacePath,
+                    title = derivedTitle,
+                    preview = preview.ifBlank { existing?.preview.orEmpty() },
+                    status = st.status,
+                    modelId = st.configOptions.firstOrNull { it.id == "model" }?.currentValue ?: existing?.modelId,
+                    thoughtLevel = st.configOptions.firstOrNull { it.id == "thought_level" }?.currentValue ?: existing?.thoughtLevel,
+                    agentId = existing?.agentId,
+                    parentConversationId = existing?.parentConversationId,
+                    isPinned = existing?.isPinned ?: false,
+                    updatedAt = now,
+                    createdAt = existing?.createdAt ?: now,
+                ),
+            )
+            if (st.items.isNotEmpty()) conversationStore.replaceMessages(conversationId, st.items)
+            _projectConversations.value = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
+        }
+    }
+
+    private fun scheduleRemoteReconnect() {
+        remoteReconnectJob?.cancel()
+        remoteReconnectJob = viewModelScope.launch {
+            _isReconnecting.value = true
+            val delays = listOf(1_500L, 3_000L, 6_000L)
+            for (waitMs in delays) {
+                delay(waitMs)
+                if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH) break
+                val workspace = _activeWorkspacePath.value ?: break
+                val ctrl = remoteController ?: break
+                val ok = runCatching {
+                    if (ctrl.state.value.transportState !is TransportState.Connected) {
+                        ctrl.initialize()
+                    }
+                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    ctrl.attachOrResume(ctrl.state.value.sessionId, resolvedCwd)
+                }.isSuccess
+                if (ok) break
+            }
+            _isReconnecting.value = false
+        }
+    }
+
+    fun reconnectRemote() {
+        val hostId = _activeHostId.value ?: return
+        val workspace = _activeWorkspacePath.value ?: return
+        val convId = _activeConversationId.value ?: return
+        viewModelScope.launch {
+            _isReconnecting.value = true
+            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+            val auth = host?.let { loadAuthForHost(it) }
+            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(convId) }
+            if (host != null && auth != null) {
+                runCatching {
+                    val ctrl = ensureRemoteController(convId, host, auth, workspace, record?.acpSessionId)
+                    if (ctrl.state.value.transportState !is TransportState.Connected) {
+                        ctrl.initialize()
+                    }
+                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    val sid = ctrl.attachOrResume(record?.acpSessionId, resolvedCwd)
+                    if (_activeConversationId.value == convId) {
+                        _activeWorkspacePath.value = resolvedCwd
+                    }
+                    withContext(Dispatchers.IO) {
+                        conversationStore.getConversation(convId)?.let { existing ->
+                            conversationStore.upsertConversation(
+                                existing.copy(acpSessionId = sid, workspacePath = resolvedCwd, updatedAt = ConversationStore.nowIso()),
+                            )
+                        }
+                    }
+                }.onFailure { t ->
+                    _statusMessage.value = t.message ?: "SSH reconnect failed."
+                }
+            }
+            _isReconnecting.value = false
+        }
+    }
+
+    fun toggleAttachMode() {
+        _activeAttachMode.value = if (_activeAttachMode.value == RemoteAttachMode.ACP_DIRECT) {
+            RemoteAttachMode.SERVER_DETACHED
+        } else {
+            RemoteAttachMode.ACP_DIRECT
+        }
+    }
+
+    fun fetchRemoteDiff() {
+        val hostId = _activeHostId.value ?: return
+        val workspace = _activeWorkspacePath.value ?: return
+        _remoteDiffLoading.value = true
+        _remoteDiffError.value = null
+        viewModelScope.launch {
+            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+            val auth = host?.let { loadAuthForHost(it) }
+            if (host == null || auth == null) {
+                _remoteDiffError.value = "Host or SSH key unavailable."
+                _remoteDiffLoading.value = false
+                return@launch
+            }
+            runCatching { sshClient.fetchGitDiff(host, auth, workspace) }
+                .onSuccess { diff -> _remoteDiffText.value = diff; _remoteDiffLoading.value = false }
+                .onFailure { t -> _remoteDiffError.value = t.message; _remoteDiffLoading.value = false }
+        }
+    }
+
+    fun fetchRemoteFiles(query: String) {
+        val hostId = _activeHostId.value ?: return
+        val workspace = _activeWorkspacePath.value ?: return
+        _remoteFilesLoading.value = true
+        viewModelScope.launch {
+            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+            val auth = host?.let { loadAuthForHost(it) }
+            if (host == null || auth == null) {
+                _remoteFilesLoading.value = false
+                return@launch
+            }
+            _remoteFiles.value = runCatching { sshClient.listWorkspaceFiles(host, auth, workspace, query) }
+                .getOrDefault(emptyList())
+            _remoteFilesLoading.value = false
+        }
+    }
+
+    private fun detachRemoteController(force: Boolean = true, cancelHandoffJob: Boolean = true) {
+        if (!force && isRemoteSessionBusy()) return
+        remoteReconnectJob?.cancel()
+        remoteReconnectJob = null
+        if (cancelHandoffJob) {
+            remoteHandoffJob?.cancel()
+            remoteHandoffJob = null
+        }
+        remoteStateObserverJob?.cancel()
+        remoteStateObserverJob = null
+        val old = remoteController
+        remoteController = null
+        remoteTransport = null
+        remoteControllerConvId = null
+        _isReconnecting.value = false
+        if (old != null) {
+            viewModelScope.launch { runCatching { old.disconnectPreservingView() } }
+        }
+    }
+
     fun cancelTurn() {
         actionGuardBroker.cancelAll()
-        viewModelScope.launch {
-            sessionController.cancelTurn()
-        }
+        detachedJob?.cancel()
+        viewModelScope.launch { currentController().cancelTurn() }
     }
 
     fun selectConfigOption(configId: String, value: String) {
         viewModelScope.launch {
             try {
-                if (sessionState.value.transportState !is TransportState.Connected) {
+                val ctrl = currentController()
+                if (ctrl.state.value.transportState !is TransportState.Connected) {
                     val activeId = _activeConversationId.value
-                    val record = if (activeId != null) {
-                        withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
-                    } else null
-                    sessionController.attachOrResume(record?.acpSessionId, AgyCliContract.GUEST_WORKSPACE)
+                    val record = if (activeId != null) withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) } else null
+                    val cwd = if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
+                        _activeWorkspacePath.value ?: "~"
+                    } else AgyCliContract.GUEST_WORKSPACE
+                    ctrl.attachOrResume(record?.acpSessionId, cwd)
                 }
-                sessionController.setConfigOption(configId, value)
+                ctrl.setConfigOption(configId, value)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to update model setting."
             }
@@ -411,39 +1330,37 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.updateTitle(conversationId, clean)
             if (_activeConversationId.value == conversationId) {
-                sessionController.restoreCachedView(
-                    acpSessionId = sessionState.value.sessionId,
+                currentController().restoreCachedView(
+                    acpSessionId = _sessionState.value.sessionId,
                     title = clean,
-                    items = sessionState.value.items,
+                    items = _sessionState.value.items,
                 )
             }
-            refreshConversations()
+            refreshAllData()
         }
     }
 
     fun togglePinConversation(conversationId: String, pinned: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.setPinned(conversationId, pinned)
-            refreshConversations()
+            refreshAllData()
         }
     }
 
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.deleteConversation(conversationId)
-            if (_activeConversationId.value == conversationId) {
-                _activeConversationId.value = null
-            }
-            refreshConversations()
+            if (_activeConversationId.value == conversationId) _activeConversationId.value = null
+            refreshAllData()
         }
     }
 
     fun resolvePermission(requestId: String, decision: PermissionDecision, optionId: String? = null) {
-        sessionController.resolvePermission(requestId, decision, optionId)
+        currentController().resolvePermission(requestId, decision, optionId)
     }
 
     fun resolveQuestion(requestId: String, action: String, content: Map<String, JsonElement>) {
-        sessionController.resolveQuestion(requestId, action, content)
+        currentController().resolveQuestion(requestId, action, content)
     }
 
     fun resolveActionGuard(requestId: String, decision: ActionGuardDecision) {
@@ -453,9 +1370,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
-        preferences.setToolGroupEnabled(group, enabled)
-    }
+    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
 
     fun revokePermissionRule(ruleId: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -480,9 +1395,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 workspaceManager.writeFile(relativePath, content)
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Saved $relativePath"
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Save failed."
-            }
+            }.onFailure { _statusMessage.value = it.message ?: "Save failed." }
         }
     }
 
@@ -492,9 +1405,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 val created = workspaceManager.createNote(title, content)
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Created ${created.relativePath}"
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Could not create note."
-            }
+            }.onFailure { _statusMessage.value = it.message ?: "Could not create note." }
         }
     }
 
@@ -504,9 +1415,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 workspaceManager.deleteFile(relativePath)
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Deleted $relativePath"
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Could not delete file."
-            }
+            }.onFailure { _statusMessage.value = it.message ?: "Could not delete file." }
         }
     }
 
@@ -519,46 +1428,35 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun exportMemoryZip(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val count = app.contentResolver.openOutputStream(uri)?.use { out ->
-                    workspaceManager.exportZip(out)
-                } ?: throw IllegalStateException("Could not open export destination.")
+                val count = app.contentResolver.openOutputStream(uri)?.use { workspaceManager.exportZip(it) }
+                    ?: throw IllegalStateException("Could not open export destination.")
                 _statusMessage.value = "Exported $count memory file(s)."
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Export failed."
-            }
+            }.onFailure { _statusMessage.value = it.message ?: "Export failed." }
         }
     }
 
     fun importMemoryZip(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val count = app.contentResolver.openInputStream(uri)?.use { input ->
-                    workspaceManager.importZip(input)
-                } ?: throw IllegalStateException("Could not open selected zip file.")
+                val count = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZip(it) }
+                    ?: throw IllegalStateException("Could not open selected zip file.")
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Imported $count memory file(s)."
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Import failed."
-            }
+            }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
         }
     }
 
-    fun setThemePreset(preset: AgyntThemePreset) {
-        preferences.setThemePreset(preset)
-    }
+    fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
 
     fun setKeepaliveEnabled(enabled: Boolean) {
         preferences.setKeepaliveEnabled(enabled)
-        if (!enabled) {
-            AgyntSessionService.stop(app)
-        }
+        if (!enabled) AgyntSessionService.stop(app)
     }
 
     fun setIdleTimeoutMinutes(minutes: Int) {
         preferences.setIdleTimeoutMinutes(minutes)
-        if (minutes == 0) {
-            idleReaper.cancel()
-        } else if (!foregroundTracker.isInForeground.value && sessionState.value.transportState is TransportState.Connected) {
+        if (minutes == 0) idleReaper.cancel()
+        else if (!foregroundTracker.isInForeground.value && localController.state.value.transportState is TransportState.Connected) {
             idleReaper.markIdle()
         }
     }
@@ -567,7 +1465,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             idleReaper.cancel()
             actionGuardBroker.cancelAll()
-            sessionController.disconnectPreservingView()
+            localController.disconnectPreservingView()
             AgyntSessionService.stop(app)
             _runtimeAwake.value = false
             _statusMessage.value = "Local runtime put to sleep."
@@ -577,13 +1475,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAgyCli() {
         viewModelScope.launch {
             _statusMessage.value = "Updating Antigravity CLI..."
-            sessionController.disconnectPreservingView()
+            localController.disconnectPreservingView()
             val res = runtimeManager.updateAgyCli()
-            _statusMessage.value = if (res.exitCode == 0) {
-                "Antigravity CLI updated."
-            } else {
-                "Update exited ${res.exitCode}."
-            }
+            _statusMessage.value = if (res.exitCode == 0) "Antigravity CLI updated." else "Update exited ${res.exitCode}."
         }
     }
 
@@ -597,11 +1491,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun compactConversations() {
         viewModelScope.launch {
             val res = runtimeManager.compactConversations()
-            _statusMessage.value = if (res.exitCode == 0) {
-                "Conversations compacted."
-            } else {
-                "Compaction exited ${res.exitCode}."
-            }
+            _statusMessage.value = if (res.exitCode == 0) "Conversations compacted." else "Compaction exited ${res.exitCode}."
         }
     }
 
@@ -609,27 +1499,49 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             idleReaper.cancel()
             actionGuardBroker.cancelAll()
+            detachRemoteController(force = true)
             AgyntSessionService.stop(app)
-            sessionController.closeSession()
+            localController.closeSession()
             _activeConversationId.value = null
             authFlow.cancel()
             runtimeManager.signOut()
         }
     }
 
-    fun clearStatusMessage() {
-        _statusMessage.value = null
-    }
+    fun clearStatusMessage() { _statusMessage.value = null }
 
     val hasPromptedNotifications: Boolean
         get() = preferences.hasPromptedNotifications
 
-    fun markNotificationsPrompted() {
-        preferences.markNotificationsPrompted()
+    fun markNotificationsPrompted() = preferences.markNotificationsPrompted()
+
+    private suspend fun resolveDraftAuth(draft: HostDraftRequest): SshAuthConfig? = withContext(Dispatchers.IO) {
+        when (draft.authType) {
+            RemoteHostRecord.AUTH_TAILSCALE_SSH -> SshAuthConfig.TailscaleSsh
+            RemoteHostRecord.AUTH_ED25519_GENERATED -> draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
+            RemoteHostRecord.AUTH_IMPORTED_KEY -> draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
+            else -> null
+        }
     }
 
-    private fun refreshConversations() {
+    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(Dispatchers.IO) {
+        if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) return@withContext SshAuthConfig.TailscaleSsh
+        val ref = host.vaultKeyRef ?: return@withContext null
+        val cred = sshKeyVault.loadKey(ref) ?: return@withContext null
+        SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
+    }
+
+    private fun refreshAllData() {
         _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+        refreshRemoteData()
+        refreshMemoryFiles()
+        refreshPermissionRules()
+    }
+
+    private fun refreshRemoteData() {
+        _remoteHosts.value = remoteHostStore.listHosts()
+        _pinnedProjects.value = remoteHostStore.listProjects()
+        _projectConversations.value = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
     }
 
     private fun refreshPermissionRules() {
@@ -642,6 +1554,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 is TimelineItem.AssistantMessage -> it.text
                 is TimelineItem.UserMessage -> it.text
                 is TimelineItem.SystemNotice -> it.message
+                is TimelineItem.HandoffCard -> it.promptPreview
                 else -> ""
             }
         }.orEmpty()
@@ -673,33 +1586,34 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             conversationStore.upsertConversation(
                 ConversationRecord(
                     conversationId = conversationId,
-                    mode = existing?.mode ?: ConversationRecord.MODE_ASSISTANT_LOCAL,
-                    hostId = existing?.hostId,
+                    mode = existing?.mode ?: _activeConversationMode.value,
+                    hostId = existing?.hostId ?: _activeHostId.value,
                     projectId = existing?.projectId,
                     acpSessionId = st.sessionId ?: existing?.acpSessionId,
-                    workspacePath = existing?.workspacePath ?: AgyCliContract.GUEST_WORKSPACE,
+                    workspacePath = existing?.workspacePath ?: _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
                     title = derivedTitle,
                     preview = preview,
                     status = st.status,
                     modelId = st.configOptions.firstOrNull { it.id == "model" }?.currentValue ?: existing?.modelId,
                     thoughtLevel = st.configOptions.firstOrNull { it.id == "thought_level" }?.currentValue ?: existing?.thoughtLevel,
-                    agentId = existing?.agentId ?: AgyCliContract.GUEST_AGENT_NAME,
+                    agentId = existing?.agentId ?: if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) AgyCliContract.GUEST_AGENT_NAME else null,
                     parentConversationId = existing?.parentConversationId,
                     isPinned = existing?.isPinned ?: false,
                     updatedAt = now,
                     createdAt = existing?.createdAt ?: now,
                 ),
             )
-            if (st.items.isNotEmpty()) {
-                conversationStore.replaceMessages(conversationId, st.items)
-            }
-            refreshConversations()
+            if (st.items.isNotEmpty()) conversationStore.replaceMessages(conversationId, st.items)
+            _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+            _projectConversations.value = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
         }
     }
 
     override fun onCleared() {
+        app.remoteTaskDispatcher = null
         idleReaper.cancel()
         actionGuardBroker.cancelAll()
+        detachRemoteController(force = true)
         AgyntSessionService.stop(app)
         authFlow.cancel()
         super.onCleared()

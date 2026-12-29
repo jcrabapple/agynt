@@ -50,6 +50,8 @@ class AgyntAndroidMcpServerTest {
         override fun composeEmail(to: String, subject: String, body: String): String = "draft-email"
         override fun composeSms(to: String, body: String): String = "draft-sms"
         override fun postNotification(title: String, body: String): String = "notified"
+        override fun remoteHostsList(): String = "workstation"
+        override fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String = "dispatched:$hostId:$workspacePath"
     }
 
     @Test

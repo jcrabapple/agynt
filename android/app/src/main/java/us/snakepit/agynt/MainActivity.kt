@@ -43,7 +43,15 @@ class MainActivity : ComponentActivity() {
             val themePreset by vm.themePreset.collectAsState()
             val currentTab by vm.currentTab.collectAsState()
             val conversations by vm.conversations.collectAsState()
+            val projectConversations by vm.projectConversations.collectAsState()
+            val remoteHosts by vm.remoteHosts.collectAsState()
+            val pinnedProjects by vm.pinnedProjects.collectAsState()
             val activeConversationId by vm.activeConversationId.collectAsState()
+            val activeConversationMode by vm.activeConversationMode.collectAsState()
+            val activeHostLabel by vm.activeHostLabel.collectAsState()
+            val activeWorkspacePath by vm.activeWorkspacePath.collectAsState()
+            val activeAttachMode by vm.activeAttachMode.collectAsState()
+            val isReconnecting by vm.isReconnecting.collectAsState()
             val activeDraft by vm.activeDraft.collectAsState()
             val runtimeAwake by vm.runtimeAwake.collectAsState()
             val memoryFiles by vm.memoryFiles.collectAsState()
@@ -55,6 +63,19 @@ class MainActivity : ComponentActivity() {
             val permissionRules by vm.permissionRules.collectAsState()
             val pendingActionGuard by vm.pendingActionGuard.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
+            val probeInProgress by vm.probeInProgress.collectAsState()
+            val lastProbeResult by vm.lastProbeResult.collectAsState()
+            val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
+            val browsingHost by vm.browsingHost.collectAsState()
+            val browsingPath by vm.browsingPath.collectAsState()
+            val browsingEntries by vm.browsingEntries.collectAsState()
+            val browsingLoading by vm.browsingLoading.collectAsState()
+            val browsingError by vm.browsingError.collectAsState()
+            val remoteDiffText by vm.remoteDiffText.collectAsState()
+            val remoteDiffLoading by vm.remoteDiffLoading.collectAsState()
+            val remoteDiffError by vm.remoteDiffError.collectAsState()
+            val remoteFiles by vm.remoteFiles.collectAsState()
+            val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
 
             SideEffect {
                 val barStyle = if (themePreset.isLight) {
@@ -90,10 +111,18 @@ class MainActivity : ComponentActivity() {
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         currentTab = currentTab,
                         activeConversationId = activeConversationId,
+                        activeConversationMode = activeConversationMode,
+                        activeHostLabel = activeHostLabel,
+                        activeWorkspacePath = activeWorkspacePath,
+                        activeAttachMode = activeAttachMode,
                         conversations = conversations,
+                        projectConversations = projectConversations,
+                        remoteHosts = remoteHosts,
+                        pinnedProjects = pinnedProjects,
                         activeDraft = activeDraft,
                         sessionState = sessionState,
                         runtimeAwake = runtimeAwake,
+                        isReconnecting = isReconnecting,
                         memoryFiles = memoryFiles,
                         memorySearchResults = memorySearchResults,
                         statusMessage = statusMessage,
@@ -105,6 +134,19 @@ class MainActivity : ComponentActivity() {
                         enabledToolGroups = enabledToolGroups,
                         permissionRules = permissionRules,
                         pendingActionGuard = pendingActionGuard,
+                        probeInProgress = probeInProgress,
+                        lastProbeResult = lastProbeResult,
+                        pendingTofuFingerprint = pendingTofuFingerprint,
+                        browsingHost = browsingHost,
+                        browsingPath = browsingPath,
+                        browsingEntries = browsingEntries,
+                        browsingLoading = browsingLoading,
+                        browsingError = browsingError,
+                        remoteDiffText = remoteDiffText,
+                        remoteDiffLoading = remoteDiffLoading,
+                        remoteDiffError = remoteDiffError,
+                        remoteFiles = remoteFiles,
+                        remoteFilesLoading = remoteFilesLoading,
                         onSelectTab = vm::selectTab,
                         onNewChat = { vm.startNewConversation() },
                         onStartWithPrompt = { prompt -> vm.startNewConversation(prompt) },
@@ -116,10 +158,28 @@ class MainActivity : ComponentActivity() {
                         onDraftChange = vm::onDraftChange,
                         onSendPrompt = vm::sendPrompt,
                         onCancelTurn = vm::cancelTurn,
+                        onReconnectRemote = vm::reconnectRemote,
+                        onToggleAttachMode = vm::toggleAttachMode,
+                        onFetchRemoteDiff = vm::fetchRemoteDiff,
+                        onFetchRemoteFiles = vm::fetchRemoteFiles,
                         onSelectConfigOption = vm::selectConfigOption,
                         onResolvePermission = vm::resolvePermission,
                         onResolveQuestion = vm::resolveQuestion,
                         onResolveActionGuard = vm::resolveActionGuard,
+                        onGenerateEd25519Key = vm::generateEd25519Keypair,
+                        onVerifyAndSaveHost = vm::verifyAndSaveHost,
+                        onConfirmTofuAndSave = vm::confirmTofuAndSave,
+                        onDismissTofu = vm::dismissTofu,
+                        onClearProbeState = vm::clearProbeState,
+                        onReverifyHost = vm::reverifyHost,
+                        onDeleteHost = vm::deleteHost,
+                        onStartHostChat = { h, p, m -> vm.startHostChat(h, p, m) },
+                        onOpenPinnedProject = vm::openPinnedProject,
+                        onDeletePinnedProject = vm::deletePinnedProject,
+                        onOpenFolderBrowser = vm::openFolderBrowser,
+                        onNavigateFolder = vm::navigateFolder,
+                        onCloseFolderBrowser = vm::closeFolderBrowser,
+                        onPinAndOpenFolder = vm::pinAndOpenFolder,
                         onSearchMemory = vm::searchMemory,
                         onReadMemoryFile = vm::readMemoryFile,
                         onSaveMemoryFile = vm::saveMemoryFile,

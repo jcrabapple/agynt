@@ -218,6 +218,17 @@ class ConversationStore(
                 put("isError", item.isError)
             },
         )
+        is TimelineItem.HandoffCard -> Triple(
+            "handoff",
+            item.promptPreview,
+            buildJsonObject {
+                put("id", item.id)
+                put("targetConversationId", item.targetConversationId)
+                put("hostLabel", item.hostLabel)
+                put("workspacePath", item.workspacePath)
+                put("status", item.status)
+            },
+        )
     }
 
     private fun decodeTimelineItem(
@@ -240,6 +251,14 @@ class ConversationStore(
                 kind = meta["kind"]?.jsonPrimitive?.contentOrNull ?: "other",
                 status = meta["status"]?.jsonPrimitive?.contentOrNull ?: "completed",
                 detail = content,
+            )
+            "handoff" -> TimelineItem.HandoffCard(
+                id = id,
+                targetConversationId = meta["targetConversationId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                hostLabel = meta["hostLabel"]?.jsonPrimitive?.contentOrNull ?: "Remote host",
+                workspacePath = meta["workspacePath"]?.jsonPrimitive?.contentOrNull ?: "~",
+                promptPreview = content,
+                status = meta["status"]?.jsonPrimitive?.contentOrNull ?: "started",
             )
             else -> TimelineItem.SystemNotice(
                 id = id,

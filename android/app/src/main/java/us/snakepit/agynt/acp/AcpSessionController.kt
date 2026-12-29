@@ -340,6 +340,25 @@ class AcpSessionController(
         }
     }
 
+    fun appendExternalItem(item: TimelineItem) {
+        appendItem(item)
+    }
+
+    fun updateHandoffCardStatus(targetConversationId: String, status: String) {
+        _state.update { current ->
+            var changed = false
+            val updated = current.items.map { item ->
+                if (item is TimelineItem.HandoffCard && item.targetConversationId == targetConversationId) {
+                    changed = true
+                    item.copy(status = status)
+                } else {
+                    item
+                }
+            }
+            if (changed) current.copy(items = updated) else current
+        }
+    }
+
     suspend fun cancelTurn() {
         val sid = _state.value.sessionId ?: return
         cancelPendingGates()

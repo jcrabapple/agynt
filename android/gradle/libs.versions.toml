@@ -15,6 +15,10 @@ core-splashscreen = "1.2.0"
 browser = "1.8.0"
 commons-compress = "1.27.1"
 tukaani-xz = "1.10"
+mwiede-jsch = "2.28.10"
+bouncycastle-bcprov = "1.83"
+sshd = "2.15.0"
+slf4j-nop = "2.0.16"
 junit = "4.13.2"
 robolectric = "4.17"
 androidx-test-core = "1.6.1"
@@ -37,6 +41,11 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commons-compress" }
 tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "tukaani-xz" }
+mwiede-jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "mwiede-jsch" }
+bouncycastle-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle-bcprov" }
+sshd-core = { group = "org.apache.sshd", name = "sshd-core", version.ref = "sshd" }
+sshd-sftp = { group = "org.apache.sshd", name = "sshd-sftp", version.ref = "sshd" }
+slf4j-nop = { group = "org.slf4j", name = "slf4j-nop", version.ref = "slf4j-nop" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }

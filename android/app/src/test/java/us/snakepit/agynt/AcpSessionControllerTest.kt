@@ -391,4 +391,28 @@ class AcpSessionControllerTest {
             outcome["outcome"]?.jsonObject?.get("outcome")?.jsonPrimitive?.contentOrNull,
         )
     }
+
+    @Test
+    fun updateHandoffCardStatusUpdatesOnlyMatchingCard() {
+        val controller = AcpSessionController(
+            transport = FakeAcpTransport(),
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+        )
+        controller.appendExternalItem(TimelineItem.UserMessage("u1", "Check repo"))
+        controller.appendExternalItem(
+            TimelineItem.HandoffCard("ho1", "pconv_a", "Aurora", "/home/jason/projects/agynt", "git status", "starting"),
+        )
+        controller.appendExternalItem(
+            TimelineItem.HandoffCard("ho2", "pconv_b", "Aurora", "/tmp", "ls", "starting"),
+        )
+
+        controller.updateHandoffCardStatus("pconv_a", "running")
+        controller.updateHandoffCardStatus("pconv_a", "completed")
+
+        val items = controller.state.value.items
+        assertEquals(3, items.size)
+        assertEquals("Check repo", (items[0] as TimelineItem.UserMessage).text)
+        assertEquals("completed", (items[1] as TimelineItem.HandoffCard).status)
+        assertEquals("starting", (items[2] as TimelineItem.HandoffCard).status)
+    }
 }

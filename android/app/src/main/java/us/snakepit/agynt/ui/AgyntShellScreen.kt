@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,17 +31,24 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 
 enum class AgyntTab(val label: String) {
     CHAT("Chat"),
+    PROJECTS("Projects"),
     MIND("Mind"),
 }
 
@@ -49,10 +57,18 @@ fun AgyntShellScreen(
     bootstrapState: BootstrapState.Ready,
     currentTab: AgyntTab,
     activeConversationId: String?,
+    activeConversationMode: String,
+    activeHostLabel: String?,
+    activeWorkspacePath: String?,
+    activeAttachMode: RemoteAttachMode,
     conversations: List<ConversationRecord>,
+    projectConversations: List<ConversationRecord>,
+    remoteHosts: List<RemoteHostRecord>,
+    pinnedProjects: List<PinnedProjectRecord>,
     activeDraft: String,
     sessionState: SessionUiState,
     runtimeAwake: Boolean,
+    isReconnecting: Boolean,
     memoryFiles: List<MemoryFileEntry>,
     memorySearchResults: List<MemorySearchHit>,
     statusMessage: String?,
@@ -64,6 +80,19 @@ fun AgyntShellScreen(
     enabledToolGroups: Set<PhoneToolGroup>,
     permissionRules: List<PermissionRuleRecord>,
     pendingActionGuard: PendingActionGuard?,
+    probeInProgress: Boolean,
+    lastProbeResult: SshProbeResult?,
+    pendingTofuFingerprint: Pair<String, String>?,
+    browsingHost: RemoteHostRecord?,
+    browsingPath: String,
+    browsingEntries: List<RemoteDirEntry>,
+    browsingLoading: Boolean,
+    browsingError: String?,
+    remoteDiffText: String,
+    remoteDiffLoading: Boolean,
+    remoteDiffError: String?,
+    remoteFiles: List<String>,
+    remoteFilesLoading: Boolean,
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
@@ -75,10 +104,28 @@ fun AgyntShellScreen(
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
+    onReconnectRemote: () -> Unit,
+    onToggleAttachMode: () -> Unit,
+    onFetchRemoteDiff: () -> Unit,
+    onFetchRemoteFiles: (String) -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
+    onGenerateEd25519Key: () -> GeneratedSshKeypair,
+    onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
+    onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
+    onDismissTofu: () -> Unit,
+    onClearProbeState: () -> Unit,
+    onReverifyHost: (RemoteHostRecord) -> Unit,
+    onDeleteHost: (RemoteHostRecord) -> Unit,
+    onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit,
+    onOpenPinnedProject: (PinnedProjectRecord) -> Unit,
+    onDeletePinnedProject: (String) -> Unit,
+    onOpenFolderBrowser: (RemoteHostRecord, String) -> Unit,
+    onNavigateFolder: (String) -> Unit,
+    onCloseFolderBrowser: () -> Unit,
+    onPinAndOpenFolder: (RemoteHostRecord, String, String) -> Unit,
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
@@ -104,15 +151,30 @@ fun AgyntShellScreen(
         ChatConsoleScreen(
             bootstrapState = bootstrapState,
             sessionState = sessionState,
+            isProjectMode = activeConversationMode == ConversationRecord.MODE_PROJECT_SSH,
+            projectHostLabel = activeHostLabel,
+            projectWorkspacePath = activeWorkspacePath,
+            projectAttachMode = activeAttachMode,
+            isReconnecting = isReconnecting,
             runtimeAwake = runtimeAwake,
             draftText = activeDraft,
             bootstrapLogs = bootstrapLogs,
             pendingActionGuard = pendingActionGuard,
+            remoteDiffText = remoteDiffText,
+            remoteDiffLoading = remoteDiffLoading,
+            remoteDiffError = remoteDiffError,
+            remoteFiles = remoteFiles,
+            remoteFilesLoading = remoteFilesLoading,
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
             onSendPrompt = onSendPrompt,
             onCancelTurn = onCancelTurn,
             onNewChat = onNewChat,
+            onOpenConversation = onOpenConversation,
+            onReconnectRemote = onReconnectRemote,
+            onToggleAttachMode = onToggleAttachMode,
+            onFetchRemoteDiff = onFetchRemoteDiff,
+            onFetchRemoteFiles = onFetchRemoteFiles,
             onSelectConfigOption = onSelectConfigOption,
             onResolvePermission = onResolvePermission,
             onResolveQuestion = onResolveQuestion,
@@ -143,6 +205,36 @@ fun AgyntShellScreen(
                 onTogglePin = onTogglePin,
                 onRenameConversation = onRenameConversation,
                 onDeleteConversation = onDeleteConversation,
+            )
+            AgyntTab.PROJECTS -> ProjectsScreen(
+                hosts = remoteHosts,
+                pinnedProjects = pinnedProjects,
+                projectConversations = projectConversations,
+                probeInProgress = probeInProgress,
+                lastProbeResult = lastProbeResult,
+                pendingTofuFingerprint = pendingTofuFingerprint,
+                browsingHost = browsingHost,
+                browsingPath = browsingPath,
+                browsingEntries = browsingEntries,
+                browsingLoading = browsingLoading,
+                browsingError = browsingError,
+                statusMessage = statusMessage,
+                onGenerateEd25519Key = onGenerateEd25519Key,
+                onVerifyAndSaveHost = onVerifyAndSaveHost,
+                onConfirmTofuAndSave = onConfirmTofuAndSave,
+                onDismissTofu = onDismissTofu,
+                onClearProbeState = onClearProbeState,
+                onReverifyHost = onReverifyHost,
+                onDeleteHost = onDeleteHost,
+                onStartHostChat = onStartHostChat,
+                onOpenPinnedProject = onOpenPinnedProject,
+                onDeletePinnedProject = onDeletePinnedProject,
+                onOpenConversation = onOpenConversation,
+                onOpenFolderBrowser = onOpenFolderBrowser,
+                onNavigateFolder = onNavigateFolder,
+                onCloseFolderBrowser = onCloseFolderBrowser,
+                onPinAndOpenFolder = onPinAndOpenFolder,
+                onClearStatusMessage = onClearStatusMessage,
             )
             AgyntTab.MIND -> MindScreen(
                 bootstrapState = bootstrapState,
@@ -179,7 +271,7 @@ fun AgyntShellScreen(
             )
         }
 
-        // Detached floating pill bottom navigation bar
+        // Detached 3-tab floating pill bottom navigation bar
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -189,7 +281,7 @@ fun AgyntShellScreen(
                 .background(colors.stratumBase)
                 .border(1.dp, colors.hairline, AgyntShapes.dock)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FloatingNavPillItem(
@@ -197,6 +289,12 @@ fun AgyntShellScreen(
                 label = AgyntTab.CHAT.label,
                 selected = currentTab == AgyntTab.CHAT,
                 onClick = { onSelectTab(AgyntTab.CHAT) },
+            )
+            FloatingNavPillItem(
+                icon = Icons.Rounded.Terminal,
+                label = AgyntTab.PROJECTS.label,
+                selected = currentTab == AgyntTab.PROJECTS,
+                onClick = { onSelectTab(AgyntTab.PROJECTS) },
             )
             FloatingNavPillItem(
                 icon = Icons.Rounded.AutoAwesome,
@@ -222,15 +320,15 @@ private fun FloatingNavPillItem(
             .clip(AgyntShapes.pill)
             .background(if (selected) colors.signalSkyDim else colors.stratumBase)
             .clickable(onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = if (selected) colors.signalSky else colors.inkSecondary,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(18.dp),
         )
         Text(
             text = label,

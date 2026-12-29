@@ -15,6 +15,7 @@ import android.os.BatteryManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.data.ReminderStore
+import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.service.AgyntNotifications
@@ -28,6 +29,8 @@ class AndroidPhoneToolBackend(
     private val workspaceManager: AssistantWorkspaceManager,
     private val reminderStore: ReminderStore,
     private val shareInboxStore: ShareInboxStore,
+    private val remoteHostStore: RemoteHostStore,
+    private val onDispatchRemoteTask: (hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String,
 ) : PhoneToolBackend {
 
     override fun deviceStatus(): String {
@@ -226,6 +229,35 @@ class AndroidPhoneToolBackend(
         } else {
             "Failed to post notification '$title'."
         }
+    }
+
+    override fun remoteHostsList(): String {
+        val hosts = remoteHostStore.listHosts()
+        if (hosts.isEmpty()) return "No remote SSH hosts configured yet. The user can add one in the Projects tab."
+        return hosts.joinToString("\n\n") { h ->
+            val projects = remoteHostStore.listProjects(h.hostId)
+            buildString {
+                appendLine("host_id: ${h.hostId}")
+                appendLine("label: ${h.label}")
+                appendLine("target: ${h.username}@${h.hostname}:${h.port}")
+                appendLine("default_workspace: ${h.defaultWorkspace}")
+                h.agyVersion?.let { appendLine("agy_version: $it") }
+                if (projects.isNotEmpty()) {
+                    appendLine("pinned_projects: " + projects.joinToString(", ") { "${it.label} (${it.workspacePath})" })
+                }
+            }.trimEnd()
+        }
+    }
+
+    override fun dispatchRemoteTask(
+        hostId: String,
+        workspacePath: String,
+        prompt: String,
+        background: Boolean,
+    ): String {
+        remoteHostStore.getHost(hostId)
+            ?: throw IllegalArgumentException("Unknown remote host_id: $hostId")
+        return onDispatchRemoteTask(hostId, workspacePath, prompt, background)
     }
 
     private fun hasPermission(permission: String): Boolean =

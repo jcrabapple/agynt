@@ -30,16 +30,21 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,9 +60,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,9 +86,11 @@ import us.snakepit.agynt.acp.PendingQuestion
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -133,15 +142,30 @@ fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
 fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
+    isProjectMode: Boolean,
+    projectHostLabel: String?,
+    projectWorkspacePath: String?,
+    projectAttachMode: RemoteAttachMode,
+    isReconnecting: Boolean,
     runtimeAwake: Boolean,
     draftText: String,
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
+    remoteDiffText: String,
+    remoteDiffLoading: Boolean,
+    remoteDiffError: String?,
+    remoteFiles: List<String>,
+    remoteFilesLoading: Boolean,
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onNewChat: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+    onReconnectRemote: () -> Unit,
+    onToggleAttachMode: () -> Unit,
+    onFetchRemoteDiff: () -> Unit,
+    onFetchRemoteFiles: (String) -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
@@ -154,6 +178,9 @@ fun ChatConsoleScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showDiffSheet by remember { mutableStateOf(false) }
+    var showFilePickerSheet by remember { mutableStateOf(false) }
+    var fileFilter by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
@@ -212,21 +239,37 @@ fun ChatConsoleScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val dotColor = when {
+                        isProjectMode && isReconnecting -> colors.signalAmber
+                        isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
+                        isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
+                        isProjectMode && sessionState.transportState is TransportState.Error -> colors.signalCrimson
+                        isProjectMode -> colors.inkMuted
+                        runtimeAwake -> colors.signalEmerald
+                        else -> colors.signalAmber
+                    }
+                    val subtitleText = when {
+                        isProjectMode -> {
+                            val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
+                            val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
+                            val statusTag = if (isReconnecting) " · reconnecting" else ""
+                            "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
+                        }
+                        runtimeAwake -> "On Device · agy ${bootstrapState.agyVersion}"
+                        else -> "Sleeping · sends wake"
+                    }
                     Box(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
+                            .background(dotColor),
                     )
                     Text(
-                        text = if (runtimeAwake) {
-                            "On Device · agy ${bootstrapState.agyVersion}"
-                        } else {
-                            "Sleeping · sends wake"
-                        },
+                        text = subtitleText,
                         style = AgyntTextStyles.monoMicro,
                         color = colors.inkSecondary,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -259,6 +302,51 @@ fun ChatConsoleScreen(
                             showModelSheet = true
                         },
                     )
+                    if (isProjectMode) {
+                        DropdownMenuItem(
+                            text = { Text("Files Changed (Git Diff)") },
+                            leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                showDiffSheet = true
+                                onFetchRemoteDiff()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Insert @file") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                fileFilter = ""
+                                showFilePickerSheet = true
+                                onFetchRemoteFiles("")
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) {
+                                        "Mode: Background (agy server)"
+                                    } else {
+                                        "Mode: Interactive SSH ACP"
+                                    },
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.CloudQueue, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onToggleAttachMode()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Reconnect SSH") },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onReconnectRemote()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Memory & Mind") },
                         leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
@@ -366,6 +454,10 @@ fun ChatConsoleScreen(
                             mono = true,
                         )
                         is TimelineItem.SystemNotice -> ChatNoticeBanner(item.message, item.isError)
+                        is TimelineItem.HandoffCard -> HandoffLinkCard(
+                            card = item,
+                            onOpen = { onOpenConversation(item.targetConversationId) },
+                        )
                     }
                 }
             }
@@ -521,6 +613,118 @@ fun ChatConsoleScreen(
                     onSignOut()
                 },
             )
+        }
+    }
+
+    if (showDiffSheet) {
+        DiffViewerSheet(
+            title = "Files Changed · ${projectHostLabel ?: "Remote"}",
+            rawDiff = remoteDiffText,
+            isLoading = remoteDiffLoading,
+            errorMessage = remoteDiffError,
+            onDismiss = { showDiffSheet = false },
+        )
+    }
+
+    if (showFilePickerSheet) {
+        val sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(
+            onDismissRequest = { showFilePickerSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Insert @file", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                OutlinedTextField(
+                    value = fileFilter,
+                    onValueChange = {
+                        fileFilter = it
+                        onFetchRemoteFiles(it)
+                    },
+                    placeholder = { Text("Filter remote files...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (remoteFilesLoading) {
+                    Text("Searching via SSH...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        remoteFiles.forEach { filePath ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .clickable {
+                                        val prefix = if (draftText.isEmpty() || draftText.endsWith(" ")) "" else " "
+                                        onDraftChange("$draftText$prefix@$filePath ")
+                                        showFilePickerSheet = false
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null, tint = colors.signalSky, modifier = Modifier.size(16.dp))
+                                Text(filePath, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandoffLinkCard(
+    card: TimelineItem.HandoffCard,
+    onOpen: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardRow)
+            .background(colors.signalEmeraldDim)
+            .border(1.dp, colors.signalEmerald, AgyntShapes.cardRow)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+            Text(
+                text = "Project handoff · ${card.hostLabel}",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.signalEmerald,
+            )
+        }
+        Text(card.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkSecondary)
+        Text(card.promptPreview, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Button(
+            onClick = onOpen,
+            shape = AgyntShapes.pill,
+            modifier = Modifier.heightIn(min = 48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = colors.signalEmerald, contentColor = colors.inkInverse),
+        ) {
+            Text("Open Project →")
         }
     }
 }

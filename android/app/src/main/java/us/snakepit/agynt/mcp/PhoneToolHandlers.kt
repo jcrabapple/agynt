@@ -45,6 +45,8 @@ interface PhoneToolBackend {
     fun composeEmail(to: String, subject: String, body: String): String
     fun composeSms(to: String, body: String): String
     fun postNotification(title: String, body: String): String
+    fun remoteHostsList(): String
+    fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String
 }
 
 class PhoneToolRegistry(
@@ -199,6 +201,27 @@ class PhoneToolRegistry(
                 required = listOf("title", "body"),
             ),
         ),
+        // Remote Project Mode Handoff (zero-gateway SSH)
+        PhoneToolDefinition(
+            name = "remote_hosts_list",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "List configured remote SSH hosts, default workspaces, and pinned projects (never returns keys or credentials).",
+            inputSchema = emptyObjectSchema(),
+        ),
+        PhoneToolDefinition(
+            name = "dispatch_remote_task",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = true,
+            description = "Hand off a coding task to a remote host in Project Mode and link it from this chat (requires user approval).",
+            inputSchema = objectSchema(
+                "host_id" to stringProp("Host ID from remote_hosts_list"),
+                "workspace_path" to stringProp("Remote workspace directory path"),
+                "prompt" to stringProp("Task prompt for remote agy"),
+                "background" to buildJsonObject { put("type", "boolean"); put("description", "Run detached via agy server on host") },
+                required = listOf("host_id", "workspace_path", "prompt"),
+            ),
+        ),
     )
 
     fun listEnabledToolsJson(): JsonArray {
@@ -303,6 +326,18 @@ class PhoneToolRegistry(
                         return denied()
                     }
                     PhoneToolResult(backend.postNotification(title, body))
+                }
+                "remote_hosts_list" -> PhoneToolResult(backend.remoteHostsList())
+                "dispatch_remote_task" -> {
+                    val hostId = args.reqString("host_id")
+                    val workspacePath = args.reqString("workspace_path")
+                    val prompt = args.reqString("prompt")
+                    val background = args["background"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                    val summary = "Host: $hostId\nWorkspace: $workspacePath\nMode: ${if (background) "Background (agy server)" else "Interactive ACP"}\n\n${prompt.take(240)}"
+                    if (!approve("dispatch_remote_task", "Start remote Project Mode task", summary, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, prompt, background))
                 }
                 else -> PhoneToolResult("Unhandled tool: $name", isError = true)
             }
