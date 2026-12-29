@@ -10,17 +10,19 @@ class ReminderReceiver : BroadcastReceiver() {
         if (intent?.action != ACTION_FIRE) return
         val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)?.ifBlank { null } ?: return
         val app = context.applicationContext as? AgyntApp ?: return
-        val reminder = app.reminderStore.getReminder(reminderId) ?: return
-        app.reminderStore.markFired(reminderId)
-        AgyntNotifications.safeNotify(
-            context = context,
-            id = ReminderScheduler.requestCodeForReminder(reminderId),
-            notification = AgyntNotifications.buildReminderNotification(
-                context = context,
-                title = reminder.title,
-                notes = reminder.notes,
-            ),
-        )
+        goAsyncOn(app.appScope) {
+            val reminder = app.reminderStore.getReminder(reminderId) ?: return@goAsyncOn
+            app.reminderStore.markFired(reminderId)
+            AgyntNotifications.safeNotify(
+                context = app,
+                id = ReminderScheduler.requestCodeForReminder(reminderId),
+                notification = AgyntNotifications.buildReminderNotification(
+                    context = app,
+                    title = reminder.title,
+                    notes = reminder.notes,
+                ),
+            )
+        }
     }
 
     companion object {

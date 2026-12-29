@@ -14,6 +14,19 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
     null,
     SCHEMA_VERSION,
 ) {
+    @Volatile
+    internal var onDbAccess: ((Thread) -> Unit)? = null
+
+    override fun getReadableDatabase(): SQLiteDatabase {
+        onDbAccess?.invoke(Thread.currentThread())
+        return super.getReadableDatabase()
+    }
+
+    override fun getWritableDatabase(): SQLiteDatabase {
+        onDbAccess?.invoke(Thread.currentThread())
+        return super.getWritableDatabase()
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()

@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -65,7 +66,12 @@ import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.UUID
 
-class AgyntViewModel(application: Application) : AndroidViewModel(application) {
+class AgyntViewModel internal constructor(
+    application: Application,
+    private val ioDispatcher: CoroutineDispatcher,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, Dispatchers.IO)
+
     private val app = application as AgyntApp
     private val runtimeManager = app.runtimeManager
     private val authFlow = app.authFlow
@@ -316,8 +322,13 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             refreshAllData()
         }
         viewModelScope.launch {
+            var previousWasReady = bootstrapState.value is BootstrapState.Ready
             bootstrapState.collect { state ->
-                if (state is BootstrapState.Ready) refreshAllData()
+                val isReady = state is BootstrapState.Ready
+                if (isReady && !previousWasReady) {
+                    refreshAllData()
+                }
+                previousWasReady = isReady
             }
         }
         viewModelScope.launch {
@@ -418,12 +429,12 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = tab
         if (tab == AgyntTab.MIND) {
             refreshMemoryFiles()
-            refreshPermissionRules()
+            viewModelScope.launch(ioDispatcher) { refreshPermissionRules() }
             refreshPushDistributor()
-            viewModelScope.launch(Dispatchers.IO) { refreshRoutineData() }
+            viewModelScope.launch(ioDispatcher) { refreshRoutineData() }
             viewModelScope.launch { runtimeManager.refreshReadyState() }
         } else if (tab == AgyntTab.PROJECTS) {
-            viewModelScope.launch(Dispatchers.IO) { refreshRemoteData() }
+            viewModelScope.launch(ioDispatcher) { refreshRemoteData() }
         }
     }
 
@@ -1600,8 +1611,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun readMemoryFile(relativePath: String): String =
+    suspend fun readMemoryFile(relativePath: String): String = withContext(ioDispatcher) {
         runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
+    }
 
     fun saveMemoryFile(relativePath: String, content: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -2062,10 +2074,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun refreshAllData() {
+    private suspend fun refreshAllData() = withContext(ioDispatcher) {
         _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
         refreshRemoteData()
-        refreshRoutineData()
+        refreshRoutineData(refreshWidgets = false)
         refreshMemoryFiles()
         refreshPermissionRules()
         refreshPushDistributor()
@@ -2075,7 +2087,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         AgyntWidgets.refreshAll(app)
     }
 
-    private fun refreshRemoteData() {
+    private suspend fun refreshRemoteData() = withContext(ioDispatcher) {
         _remoteHosts.value = remoteHostStore.listHosts()
         _pinnedProjects.value = remoteHostStore.listProjects()
         val sshConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
@@ -2084,14 +2096,16 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             .sortedWith(compareByDescending<ConversationRecord> { it.isPinned }.thenByDescending { it.updatedAt })
     }
 
-    private fun refreshRoutineData() {
+    private suspend fun refreshRoutineData(refreshWidgets: Boolean = true) = withContext(ioDispatcher) {
         _routines.value = routineStore.listRoutines()
         _inboxItems.value = routineStore.listInboxItems(limit = 50)
         _unreadInboxCount.value = routineStore.unreadCount()
-        AgyntWidgets.refreshAll(app)
+        if (refreshWidgets) {
+            AgyntWidgets.refreshAll(app)
+        }
     }
 
-    private fun refreshPermissionRules() {
+    private suspend fun refreshPermissionRules() = withContext(ioDispatcher) {
         _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
     }
 

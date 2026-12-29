@@ -9,7 +9,9 @@ class ReminderBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val app = context.applicationContext as? AgyntApp ?: return
-        ReminderScheduler.rescheduleAllPending(context, app.reminderStore)
-        RoutineScheduler.rescheduleAllEnabled(context, app.routineStore)
+        goAsyncOn(app.appScope) {
+            ReminderScheduler.rescheduleAllPending(app, app.reminderStore)
+            RoutineScheduler.rescheduleAllEnabled(app, app.routineStore)
+        }
     }
 }
