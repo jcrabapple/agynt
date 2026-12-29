@@ -406,8 +406,11 @@ fun ProjectsScreen(
                             Text(convo.title, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(convo.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (convo.preview.isNotBlank()) {
+                                val previewText = remember(convo.preview, 140) {
+                                    AgyntMarkdownParser.toPlainPreview(convo.preview, 140)
+                                }
                                 Text(
-                                    text = AgyntMarkdownParser.toPlainPreview(convo.preview, 140),
+                                    text = previewText,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.inkSecondary,
                                     maxLines = 1,

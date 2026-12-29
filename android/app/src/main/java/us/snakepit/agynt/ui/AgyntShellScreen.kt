@@ -20,11 +20,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
@@ -57,6 +62,415 @@ enum class AgyntTab(val label: String) {
     CHAT("Chat"),
     PROJECTS("Projects"),
     MIND("Mind"),
+}
+
+@Composable
+fun OnboardingRoute(
+    bootstrapState: BootstrapState,
+    vm: AgyntViewModel,
+) {
+    val authState by vm.authState.collectAsState()
+    val bootstrapLogs by vm.bootstrapLogs.collectAsState()
+    val disableSeccomp by vm.disableSeccomp.collectAsState()
+
+    OnboardingScreen(
+        bootstrapState = bootstrapState,
+        authState = authState,
+        bootstrapLogs = bootstrapLogs,
+        disableSeccomp = disableSeccomp,
+        onToggleDisableSeccomp = vm::setDisableSeccomp,
+        onBeginSetup = vm::startBootstrap,
+        onRetryBootstrap = vm::startBootstrap,
+        onStartSignIn = vm::startSignIn,
+        onSubmitAuthCode = vm::submitAuthCode,
+        onCancelSignIn = vm::cancelSignIn,
+    )
+}
+
+@Composable
+fun AgyntShellRoute(
+    bootstrapState: BootstrapState.Ready,
+    vm: AgyntViewModel,
+    onStartVoiceMode: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+) {
+    val activeConversationId by vm.activeConversationId.collectAsState()
+
+    if (activeConversationId != null) {
+        ChatConsoleRoute(
+            bootstrapState = bootstrapState,
+            vm = vm,
+            onStartVoiceMode = onStartVoiceMode,
+            onVoiceRecoveryAction = onVoiceRecoveryAction,
+        )
+        return
+    }
+
+    AgyntTabsRoute(
+        bootstrapState = bootstrapState,
+        vm = vm,
+        onStartVoiceMode = onStartVoiceMode,
+    )
+}
+
+@Composable
+private fun AgyntTabsRoute(
+    bootstrapState: BootstrapState.Ready,
+    vm: AgyntViewModel,
+    onStartVoiceMode: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val currentTab by vm.currentTab.collectAsState()
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid),
+    ) {
+        when (currentTab) {
+            AgyntTab.CHAT -> ChatsHubRoute(
+                agyVersion = bootstrapState.agyVersion,
+                vm = vm,
+                onStartVoiceMode = onStartVoiceMode,
+            )
+            AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
+            AgyntTab.MIND -> MindRoute(
+                bootstrapState = bootstrapState,
+                vm = vm,
+            )
+        }
+
+        // Detached 3-tab floating pill bottom navigation bar
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 14.dp)
+                .clip(AgyntShapes.dock)
+                .background(colors.stratumBase)
+                .border(1.dp, colors.hairline, AgyntShapes.dock)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FloatingNavPillItem(
+                icon = Icons.Rounded.ChatBubbleOutline,
+                label = AgyntTab.CHAT.label,
+                selected = currentTab == AgyntTab.CHAT,
+                onClick = { vm.selectTab(AgyntTab.CHAT) },
+            )
+            FloatingNavPillItem(
+                icon = Icons.Rounded.Terminal,
+                label = AgyntTab.PROJECTS.label,
+                selected = currentTab == AgyntTab.PROJECTS,
+                onClick = { vm.selectTab(AgyntTab.PROJECTS) },
+            )
+            FloatingNavPillItem(
+                icon = Icons.Rounded.AutoAwesome,
+                label = AgyntTab.MIND.label,
+                selected = currentTab == AgyntTab.MIND,
+                onClick = { vm.selectTab(AgyntTab.MIND) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatConsoleRoute(
+    bootstrapState: BootstrapState.Ready,
+    vm: AgyntViewModel,
+    onStartVoiceMode: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+) {
+    val sessionState by vm.sessionState.collectAsState()
+    val activeConversationMode by vm.activeConversationMode.collectAsState()
+    val activeHostLabel by vm.activeHostLabel.collectAsState()
+    val activeWorkspacePath by vm.activeWorkspacePath.collectAsState()
+    val activeAttachMode by vm.activeAttachMode.collectAsState()
+    val isReconnecting by vm.isReconnecting.collectAsState()
+    val runtimeAwake by vm.runtimeAwake.collectAsState()
+    val bootstrapLogs by vm.bootstrapLogs.collectAsState()
+    val pendingActionGuard by vm.pendingActionGuard.collectAsState()
+    val remoteDiffText by vm.remoteDiffText.collectAsState()
+    val remoteDiffLoading by vm.remoteDiffLoading.collectAsState()
+    val remoteDiffError by vm.remoteDiffError.collectAsState()
+    val remoteFiles by vm.remoteFiles.collectAsState()
+    val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
+    val voiceState by vm.voiceState.collectAsState()
+    val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
+
+    val onNewChat = remember(vm) { { vm.startNewConversation() } }
+    val onOpenMind = remember(vm) {
+        {
+            vm.backToHub()
+            vm.selectTab(AgyntTab.MIND)
+        }
+    }
+    val onAppendFileMention: (String) -> Unit = remember(vm) {
+        { filePath ->
+            val current = vm.activeDraft.value
+            val prefix = if (current.isEmpty() || current.endsWith(" ")) "" else " "
+            vm.onDraftChange("$current$prefix@$filePath ")
+        }
+    }
+
+    ChatConsoleScreenContent(
+        bootstrapState = bootstrapState,
+        sessionState = sessionState,
+        isProjectMode = activeConversationMode == ConversationRecord.MODE_PROJECT_SSH,
+        isCloudMode = activeConversationMode == ConversationRecord.MODE_PROJECT_CLOUD,
+        projectHostLabel = activeHostLabel,
+        projectWorkspacePath = activeWorkspacePath,
+        projectAttachMode = activeAttachMode,
+        isReconnecting = isReconnecting,
+        runtimeAwake = runtimeAwake,
+        bootstrapLogs = bootstrapLogs,
+        pendingActionGuard = pendingActionGuard,
+        remoteDiffText = remoteDiffText,
+        remoteDiffLoading = remoteDiffLoading,
+        remoteDiffError = remoteDiffError,
+        remoteFiles = remoteFiles,
+        remoteFilesLoading = remoteFilesLoading,
+        voiceState = voiceState,
+        voiceRecoveryBanner = voiceRecoveryBanner,
+        onBack = vm::backToHub,
+        onAppendFileMention = onAppendFileMention,
+        onNewChat = onNewChat,
+        onOpenConversation = vm::openConversation,
+        onReconnectRemote = vm::reconnectRemote,
+        onToggleAttachMode = vm::toggleAttachMode,
+        onFetchRemoteDiff = vm::fetchRemoteDiff,
+        onFetchRemoteFiles = vm::fetchRemoteFiles,
+        onSelectConfigOption = vm::selectConfigOption,
+        onResolvePermission = vm::resolvePermission,
+        onResolveQuestion = vm::resolveQuestion,
+        onResolveActionGuard = vm::resolveActionGuard,
+        onStopVoiceMode = vm::stopVoiceMode,
+        onToggleVoiceMicMuted = vm::toggleVoiceMicMuted,
+        onToggleVoiceAgentMuted = vm::toggleVoiceAgentMuted,
+        onCycleVoiceSpeed = vm::cycleVoiceSpeed,
+        onSetVoiceMinimized = vm::setVoiceMinimized,
+        onSetShowVoicePicker = vm::setShowVoicePicker,
+        onSelectVoice = vm::selectVoice,
+        onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
+        onVoiceRecoveryAction = onVoiceRecoveryAction,
+        onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
+        onPruneBackups = vm::pruneOldBackups,
+        onSignOut = vm::signOut,
+        onOpenMind = onOpenMind,
+        composer = { isStreaming, voiceActive ->
+            ChatComposerRoute(
+                vm = vm,
+                isStreaming = isStreaming,
+                voiceActive = voiceActive,
+                onStartVoiceMode = onStartVoiceMode,
+            )
+        },
+    )
+}
+
+@Composable
+private fun ChatComposerRoute(
+    vm: AgyntViewModel,
+    isStreaming: Boolean,
+    voiceActive: Boolean,
+    onStartVoiceMode: () -> Unit,
+) {
+    val activeDraft by vm.activeDraft.collectAsState()
+    ChatComposerBar(
+        draftText = activeDraft,
+        isStreaming = isStreaming,
+        voiceActive = voiceActive,
+        onDraftChange = vm::onDraftChange,
+        onSendPrompt = vm::sendPrompt,
+        onCancelTurn = vm::cancelTurn,
+        onStartVoiceMode = onStartVoiceMode,
+        onStopVoiceMode = vm::stopVoiceMode,
+    )
+}
+
+@Composable
+private fun ChatsHubRoute(
+    agyVersion: String,
+    vm: AgyntViewModel,
+    onStartVoiceMode: () -> Unit,
+) {
+    val runtimeAwake by vm.runtimeAwake.collectAsState()
+    val conversations by vm.conversations.collectAsState()
+    val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+
+    val onNewChat = remember(vm) { { vm.startNewConversation() } }
+    val onStartWithPrompt: (String) -> Unit = remember(vm) { { prompt -> vm.startNewConversation(prompt) } }
+    val onOpenInbox = remember(vm) { { vm.selectTab(AgyntTab.MIND) } }
+
+    ChatsHubScreen(
+        agyVersion = agyVersion,
+        runtimeAwake = runtimeAwake,
+        conversations = conversations,
+        unreadInboxCount = unreadInboxCount,
+        onNewChat = onNewChat,
+        onStartVoiceMode = onStartVoiceMode,
+        onOpenInbox = onOpenInbox,
+        onMarkAllInboxRead = vm::markAllInboxRead,
+        onStartWithPrompt = onStartWithPrompt,
+        onOpenConversation = vm::openConversation,
+        onTogglePin = vm::togglePinConversation,
+        onRenameConversation = vm::renameConversation,
+        onDeleteConversation = vm::deleteConversation,
+    )
+}
+
+@Composable
+private fun ProjectsRoute(
+    vm: AgyntViewModel,
+) {
+    val remoteHosts by vm.remoteHosts.collectAsState()
+    val pinnedProjects by vm.pinnedProjects.collectAsState()
+    val projectConversations by vm.projectConversations.collectAsState()
+    val probeInProgress by vm.probeInProgress.collectAsState()
+    val lastProbeResult by vm.lastProbeResult.collectAsState()
+    val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
+    val browsingHost by vm.browsingHost.collectAsState()
+    val browsingPath by vm.browsingPath.collectAsState()
+    val browsingEntries by vm.browsingEntries.collectAsState()
+    val browsingLoading by vm.browsingLoading.collectAsState()
+    val browsingError by vm.browsingError.collectAsState()
+    val statusMessage by vm.statusMessage.collectAsState()
+
+    val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit = remember(vm) {
+        { h, p, m -> vm.startHostChat(h, p, m) }
+    }
+    val onStartCloudChat: (String?) -> Unit = remember(vm) {
+        { project -> vm.startCloudProjectChat(project) }
+    }
+
+    ProjectsScreen(
+        hosts = remoteHosts,
+        pinnedProjects = pinnedProjects,
+        projectConversations = projectConversations,
+        probeInProgress = probeInProgress,
+        lastProbeResult = lastProbeResult,
+        pendingTofuFingerprint = pendingTofuFingerprint,
+        browsingHost = browsingHost,
+        browsingPath = browsingPath,
+        browsingEntries = browsingEntries,
+        browsingLoading = browsingLoading,
+        browsingError = browsingError,
+        statusMessage = statusMessage,
+        onGenerateEd25519Key = vm::generateEd25519Keypair,
+        onVerifyAndSaveHost = vm::verifyAndSaveHost,
+        onConfirmTofuAndSave = vm::confirmTofuAndSave,
+        onDismissTofu = vm::dismissTofu,
+        onClearProbeState = vm::clearProbeState,
+        onReverifyHost = vm::reverifyHost,
+        onDeleteHost = vm::deleteHost,
+        onStartHostChat = onStartHostChat,
+        onStartCloudChat = onStartCloudChat,
+        onPinCloudProject = vm::pinCloudProject,
+        onOpenPinnedProject = vm::openPinnedProject,
+        onDeletePinnedProject = vm::deletePinnedProject,
+        onOpenConversation = vm::openConversation,
+        onOpenFolderBrowser = vm::openFolderBrowser,
+        onNavigateFolder = vm::navigateFolder,
+        onCloseFolderBrowser = vm::closeFolderBrowser,
+        onPinAndOpenFolder = vm::pinAndOpenFolder,
+        onClearStatusMessage = vm::clearStatusMessage,
+    )
+}
+
+@Composable
+private fun MindRoute(
+    bootstrapState: BootstrapState.Ready,
+    vm: AgyntViewModel,
+) {
+    val runtimeAwake by vm.runtimeAwake.collectAsState()
+    val memoryFiles by vm.memoryFiles.collectAsState()
+    val memorySearchResults by vm.memorySearchResults.collectAsState()
+    val statusMessage by vm.statusMessage.collectAsState()
+    val bootstrapLogs by vm.bootstrapLogs.collectAsState()
+    val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
+    val stderrTail by stderrTailFlow.collectAsState(initial = vm.sessionState.value.stderrTail)
+    val themePreset by vm.themePreset.collectAsState()
+    val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
+    val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
+    val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val permissionRules by vm.permissionRules.collectAsState()
+    val routines by vm.routines.collectAsState()
+    val runningRoutineIds by vm.runningRoutineIds.collectAsState()
+    val inboxItems by vm.inboxItems.collectAsState()
+    val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+    val quotaSnapshot by vm.quotaSnapshot.collectAsState()
+    val quotaRefreshing by vm.quotaRefreshing.collectAsState()
+    val ntfyEnabled by vm.ntfyEnabled.collectAsState()
+    val ntfyServerUrl by vm.ntfyServerUrl.collectAsState()
+    val ntfyTopic by vm.ntfyTopic.collectAsState()
+    val ntfyConnected by vm.ntfyConnected.collectAsState()
+    val hasNtfyToken by vm.hasNtfyToken.collectAsState()
+    val upEndpoint by vm.upEndpoint.collectAsState()
+    val upRegistrationError by vm.upRegistrationError.collectAsState()
+    val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
+
+    MindScreen(
+        bootstrapState = bootstrapState,
+        runtimeAwake = runtimeAwake,
+        memoryFiles = memoryFiles,
+        memorySearchResults = memorySearchResults,
+        statusMessage = statusMessage,
+        bootstrapLogs = bootstrapLogs,
+        stderrTail = stderrTail,
+        themePreset = themePreset,
+        keepaliveEnabled = keepaliveEnabled,
+        idleTimeoutMinutes = idleTimeoutMinutes,
+        mcpPort = vm.mcpPort,
+        enabledToolGroups = enabledToolGroups,
+        permissionRules = permissionRules,
+        routines = routines,
+        runningRoutineIds = runningRoutineIds,
+        inboxItems = inboxItems,
+        unreadInboxCount = unreadInboxCount,
+        quotaSnapshot = quotaSnapshot,
+        quotaRefreshing = quotaRefreshing,
+        ntfyEnabled = ntfyEnabled,
+        ntfyServerUrl = ntfyServerUrl,
+        ntfyTopic = ntfyTopic,
+        ntfyConnected = ntfyConnected,
+        hasNtfyToken = hasNtfyToken,
+        upEndpoint = upEndpoint,
+        upRegistrationError = upRegistrationError,
+        detectedPushDistributor = detectedPushDistributor,
+        onSearchMemory = vm::searchMemory,
+        onReadMemoryFile = vm::readMemoryFile,
+        onSaveMemoryFile = vm::saveMemoryFile,
+        onCreateNote = vm::createNote,
+        onDeleteMemoryFile = vm::deleteMemoryFile,
+        onExportMemoryZip = vm::exportMemoryZip,
+        onImportMemoryZip = vm::importMemoryZip,
+        onSelectTheme = vm::setThemePreset,
+        onToggleKeepalive = vm::setKeepaliveEnabled,
+        onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
+        onToggleToolGroup = vm::setToolGroupEnabled,
+        onRevokePermissionRule = vm::revokePermissionRule,
+        onSaveRoutine = vm::saveRoutine,
+        onToggleRoutineEnabled = vm::toggleRoutineEnabled,
+        onDeleteRoutine = vm::deleteRoutine,
+        onRunRoutineNow = vm::runRoutineNow,
+        onOpenInboxItem = vm::openInboxItem,
+        onMarkInboxRead = vm::markInboxRead,
+        onMarkAllInboxRead = vm::markAllInboxRead,
+        onDeleteInboxItem = vm::deleteInboxItem,
+        onSaveNtfyConfig = vm::saveNtfyConfig,
+        onSendTestNtfyAlert = vm::sendTestNtfyAlert,
+        onRefreshPushDistributor = vm::refreshPushDistributor,
+        onAutoConfigureNtfy = vm::autoConfigureWithNtfy,
+        onDisconnectUnifiedPush = vm::disconnectUnifiedPush,
+        onRefreshQuota = vm::refreshQuotaUsage,
+        onSleepRuntimeNow = vm::sleepRuntimeNow,
+        onUpdateAgy = vm::updateAgyCli,
+        onPruneBackups = vm::pruneOldBackups,
+        onCompactConversations = vm::compactConversations,
+        onSignOut = vm::signOut,
+        onClearStatusMessage = vm::clearStatusMessage,
+    )
 }
 
 @Composable
