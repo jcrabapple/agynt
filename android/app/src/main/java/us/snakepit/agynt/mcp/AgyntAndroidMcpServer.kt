@@ -25,6 +25,8 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Zero-dependency loopback-only Streamable-HTTP MCP server (`127.0.0.1:<ephemeral>`).
@@ -35,9 +37,17 @@ class AgyntAndroidMcpServer(
     private val toolRegistry: PhoneToolRegistry,
     private val serverVersion: String = "0.1.0",
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val maxConcurrentConnections: Int = MAX_CONCURRENT_CONNECTIONS,
+    private val preAuthReadTimeoutMs: Int = PRE_AUTH_READ_TIMEOUT_MS,
 ) {
+    init {
+        require(maxConcurrentConnections > 0) { "maxConcurrentConnections must be positive" }
+        require(preAuthReadTimeoutMs > 0) { "preAuthReadTimeoutMs must be positive" }
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val random = SecureRandom()
+    private val connectionSemaphore = Semaphore(maxConcurrentConnections)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -74,8 +84,44 @@ class AgyntAndroidMcpServer(
                 } catch (_: IOException) {
                     break
                 }
-                scope.launch {
-                    handleConnection(client)
+                if (!connectionSemaphore.tryAcquire()) {
+                    runCatching {
+                        client.use { rejected ->
+                            rejected.soTimeout = 1_000
+                            writeResponse(
+                                rejected.getOutputStream(),
+                                503,
+                                "Service Unavailable",
+                                "application/json",
+                                """{"error":"service_unavailable"}""",
+                            )
+                        }
+                    }
+                    continue
+                }
+                val released = AtomicBoolean(false)
+                val releaseOnce = {
+                    if (released.compareAndSet(false, true)) {
+                        connectionSemaphore.release()
+                    }
+                }
+                try {
+                    val job = scope.launch {
+                        try {
+                            handleConnection(client)
+                        } finally {
+                            releaseOnce()
+                        }
+                    }
+                    job.invokeOnCompletion {
+                        if (released.compareAndSet(false, true)) {
+                            runCatching { client.close() }
+                            connectionSemaphore.release()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    runCatching { client.close() }
+                    releaseOnce()
                 }
             }
         }
@@ -91,33 +137,51 @@ class AgyntAndroidMcpServer(
 
     private suspend fun handleConnection(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 30_000
+            client.soTimeout = preAuthReadTimeoutMs
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
-            val req = try {
-                readHttpRequest(input)
-            } catch (_: BodyTooLargeException) {
-                writeResponse(output, 413, "Payload Too Large", "application/json", """{"error":"payload_too_large"}""")
+            val head = try {
+                readHttpHead(input)
+            } catch (_: HeadersTooLargeException) {
+                writeResponse(
+                    output,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    """{"error":"headers_too_large"}""",
+                )
                 return
             } catch (_: Throwable) {
                 return
             } ?: return
 
-            if (!req.path.startsWith("/mcp")) {
+            if (!head.path.startsWith("/mcp")) {
                 writeResponse(output, 404, "Not Found", "application/json", """{"error":"not_found"}""")
                 return
             }
 
-            if (!isAuthorized(req.headers["authorization"])) {
+            if (!isAuthorized(head.headers["authorization"])) {
                 writeResponse(output, 401, "Unauthorized", "application/json", """{"error":"unauthorized"}""")
                 return
             }
 
-            when (req.method) {
+            client.soTimeout = POST_AUTH_READ_TIMEOUT_MS
+
+            when (head.method) {
                 "GET" -> writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""")
                 "DELETE" -> writeResponse(output, 200, "OK", "application/json", """{"ok":true}""")
-                "POST" -> handlePost(req.body, output)
+                "POST" -> {
+                    val body = try {
+                        readHttpBody(input, head.headers)
+                    } catch (_: BodyTooLargeException) {
+                        writeResponse(output, 413, "Payload Too Large", "application/json", """{"error":"payload_too_large"}""")
+                        return
+                    } catch (_: Throwable) {
+                        return
+                    }
+                    handlePost(body, output)
+                }
                 else -> writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""")
             }
         }
@@ -233,17 +297,24 @@ class AgyntAndroidMcpServer(
         )
     }
 
-    private data class HttpReq(
+    private data class HttpHead(
         val method: String,
         val path: String,
         val headers: Map<String, String>,
-        val body: String,
     )
 
     private class BodyTooLargeException : IOException("Request body exceeds limit")
 
-    private fun readHttpRequest(input: BufferedInputStream): HttpReq? {
-        val requestLine = readAsciiLine(input) ?: return null
+    private class HeadersTooLargeException : IOException("Request headers exceed limit")
+
+    private class LineTooLongException : IOException("Header line too long")
+
+    private fun readHttpHead(input: BufferedInputStream): HttpHead? {
+        val requestLine = try {
+            readAsciiLine(input, MAX_HEADER_BYTES)
+        } catch (_: LineTooLongException) {
+            throw HeadersTooLargeException()
+        } ?: return null
         if (requestLine.isEmpty()) return null
         val parts = requestLine.split(' ')
         if (parts.size < 2) return null
@@ -251,29 +322,46 @@ class AgyntAndroidMcpServer(
         val path = parts[1].substringBefore('?')
 
         val headers = mutableMapOf<String, String>()
+        var headerCount = 0
+        var totalHeaderBytes = 0
         while (true) {
-            val line = readAsciiLine(input) ?: break
+            val remainingBytes = (MAX_HEADER_BYTES - totalHeaderBytes).coerceAtLeast(0)
+            val line = try {
+                readAsciiLine(input, remainingBytes + 1)
+            } catch (_: LineTooLongException) {
+                throw HeadersTooLargeException()
+            } ?: break
             if (line.isEmpty()) break
+            headerCount += 1
+            if (headerCount > MAX_HEADER_COUNT) throw HeadersTooLargeException()
+            totalHeaderBytes += line.length + 2
+            if (totalHeaderBytes > MAX_HEADER_BYTES) throw HeadersTooLargeException()
             val colon = line.indexOf(':')
             if (colon > 0) {
                 headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
             }
         }
+        return HttpHead(method, path, headers)
+    }
 
+    private fun readHttpBody(input: BufferedInputStream, headers: Map<String, String>): String {
         val transferEncoding = headers["transfer-encoding"]?.lowercase().orEmpty()
         val bodyBytes = when {
             transferEncoding.contains("chunked") -> readChunkedBody(input)
             headers.containsKey("content-length") -> {
-                val len = headers["content-length"]?.toIntOrNull() ?: 0
-                if (len < 0 || len > MAX_BODY_BYTES) throw BodyTooLargeException()
-                readFixedBytes(input, len)
+                val len = headers["content-length"]?.toLongOrNull() ?: 0L
+                if (len < 0L || len > MAX_BODY_BYTES.toLong()) throw BodyTooLargeException()
+                readFixedBytes(input, len.toInt())
             }
             else -> ByteArray(0)
         }
-        return HttpReq(method, path, headers, String(bodyBytes, Charsets.UTF_8))
+        return String(bodyBytes, Charsets.UTF_8)
     }
 
-    private fun readAsciiLine(input: BufferedInputStream): String? {
+    private fun readAsciiLine(
+        input: BufferedInputStream,
+        maxLineBytes: Int = MAX_LINE_BYTES,
+    ): String? {
         val buf = ByteArrayOutputStream()
         var prev = -1
         while (true) {
@@ -286,7 +374,7 @@ class AgyntAndroidMcpServer(
                 val end = if (prev == '\r'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
                 return String(bytes, 0, end, Charsets.ISO_8859_1)
             }
-            if (buf.size() >= 16_384) throw IOException("Header line too long")
+            if (buf.size() >= maxLineBytes) throw LineTooLongException()
             buf.write(b)
             prev = b
         }
@@ -335,13 +423,21 @@ class AgyntAndroidMcpServer(
             append("Connection: close\r\n")
             append("\r\n")
         }.toByteArray(Charsets.ISO_8859_1)
-        output.write(header)
-        if (bodyBytes.isNotEmpty()) output.write(bodyBytes)
-        output.flush()
+        runCatching {
+            output.write(header)
+            if (bodyBytes.isNotEmpty()) output.write(bodyBytes)
+            output.flush()
+        }
     }
 
     companion object {
         const val DEFAULT_PROTOCOL_VERSION = "2025-03-26"
         const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        const val MAX_HEADER_COUNT = 64
+        const val MAX_HEADER_BYTES = 32 * 1024
+        const val MAX_CONCURRENT_CONNECTIONS = 16
+        const val PRE_AUTH_READ_TIMEOUT_MS = 5_000
+        const val POST_AUTH_READ_TIMEOUT_MS = 30_000
+        private const val MAX_LINE_BYTES = 16_384
     }
 }
