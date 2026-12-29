@@ -71,6 +71,10 @@ class MainActivity : ComponentActivity() {
             val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
             val enabledToolGroups by vm.enabledToolGroups.collectAsState()
             val permissionRules by vm.permissionRules.collectAsState()
+            val mcpServers by vm.mcpServers.collectAsState()
+            val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
+            val mcpTestInProgress by vm.mcpTestInProgress.collectAsState()
+            val mcpTestResult by vm.mcpTestResult.collectAsState()
             val pendingActionGuard by vm.pendingActionGuard.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
             val probeInProgress by vm.probeInProgress.collectAsState()
@@ -204,6 +208,10 @@ class MainActivity : ComponentActivity() {
                         mcpPort = vm.mcpPort,
                         enabledToolGroups = enabledToolGroups,
                         permissionRules = permissionRules,
+                        mcpServers = mcpServers,
+                        mcpConfigDirty = mcpConfigDirty,
+                        mcpTestInProgress = mcpTestInProgress,
+                        mcpTestResult = mcpTestResult,
                         pendingActionGuard = pendingActionGuard,
                         probeInProgress = probeInProgress,
                         lastProbeResult = lastProbeResult,
@@ -320,6 +328,14 @@ class MainActivity : ComponentActivity() {
                         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
                         onToggleToolGroup = vm::setToolGroupEnabled,
                         onRevokePermissionRule = vm::revokePermissionRule,
+                        onLoadMcpServerSecret = vm::loadMcpServerSecret,
+                        onSaveMcpServer = vm::saveMcpServer,
+                        onToggleMcpServerEnabled = vm::toggleMcpServerEnabled,
+                        onDeleteMcpServer = vm::deleteMcpServer,
+                        onTestMcpServerConnection = vm::testMcpServerConnection,
+                        onClearMcpTestResult = vm::clearMcpTestResult,
+                        onImportMcpServers = vm::importMcpServers,
+                        onReloadRuntimeForMcp = vm::reloadRuntimeForMcp,
                         onSleepRuntimeNow = vm::sleepRuntimeNow,
                         onUpdateAgy = vm::updateAgyCli,
                         onPruneBackups = vm::pruneOldBackups,

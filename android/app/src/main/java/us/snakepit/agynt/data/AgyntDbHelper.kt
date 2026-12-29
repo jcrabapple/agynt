@@ -172,6 +172,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
 
         createV2Tables(db)
+        createV3Tables(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -203,14 +204,42 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createV3Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                server_id            TEXT PRIMARY KEY,
+                name                 TEXT NOT NULL UNIQUE,
+                transport            TEXT NOT NULL,
+                endpoint_url         TEXT,
+                command              TEXT,
+                args_json            TEXT NOT NULL DEFAULT '[]',
+                header_keys_json     TEXT NOT NULL DEFAULT '[]',
+                env_keys_json        TEXT NOT NULL DEFAULT '[]',
+                vault_key_ref        TEXT,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                last_test_status     TEXT,
+                last_test_message    TEXT,
+                tool_count           INTEGER,
+                last_tested_at       TEXT,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
+        }
+        if (oldVersion < 3) {
+            createV3Tables(db)
         }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
     }
 }

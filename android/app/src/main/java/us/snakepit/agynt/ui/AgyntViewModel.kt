@@ -29,12 +29,19 @@ import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.ManagedMcpServerConfig
+import us.snakepit.agynt.mcp.McpConfigRegistrar
+import us.snakepit.agynt.mcp.McpConnectionTester
+import us.snakepit.agynt.mcp.McpTestResult
+import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -45,6 +52,7 @@ import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.IdleProcessReaper
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.RoutineRunnerService
@@ -74,7 +82,19 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val remoteHostStore = app.remoteHostStore
     private val routineStore = app.routineStore
     private val shareInboxStore = app.shareInboxStore
+    private val mcpServerStore = app.mcpServerStore
     private val sshKeyVault = app.sshKeyVault
+    private val mcpSecretVault = app.mcpSecretVault
+    private val mcpConnectionTester = McpConnectionTester(
+        clientVersion = BuildConfig.VERSION_NAME,
+        prootExecutableChecker = { executable ->
+            runtimeManager.runProotOneShot(
+                command = listOf("/bin/sh", "-c", "command -v -- \"\$1\"", "--", executable),
+                guestCwd = AgyCliContract.GUEST_HOME,
+                timeoutMs = 10_000L,
+            )
+        },
+    )
     private val sshClient = app.sshClientManager
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
@@ -229,6 +249,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
     val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
+
+    private val _mcpServers = MutableStateFlow<List<McpServerRecord>>(emptyList())
+    val mcpServers: StateFlow<List<McpServerRecord>> = _mcpServers.asStateFlow()
+
+    private val _mcpConfigDirty = MutableStateFlow(false)
+    val mcpConfigDirty: StateFlow<Boolean> = _mcpConfigDirty.asStateFlow()
+
+    private val _mcpTestInProgress = MutableStateFlow(false)
+    val mcpTestInProgress: StateFlow<Boolean> = _mcpTestInProgress.asStateFlow()
+
+    private val _mcpTestResult = MutableStateFlow<McpTestResult?>(null)
+    val mcpTestResult: StateFlow<McpTestResult?> = _mcpTestResult.asStateFlow()
 
     private val _pendingShare = MutableStateFlow<PendingSharePayload?>(null)
     val pendingShare: StateFlow<PendingSharePayload?> = _pendingShare.asStateFlow()
@@ -1682,7 +1714,229 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             localController.disconnectPreservingView()
             AgyntSessionService.stop(app)
             _runtimeAwake.value = false
+            _mcpConfigDirty.value = false
             _statusMessage.value = "Local runtime put to sleep."
+        }
+    }
+
+    fun reloadRuntimeForMcp() {
+        viewModelScope.launch {
+            idleReaper.cancel()
+            actionGuardBroker.cancelAll()
+            localController.disconnectPreservingView()
+            AgyntSessionService.stop(app)
+            _runtimeAwake.value = false
+            _mcpConfigDirty.value = false
+            _statusMessage.value = "Runtime reloaded. Next turn will apply updated MCP servers."
+        }
+    }
+
+    fun loadMcpServerSecret(serverId: String): StoredMcpSecret {
+        val record = mcpServerStore.getServer(serverId) ?: return StoredMcpSecret()
+        val keyRef = record.vaultKeyRef ?: return StoredMcpSecret()
+        return runCatching { mcpSecretVault.loadSecret(keyRef) }.getOrNull() ?: StoredMcpSecret()
+    }
+
+    fun saveMcpServer(draft: McpServerDraft) {
+        val cleanName = draft.name.trim()
+        if (cleanName.isEmpty()) {
+            _statusMessage.value = "Server name is required."
+            return
+        }
+        if (McpConfigRegistrar.isReservedServerName(cleanName)) {
+            _statusMessage.value = "'${McpConfigRegistrar.SERVER_NAME}' is reserved for built-in Phone Tools."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = draft.serverId?.let { mcpServerStore.getServer(it) }
+            val conflicting = mcpServerStore.getServerByName(cleanName)
+            if (conflicting != null && conflicting.serverId != existing?.serverId) {
+                _statusMessage.value = "An MCP server named '$cleanName' already exists."
+                return@launch
+            }
+
+            val now = ConversationStore.nowIso()
+            val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
+            val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
+
+            val cleanedHeaders = draft.headers
+                .mapKeys { it.key.trim() }
+                .filterKeys { it.isNotEmpty() }
+            val cleanedEnv = draft.env
+                .mapKeys { it.key.trim() }
+                .filterKeys { it.isNotEmpty() }
+            val cleanBearer = draft.bearerToken.trim().ifEmpty { null }
+
+            val secret = StoredMcpSecret(
+                bearerToken = if (draft.transport == McpTransport.STDIO) null else cleanBearer,
+                headers = if (draft.transport == McpTransport.STDIO) emptyMap() else cleanedHeaders,
+                env = if (draft.transport == McpTransport.STDIO) cleanedEnv else emptyMap(),
+            )
+            val storedVaultRef = if (secret.isEmpty()) {
+                mcpSecretVault.deleteSecret(vaultKeyRef)
+                null
+            } else {
+                mcpSecretVault.storeSecret(vaultKeyRef, secret)
+                vaultKeyRef
+            }
+
+            val testResult = draft.lastTestResult
+            val record = McpServerRecord(
+                serverId = serverId,
+                name = cleanName,
+                transport = draft.transport,
+                endpointUrl = if (draft.transport == McpTransport.STDIO) null else draft.endpointUrl.trim(),
+                command = if (draft.transport == McpTransport.STDIO) draft.command.trim() else null,
+                args = if (draft.transport == McpTransport.STDIO) draft.args else emptyList(),
+                headerKeys = if (draft.transport == McpTransport.STDIO) emptyList() else cleanedHeaders.keys.toList(),
+                envKeys = if (draft.transport == McpTransport.STDIO) cleanedEnv.keys.toList() else emptyList(),
+                vaultKeyRef = storedVaultRef,
+                enabled = draft.enabled,
+                lastTestStatus = when {
+                    testResult != null -> if (testResult.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR
+                    else -> existing?.lastTestStatus
+                },
+                lastTestMessage = testResult?.message ?: existing?.lastTestMessage,
+                toolCount = if (testResult != null) testResult.toolCount else existing?.toolCount,
+                lastTestedAt = if (testResult != null) now else existing?.lastTestedAt,
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+            )
+
+            val removedNames = if (existing != null && !existing.name.equals(cleanName, ignoreCase = true)) {
+                setOf(existing.name)
+            } else {
+                emptySet()
+            }
+            mcpServerStore.upsertServer(record)
+            app.syncMcpConfig(removedNames = removedNames)
+            refreshMcpServers()
+            if (_runtimeAwake.value) {
+                _mcpConfigDirty.value = true
+            }
+            _statusMessage.value = if (existing == null) "Added MCP server '$cleanName'." else "Updated MCP server '$cleanName'."
+        }
+    }
+
+    fun toggleMcpServerEnabled(serverId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = mcpServerStore.getServer(serverId) ?: return@launch
+            mcpServerStore.setEnabled(serverId, enabled)
+            app.syncMcpConfig()
+            refreshMcpServers()
+            if (_runtimeAwake.value) {
+                _mcpConfigDirty.value = true
+            }
+            _statusMessage.value = if (enabled) {
+                "Enabled '${existing.name}'."
+            } else {
+                "Disabled '${existing.name}'."
+            }
+        }
+    }
+
+    fun deleteMcpServer(serverId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = mcpServerStore.getServer(serverId) ?: return@launch
+            existing.vaultKeyRef?.let { mcpSecretVault.deleteSecret(it) }
+            mcpServerStore.deleteServer(serverId)
+            app.syncMcpConfig(removedNames = setOf(existing.name))
+            refreshMcpServers()
+            if (_runtimeAwake.value) {
+                _mcpConfigDirty.value = true
+            }
+            _statusMessage.value = "Removed MCP server '${existing.name}'."
+        }
+    }
+
+    fun testMcpServerConnection(draft: McpServerDraft) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _mcpTestInProgress.value = true
+            _mcpTestResult.value = null
+            val config = ManagedMcpServerConfig(
+                name = draft.name.trim().ifEmpty { "test" },
+                transport = draft.transport,
+                enabled = true,
+                endpointUrl = draft.endpointUrl.trim().ifEmpty { null },
+                command = draft.command.trim().ifEmpty { null },
+                args = draft.args,
+                bearerToken = draft.bearerToken.trim().ifEmpty { null },
+                headers = draft.headers,
+                env = draft.env,
+            )
+            val result = mcpConnectionTester.test(config)
+            _mcpTestResult.value = result
+            _mcpTestInProgress.value = false
+
+            val existingId = draft.serverId
+            if (existingId != null && mcpServerStore.getServer(existingId) != null) {
+                mcpServerStore.updateTestResult(
+                    serverId = existingId,
+                    status = if (result.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR,
+                    message = result.message,
+                    toolCount = result.toolCount,
+                )
+                refreshMcpServers()
+            }
+        }
+    }
+
+    fun clearMcpTestResult() {
+        _mcpTestResult.value = null
+    }
+
+    fun importMcpServers(parsedServers: List<ParsedMcpServer>) {
+        if (parsedServers.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var importedCount = 0
+            val now = ConversationStore.nowIso()
+            for (parsed in parsedServers) {
+                val cleanName = parsed.name.trim()
+                if (cleanName.isEmpty() || McpConfigRegistrar.isReservedServerName(cleanName)) continue
+                val existing = mcpServerStore.getServerByName(cleanName)
+                val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
+                val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
+
+                val secret = StoredMcpSecret(
+                    bearerToken = if (parsed.transport == McpTransport.STDIO) null else parsed.bearerToken,
+                    headers = if (parsed.transport == McpTransport.STDIO) emptyMap() else parsed.headers,
+                    env = if (parsed.transport == McpTransport.STDIO) parsed.env else emptyMap(),
+                )
+                val storedVaultRef = if (secret.isEmpty()) {
+                    mcpSecretVault.deleteSecret(vaultKeyRef)
+                    null
+                } else {
+                    mcpSecretVault.storeSecret(vaultKeyRef, secret)
+                    vaultKeyRef
+                }
+
+                val record = McpServerRecord(
+                    serverId = serverId,
+                    name = cleanName,
+                    transport = parsed.transport,
+                    endpointUrl = parsed.endpointUrl,
+                    command = parsed.command,
+                    args = parsed.args,
+                    headerKeys = parsed.headers.keys.toList(),
+                    envKeys = parsed.env.keys.toList(),
+                    vaultKeyRef = storedVaultRef,
+                    enabled = existing?.enabled ?: true,
+                    lastTestStatus = existing?.lastTestStatus,
+                    lastTestMessage = existing?.lastTestMessage,
+                    toolCount = existing?.toolCount,
+                    lastTestedAt = existing?.lastTestedAt,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                )
+                mcpServerStore.upsertServer(record)
+                importedCount++
+            }
+            app.syncMcpConfig()
+            refreshMcpServers()
+            if (importedCount > 0 && _runtimeAwake.value) {
+                _mcpConfigDirty.value = true
+            }
+            _statusMessage.value = "Imported $importedCount MCP server(s) with Keystore-encrypted credentials."
         }
     }
 
@@ -2068,6 +2322,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         refreshRoutineData()
         refreshMemoryFiles()
         refreshPermissionRules()
+        refreshMcpServers()
         refreshPushDistributor()
         _hasNtfyToken.value = runCatching {
             !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
@@ -2093,6 +2348,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshPermissionRules() {
         _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
+    }
+
+    private fun refreshMcpServers() {
+        _mcpServers.value = mcpServerStore.listServers()
     }
 
     private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
@@ -2176,3 +2435,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 }
+
+data class McpServerDraft(
+    val serverId: String? = null,
+    val name: String,
+    val transport: McpTransport,
+    val endpointUrl: String = "",
+    val command: String = "",
+    val args: List<String> = emptyList(),
+    val bearerToken: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val env: Map<String, String> = emptyMap(),
+    val enabled: Boolean = true,
+    val lastTestResult: McpTestResult? = null,
+)

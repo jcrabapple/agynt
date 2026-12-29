@@ -86,10 +86,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.mcp.McpTestResult
+import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.memory.MemoryFileEntry
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
@@ -127,6 +131,10 @@ fun MindScreen(
     mcpPort: Int,
     enabledToolGroups: Set<PhoneToolGroup>,
     permissionRules: List<PermissionRuleRecord>,
+    mcpServers: List<McpServerRecord>,
+    mcpConfigDirty: Boolean,
+    mcpTestInProgress: Boolean,
+    mcpTestResult: McpTestResult?,
     routines: List<RoutineRecord>,
     runningRoutineIds: Set<String>,
     inboxItems: List<InboxItemRecord>,
@@ -153,6 +161,14 @@ fun MindScreen(
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onRevokePermissionRule: (String) -> Unit,
+    onLoadMcpServerSecret: (String) -> StoredMcpSecret,
+    onSaveMcpServer: (McpServerDraft) -> Unit,
+    onToggleMcpServerEnabled: (String, Boolean) -> Unit,
+    onDeleteMcpServer: (String) -> Unit,
+    onTestMcpServerConnection: (McpServerDraft) -> Unit,
+    onClearMcpTestResult: () -> Unit,
+    onImportMcpServers: (List<ParsedMcpServer>) -> Unit,
+    onReloadRuntimeForMcp: () -> Unit,
     onSaveRoutine: (String, String, String, Boolean, Boolean) -> Unit,
     onToggleRoutineEnabled: (String, Boolean) -> Unit,
     onDeleteRoutine: (String) -> Unit,
@@ -1210,6 +1226,25 @@ fun MindScreen(
                     }
                 }
             }
+        }
+
+        // External MCP Servers
+        item(key = "external_mcp_servers") {
+            ExternalMcpServersCard(
+                servers = mcpServers,
+                runtimeAwake = runtimeAwake,
+                configDirty = mcpConfigDirty,
+                testInProgress = mcpTestInProgress,
+                testResult = mcpTestResult,
+                onLoadSecret = onLoadMcpServerSecret,
+                onSaveServer = onSaveMcpServer,
+                onToggleEnabled = onToggleMcpServerEnabled,
+                onDeleteServer = onDeleteMcpServer,
+                onTestConnection = onTestMcpServerConnection,
+                onClearTestResult = onClearMcpTestResult,
+                onImportServers = onImportMcpServers,
+                onReloadRuntime = onReloadRuntimeForMcp,
+            )
         }
 
         // Runtime & Storage

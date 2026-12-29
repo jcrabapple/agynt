@@ -30,18 +30,22 @@ import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.McpTestResult
+import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
@@ -86,6 +90,10 @@ fun AgyntShellScreen(
     mcpPort: Int,
     enabledToolGroups: Set<PhoneToolGroup>,
     permissionRules: List<PermissionRuleRecord>,
+    mcpServers: List<McpServerRecord>,
+    mcpConfigDirty: Boolean,
+    mcpTestInProgress: Boolean,
+    mcpTestResult: McpTestResult?,
     pendingActionGuard: PendingActionGuard?,
     probeInProgress: Boolean,
     lastProbeResult: SshProbeResult?,
@@ -188,6 +196,14 @@ fun AgyntShellScreen(
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onRevokePermissionRule: (String) -> Unit,
+    onLoadMcpServerSecret: (String) -> StoredMcpSecret,
+    onSaveMcpServer: (McpServerDraft) -> Unit,
+    onToggleMcpServerEnabled: (String, Boolean) -> Unit,
+    onDeleteMcpServer: (String) -> Unit,
+    onTestMcpServerConnection: (McpServerDraft) -> Unit,
+    onClearMcpTestResult: () -> Unit,
+    onImportMcpServers: (List<ParsedMcpServer>) -> Unit,
+    onReloadRuntimeForMcp: () -> Unit,
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -320,6 +336,10 @@ fun AgyntShellScreen(
                 mcpPort = mcpPort,
                 enabledToolGroups = enabledToolGroups,
                 permissionRules = permissionRules,
+                mcpServers = mcpServers,
+                mcpConfigDirty = mcpConfigDirty,
+                mcpTestInProgress = mcpTestInProgress,
+                mcpTestResult = mcpTestResult,
                 routines = routines,
                 runningRoutineIds = runningRoutineIds,
                 inboxItems = inboxItems,
@@ -346,6 +366,14 @@ fun AgyntShellScreen(
                 onSelectIdleTimeout = onSelectIdleTimeout,
                 onToggleToolGroup = onToggleToolGroup,
                 onRevokePermissionRule = onRevokePermissionRule,
+                onLoadMcpServerSecret = onLoadMcpServerSecret,
+                onSaveMcpServer = onSaveMcpServer,
+                onToggleMcpServerEnabled = onToggleMcpServerEnabled,
+                onDeleteMcpServer = onDeleteMcpServer,
+                onTestMcpServerConnection = onTestMcpServerConnection,
+                onClearMcpTestResult = onClearMcpTestResult,
+                onImportMcpServers = onImportMcpServers,
+                onReloadRuntimeForMcp = onReloadRuntimeForMcp,
                 onSaveRoutine = onSaveRoutine,
                 onToggleRoutineEnabled = onToggleRoutineEnabled,
                 onDeleteRoutine = onDeleteRoutine,
