@@ -319,9 +319,7 @@ private fun ChatConsoleRoute(
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val pendingActionGuard by vm.pendingActionGuard.collectAsState()
-    val remoteDiffText by vm.remoteDiffText.collectAsState()
-    val remoteDiffLoading by vm.remoteDiffLoading.collectAsState()
-    val remoteDiffError by vm.remoteDiffError.collectAsState()
+    val remoteDiffState by vm.remoteDiffState.collectAsState()
     val remoteFiles by vm.remoteFiles.collectAsState()
     val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
     val remoteFilesError by vm.remoteFilesError.collectAsState()
@@ -373,9 +371,7 @@ private fun ChatConsoleRoute(
         activePersonaSlug = activePersonaSlug,
         enabledToolGroups = enabledToolGroups,
         pendingActionGuard = pendingActionGuard,
-        remoteDiffText = remoteDiffText,
-        remoteDiffLoading = remoteDiffLoading,
-        remoteDiffError = remoteDiffError,
+        remoteDiffState = remoteDiffState,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
         remoteFilesError = remoteFilesError,

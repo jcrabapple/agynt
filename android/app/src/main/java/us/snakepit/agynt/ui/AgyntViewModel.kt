@@ -132,6 +132,10 @@ import java.util.UUID
 class AgyntViewModel internal constructor(
     application: Application,
     private val ioDispatcher: CoroutineDispatcher,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val remoteDiffFetcher: suspend (RemoteHostRecord, SshAuthConfig, String) -> String = { host, auth, workspace ->
+        (application as AgyntApp).sshClientManager.fetchGitDiff(host, auth, workspace)
+    },
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, Dispatchers.IO)
 
@@ -432,12 +436,9 @@ class AgyntViewModel internal constructor(
     val browsingError: StateFlow<String?> = _browsingError.asStateFlow()
 
     // Remote git diff & @file picker state
-    private val _remoteDiffText = MutableStateFlow("")
-    val remoteDiffText: StateFlow<String> = _remoteDiffText.asStateFlow()
-    private val _remoteDiffLoading = MutableStateFlow(false)
-    val remoteDiffLoading: StateFlow<Boolean> = _remoteDiffLoading.asStateFlow()
-    private val _remoteDiffError = MutableStateFlow<String?>(null)
-    val remoteDiffError: StateFlow<String?> = _remoteDiffError.asStateFlow()
+    private val _remoteDiffState = MutableStateFlow(DiffUiState())
+    val remoteDiffState: StateFlow<DiffUiState> = _remoteDiffState.asStateFlow()
+    private var remoteDiffJob: Job? = null
 
     private val _remoteFiles = MutableStateFlow<List<String>>(emptyList())
     val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
@@ -2622,19 +2623,39 @@ class AgyntViewModel internal constructor(
     fun fetchRemoteDiff() {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
-        _remoteDiffLoading.value = true
-        _remoteDiffError.value = null
-        viewModelScope.launch {
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+        remoteDiffJob?.cancel()
+        _remoteDiffState.value = _remoteDiffState.value.copy(
+            isLoading = true,
+            errorMessage = null,
+        )
+        remoteDiffJob = viewModelScope.launch {
+            val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
             val auth = host?.let { loadAuthForHost(it) }
             if (host == null || auth == null) {
-                _remoteDiffError.value = "Host or SSH key unavailable."
-                _remoteDiffLoading.value = false
+                _remoteDiffState.value = _remoteDiffState.value.copy(
+                    isLoading = false,
+                    errorMessage = "Host or SSH key unavailable.",
+                )
                 return@launch
             }
-            runCatching { sshClient.fetchGitDiff(host, auth, workspace) }
-                .onSuccess { diff -> _remoteDiffText.value = diff; _remoteDiffLoading.value = false }
-                .onFailure { t -> _remoteDiffError.value = t.message; _remoteDiffLoading.value = false }
+            runCatching { remoteDiffFetcher(host, auth, workspace) }
+                .onSuccess { rawDiff ->
+                    val parsed = withContext(defaultDispatcher) {
+                        DiffParser.parseToState(rawDiff)
+                    }
+                    _remoteDiffState.value = DiffUiState(
+                        parsed = parsed,
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure { t ->
+                    if (t is CancellationException) throw t
+                    _remoteDiffState.value = _remoteDiffState.value.copy(
+                        isLoading = false,
+                        errorMessage = t.message,
+                    )
+                }
         }
     }
 
@@ -3878,7 +3899,7 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(Dispatchers.IO) {
+    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(ioDispatcher) {
         if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) return@withContext SshAuthConfig.TailscaleSsh
         val ref = host.vaultKeyRef ?: return@withContext null
         val cred = sshKeyVault.loadKey(ref) ?: return@withContext null
