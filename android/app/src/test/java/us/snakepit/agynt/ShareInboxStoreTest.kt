@@ -53,7 +53,7 @@ class ShareInboxStoreTest {
         val helper = AgyntDbHelper(context)
         try {
             val db = helper.writableDatabase
-            assertEquals(3, db.version)
+            assertEquals(AgyntDbHelper.SCHEMA_VERSION, db.version)
 
             val store = ShareInboxStore(helper)
             val newAttachments = listOf(

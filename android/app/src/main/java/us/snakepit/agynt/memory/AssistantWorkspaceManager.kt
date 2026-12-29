@@ -4,6 +4,7 @@ import org.apache.commons.compress.archivers.zip.ZipFile
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaSlugValidator
+import us.snakepit.agynt.runtime.SecretRedactor
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -28,6 +29,22 @@ data class MemorySearchHit(
     val displayName: String,
     val lineNumber: Int,
     val snippet: String,
+)
+
+data class MemoryBriefFileSummary(
+    val relativePath: String,
+    val displayName: String,
+    val summary: String,
+    val sizeBytes: Long,
+    val isDefaultSelected: Boolean,
+)
+
+data class CompiledMemoryBrief(
+    val markdown: String,
+    val includedFiles: List<String>,
+    val charCount: Int,
+    val maxChars: Int,
+    val wasTruncated: Boolean,
 )
 
 enum class AssistantTone(
@@ -403,6 +420,234 @@ class AssistantWorkspaceManager(
         }
         val target = resolveSafeFile(normalized)
         return target.isFile && target.delete()
+    }
+
+    // ── Project Mode Memory Brief & Daily Log Writer ─────────────────────────
+
+    /**
+     * Lists workspace files eligible to attach to a Project Mode memory brief:
+     * `USER.md`, `MEMORY.md`, and user notes under `notes/`.
+     */
+    fun listSelectableBriefFiles(): List<MemoryBriefFileSummary> {
+        seedIfMissing()
+        val root = workspaceDir.canonicalFile
+        val result = mutableListOf<MemoryBriefFileSummary>()
+
+        for (coreName in DEFAULT_BRIEF_FILES) {
+            val file = File(root, coreName)
+            if (!file.isFile || Files.isSymbolicLink(file.toPath())) continue
+            val snippet = extractBriefSummaryLine(
+                raw = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault(""),
+                fallback = when (coreName) {
+                    "USER.md" -> "Coding conventions & personal preferences"
+                    "MEMORY.md" -> "Durable project context & architecture notes"
+                    else -> coreName
+                },
+            )
+            result.add(
+                MemoryBriefFileSummary(
+                    relativePath = coreName,
+                    displayName = coreName,
+                    summary = snippet,
+                    sizeBytes = file.length(),
+                    isDefaultSelected = true,
+                ),
+            )
+        }
+
+        val notesDir = File(root, "notes")
+        if (notesDir.isDirectory && !Files.isSymbolicLink(notesDir.toPath())) {
+            notesDir.listFiles { f -> f.isFile && !Files.isSymbolicLink(f.toPath()) && f.name.endsWith(".md") }
+                ?.sortedBy { it.name.lowercase(Locale.US) }
+                ?.forEach { noteFile ->
+                    val relPath = "notes/${noteFile.name}"
+                    val snippet = extractBriefSummaryLine(
+                        raw = runCatching { noteFile.readText(Charsets.UTF_8) }.getOrDefault(""),
+                        fallback = "Personal note",
+                    )
+                    result.add(
+                        MemoryBriefFileSummary(
+                            relativePath = relPath,
+                            displayName = relPath,
+                            summary = snippet,
+                            sizeBytes = noteFile.length(),
+                            isDefaultSelected = false,
+                        ),
+                    )
+                }
+        }
+        return result
+    }
+
+    /**
+     * Reads a workspace file for preview in Project Mode with all detected secrets redacted.
+     */
+    fun readRedactedPreview(relativePath: String, maxChars: Int = DEFAULT_MEMORY_BRIEF_MAX_CHARS): String {
+        val raw = readFile(relativePath)
+        val redacted = SecretRedactor.redact(raw).trim()
+        return if (redacted.length <= maxChars) redacted else redacted.take(maxChars - 1).trimEnd() + "…"
+    }
+
+    /**
+     * Compiles a bounded, secret-redacted Markdown memory brief from `USER.md`,
+     * `MEMORY.md`, and optional user-selected `notes/` Markdown files.
+     */
+    fun compileMemoryBrief(
+        selectedRelativePaths: Collection<String> = DEFAULT_BRIEF_FILES,
+        maxChars: Int = DEFAULT_MEMORY_BRIEF_MAX_CHARS,
+    ): CompiledMemoryBrief {
+        seedIfMissing()
+        val budget = maxChars.coerceAtLeast(256)
+        val orderedPaths = linkedSetOf<String>()
+        for (raw in selectedRelativePaths) {
+            val normalized = runCatching { normalizeRelativePath(raw) }.getOrNull() ?: continue
+            if (isAllowedBriefPath(normalized)) {
+                orderedPaths.add(normalized)
+            }
+        }
+        if (orderedPaths.isEmpty()) {
+            return CompiledMemoryBrief(
+                markdown = "",
+                includedFiles = emptyList(),
+                charCount = 0,
+                maxChars = budget,
+                wasTruncated = false,
+            )
+        }
+
+        val included = mutableListOf<String>()
+        val builder = StringBuilder()
+        var truncated = false
+        val truncSuffix = "\n… (truncated to memory brief budget)"
+
+        for (relPath in orderedPaths) {
+            val file = runCatching { resolveSafeFile(relPath) }.getOrNull() ?: continue
+            if (!file.isFile) continue
+            val rawContent = runCatching { readFile(relPath) }.getOrNull() ?: continue
+            val redacted = SecretRedactor.redact(rawContent).trim()
+            if (redacted.isEmpty()) continue
+
+            val header = if (builder.isEmpty()) "### $relPath\n" else "\n\n### $relPath\n"
+            val remaining = budget - builder.length
+            if (remaining <= header.length + 16) {
+                truncated = true
+                break
+            }
+            builder.append(header)
+            included.add(relPath)
+            val bodySpace = budget - builder.length
+            if (redacted.length <= bodySpace) {
+                builder.append(redacted)
+            } else {
+                val keep = (bodySpace - truncSuffix.length).coerceAtLeast(0)
+                builder.append(redacted.take(keep).trimEnd())
+                if (builder.length + truncSuffix.length <= budget) {
+                    builder.append(truncSuffix)
+                }
+                truncated = true
+                break
+            }
+        }
+
+        val finalMarkdown = builder.toString().trim()
+        return CompiledMemoryBrief(
+            markdown = finalMarkdown,
+            includedFiles = included,
+            charCount = finalMarkdown.length,
+            maxChars = budget,
+            wasTruncated = truncated,
+        )
+    }
+
+    /**
+     * Creates or appends a timestamped distillation section to `/root/agynt/daily/YYYY-MM-DD.md`.
+     */
+    fun appendDailyLog(
+        dateStr: String,
+        heading: String,
+        bodyMarkdown: String,
+    ): MemoryFileEntry {
+        seedIfMissing()
+        val safeDate = validateDailyDate(dateStr)
+        val relPath = "daily/$safeDate.md"
+        val cleanHeading = heading.replace('\n', ' ').replace('\r', ' ').trim().ifEmpty { "Project Session" }
+        val cleanBody = SecretRedactor.redact(bodyMarkdown).trim()
+        if (cleanBody.isEmpty()) {
+            throw IllegalArgumentException("Daily log entry body cannot be empty.")
+        }
+
+        val target = resolveSafeFile(relPath)
+        val existing = if (target.isFile) runCatching { readFile(relPath) }.getOrDefault("") else ""
+        val section = "## $cleanHeading\n\n$cleanBody\n"
+        val updated = if (existing.isBlank()) {
+            "# Daily Log — $safeDate\n\n$section"
+        } else {
+            val base = existing.trimEnd()
+            "$base\n\n$section"
+        }
+        writeRawWorkspaceFile(relPath, updated)
+        val written = resolveSafeFile(relPath)
+        return MemoryFileEntry(
+            relativePath = relPath,
+            displayName = written.name,
+            category = "daily",
+            isCore = false,
+            sizeBytes = written.length(),
+            lastModifiedMs = written.lastModified(),
+        )
+    }
+
+    /**
+     * Appends a single user-approved durable fact to `MEMORY.md` without overwriting existing content.
+     */
+    fun appendFactToMemory(factLine: String) {
+        seedIfMissing()
+        val cleanFact = SecretRedactor.redact(factLine)
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .trim()
+            .removePrefix("- ")
+            .removePrefix("* ")
+            .trim()
+        if (cleanFact.isEmpty()) return
+
+        val existing = runCatching { readFile("MEMORY.md") }.getOrDefault(DEFAULT_MEMORY)
+        val base = existing.trimEnd()
+        val updated = if (base.isEmpty()) {
+            "# Memory\n\n- $cleanFact\n"
+        } else {
+            "$base\n- $cleanFact\n"
+        }
+        writeRawWorkspaceFile("MEMORY.md", updated)
+    }
+
+    private fun isAllowedBriefPath(normalizedPath: String): Boolean {
+        if (normalizedPath == "USER.md" || normalizedPath == "MEMORY.md") return true
+        return normalizedPath.startsWith("notes/") && normalizedPath.endsWith(".md")
+    }
+
+    private fun extractBriefSummaryLine(raw: String, fallback: String): String {
+        val redacted = SecretRedactor.redact(raw)
+        val meaningful = redacted.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { line ->
+                line.isNotEmpty() &&
+                    !line.startsWith("#") &&
+                    !line.startsWith("---") &&
+                    !line.startsWith("```")
+            }
+            ?.removePrefix("- ")
+            ?.removePrefix("* ")
+            ?.trim()
+        return meaningful?.take(80)?.ifBlank { fallback } ?: fallback
+    }
+
+    private fun validateDailyDate(dateStr: String): String {
+        val clean = dateStr.trim()
+        if (!DAILY_DATE_REGEX.matches(clean)) {
+            throw SecurityException("Invalid daily log date format (expected YYYY-MM-DD): $dateStr")
+        }
+        return clean
     }
 
     fun search(query: String): List<MemorySearchHit> {
@@ -885,6 +1130,9 @@ class AssistantWorkspaceManager(
 
     companion object {
         val CORE_FILES = listOf("SOUL.md", "USER.md", "MEMORY.md")
+        val DEFAULT_BRIEF_FILES = listOf("USER.md", "MEMORY.md")
+        const val DEFAULT_MEMORY_BRIEF_MAX_CHARS = 4_096
+        private val DAILY_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
         const val SKILLS_DIR = "skills"
         const val SKILL_FILENAME = "SKILL.md"
         const val STARTER_SKILL_SLUG = "skill-creator"

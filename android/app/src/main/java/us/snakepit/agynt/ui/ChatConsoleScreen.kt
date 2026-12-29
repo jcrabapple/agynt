@@ -58,6 +58,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -148,6 +149,10 @@ import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.ComposerAttachment
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.memory.CompiledMemoryBrief
+import us.snakepit.agynt.memory.MemoryBriefFileSummary
+import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PendingQuestion
@@ -529,6 +534,22 @@ internal fun ChatConsoleScreenContent(
     onOpenMind: () -> Unit,
     onSwitchPersona: (String) -> Unit = {},
     onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    projectMemoryEnabled: Boolean = true,
+    projectMemoryAvailableFiles: List<MemoryBriefFileSummary> = emptyList(),
+    projectMemorySelectedFiles: Set<String> = emptySet(),
+    projectMemoryBrief: CompiledMemoryBrief = CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false),
+    autoDistillProjectSessions: Boolean = false,
+    isDistillingSession: Boolean = false,
+    pendingMemoryFacts: List<PendingMemoryFact> = emptyList(),
+    onSetProjectMemoryEnabled: (Boolean) -> Unit = {},
+    onToggleProjectMemoryFile: (String) -> Unit = {},
+    onRefreshProjectMemoryBrief: () -> Unit = {},
+    onReadRedactedMemoryPreview: suspend (String) -> String = { "" },
+    onDistillSessionToDailyLog: () -> Unit = {},
+    onSetAutoDistillProjectSessions: (Boolean) -> Unit = {},
+    onApprovePendingMemoryFact: (String, String) -> Unit = { _, _ -> },
+    onDismissPendingMemoryFact: (String) -> Unit = {},
+    onDismissAllPendingMemoryFacts: () -> Unit = {},
     composer: @Composable (
         isStreaming: Boolean,
         voiceActive: Boolean,
@@ -547,6 +568,7 @@ internal fun ChatConsoleScreenContent(
     var showDiagnostics by remember { mutableStateOf(false) }
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
+    var showMemoryContextSheet by remember { mutableStateOf(false) }
     var fileFilter by remember { mutableStateOf("") }
     var showFindBar by remember(conversationId) { mutableStateOf(false) }
     var findQuery by remember(conversationId) { mutableStateOf("") }
@@ -885,6 +907,28 @@ internal fun ChatConsoleScreenContent(
                             onClick = {
                                 showMenu = false
                                 onReconnectRemote()
+                            },
+                        )
+                    }
+                    if (isProjectMode || isCloudMode) {
+                        DropdownMenuItem(
+                            text = { Text("Memory Context") },
+                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                            onClick = {
+                                showMenu = false
+                                onRefreshProjectMemoryBrief()
+                                showMemoryContextSheet = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isDistillingSession) "Saving to Memory…" else "Save to Memory") },
+                            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
+                            enabled = !isDistillingSession && sessionState.items.any {
+                                it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
+                            },
+                            onClick = {
+                                showMenu = false
+                                onDistillSessionToDailyLog()
                             },
                         )
                     }
@@ -1306,6 +1350,27 @@ internal fun ChatConsoleScreenContent(
                     onDismiss = { quotedMessage = null },
                 )
             }
+            if (pendingMemoryFacts.isNotEmpty()) {
+                SuggestedMemoryReviewCard(
+                    facts = pendingMemoryFacts,
+                    onApprove = onApprovePendingMemoryFact,
+                    onDismiss = onDismissPendingMemoryFact,
+                    onDismissAll = onDismissAllPendingMemoryFacts,
+                )
+            }
+            if (isProjectMode || isCloudMode) {
+                ProjectMemoryContextChipBar(
+                    enabled = projectMemoryEnabled,
+                    selectedFiles = projectMemorySelectedFiles,
+                    brief = projectMemoryBrief,
+                    isDistilling = isDistillingSession,
+                    onOpenSheet = {
+                        onRefreshProjectMemoryBrief()
+                        showMemoryContextSheet = true
+                    },
+                    onToggleEnabled = onSetProjectMemoryEnabled,
+                )
+            }
             composer(
                 isStreaming,
                 voiceState.isActive,
@@ -1551,6 +1616,29 @@ internal fun ChatConsoleScreenContent(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+
+    if (showMemoryContextSheet && (isProjectMode || isCloudMode)) {
+        ProjectMemoryContextSheet(
+            memoryEnabled = projectMemoryEnabled,
+            availableFiles = projectMemoryAvailableFiles,
+            selectedFiles = projectMemorySelectedFiles,
+            brief = projectMemoryBrief,
+            autoDistillEnabled = autoDistillProjectSessions,
+            isDistilling = isDistillingSession,
+            hasMessagesToDistill = sessionState.items.any {
+                it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
+            },
+            onSetMemoryEnabled = onSetProjectMemoryEnabled,
+            onToggleFile = onToggleProjectMemoryFile,
+            onReadPreview = onReadRedactedMemoryPreview,
+            onDistillNow = {
+                onDistillSessionToDailyLog()
+                showMemoryContextSheet = false
+            },
+            onSetAutoDistill = onSetAutoDistillProjectSessions,
+            onDismiss = { showMemoryContextSheet = false },
+        )
     }
 
     actionSheetItem?.let { targetItem ->

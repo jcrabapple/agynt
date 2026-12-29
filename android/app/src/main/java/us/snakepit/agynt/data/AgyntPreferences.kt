@@ -101,6 +101,16 @@ class AgyntPreferences internal constructor(
     private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
     val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
 
+    private val _cloudShareMemoryByDefault = MutableStateFlow(
+        prefs.getBoolean(KEY_CLOUD_SHARE_MEMORY, true),
+    )
+    val cloudShareMemoryByDefault: StateFlow<Boolean> = _cloudShareMemoryByDefault.asStateFlow()
+
+    private val _autoDistillProjectSessions = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false),
+    )
+    val autoDistillProjectSessions: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
+
     fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
         _themePreset.value = preset
@@ -258,6 +268,16 @@ class AgyntPreferences internal constructor(
         _lastBackupSyncedAtMs.value = timestampMs
     }
 
+    fun setCloudShareMemoryByDefault(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CLOUD_SHARE_MEMORY, enabled).apply()
+        _cloudShareMemoryByDefault.value = enabled
+    }
+
+    fun setAutoDistillProjectSessions(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, enabled).apply()
+        _autoDistillProjectSessions.value = enabled
+    }
+
     /**
      * Exports only portable user settings. Excludes device-specific UnifiedPush
      * registration tokens/endpoints/errors, transient quota caches, and one-time prompt flags.
@@ -363,6 +383,8 @@ class AgyntPreferences internal constructor(
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"
         private const val KEY_WEBDAV_SYNC_INTERVAL_HOURS = "webdav_sync_interval_hours"
         private const val KEY_LAST_BACKUP_SYNCED_MS = "last_backup_synced_ms"
+        private const val KEY_CLOUD_SHARE_MEMORY = "cloud_share_memory_by_default"
+        private const val KEY_AUTO_DISTILL_PROJECT_SESSIONS = "auto_distill_project_sessions"
         const val DEFAULT_IDLE_MINUTES = 10
         const val DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh"
         const val NTFY_VAULT_KEY_REF = "ntfy_bearer_token"
