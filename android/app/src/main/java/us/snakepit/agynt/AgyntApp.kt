@@ -1,6 +1,13 @@
 package us.snakepit.agynt
 
 import android.app.Application
+import android.os.StrictMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
@@ -62,6 +69,16 @@ class AgyntApp : Application() {
     lateinit var mcpServer: AgyntAndroidMcpServer
         private set
 
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var mcpInitJob: Job
+        private set
+
+    private val mcpConfigLock = Any()
+
+    @Volatile
+    internal var onMcpConfigSync: ((Thread) -> Unit)? = null
+
     @Volatile
     var remoteTaskDispatcher: ((hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String)? = null
 
@@ -79,6 +96,16 @@ class AgyntApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (BuildConfig.DEBUG) {
+            StrictMode.setThreadPolicy(
+                StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .detectNetwork()
+                    .penaltyLog()
+                    .build(),
+            )
+        }
         foregroundTracker = AppForegroundTracker()
         registerActivityLifecycleCallbacks(foregroundTracker)
 
@@ -135,25 +162,34 @@ class AgyntApp : Application() {
             toolRegistry = phoneToolRegistry,
             serverVersion = BuildConfig.VERSION_NAME,
         )
-        runCatching { mcpServer.start() }
 
         runtimeManager.onWorkspaceSeeded = { syncMcpConfig() }
-        syncMcpConfig()
+        mcpInitJob = appScope.launch {
+            runCatching { mcpServer.start() }
+            syncMcpConfig()
+        }
     }
 
     fun syncMcpConfig() {
-        if (!mcpServer.isRunning) return
-        val cfgFile = File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
-        runCatching {
-            McpConfigRegistrar.registerLoopbackServer(
-                configFile = cfgFile,
-                serverUrl = mcpServer.serverUrl,
-                bearerToken = mcpServer.bearerToken,
-            )
+        synchronized(mcpConfigLock) {
+            onMcpConfigSync?.invoke(Thread.currentThread())
+            if (!mcpServer.isRunning) {
+                runCatching { mcpServer.start() }
+            }
+            if (!mcpServer.isRunning) return
+            val cfgFile = File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
+            runCatching {
+                McpConfigRegistrar.registerLoopbackServer(
+                    configFile = cfgFile,
+                    serverUrl = mcpServer.serverUrl,
+                    bearerToken = mcpServer.bearerToken,
+                )
+            }
         }
     }
 
     override fun onTerminate() {
+        appScope.cancel()
         ntfyPushSubscriber.stop()
         mcpServer.stop()
         super.onTerminate()

@@ -74,8 +74,8 @@ class AgyntAndroidMcpServer(
         bearerToken = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes)
 
         val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        serverSocket = socket
         port = socket.localPort
+        serverSocket = socket
 
         scope.launch {
             while (!socket.isClosed) {

@@ -167,7 +167,11 @@ class SshKeyVault(
         writeEntriesLocked(entries)
     }
 
+    @Volatile
+    internal var onVaultAccess: ((Thread) -> Unit)? = null
+
     fun loadKey(keyRef: String): StoredSshCredential? = synchronized(lock) {
+        onVaultAccess?.invoke(Thread.currentThread())
         val entry = readEntriesLocked()[keyRef] ?: return@synchronized null
         val decoder = Base64.getDecoder()
         val payload = EncryptedPayload(

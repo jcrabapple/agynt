@@ -177,7 +177,7 @@ fun AgyntShellScreen(
     onCloseFolderBrowser: () -> Unit,
     onPinAndOpenFolder: (RemoteHostRecord, String, String) -> Unit,
     onSearchMemory: (String) -> Unit,
-    onReadMemoryFile: (String) -> String,
+    onReadMemoryFile: suspend (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
     onCreateNote: (String, String) -> Unit,
     onDeleteMemoryFile: (String) -> Unit,

@@ -2,6 +2,7 @@ package us.snakepit.agynt
 
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -28,6 +29,8 @@ import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.service.UnifiedPushReceiver
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -69,8 +72,10 @@ class UnifiedPushReceiverTest {
 
     @After
     fun tearDown() {
-        app.dbHelper.close()
+        app.onInboxChanged = null
+        runBlocking { app.mcpInitJob.join() }
         app.onTerminate()
+        app.dbHelper.close()
     }
 
     @Test
@@ -167,10 +172,13 @@ class UnifiedPushReceiverTest {
         assertNull(app.preferences.upRegistrationError.value)
 
         // Valid message succeeds
+        val inboxLatch = CountDownLatch(1)
+        app.onInboxChanged = { inboxLatch.countDown() }
         val validMessageIntent = Intent(UnifiedPushReceiver.ACTION_MESSAGE)
             .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
             .putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, """{"title":"Build","message":"Tests green"}""")
         receiver.onReceive(app, validMessageIntent)
+        assertTrue(inboxLatch.await(5, TimeUnit.SECONDS))
         val items = app.routineStore.listInboxItems()
         assertEquals(1, items.size)
         assertEquals("Build", items.first().title)

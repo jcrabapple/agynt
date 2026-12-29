@@ -13,36 +13,61 @@ import android.widget.RemoteViews
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.R
+import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.ProcessResult
 import us.snakepit.agynt.runtime.QuotaTier
+import us.snakepit.agynt.service.goAsyncOn
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 object AgyntWidgets {
     const val ACTION_REFRESH_QUOTA = "us.snakepit.agynt.widget.ACTION_REFRESH_QUOTA"
 
+    @Volatile
+    internal var onRefreshAll: ((Thread) -> Unit)? = null
+
+    internal data class WidgetDataSnapshot(
+        val conversations: List<ConversationRecord>,
+        val unreadInboxCount: Int,
+    )
+
+    private fun loadSnapshot(context: Context): WidgetDataSnapshot {
+        val app = context.applicationContext as? AgyntApp
+        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
+        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        return WidgetDataSnapshot(conversations = convos, unreadInboxCount = unread)
+    }
+
     fun refreshAll(context: Context) {
+        onRefreshAll?.invoke(Thread.currentThread())
         val appCtx = context.applicationContext
-        runCatching { renderQuickAsk(appCtx) }
-        runCatching { renderActiveTasks(appCtx) }
+        val manager = AppWidgetManager.getInstance(appCtx)
+        val quickAskIds = manager?.getAppWidgetIds(ComponentName(appCtx, QuickAskWidgetProvider::class.java)) ?: IntArray(0)
+        val activeTasksIds = manager?.getAppWidgetIds(ComponentName(appCtx, ActiveTasksWidgetProvider::class.java)) ?: IntArray(0)
+        val snapshot = if (quickAskIds.isNotEmpty() || activeTasksIds.isNotEmpty()) {
+            loadSnapshot(appCtx)
+        } else {
+            null
+        }
+        runCatching { renderQuickAsk(appCtx, snapshot) }
+        runCatching { renderActiveTasks(appCtx, snapshot) }
         runCatching { renderQuotaGauge(appCtx) }
     }
 
-    internal fun renderQuickAsk(context: Context) {
+    internal fun renderQuickAsk(context: Context, snapshot: WidgetDataSnapshot? = null) {
         val manager = AppWidgetManager.getInstance(context) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(context, QuickAskWidgetProvider::class.java))
         if (ids.isEmpty()) return
 
-        val app = context.applicationContext as? AgyntApp
-        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
-        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        val data = snapshot ?: loadSnapshot(context)
+        val convos = data.conversations
+        val unread = data.unreadInboxCount
         val state = AgyntWidgetModels.buildQuickAskState(unread, convos)
 
         val views = RemoteViews(context.packageName, R.layout.widget_quick_ask)
@@ -82,14 +107,14 @@ object AgyntWidgets {
         manager.updateAppWidget(ids, views)
     }
 
-    internal fun renderActiveTasks(context: Context) {
+    internal fun renderActiveTasks(context: Context, snapshot: WidgetDataSnapshot? = null) {
         val manager = AppWidgetManager.getInstance(context) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(context, ActiveTasksWidgetProvider::class.java))
         if (ids.isEmpty()) return
 
-        val app = context.applicationContext as? AgyntApp
-        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
-        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        val data = snapshot ?: loadSnapshot(context)
+        val convos = data.conversations
+        val unread = data.unreadInboxCount
         val state = AgyntWidgetModels.buildActiveTasksState(convos, unread)
 
         val views = RemoteViews(context.packageName, R.layout.widget_active_tasks)
@@ -223,27 +248,38 @@ object AgyntWidgets {
     }
 }
 
+private fun AppWidgetProvider.launchWidgetAsync(
+    context: Context,
+    block: suspend (Context) -> Unit,
+) {
+    val appCtx = context.applicationContext ?: context
+    val scope = (appCtx as? AgyntApp)?.appScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    goAsyncOn(scope) {
+        block(appCtx)
+    }
+}
+
 class QuickAskWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        AgyntWidgets.renderQuickAsk(context.applicationContext)
+        launchWidgetAsync(context) { AgyntWidgets.renderQuickAsk(it) }
     }
 }
 
 class ActiveTasksWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        AgyntWidgets.renderActiveTasks(context.applicationContext)
+        launchWidgetAsync(context) { AgyntWidgets.renderActiveTasks(it) }
     }
 }
 
 class QuotaGaugeWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        AgyntWidgets.renderQuotaGauge(context.applicationContext)
+        launchWidgetAsync(context) { AgyntWidgets.renderQuotaGauge(it) }
     }
 }
 
 class QuotaRefreshReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != AgyntWidgets.ACTION_REFRESH_QUOTA) return
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != AgyntWidgets.ACTION_REFRESH_QUOTA) return
         val appCtx = context.applicationContext ?: context
         val manager = AppWidgetManager.getInstance(appCtx) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(appCtx, QuotaGaugeWidgetProvider::class.java))
@@ -251,29 +287,19 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
 
         if (!tryAcquireRefreshSlot()) return
 
-        val pending = goAsync()
-        try {
-            scope.launch {
-                try {
-                    val res = quotaRunner(appCtx)
-                    if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
-                        (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
-                            res.stdout,
-                            ConversationStore.nowIso(),
-                        )
-                    }
-                    AgyntWidgets.renderQuotaGauge(appCtx)
-                } catch (_: Throwable) {
-                    // Keep widget refresh failures non-fatal; finally releases the in-flight lock.
-                } finally {
-                    refreshInFlight.set(false)
-                    pending?.finish()
-                }
+        val targetScope = scopeOverride ?: (appCtx as? AgyntApp)?.appScope ?: defaultScope
+        goAsyncOn(
+            scope = targetScope,
+            onFinally = { refreshInFlight.set(false) },
+        ) {
+            val res = quotaRunner(appCtx)
+            if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
+                (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
+                    res.stdout,
+                    ConversationStore.nowIso(),
+                )
             }
-        } catch (t: Throwable) {
-            refreshInFlight.set(false)
-            pending?.finish()
-            throw t
+            AgyntWidgets.renderQuotaGauge(appCtx)
         }
     }
 
@@ -282,6 +308,7 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
 
         private val refreshInFlight = AtomicBoolean(false)
         private val lastRefreshStartedAtMs = AtomicLong(Long.MIN_VALUE)
+        private val defaultScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         @Volatile
         internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
@@ -297,7 +324,14 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
         }
 
         @Volatile
-        internal var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        internal var scopeOverride: CoroutineScope? = null
+
+        @Volatile
+        internal var scope: CoroutineScope
+            get() = scopeOverride ?: defaultScope
+            set(value) {
+                scopeOverride = value
+            }
 
         private fun tryAcquireRefreshSlot(): Boolean {
             if (!refreshInFlight.compareAndSet(false, true)) return false
@@ -323,7 +357,7 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
                     timeoutMs = 25_000L,
                 )
             }
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            scopeOverride = null
         }
     }
 }

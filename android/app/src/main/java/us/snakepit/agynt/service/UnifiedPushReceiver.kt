@@ -73,29 +73,31 @@ class UnifiedPushReceiver : BroadcastReceiver() {
                     ?: return
                 val parsed = UnifiedPushPayloadParser.parse(raw) ?: return
 
-                app.routineStore.addInboxItem(
-                    InboxItemRecord(
-                        itemId = "up_${UUID.randomUUID().toString().take(10)}",
-                        source = InboxItemRecord.SOURCE_PUSH_HOOK,
-                        title = parsed.title,
-                        summaryMarkdown = parsed.message,
-                        conversationId = null,
-                        isRead = false,
-                        createdAt = ConversationStore.nowIso(),
-                    ),
-                )
-                AgyntNotifications.safeNotify(
-                    context = app,
-                    id = 80_000 + ((parsed.message.hashCode() and 0x7fffffff) % 15_000),
-                    notification = AgyntNotifications.buildInboxNotification(
+                goAsyncOn(app.appScope) {
+                    app.routineStore.addInboxItem(
+                        InboxItemRecord(
+                            itemId = "up_${UUID.randomUUID().toString().take(10)}",
+                            source = InboxItemRecord.SOURCE_PUSH_HOOK,
+                            title = parsed.title,
+                            summaryMarkdown = parsed.message,
+                            conversationId = null,
+                            isRead = false,
+                            createdAt = ConversationStore.nowIso(),
+                        ),
+                    )
+                    AgyntNotifications.safeNotify(
                         context = app,
-                        title = parsed.title,
-                        body = parsed.message.take(400),
-                        conversationId = null,
-                    ),
-                )
-                AgyntWidgets.refreshAll(app)
-                app.onInboxChanged?.invoke()
+                        id = 80_000 + ((parsed.message.hashCode() and 0x7fffffff) % 15_000),
+                        notification = AgyntNotifications.buildInboxNotification(
+                            context = app,
+                            title = parsed.title,
+                            body = parsed.message.take(400),
+                            conversationId = null,
+                        ),
+                    )
+                    AgyntWidgets.refreshAll(app)
+                    app.onInboxChanged?.invoke()
+                }
             }
         }
     }

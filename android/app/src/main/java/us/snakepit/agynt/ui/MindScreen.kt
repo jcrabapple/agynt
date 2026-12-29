@@ -67,7 +67,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -142,7 +145,7 @@ fun MindScreen(
     upRegistrationError: String?,
     detectedPushDistributor: UnifiedPushDistributor?,
     onSearchMemory: (String) -> Unit,
-    onReadMemoryFile: (String) -> String,
+    onReadMemoryFile: suspend (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
     onCreateNote: (String, String) -> Unit,
     onDeleteMemoryFile: (String) -> Unit,
@@ -201,9 +204,19 @@ fun MindScreen(
     ) {
         notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
     }
+    val scope = rememberCoroutineScope()
+    var openMemoryJob by remember { mutableStateOf<Job?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var editingEntry by remember { mutableStateOf<MemoryFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
+    val openMemoryEntry: (MemoryFileEntry) -> Unit = { entry ->
+        openMemoryJob?.cancel()
+        openMemoryJob = scope.launch {
+            val content = onReadMemoryFile(entry.relativePath)
+            editorText = content
+            editingEntry = entry
+        }
+    }
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var newNoteTitle by remember { mutableStateOf("") }
     var newNoteBody by remember { mutableStateOf("") }
@@ -349,8 +362,7 @@ fun MindScreen(
                                         .clickable {
                                             val entry = memoryFiles.firstOrNull { it.relativePath == hit.relativePath }
                                             if (entry != null) {
-                                                editorText = onReadMemoryFile(entry.relativePath)
-                                                editingEntry = entry
+                                                openMemoryEntry(entry)
                                             }
                                         }
                                         .padding(12.dp),
@@ -384,8 +396,7 @@ fun MindScreen(
                                     .clip(AgyntShapes.compactRow)
                                     .background(colors.stratumRaised)
                                     .clickable {
-                                        editorText = onReadMemoryFile(entry.relativePath)
-                                        editingEntry = entry
+                                        openMemoryEntry(entry)
                                     }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,

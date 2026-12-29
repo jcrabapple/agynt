@@ -103,7 +103,11 @@ class AssistantWorkspaceManager(
         return core + daily + notes
     }
 
+    @Volatile
+    internal var onFileRead: ((Thread) -> Unit)? = null
+
     fun readFile(relativePath: String): String {
+        onFileRead?.invoke(Thread.currentThread())
         val target = resolveSafeFile(relativePath)
         if (!target.isFile) throw IOException("Memory file not found: $relativePath")
         if (target.length() > MAX_FILE_BYTES) {
