@@ -54,14 +54,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
-import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -162,6 +160,7 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -260,6 +259,8 @@ fun ChatConsoleScreen(
     skills: List<SkillEntry> = emptyList(),
     stackedSkills: List<SkillEntry> = emptyList(),
     bootstrapLogs: List<String>,
+    doctorReport: DoctorReport?,
+    doctorRunning: Boolean,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
     remoteDiffLoading: Boolean,
@@ -499,6 +500,8 @@ internal fun ChatConsoleScreenContent(
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
+    onRunSystemDoctor: () -> Unit,
+    onBuildRedactedBundle: () -> String,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
     composer: @Composable (
@@ -1311,6 +1314,10 @@ internal fun ChatConsoleScreenContent(
                 bootstrapState = bootstrapState,
                 sessionState = sessionState,
                 bootstrapLogs = bootstrapLogs,
+                doctorReport = doctorReport,
+                doctorRunning = doctorRunning,
+                onRunSystemDoctor = onRunSystemDoctor,
+                onBuildRedactedBundle = onBuildRedactedBundle,
                 onPruneBackups = onPruneBackups,
                 onSignOut = {
                     showDiagnostics = false
@@ -3555,115 +3562,86 @@ private fun ChatDiagnosticsSheet(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
     bootstrapLogs: List<String>,
+    doctorReport: DoctorReport?,
+    doctorRunning: Boolean,
+    onRunSystemDoctor: () -> Unit,
+    onBuildRedactedBundle: () -> String,
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     val storage = bootstrapState.storage
+    var showStorageDetails by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp)
-            .navigationBarsPadding(),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Text(
-            text = "Runtime Diagnostics",
-            style = MaterialTheme.typography.titleLarge,
-            color = colors.inkPrimary,
-        )
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(AgyntShapes.cardRow)
-                .background(colors.stratumRaised)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            DiagMetricRow("agy version", bootstrapState.agyVersion)
-            DiagMetricRow("ACP server", sessionState.agyServerVersion ?: "sleeping")
-            DiagMetricRow("Bootstrap time", bootstrapState.bootstrapElapsedMs?.let { "${it} ms" } ?: "—")
-            DiagMetricRow("Debian rootfs", formatMbDiag(storage.rootfsBytes))
-            DiagMetricRow("agy binary", formatMbDiag(storage.agyBinaryBytes))
-            DiagMetricRow("Old agy backups", formatMbDiag(storage.oldBackupsBytes))
-            DiagMetricRow("Home & memory", formatMbDiag(storage.homeBytes))
-            DiagMetricRow("Cache", formatMbDiag(storage.cacheBytes))
-            DiagMetricRow("Total", formatMbDiag(storage.totalBytes))
-            DiagMetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
+    LaunchedEffect(Unit) {
+        if (doctorReport == null && !doctorRunning) {
+            onRunSystemDoctor()
         }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedButton(
-                onClick = onPruneBackups,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp),
-            ) {
-                Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Prune backups")
-            }
-            OutlinedButton(
-                onClick = onSignOut,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp),
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = null,
-                    tint = colors.signalCrimson,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Sign out", color = colors.signalCrimson)
-            }
-        }
-
-        Text(
-            text = "ACP stderr tail (redacted)",
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.inkSecondary,
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(AgyntShapes.compactRow)
-                .background(colors.stratumWell)
-                .padding(12.dp),
-        ) {
-            Text(
-                text = sessionState.stderrTail.joinToString("\n").ifBlank { "No stderr output." },
-                style = AgyntTextStyles.monoCode,
-                color = colors.inkSecondary,
-            )
-        }
-
-        Text(
-            text = "Bootstrap log (redacted)",
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.inkSecondary,
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(AgyntShapes.compactRow)
-                .background(colors.stratumWell)
-                .padding(12.dp),
-        ) {
-            Text(
-                text = bootstrapLogs.takeLast(20).joinToString("\n").ifBlank { "No bootstrap logs." },
-                style = AgyntTextStyles.monoCode,
-                color = colors.inkSecondary,
-            )
-        }
-        Spacer(Modifier.height(16.dp))
     }
+
+    val combinedLogs = remember(sessionState.stderrTail, bootstrapLogs) {
+        (sessionState.stderrTail.takeLast(12) + bootstrapLogs.takeLast(12))
+            .filter { it.isNotBlank() }
+    }
+
+    SystemDoctorSheet(
+        report = doctorReport,
+        isRunning = doctorRunning,
+        logLines = combinedLogs,
+        onRunDoctor = onRunSystemDoctor,
+        onBuildRedactedBundle = onBuildRedactedBundle,
+        onPruneBackups = onPruneBackups,
+        onSignOut = onSignOut,
+        extraContent = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { showStorageDetails = !showStorageDetails }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Runtime & storage metrics",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    Icon(
+                        imageVector = if (showStorageDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = colors.inkMuted,
+                    )
+                }
+                AnimatedVisibility(visible = showStorageDetails) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DiagMetricRow("agy version", bootstrapState.agyVersion)
+                        DiagMetricRow("ACP server", sessionState.agyServerVersion ?: "sleeping")
+                        DiagMetricRow("Bootstrap time", bootstrapState.bootstrapElapsedMs?.let { "${it} ms" } ?: "—")
+                        DiagMetricRow("Debian rootfs", formatMbDiag(storage.rootfsBytes))
+                        DiagMetricRow("agy binary", formatMbDiag(storage.agyBinaryBytes))
+                        DiagMetricRow("Old agy backups", formatMbDiag(storage.oldBackupsBytes))
+                        DiagMetricRow("Home & memory", formatMbDiag(storage.homeBytes))
+                        DiagMetricRow("Cache", formatMbDiag(storage.cacheBytes))
+                        DiagMetricRow("Total", formatMbDiag(storage.totalBytes))
+                        DiagMetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable

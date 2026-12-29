@@ -52,6 +52,7 @@ import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
@@ -97,6 +98,8 @@ fun OnboardingRoute(
     val authState by vm.authState.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val disableSeccomp by vm.disableSeccomp.collectAsState()
+    val doctorReport by vm.doctorReport.collectAsState()
+    val doctorRunning by vm.doctorRunning.collectAsState()
 
     if (bootstrapState is BootstrapState.Ready) {
         val enabledToolGroups by vm.enabledToolGroups.collectAsState()
@@ -111,6 +114,8 @@ fun OnboardingRoute(
             bootstrapState = bootstrapState,
             authState = authState,
             bootstrapLogs = bootstrapLogs,
+            doctorReport = doctorReport,
+            doctorRunning = doctorRunning,
             disableSeccomp = disableSeccomp,
             enabledToolGroups = enabledToolGroups,
             backupSoulRestoreCount = backupSoulRestoreCount,
@@ -125,6 +130,8 @@ fun OnboardingRoute(
             onStartSignIn = vm::startSignIn,
             onSubmitAuthCode = vm::submitAuthCode,
             onCancelSignIn = vm::cancelSignIn,
+            onRunSystemDoctor = vm::runSystemDoctor,
+            onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onToggleToolGroup = vm::setToolGroupEnabled,
             onImportMemoryZip = vm::importMemoryZip,
             onGenerateEd25519Key = vm::generateEd25519Keypair,
@@ -140,6 +147,8 @@ fun OnboardingRoute(
             bootstrapState = bootstrapState,
             authState = authState,
             bootstrapLogs = bootstrapLogs,
+            doctorReport = doctorReport,
+            doctorRunning = doctorRunning,
             disableSeccomp = disableSeccomp,
             enabledToolGroups = emptySet(),
             backupSoulRestoreCount = 0,
@@ -154,6 +163,8 @@ fun OnboardingRoute(
             onStartSignIn = vm::startSignIn,
             onSubmitAuthCode = vm::submitAuthCode,
             onCancelSignIn = vm::cancelSignIn,
+            onRunSystemDoctor = vm::runSystemDoctor,
+            onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onToggleToolGroup = vm::setToolGroupEnabled,
             onImportMemoryZip = vm::importMemoryZip,
             onGenerateEd25519Key = vm::generateEd25519Keypair,
@@ -311,6 +322,8 @@ private fun ChatConsoleRoute(
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
+    val doctorReport by vm.doctorReport.collectAsState()
+    val doctorRunning by vm.doctorRunning.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
 
@@ -344,6 +357,8 @@ private fun ChatConsoleRoute(
         isReconnecting = isReconnecting,
         runtimeAwake = runtimeAwake,
         bootstrapLogs = bootstrapLogs,
+        doctorReport = doctorReport,
+        doctorRunning = doctorRunning,
         pendingActionGuard = pendingActionGuard,
         remoteDiffText = remoteDiffText,
         remoteDiffLoading = remoteDiffLoading,
@@ -397,6 +412,8 @@ private fun ChatConsoleRoute(
         onRetryVoiceListening = vm::retryVoiceListening,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
+        onRunSystemDoctor = vm::runSystemDoctor,
+        onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
         onPruneBackups = vm::pruneOldBackups,
         onSignOut = vm::signOut,
         onOpenMind = onOpenMind,
@@ -603,6 +620,8 @@ private fun MindRoute(
     val skillImporting by vm.skillImporting.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
+    val doctorReport by vm.doctorReport.collectAsState()
+    val doctorRunning by vm.doctorRunning.collectAsState()
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
     val stderrTail by stderrTailFlow.collectAsState(initial = vm.sessionState.value.stderrTail)
     val themePreset by vm.themePreset.collectAsState()
@@ -637,6 +656,8 @@ private fun MindRoute(
         skillImporting = skillImporting,
         statusMessage = statusMessage,
         bootstrapLogs = bootstrapLogs,
+        doctorReport = doctorReport,
+        doctorRunning = doctorRunning,
         stderrTail = stderrTail,
         themePreset = themePreset,
         keepaliveEnabled = keepaliveEnabled,
@@ -705,6 +726,8 @@ private fun MindRoute(
         onRefreshQuota = vm::refreshQuotaUsage,
         onSleepRuntimeNow = vm::sleepRuntimeNow,
         onUpdateAgy = vm::updateAgyCli,
+        onRunSystemDoctor = vm::runSystemDoctor,
+        onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
         onPruneBackups = vm::pruneOldBackups,
         onCompactConversations = vm::compactConversations,
         onSignOut = vm::signOut,
