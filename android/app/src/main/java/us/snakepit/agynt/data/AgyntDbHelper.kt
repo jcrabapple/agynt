@@ -148,6 +148,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 enabled              INTEGER NOT NULL DEFAULT 1,
                 require_wifi         INTEGER NOT NULL DEFAULT 0,
                 require_charging     INTEGER NOT NULL DEFAULT 0,
+                silent_unless_notable INTEGER NOT NULL DEFAULT 0,
                 last_run_at          TEXT,
                 last_status          TEXT,
                 last_summary         TEXT,
@@ -172,6 +173,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
 
         createV2Tables(db)
+        createV3Tables(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -203,14 +205,55 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createV3Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS routine_runs (
+                run_id               TEXT PRIMARY KEY,
+                routine_id           TEXT NOT NULL,
+                run_at               TEXT NOT NULL,
+                status               TEXT NOT NULL,
+                summary              TEXT NOT NULL DEFAULT '',
+                conversation_id      TEXT,
+                FOREIGN KEY (routine_id) REFERENCES routines(routine_id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_at
+                ON routine_runs(routine_id, run_at DESC)
+            """.trimIndent(),
+        )
+    }
+
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            if (nameIdx < 0) return false
+            while (c.moveToNext()) {
+                if (c.getString(nameIdx).equals(column, ignoreCase = true)) return true
+            }
+        }
+        return false
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
+        }
+        if (oldVersion < 3) {
+            if (!hasColumn(db, "routines", "silent_unless_notable")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN silent_unless_notable INTEGER NOT NULL DEFAULT 0",
+                )
+            }
+            createV3Tables(db)
         }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
     }
 }

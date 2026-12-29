@@ -2,12 +2,16 @@ package us.snakepit.agynt
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.service.RoutineOutputParser
 import us.snakepit.agynt.service.RoutineSchedule
-import java.time.Instant
+import us.snakepit.agynt.service.RoutineScheduleSpec
+import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
@@ -99,5 +103,98 @@ class RoutineScheduleTest {
             cmd,
         )
         assertFalse(cmd.contains("-p"))
+    }
+
+    @Test
+    fun parsesAndComputesCustomWeekdaySchedules() {
+        val utc = ZoneId.of("UTC")
+        // Tuesday 2026-12-29 09:00 UTC
+        val tuesdayMorning = ZonedDateTime.of(2026, 12, 29, 9, 0, 0, 0, utc).toInstant().toEpochMilli()
+
+        val spec = RoutineSchedule.parseOrNull("days:fri,mon,wed@08:30")
+        assertTrue(spec is RoutineScheduleSpec.CustomDays)
+        val custom = spec as RoutineScheduleSpec.CustomDays
+        assertEquals(setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY), custom.days)
+        assertEquals(8, custom.hour)
+        assertEquals(30, custom.minute)
+        assertEquals("days:mon,wed,fri@08:30", RoutineSchedule.toScheduleString(custom))
+        assertEquals("Mon, Wed, Fri at 08:30", RoutineSchedule.formatScheduleLabel("days:mon,wed,fri@08:30"))
+
+        // Next matching day after Tuesday 09:00 is Wednesday Dec 30 08:30 UTC
+        val nextWed = RoutineSchedule.computeNextTriggerMs("days:mon,wed,fri@08:30", tuesdayMorning, utc)
+        assertEquals(
+            ZonedDateTime.of(2026, 12, 30, 8, 30, 0, 0, utc).toInstant().toEpochMilli(),
+            nextWed,
+        )
+        assertEquals("Next run: Wed 08:30", RoutineSchedule.formatNextRunPreview("days:mon,wed,fri@08:30", tuesdayMorning, utc))
+
+        // On Friday 09:00, days:mon,wed,fri@08:30 wraps over the weekend to Monday Jan 4 08:30 UTC
+        val fridayAfter = ZonedDateTime.of(2027, 1, 1, 9, 0, 0, 0, utc).toInstant().toEpochMilli()
+        val nextMon = RoutineSchedule.computeNextTriggerMs("days:mon,wed,fri@08:30", fridayAfter, utc)
+        assertEquals(
+            ZonedDateTime.of(2027, 1, 4, 8, 30, 0, 0, utc).toInstant().toEpochMilli(),
+            nextMon,
+        )
+        assertEquals("Next run: Mon 08:30", RoutineSchedule.formatNextRunPreview("days:mon,wed,fri@08:30", fridayAfter, utc))
+    }
+
+    @Test
+    fun rejectsInvalidSchedulesExplicitlyWithoutFallback() {
+        val utc = ZoneId.of("UTC")
+        val nowMs = ZonedDateTime.of(2026, 12, 29, 9, 0, 0, 0, utc).toInstant().toEpochMilli()
+        val invalidSchedules = listOf(
+            "",
+            "daly@08:30",
+            "daily@25:00",
+            "daily@08:60",
+            "daily@8:5",
+            "weekdays@",
+            "days:@08:30",
+            "days:mon,funday@08:30",
+            "days:mon,,wed@08:30",
+            "every:0h",
+            "every:25h",
+            "every:abc",
+        )
+        for (bad in invalidSchedules) {
+            assertFalse("Expected invalid: $bad", RoutineSchedule.isValid(bad))
+            assertNotNull("Expected error message for: $bad", RoutineSchedule.validate(bad))
+            assertNull("Expected null trigger for: $bad", RoutineSchedule.computeNextTriggerMsOrNull(bad, nowMs, utc))
+            assertNull("Expected null preview for: $bad", RoutineSchedule.formatNextRunPreview(bad, nowMs, utc))
+            try {
+                RoutineSchedule.computeNextTriggerMs(bad, nowMs, utc)
+                fail("Expected IllegalArgumentException for invalid schedule: $bad")
+            } catch (_: IllegalArgumentException) {
+                // Expected
+            }
+        }
+    }
+
+    @Test
+    fun buildsSilentPromptAndRemoteSshCommandSafely() {
+        val normal = RoutineCommandBuilder.buildEffectivePrompt("Check open PRs", silentUnlessNotable = false)
+        assertEquals("Check open PRs", normal)
+
+        val silent = RoutineCommandBuilder.buildEffectivePrompt("Check open PRs", silentUnlessNotable = true)
+        assertTrue(silent.contains("[SILENT]"))
+        assertTrue(silent.startsWith("Check open PRs"))
+
+        val alreadySilent = RoutineCommandBuilder.buildEffectivePrompt(
+            "Check open PRs. Reply [SILENT] if none.",
+            silentUnlessNotable = true,
+        )
+        assertEquals("Check open PRs. Reply [SILENT] if none.", alreadySilent)
+
+        val remoteCmd = RoutineCommandBuilder.buildRemoteShellCommand(
+            agyBinPath = "~/.local/bin/agy",
+            workspacePath = "~/src/agynt-api",
+            prompt = "Check PRs & report 'blockers'",
+            agentName = "reviewer",
+        )
+        assertTrue(remoteCmd.contains("cd \"\$HOME/\"'src/agynt-api'"))
+        assertTrue(remoteCmd.contains("\"\$HOME/\"'.local/bin/agy'"))
+        assertTrue(remoteCmd.contains("--agent 'reviewer'"))
+        assertTrue(remoteCmd.contains("--output-format json"))
+        assertTrue(remoteCmd.contains("'-p=Check PRs & report '\"'\"'blockers'\"'\"''"))
     }
 }

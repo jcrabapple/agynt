@@ -3,6 +3,7 @@ package us.snakepit.agynt.data
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import java.util.UUID
 
 data class RoutineRecord(
     val routineId: String,
@@ -14,11 +15,21 @@ data class RoutineRecord(
     val enabled: Boolean = true,
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
+    val silentUnlessNotable: Boolean = false,
     val lastRunAt: String? = null,
     val lastStatus: String? = null,
     val lastSummary: String? = null,
     val lastConversationId: String? = null,
     val createdAt: String,
+)
+
+data class RoutineRunRecord(
+    val runId: String,
+    val routineId: String,
+    val runAt: String,
+    val status: String,
+    val summary: String,
+    val conversationId: String? = null,
 )
 
 data class InboxItemRecord(
@@ -46,7 +57,6 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     fun upsertRoutine(record: RoutineRecord) = synchronized(lock) {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
-            put("routine_id", record.routineId)
             put("title", record.title.trim())
             put("prompt", record.prompt.trim())
             put("target_mode", record.targetMode)
@@ -55,13 +65,25 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("enabled", if (record.enabled) 1 else 0)
             put("require_wifi", if (record.requireWifi) 1 else 0)
             put("require_charging", if (record.requireCharging) 1 else 0)
+            put("silent_unless_notable", if (record.silentUnlessNotable) 1 else 0)
             put("last_run_at", record.lastRunAt)
             put("last_status", record.lastStatus)
             put("last_summary", record.lastSummary)
             put("last_conversation_id", record.lastConversationId)
             put("created_at", record.createdAt)
         }
-        db.insertWithOnConflict("routines", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        // Update in place first so SQLite CONFLICT_REPLACE does not fire ON DELETE CASCADE on routine_runs.
+        db.beginTransaction()
+        try {
+            val updated = db.update("routines", values, "routine_id = ?", arrayOf(record.routineId))
+            if (updated == 0) {
+                values.put("routine_id", record.routineId)
+                db.insert("routines", null, values)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getRoutine(routineId: String): RoutineRecord? = synchronized(lock) {
@@ -107,7 +129,67 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("last_summary", summary)
             put("last_conversation_id", conversationId)
         }
-        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+        db.beginTransaction()
+        try {
+            val updated = db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+            if (updated > 0) {
+                val runValues = ContentValues().apply {
+                    put("run_id", "rrun_${UUID.randomUUID().toString().replace("-", "").take(12)}")
+                    put("routine_id", routineId)
+                    put("run_at", runAtIso)
+                    put("status", status)
+                    put("summary", summary)
+                    put("conversation_id", conversationId)
+                }
+                db.insert("routine_runs", null, runValues)
+                db.execSQL(
+                    """
+                    DELETE FROM routine_runs
+                    WHERE routine_id = ?
+                      AND run_id NOT IN (
+                          SELECT run_id FROM routine_runs
+                          WHERE routine_id = ?
+                          ORDER BY run_at DESC, rowid DESC
+                          LIMIT ?
+                      )
+                    """.trimIndent(),
+                    arrayOf<Any>(routineId, routineId, MAX_RUN_HISTORY_PER_ROUTINE),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun listRoutineRuns(
+        routineId: String,
+        limit: Int = MAX_RUN_HISTORY_PER_ROUTINE,
+    ): List<RoutineRunRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val safeLimit = limit.coerceIn(1, MAX_RUN_HISTORY_PER_ROUTINE)
+        val out = mutableListOf<RoutineRunRecord>()
+        db.rawQuery(
+            "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY run_at DESC, rowid DESC LIMIT $safeLimit",
+            arrayOf(routineId),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.toRoutineRunRecord())
+        }
+        out
+    }
+
+    fun listRoutineRunCounts(): Map<String, Int> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val out = mutableMapOf<String, Int>()
+        db.rawQuery(
+            "SELECT routine_id, COUNT(*) FROM routine_runs GROUP BY routine_id",
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out[c.getString(0)] = c.getInt(1)
+            }
+        }
+        out
     }
 
     fun deleteRoutine(routineId: String): Boolean = synchronized(lock) {
@@ -178,11 +260,21 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         enabled = getInt(getColumnIndexOrThrow("enabled")) != 0,
         requireWifi = getInt(getColumnIndexOrThrow("require_wifi")) != 0,
         requireCharging = getInt(getColumnIndexOrThrow("require_charging")) != 0,
+        silentUnlessNotable = getInt(getColumnIndexOrThrow("silent_unless_notable")) != 0,
         lastRunAt = getNullableString("last_run_at"),
         lastStatus = getNullableString("last_status"),
         lastSummary = getNullableString("last_summary"),
         lastConversationId = getNullableString("last_conversation_id"),
         createdAt = getString(getColumnIndexOrThrow("created_at")),
+    )
+
+    private fun Cursor.toRoutineRunRecord(): RoutineRunRecord = RoutineRunRecord(
+        runId = getString(getColumnIndexOrThrow("run_id")),
+        routineId = getString(getColumnIndexOrThrow("routine_id")),
+        runAt = getString(getColumnIndexOrThrow("run_at")),
+        status = getString(getColumnIndexOrThrow("status")),
+        summary = getString(getColumnIndexOrThrow("summary")),
+        conversationId = getNullableString("conversation_id"),
     )
 
     private fun Cursor.toInboxItemRecord(): InboxItemRecord = InboxItemRecord(
@@ -198,5 +290,9 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     private fun Cursor.getNullableString(col: String): String? {
         val idx = getColumnIndexOrThrow(col)
         return if (isNull(idx)) null else getString(idx)
+    }
+
+    companion object {
+        const val MAX_RUN_HISTORY_PER_ROUTINE = 50
     }
 }

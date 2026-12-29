@@ -89,6 +89,8 @@ class MainActivity : ComponentActivity() {
             val voiceState by vm.voiceState.collectAsState()
             val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
             val routines by vm.routines.collectAsState()
+            val routineRunCounts by vm.routineRunCounts.collectAsState()
+            val activeRoutineRuns by vm.activeRoutineRuns.collectAsState()
             val runningRoutineIds by vm.runningRoutineIds.collectAsState()
             val inboxItems by vm.inboxItems.collectAsState()
             val unreadInboxCount by vm.unreadInboxCount.collectAsState()
@@ -221,6 +223,8 @@ class MainActivity : ComponentActivity() {
                         voiceState = voiceState,
                         voiceRecoveryBanner = voiceRecoveryBanner,
                         routines = routines,
+                        routineRunCounts = routineRunCounts,
+                        activeRoutineRuns = activeRoutineRuns,
                         runningRoutineIds = runningRoutineIds,
                         inboxItems = inboxItems,
                         unreadInboxCount = unreadInboxCount,
@@ -290,6 +294,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
                         onSaveRoutine = vm::saveRoutine,
+                        onLoadRoutineRuns = vm::loadRoutineRuns,
                         onToggleRoutineEnabled = vm::toggleRoutineEnabled,
                         onDeleteRoutine = vm::deleteRoutine,
                         onRunRoutineNow = vm::runRoutineNow,

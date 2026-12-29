@@ -20,17 +20,35 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.SecretRedactor
+import us.snakepit.agynt.ssh.SshAuthConfig
+import us.snakepit.agynt.ssh.SshClientManager
+import us.snakepit.agynt.ssh.SshShellEscaper
 import us.snakepit.agynt.ui.AgyntMarkdownParser
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.UUID
 
 /**
- * Pure JVM command builder for scheduled local routines so `agy 1.6.5`
+ * Pure JVM command builder for scheduled local and remote SSH routines so `agy 1.6.5`
  * attaches the prompt directly to `-p=<prompt>` and keeps flags separate.
  */
 object RoutineCommandBuilder {
+    const val SILENT_NEWS_INSTRUCTION =
+        "If there is nothing notable or new to report, reply with exactly [SILENT]."
+
+    fun buildEffectivePrompt(
+        prompt: String,
+        silentUnlessNotable: Boolean,
+    ): String {
+        val trimmed = prompt.trim()
+        if (!silentUnlessNotable) return trimmed
+        if (trimmed.contains("[SILENT]", ignoreCase = true)) return trimmed
+        return "$trimmed\n\n$SILENT_NEWS_INSTRUCTION"
+    }
+
     fun buildCommand(
         prompt: String,
         agentName: String = AgyCliContract.GUEST_AGENT_NAME,
@@ -46,7 +64,48 @@ object RoutineCommandBuilder {
         "150s",
         "-p=$prompt",
     )
+
+    fun buildRemoteShellCommand(
+        agyBinPath: String,
+        workspacePath: String,
+        prompt: String,
+        agentName: String? = null,
+    ): String {
+        val cleanBin = agyBinPath.trim().ifEmpty { "agy" }
+        val agyCmd = if (cleanBin.startsWith("~/")) {
+            SshShellEscaper.quoteRemotePath(cleanBin)
+        } else {
+            SshShellEscaper.quote(cleanBin)
+        }
+        val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
+        val agentFlag = agentName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            "--agent ${SshShellEscaper.quote(it)} "
+        }.orEmpty()
+        return buildString {
+            append(SshClientManager.REMOTE_PATH_EXPORT)
+            append("cd ")
+            append(cwdQuoted)
+            append(" && ")
+            append(agyCmd)
+            append(" ")
+            append(agentFlag)
+            append("--dangerously-skip-permissions --output-format json --print-timeout 150s ")
+            append(SshShellEscaper.quote("-p=$prompt"))
+        }
+    }
 }
+
+private data class RoutineExecOutput(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+    val timedOut: Boolean,
+    val conversationMode: String,
+    val hostId: String?,
+    val projectId: String?,
+    val workspacePath: String,
+    val agentId: String?,
+)
 
 /**
  * Short-lived dataSync foreground service that runs a scheduled local routine
@@ -84,9 +143,11 @@ class RoutineRunnerService : Service() {
 
         serviceScope.launch {
             val app = applicationContext as? AgyntApp
+            var loadedRoutine: RoutineRecord? = null
             try {
                 if (app == null) return@launch
                 val routine = app.routineStore.getRoutine(routineId) ?: return@launch
+                loadedRoutine = routine
                 if (!routine.enabled && !forceRun) return@launch
 
                 val nowIso = ConversationStore.nowIso()
@@ -97,26 +158,25 @@ class RoutineRunnerService : Service() {
                         runAtIso = nowIso,
                         status = "skipped_constraints",
                         summary = summary,
-                        conversationId = routine.lastConversationId,
+                        conversationId = null,
                     )
                     if (routine.enabled) RoutineScheduler.scheduleRoutine(app, routine)
                     app.onRoutineFinished?.invoke(routine.routineId, routine.title, "skipped_constraints", summary)
                     return@launch
                 }
 
-                app.syncMcpConfig()
-                val res = app.runtimeManager.runProotOneShot(
-                    command = RoutineCommandBuilder.buildCommand(routine.prompt),
-                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
-                    timeoutMs = 180_000L,
+                val effectivePrompt = RoutineCommandBuilder.buildEffectivePrompt(
+                    prompt = routine.prompt,
+                    silentUnlessNotable = routine.silentUnlessNotable,
                 )
-                val parsed = RoutineOutputParser.parse(res.stdout)
+                val execOutput = executeRoutine(app, routine, effectivePrompt)
+                val parsed = RoutineOutputParser.parse(execOutput.stdout)
                 val doneIso = ConversationStore.nowIso()
                 val terminalStatus: String
                 val terminalSummary: String
 
                 when {
-                    res.timedOut -> {
+                    execOutput.timedOut -> {
                         terminalStatus = "error"
                         terminalSummary = "Routine timed out before finishing."
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
@@ -128,12 +188,12 @@ class RoutineRunnerService : Service() {
                         terminalSummary = "Routine stopped (${parsed.cliStatus})."
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                     }
-                    res.exitCode != 0 && parsed.text.isBlank() -> {
+                    execOutput.exitCode != 0 && parsed.text.isBlank() -> {
                         terminalStatus = "error"
                         terminalSummary = SecretRedactor.redact(
-                            res.stderr.trim()
-                                .ifBlank { res.stdout.trim() }
-                                .ifBlank { "Routine exited with code ${res.exitCode}" },
+                            execOutput.stderr.trim()
+                                .ifBlank { execOutput.stdout.trim() }
+                                .ifBlank { "Routine exited with code ${execOutput.exitCode}" },
                         ).take(300)
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                     }
@@ -151,7 +211,7 @@ class RoutineRunnerService : Service() {
                     parsed.isEmpty || parsed.text.isBlank() -> {
                         terminalStatus = "error"
                         terminalSummary = SecretRedactor.redact(
-                            res.stderr.trim().ifBlank { "Routine finished with an empty response." },
+                            execOutput.stderr.trim().ifBlank { "Routine finished with an empty response." },
                         ).take(300)
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                     }
@@ -162,13 +222,15 @@ class RoutineRunnerService : Service() {
                         app.conversationStore.upsertConversation(
                             ConversationRecord(
                                 conversationId = convId,
-                                mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                                mode = execOutput.conversationMode,
+                                hostId = execOutput.hostId,
+                                projectId = execOutput.projectId,
                                 acpSessionId = parsed.conversationId,
-                                workspacePath = AgyCliContract.GUEST_WORKSPACE,
+                                workspacePath = execOutput.workspacePath,
                                 title = routine.title,
                                 preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
                                 status = "idle",
-                                agentId = AgyCliContract.GUEST_AGENT_NAME,
+                                agentId = execOutput.agentId,
                                 updatedAt = doneIso,
                                 createdAt = doneIso,
                             ),
@@ -218,7 +280,8 @@ class RoutineRunnerService : Service() {
             } catch (t: Throwable) {
                 if (app != null) {
                     val err = SecretRedactor.redact(t.message ?: t::class.java.simpleName).take(240)
-                    val title = runCatching { app.routineStore.getRoutine(routineId)?.title }.getOrNull() ?: "Routine"
+                    val currentRoutine = loadedRoutine ?: runCatching { app.routineStore.getRoutine(routineId) }.getOrNull()
+                    val title = currentRoutine?.title ?: "Routine"
                     app.routineStore.recordRunResult(
                         routineId = routineId,
                         runAtIso = ConversationStore.nowIso(),
@@ -226,6 +289,9 @@ class RoutineRunnerService : Service() {
                         summary = err,
                         conversationId = null,
                     )
+                    if (currentRoutine?.enabled == true) {
+                        RoutineScheduler.scheduleRoutine(app, currentRoutine)
+                    }
                     app.onRoutineFinished?.invoke(routineId, title, "error", err)
                 }
             } finally {
@@ -233,6 +299,80 @@ class RoutineRunnerService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private suspend fun executeRoutine(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        effectivePrompt: String,
+    ): RoutineExecOutput {
+        if (routine.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+            val projectId = routine.projectId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalStateException("Remote SSH routine has no pinned project configured.")
+            val project = app.remoteHostStore.getProject(projectId)
+                ?: throw IllegalStateException("Pinned SSH project was deleted or not found.")
+            val hostId = project.hostId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalStateException("Pinned project \"${project.label}\" is missing its SSH host.")
+            val host = app.remoteHostStore.getHost(hostId)
+                ?: throw IllegalStateException("Remote SSH host for \"${project.label}\" was deleted or not found.")
+            val auth = loadAuthForHost(app, host)
+                ?: throw IllegalStateException("SSH key not found in vault for host \"${host.label}\".")
+
+            val remoteCmd = RoutineCommandBuilder.buildRemoteShellCommand(
+                agyBinPath = host.agyBinPath,
+                workspacePath = project.workspacePath,
+                prompt = effectivePrompt,
+                agentName = project.defaultAgent,
+            )
+            val (session, _) = app.sshClientManager.openSession(
+                host = host,
+                auth = auth,
+                acceptUnknownFingerprint = null,
+            )
+            val sshRes = try {
+                app.sshClientManager.execOnSession(session, remoteCmd, timeoutMs = 180_000L)
+            } finally {
+                runCatching { session.disconnect() }
+            }
+            return RoutineExecOutput(
+                exitCode = sshRes.exitCode,
+                stdout = sshRes.stdout,
+                stderr = sshRes.stderr,
+                timedOut = sshRes.exitCode == -1,
+                conversationMode = ConversationRecord.MODE_PROJECT_SSH,
+                hostId = host.hostId,
+                projectId = project.projectId,
+                workspacePath = project.workspacePath,
+                agentId = project.defaultAgent,
+            )
+        }
+
+        app.syncMcpConfig()
+        val res = app.runtimeManager.runProotOneShot(
+            command = RoutineCommandBuilder.buildCommand(effectivePrompt),
+            guestCwd = AgyCliContract.GUEST_WORKSPACE,
+            timeoutMs = 180_000L,
+        )
+        return RoutineExecOutput(
+            exitCode = res.exitCode,
+            stdout = res.stdout,
+            stderr = res.stderr,
+            timedOut = res.timedOut,
+            conversationMode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+            hostId = null,
+            projectId = null,
+            workspacePath = AgyCliContract.GUEST_WORKSPACE,
+            agentId = AgyCliContract.GUEST_AGENT_NAME,
+        )
+    }
+
+    private fun loadAuthForHost(app: AgyntApp, host: RemoteHostRecord): SshAuthConfig? {
+        if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) {
+            return SshAuthConfig.TailscaleSsh
+        }
+        val ref = host.vaultKeyRef ?: return null
+        val cred = app.sshKeyVault.loadKey(ref) ?: return null
+        return SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
     }
 
     private fun meetsConstraints(requireWifi: Boolean, requireCharging: Boolean): Boolean {

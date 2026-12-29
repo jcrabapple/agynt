@@ -34,6 +34,7 @@ import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
@@ -48,6 +49,7 @@ import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.RoutineRunnerService
+import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
@@ -151,6 +153,15 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _routines = MutableStateFlow<List<RoutineRecord>>(emptyList())
     val routines: StateFlow<List<RoutineRecord>> = _routines.asStateFlow()
+
+    private val _routineRunCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val routineRunCounts: StateFlow<Map<String, Int>> = _routineRunCounts.asStateFlow()
+
+    private val _activeRoutineRuns = MutableStateFlow<List<RoutineRunRecord>>(emptyList())
+    val activeRoutineRuns: StateFlow<List<RoutineRunRecord>> = _activeRoutineRuns.asStateFlow()
+
+    @Volatile
+    private var activeHistoryRoutineId: String? = null
 
     private val _runningRoutineIds = MutableStateFlow<Set<String>>(emptySet())
     val runningRoutineIds: StateFlow<Set<String>> = _runningRoutineIds.asStateFlow()
@@ -294,6 +305,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch(Dispatchers.IO) {
                 refreshRoutineData()
                 _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+                refreshRemoteData()
             }
             if (_currentTab.value == AgyntTab.MIND) {
                 _statusMessage.value = when (status) {
@@ -1888,30 +1900,49 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveRoutine(
-        title: String,
-        prompt: String,
-        schedule: String,
-        requireWifi: Boolean,
-        requireCharging: Boolean,
-    ) {
-        val cleanTitle = title.trim().ifEmpty { return }
-        val cleanPrompt = prompt.trim().ifEmpty { return }
+    fun saveRoutine(draft: RoutineDraft) {
+        val cleanTitle = draft.title.trim().ifEmpty { return }
+        val cleanPrompt = draft.prompt.trim().ifEmpty { return }
+        val cleanSchedule = draft.schedule.trim()
+        val validationError = RoutineSchedule.validate(cleanSchedule)
+        if (validationError != null) {
+            _statusMessage.value = validationError
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            val existing = draft.routineId?.let { routineStore.getRoutine(it) }
             val rec = RoutineRecord(
-                routineId = "rt_${UUID.randomUUID().toString().take(8)}",
+                routineId = existing?.routineId ?: "rt_${UUID.randomUUID().toString().take(8)}",
                 title = cleanTitle,
                 prompt = cleanPrompt,
-                cronOrSchedule = schedule.trim().ifEmpty { "daily@07:30" },
-                enabled = true,
-                requireWifi = requireWifi,
-                requireCharging = requireCharging,
-                createdAt = ConversationStore.nowIso(),
+                targetMode = draft.targetMode,
+                projectId = if (draft.targetMode == ConversationRecord.MODE_PROJECT_SSH) draft.projectId else null,
+                cronOrSchedule = cleanSchedule,
+                enabled = existing?.enabled ?: true,
+                requireWifi = draft.requireWifi,
+                requireCharging = draft.requireCharging,
+                silentUnlessNotable = draft.silentUnlessNotable,
+                lastRunAt = existing?.lastRunAt,
+                lastStatus = existing?.lastStatus,
+                lastSummary = existing?.lastSummary,
+                lastConversationId = existing?.lastConversationId,
+                createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
             )
             routineStore.upsertRoutine(rec)
-            RoutineScheduler.scheduleRoutine(app, rec)
+            if (rec.enabled) {
+                RoutineScheduler.scheduleRoutine(app, rec)
+            } else {
+                RoutineScheduler.cancelRoutine(app, rec.routineId)
+            }
             refreshRoutineData()
-            _statusMessage.value = "Scheduled \"$cleanTitle\"."
+            _statusMessage.value = if (existing != null) "Updated \"$cleanTitle\"." else "Scheduled \"$cleanTitle\"."
+        }
+    }
+
+    fun loadRoutineRuns(routineId: String) {
+        activeHistoryRoutineId = routineId
+        viewModelScope.launch(Dispatchers.IO) {
+            _activeRoutineRuns.value = routineStore.listRoutineRuns(routineId)
         }
     }
 
@@ -2086,6 +2117,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshRoutineData() {
         _routines.value = routineStore.listRoutines()
+        _routineRunCounts.value = routineStore.listRoutineRunCounts()
+        activeHistoryRoutineId?.let { id ->
+            _activeRoutineRuns.value = routineStore.listRoutineRuns(id)
+        }
         _inboxItems.value = routineStore.listInboxItems(limit = 50)
         _unreadInboxCount.value = routineStore.unreadCount()
         AgyntWidgets.refreshAll(app)

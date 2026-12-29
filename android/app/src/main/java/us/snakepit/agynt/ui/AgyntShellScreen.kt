@@ -35,6 +35,7 @@ import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
@@ -103,6 +104,8 @@ fun AgyntShellScreen(
     voiceState: VoiceModeUiState,
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     routines: List<RoutineRecord>,
+    routineRunCounts: Map<String, Int>,
+    activeRoutineRuns: List<RoutineRunRecord>,
     runningRoutineIds: Set<String>,
     inboxItems: List<InboxItemRecord>,
     unreadInboxCount: Int,
@@ -157,7 +160,8 @@ fun AgyntShellScreen(
     onInterruptVoiceSpeaking: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
-    onSaveRoutine: (String, String, String, Boolean, Boolean) -> Unit,
+    onSaveRoutine: (RoutineDraft) -> Unit,
+    onLoadRoutineRuns: (String) -> Unit,
     onToggleRoutineEnabled: (String, Boolean) -> Unit,
     onDeleteRoutine: (String) -> Unit,
     onRunRoutineNow: (String) -> Unit,
@@ -321,7 +325,10 @@ fun AgyntShellScreen(
                 enabledToolGroups = enabledToolGroups,
                 permissionRules = permissionRules,
                 routines = routines,
+                routineRunCounts = routineRunCounts,
+                activeRoutineRuns = activeRoutineRuns,
                 runningRoutineIds = runningRoutineIds,
+                pinnedProjects = pinnedProjects,
                 inboxItems = inboxItems,
                 unreadInboxCount = unreadInboxCount,
                 quotaSnapshot = quotaSnapshot,
@@ -347,9 +354,11 @@ fun AgyntShellScreen(
                 onToggleToolGroup = onToggleToolGroup,
                 onRevokePermissionRule = onRevokePermissionRule,
                 onSaveRoutine = onSaveRoutine,
+                onLoadRoutineRuns = onLoadRoutineRuns,
                 onToggleRoutineEnabled = onToggleRoutineEnabled,
                 onDeleteRoutine = onDeleteRoutine,
                 onRunRoutineNow = onRunRoutineNow,
+                onOpenConversation = onOpenConversation,
                 onOpenInboxItem = onOpenInboxItem,
                 onMarkInboxRead = onMarkInboxRead,
                 onMarkAllInboxRead = onMarkAllInboxRead,

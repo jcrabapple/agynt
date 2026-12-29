@@ -1,6 +1,7 @@
 package us.snakepit.agynt
 
 import android.app.Application
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import us.snakepit.agynt.data.AgyntDbHelper
+import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineStore
@@ -69,6 +71,143 @@ class RoutineStoreTest {
 
             assertTrue(store.deleteInboxItem("i1"))
             assertEquals(1, store.listInboxItems().size)
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun recordsRunHistoryPrunesTo50AndPreservesRunsOnEdit() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val helper = AgyntDbHelper(context)
+        val store = RoutineStore(helper)
+        try {
+            val rt = RoutineRecord(
+                routineId = "rt_hist",
+                title = "PR Triage",
+                prompt = "Check open PRs.",
+                targetMode = ConversationRecord.MODE_PROJECT_SSH,
+                projectId = "proj_api",
+                cronOrSchedule = "days:mon,wed,fri@08:30",
+                enabled = true,
+                requireWifi = true,
+                silentUnlessNotable = true,
+                createdAt = "2026-12-29T01:00:00Z",
+            )
+            store.upsertRoutine(rt)
+
+            val saved = store.getRoutine("rt_hist")!!
+            assertEquals(ConversationRecord.MODE_PROJECT_SSH, saved.targetMode)
+            assertEquals("proj_api", saved.projectId)
+            assertTrue(saved.silentUnlessNotable)
+
+            // Record 60 runs across all statuses and verify newest 50 are retained
+            for (i in 1..60) {
+                val status = when (i % 4) {
+                    0 -> "error"
+                    1 -> "ok"
+                    2 -> "silent"
+                    else -> "skipped_constraints"
+                }
+                val ts = String.format("2026-12-29T%02d:%02d:00Z", i / 60, i % 60)
+                store.recordRunResult(
+                    routineId = "rt_hist",
+                    runAtIso = ts,
+                    status = status,
+                    summary = "Run #$i",
+                    conversationId = if (status == "ok") "conv_$i" else null,
+                )
+            }
+
+            val runs = store.listRoutineRuns("rt_hist")
+            assertEquals(RoutineStore.MAX_RUN_HISTORY_PER_ROUTINE, runs.size)
+            assertEquals("Run #60", runs.first().summary)
+            assertEquals("Run #11", runs.last().summary)
+            assertEquals(50, store.listRoutineRunCounts()["rt_hist"])
+
+            // Editing the routine in place must NOT cascade-delete routine_runs
+            store.upsertRoutine(
+                saved.copy(
+                    title = "PR Triage Updated",
+                    cronOrSchedule = "daily@09:00",
+                    silentUnlessNotable = false,
+                ),
+            )
+            val edited = store.getRoutine("rt_hist")!!
+            assertEquals("PR Triage Updated", edited.title)
+            assertFalse(edited.silentUnlessNotable)
+            assertEquals(50, store.listRoutineRuns("rt_hist").size)
+
+            // Deleting the routine must cascade-delete all routine_runs
+            assertTrue(store.deleteRoutine("rt_hist"))
+            assertTrue(store.listRoutineRuns("rt_hist").isEmpty())
+            assertNull(store.listRoutineRunCounts()["rt_hist"])
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun migratesV2DatabaseToV3PreservingExistingRoutines() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbFile = context.getDatabasePath(AgyntDbHelper.DB_NAME)
+        if (dbFile.exists()) dbFile.delete()
+        dbFile.parentFile?.mkdirs()
+
+        // Create a v2 database with the exact v2 routines schema (no silent_unless_notable, no routine_runs)
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            rawDb.execSQL(
+                """
+                CREATE TABLE routines (
+                    routine_id           TEXT PRIMARY KEY,
+                    title                TEXT NOT NULL,
+                    prompt               TEXT NOT NULL,
+                    target_mode          TEXT NOT NULL DEFAULT 'assistant_local',
+                    project_id           TEXT,
+                    cron_or_schedule     TEXT NOT NULL,
+                    enabled              INTEGER NOT NULL DEFAULT 1,
+                    require_wifi         INTEGER NOT NULL DEFAULT 0,
+                    require_charging     INTEGER NOT NULL DEFAULT 0,
+                    last_run_at          TEXT,
+                    last_status          TEXT,
+                    last_summary         TEXT,
+                    last_conversation_id TEXT,
+                    created_at           TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO routines (routine_id, title, prompt, cron_or_schedule, enabled, created_at)
+                VALUES
+                    ('rt_v2_daily', 'Daily Brief', 'Summarize day', 'daily@07:30', 1, '2026-12-01T00:00:00Z'),
+                    ('rt_v2_week', 'Work Check', 'Check standup', 'weekdays@09:00', 1, '2026-12-01T00:00:00Z'),
+                    ('rt_v2_int', 'Pulse', 'Check inbox', 'every:6h', 1, '2026-12-01T00:00:00Z')
+                """.trimIndent(),
+            )
+            rawDb.version = 2
+        } finally {
+            rawDb.close()
+        }
+
+        // Opening via AgyntDbHelper (version 3) must migrate cleanly without losing existing routines
+        val helper = AgyntDbHelper(context)
+        val store = RoutineStore(helper)
+        try {
+            val migrated = store.listRoutines()
+            assertEquals(3, migrated.size)
+            val daily = store.getRoutine("rt_v2_daily")!!
+            assertEquals("daily@07:30", daily.cronOrSchedule)
+            assertFalse(daily.silentUnlessNotable)
+            assertEquals("weekdays@09:00", store.getRoutine("rt_v2_week")!!.cronOrSchedule)
+            assertEquals("every:6h", store.getRoutine("rt_v2_int")!!.cronOrSchedule)
+
+            // Verify routine_runs table is usable immediately after migration
+            store.recordRunResult("rt_v2_daily", "2026-12-29T07:30:00Z", "silent", "No alert needed ([SILENT]).", null)
+            val runs = store.listRoutineRuns("rt_v2_daily")
+            assertEquals(1, runs.size)
+            assertEquals("silent", runs.first().status)
         } finally {
             helper.close()
         }
