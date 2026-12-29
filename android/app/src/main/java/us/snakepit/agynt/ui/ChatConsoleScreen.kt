@@ -1,9 +1,14 @@
 package us.snakepit.agynt.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,26 +32,37 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.ForkRight
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -75,10 +91,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import us.snakepit.agynt.acp.ConfigOption
@@ -141,7 +164,11 @@ fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
     return out
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(
+    ExperimentalMaterial3Api::class,
+    ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalFoundationApi::class,
+)
 @Composable
 fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
@@ -154,6 +181,7 @@ fun ChatConsoleScreen(
     isReconnecting: Boolean,
     runtimeAwake: Boolean,
     draftText: String,
+    statusMessage: String?,
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
@@ -166,6 +194,15 @@ fun ChatConsoleScreen(
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
+    onEditAndResend: (String, String) -> Unit,
+    onRegenerateMessage: (String) -> Unit,
+    onForkAtMessage: (String) -> Unit,
+    onDeleteMessage: (String) -> Unit,
+    onSaveToMemory: (String) -> Unit,
+    onSaveAsNote: (String, String) -> Unit,
+    onReadAloudMessage: (String, String) -> Unit,
+    onStopReadAloud: () -> Unit,
+    onClearStatusMessage: () -> Unit,
     onCancelTurn: () -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: (String) -> Unit,
@@ -193,15 +230,26 @@ fun ChatConsoleScreen(
     onOpenMind: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var showMenu by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
     var fileFilter by remember { mutableStateOf("") }
+    var actionSheetItem by remember { mutableStateOf<TimelineItem?>(null) }
+    var quotedMessage by remember { mutableStateOf<TimelineItem?>(null) }
+    var editingMessage by remember { mutableStateOf<TimelineItem.UserMessage?>(null) }
+    var draftBeforeEdit by remember { mutableStateOf("") }
+    var saveToMemoryText by remember { mutableStateOf<String?>(null) }
+    var pendingTruncateAction by remember { mutableStateOf<PendingTruncateAction?>(null) }
     val listState = rememberLazyListState()
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
+    val lastAssistantId = remember(sessionState.items) {
+        sessionState.items.lastOrNull { it is TimelineItem.AssistantMessage }?.id
+    }
 
     LaunchedEffect(displayEntries.size) {
         if (displayEntries.isNotEmpty()) {
@@ -209,7 +257,31 @@ fun ChatConsoleScreen(
         }
     }
 
+    LaunchedEffect(statusMessage) {
+        if (!statusMessage.isNullOrBlank()) {
+            delay(3_500L)
+            onClearStatusMessage()
+        }
+    }
+
     val isStreaming = sessionState.status == "streaming" || sessionState.status == "connecting"
+
+    val copyToClipboard: (String) -> Unit = { text ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("message", text))
+    }
+
+    val triggerRegenerate: (TimelineItem.AssistantMessage) -> Unit = { assistantMsg ->
+        val plan = MessageActionsHelper.computeRegenerateRewind(sessionState.items, assistantMsg.id)
+        if (plan != null && plan.truncatesLaterTurns) {
+            pendingTruncateAction = PendingTruncateAction.Regenerate(
+                messageId = assistantMsg.id,
+                truncatedCount = plan.truncatedMessageCount,
+            )
+        } else {
+            onRegenerateMessage(assistantMsg.id)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -447,8 +519,50 @@ fun ChatConsoleScreen(
                         mono = true,
                     )
                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
-                        is TimelineItem.UserMessage -> ChatUserBubble(item.text)
-                        is TimelineItem.AssistantMessage -> MarkdownContent(item.text)
+                        is TimelineItem.UserMessage -> ChatUserBubble(
+                            text = item.text,
+                            onLongPress = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                actionSheetItem = item
+                            },
+                        )
+                        is TimelineItem.AssistantMessage -> {
+                            val isItemStreaming = isStreaming && item.id == lastAssistantId
+                            val isItemSpeaking = voiceState.speakingMessageId == item.id
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .combinedClickable(
+                                            onClick = {},
+                                            onLongClickLabel = "Message actions",
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                actionSheetItem = item
+                                            },
+                                        ),
+                                ) {
+                                    MarkdownContent(item.text)
+                                }
+                                if (!isItemStreaming) {
+                                    AssistantMessageActionRow(
+                                        messageId = item.id,
+                                        isSpeaking = isItemSpeaking,
+                                        isStreaming = isStreaming,
+                                        onCopy = { copyToClipboard(item.text) },
+                                        onToggleReadAloud = {
+                                            if (isItemSpeaking) {
+                                                onStopReadAloud()
+                                            } else {
+                                                onReadAloudMessage(item.id, item.text)
+                                            }
+                                        },
+                                        onRegenerate = { triggerRegenerate(item) },
+                                        onMore = { actionSheetItem = item },
+                                    )
+                                }
+                            }
+                        }
                         is TimelineItem.ThoughtBlock -> ChatExpandableChip(
                             icon = {
                                 Icon(
@@ -553,12 +667,49 @@ fun ChatConsoleScreen(
                     onEndCall = onStopVoiceMode,
                 )
             }
+            if (!statusMessage.isNullOrBlank()) {
+                ChatStatusConfirmationBanner(
+                    message = statusMessage,
+                    onDismiss = onClearStatusMessage,
+                )
+            }
+            editingMessage?.let { editing ->
+                val hasLaterTurns = remember(sessionState.items, editing.id) {
+                    MessageActionsHelper.computeEditRewind(sessionState.items, editing.id, draftText)
+                        ?.truncatesLaterTurns == true
+                }
+                InlineEditBanner(
+                    truncatesLaterTurns = hasLaterTurns,
+                    onCancel = {
+                        editingMessage = null
+                        onDraftChange(draftBeforeEdit)
+                        draftBeforeEdit = ""
+                    },
+                )
+            }
+            quotedMessage?.let { quoted ->
+                val quoteLabel = if (quoted is TimelineItem.UserMessage) "Replying to You" else "Replying to Agynt"
+                val quoteBody = when (quoted) {
+                    is TimelineItem.UserMessage -> quoted.text
+                    is TimelineItem.AssistantMessage -> quoted.text
+                    else -> ""
+                }
+                DockedQuotePreviewBar(
+                    label = quoteLabel,
+                    previewText = quoteBody,
+                    onDismiss = { quotedMessage = null },
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.dock)
                     .background(colors.stratumBase)
-                    .border(1.dp, colors.hairline, AgyntShapes.dock)
+                    .border(
+                        1.dp,
+                        if (editingMessage != null) colors.signalAmber else colors.hairline,
+                        AgyntShapes.dock,
+                    )
                     .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -571,7 +722,7 @@ fun ChatConsoleScreen(
                 ) {
                     if (draftText.isEmpty()) {
                         Text(
-                            text = "Message Agynt...",
+                            text = if (editingMessage != null) "Edit message..." else "Message Agynt...",
                             style = AgyntTextStyles.bodyProse,
                             color = colors.inkMuted,
                         )
@@ -619,7 +770,38 @@ fun ChatConsoleScreen(
                     IconButton(
                         onClick = {
                             val text = draftText.trim()
-                            if (text.isNotEmpty()) {
+                            if (text.isEmpty()) return@IconButton
+                            val editing = editingMessage
+                            if (editing != null) {
+                                val plan = MessageActionsHelper.computeEditRewind(
+                                    sessionState.items,
+                                    editing.id,
+                                    text,
+                                )
+                                if (plan != null && plan.truncatesLaterTurns) {
+                                    pendingTruncateAction = PendingTruncateAction.EditAndResend(
+                                        messageId = editing.id,
+                                        editedText = text,
+                                        truncatedCount = plan.truncatedMessageCount,
+                                    )
+                                } else {
+                                    editingMessage = null
+                                    draftBeforeEdit = ""
+                                    onDraftChange("")
+                                    onEditAndResend(editing.id, text)
+                                }
+                                return@IconButton
+                            }
+                            val quoted = quotedMessage
+                            if (quoted != null) {
+                                val quoteText = when (quoted) {
+                                    is TimelineItem.UserMessage -> quoted.text
+                                    is TimelineItem.AssistantMessage -> quoted.text
+                                    else -> ""
+                                }
+                                quotedMessage = null
+                                onSendPrompt(MessageActionsHelper.formatQuotedPrompt(quoteText, text))
+                            } else {
                                 onSendPrompt(text)
                             }
                         },
@@ -627,11 +809,17 @@ fun ChatConsoleScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (draftText.isNotBlank()) colors.signalSky else colors.stratumRaised),
+                            .background(
+                                when {
+                                    draftText.isBlank() -> colors.stratumRaised
+                                    editingMessage != null -> colors.signalAmber
+                                    else -> colors.signalSky
+                                },
+                            ),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ArrowUpward,
-                            contentDescription = "Send",
+                            imageVector = if (editingMessage != null) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
+                            contentDescription = if (editingMessage != null) "Save and resend" else "Send",
                             tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
                         )
                     }
@@ -756,6 +944,570 @@ fun ChatConsoleScreen(
             }
         }
     }
+
+    actionSheetItem?.let { targetItem ->
+        val itemText = when (targetItem) {
+            is TimelineItem.UserMessage -> targetItem.text
+            is TimelineItem.AssistantMessage -> targetItem.text
+            else -> ""
+        }
+        val isSpeakingThis = voiceState.speakingMessageId == targetItem.id
+        ModalBottomSheet(
+            onDismissRequest = { actionSheetItem = null },
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            MessageActionsBottomSheetContent(
+                item = targetItem,
+                isStreaming = isStreaming,
+                isSpeaking = isSpeakingThis,
+                onCopy = {
+                    copyToClipboard(itemText)
+                    actionSheetItem = null
+                },
+                onQuote = {
+                    if (editingMessage != null) {
+                        editingMessage = null
+                        onDraftChange(draftBeforeEdit)
+                        draftBeforeEdit = ""
+                    }
+                    quotedMessage = targetItem
+                    actionSheetItem = null
+                },
+                onEditAndResend = {
+                    if (targetItem is TimelineItem.UserMessage && !isStreaming) {
+                        quotedMessage = null
+                        if (editingMessage == null) {
+                            draftBeforeEdit = draftText
+                        }
+                        editingMessage = targetItem
+                        onDraftChange(targetItem.text)
+                        actionSheetItem = null
+                    }
+                },
+                onRegenerate = {
+                    if (targetItem is TimelineItem.AssistantMessage && !isStreaming) {
+                        actionSheetItem = null
+                        triggerRegenerate(targetItem)
+                    }
+                },
+                onFork = {
+                    actionSheetItem = null
+                    onForkAtMessage(targetItem.id)
+                },
+                onSaveToMemory = {
+                    actionSheetItem = null
+                    saveToMemoryText = itemText
+                },
+                onToggleReadAloud = {
+                    actionSheetItem = null
+                    if (isSpeakingThis) {
+                        onStopReadAloud()
+                    } else {
+                        onReadAloudMessage(targetItem.id, itemText)
+                    }
+                },
+                onDelete = {
+                    if (!isStreaming) {
+                        if (editingMessage?.id == targetItem.id) {
+                            editingMessage = null
+                            onDraftChange(draftBeforeEdit)
+                            draftBeforeEdit = ""
+                        }
+                        if (quotedMessage?.id == targetItem.id) {
+                            quotedMessage = null
+                        }
+                        actionSheetItem = null
+                        onDeleteMessage(targetItem.id)
+                    }
+                },
+            )
+        }
+    }
+
+    pendingTruncateAction?.let { pending ->
+        val isEdit = pending is PendingTruncateAction.EditAndResend
+        val count = pending.truncatedCount
+        AlertDialog(
+            onDismissRequest = { pendingTruncateAction = null },
+            containerColor = colors.stratumRaised,
+            title = {
+                Text(
+                    text = if (isEdit) "Edit & resend?" else "Regenerate reply?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = "This will replace $count later message${if (count == 1) "" else "s"} in this conversation and start a fresh response from this turn.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when (pending) {
+                            is PendingTruncateAction.EditAndResend -> {
+                                editingMessage = null
+                                draftBeforeEdit = ""
+                                onDraftChange("")
+                                onEditAndResend(pending.messageId, pending.editedText)
+                            }
+                            is PendingTruncateAction.Regenerate -> {
+                                onRegenerateMessage(pending.messageId)
+                            }
+                        }
+                        pendingTruncateAction = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isEdit) colors.signalAmber else colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text(if (isEdit) "Edit & resend" else "Regenerate")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingTruncateAction = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    saveToMemoryText?.let { memoryText ->
+        var noteTitle by remember(memoryText) {
+            mutableStateOf(MessageActionsHelper.deriveNoteTitle(memoryText))
+        }
+        AlertDialog(
+            onDismissRequest = { saveToMemoryText = null },
+            containerColor = colors.stratumRaised,
+            title = {
+                Text(
+                    text = "Save to memory",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Append this message to MEMORY.md or create a standalone note in notes/.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    OutlinedTextField(
+                        value = noteTitle,
+                        onValueChange = { noteTitle = it },
+                        label = { Text("Note title (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            onSaveToMemory(memoryText)
+                            saveToMemoryText = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalSky,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text("Append to MEMORY.md")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onSaveAsNote(noteTitle, memoryText)
+                            saveToMemoryText = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Create note in notes/", color = colors.inkPrimary)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { saveToMemoryText = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+}
+
+private sealed interface PendingTruncateAction {
+    val truncatedCount: Int
+
+    data class EditAndResend(
+        val messageId: String,
+        val editedText: String,
+        override val truncatedCount: Int,
+    ) : PendingTruncateAction
+
+    data class Regenerate(
+        val messageId: String,
+        override val truncatedCount: Int,
+    ) : PendingTruncateAction
+}
+
+@Composable
+private fun AssistantMessageActionRow(
+    messageId: String,
+    isSpeaking: Boolean,
+    isStreaming: Boolean,
+    onCopy: () -> Unit,
+    onToggleReadAloud: () -> Unit,
+    onRegenerate: () -> Unit,
+    onMore: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var copied by remember(messageId) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        IconButton(
+            onClick = {
+                onCopy()
+                copied = true
+            },
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                contentDescription = if (copied) "Copied" else "Copy",
+                tint = if (copied) colors.signalEmerald else colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        IconButton(
+            onClick = onToggleReadAloud,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = if (isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                contentDescription = if (isSpeaking) "Stop reading" else "Read aloud",
+                tint = if (isSpeaking) colors.signalSky else colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        IconButton(
+            onClick = onRegenerate,
+            enabled = !isStreaming,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = "Regenerate",
+                tint = if (isStreaming) colors.inkMuted else colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        IconButton(
+            onClick = onMore,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreHoriz,
+                contentDescription = "More actions",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessageActionsBottomSheetContent(
+    item: TimelineItem,
+    isStreaming: Boolean,
+    isSpeaking: Boolean,
+    onCopy: () -> Unit,
+    onQuote: () -> Unit,
+    onEditAndResend: () -> Unit,
+    onRegenerate: () -> Unit,
+    onFork: () -> Unit,
+    onSaveToMemory: () -> Unit,
+    onToggleReadAloud: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = "Message actions",
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.inkPrimary,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+        MessageActionSheetRow(
+            icon = Icons.Rounded.ContentCopy,
+            label = "Copy message",
+            onClick = onCopy,
+        )
+        MessageActionSheetRow(
+            icon = Icons.Rounded.FormatQuote,
+            label = "Quote to reply",
+            onClick = onQuote,
+        )
+        if (item is TimelineItem.UserMessage) {
+            MessageActionSheetRow(
+                icon = Icons.Rounded.Edit,
+                label = "Edit & resend",
+                enabled = !isStreaming,
+                onClick = onEditAndResend,
+            )
+        }
+        if (item is TimelineItem.AssistantMessage) {
+            MessageActionSheetRow(
+                icon = Icons.Rounded.Refresh,
+                label = "Regenerate",
+                enabled = !isStreaming,
+                onClick = onRegenerate,
+            )
+        }
+        MessageActionSheetRow(
+            icon = Icons.Rounded.ForkRight,
+            label = "Fork to new chat",
+            onClick = onFork,
+        )
+        MessageActionSheetRow(
+            icon = Icons.Rounded.AutoAwesome,
+            label = "Save to memory",
+            iconTint = colors.signalSky,
+            onClick = onSaveToMemory,
+        )
+        MessageActionSheetRow(
+            icon = if (isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+            label = if (isSpeaking) "Stop reading" else "Read aloud",
+            iconTint = if (isSpeaking) colors.signalSky else colors.inkSecondary,
+            onClick = onToggleReadAloud,
+        )
+        Spacer(Modifier.height(4.dp))
+        MessageActionSheetRow(
+            icon = Icons.Rounded.Delete,
+            label = "Delete message",
+            iconTint = colors.signalCrimson,
+            labelColor = colors.signalCrimson,
+            enabled = !isStreaming,
+            onClick = onDelete,
+        )
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun MessageActionSheetRow(
+    icon: ImageVector,
+    label: String,
+    iconTint: Color = AgyntTheme.colors.inkSecondary,
+    labelColor: Color = AgyntTheme.colors.inkPrimary,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.compactRow)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = labelColor,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun DockedQuotePreviewBar(
+    label: String,
+    previewText: String,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(34.dp)
+                .clip(AgyntShapes.pill)
+                .background(colors.signalSky),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.signalSky,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = AgyntMarkdownParser.toPlainPreview(previewText, 120),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Clear quote",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineEditBanner(
+    truncatesLaterTurns: Boolean,
+    onCancel: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.signalAmberDim)
+            .border(1.dp, colors.signalAmber, AgyntShapes.compactRow)
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Edit,
+            contentDescription = null,
+            tint = colors.signalAmber,
+            modifier = Modifier.size(18.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = "Editing message",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.signalAmber,
+            )
+            if (truncatesLaterTurns) {
+                Text(
+                    text = "Resending will replace later turns",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
+            }
+        }
+        IconButton(
+            onClick = onCancel,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Cancel edit",
+                tint = colors.inkPrimary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatStatusConfirmationBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.inkPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss status",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
 }
 
 @Composable
@@ -854,8 +1606,12 @@ private fun ModelOptionsSheet(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChatUserBubble(text: String) {
+private fun ChatUserBubble(
+    text: String,
+    onLongPress: () -> Unit = {},
+) {
     val colors = AgyntTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -866,13 +1622,20 @@ private fun ChatUserBubble(text: String) {
                 .widthIn(max = 300.dp)
                 .clip(AgyntShapes.userBubble)
                 .background(colors.stratumUser)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClickLabel = "Message actions",
+                    onLongClick = onLongPress,
+                )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            Text(
-                text = text,
-                style = AgyntTextStyles.bodyProse,
-                color = colors.inkPrimary,
-            )
+            SelectionContainer {
+                Text(
+                    text = text,
+                    style = AgyntTextStyles.bodyProse,
+                    color = colors.inkPrimary,
+                )
+            }
         }
     }
 }
