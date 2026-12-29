@@ -70,9 +70,14 @@ import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.voice.AndroidVoiceEngine
 import us.snakepit.agynt.voice.VoiceCommandParser
+import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
+import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import us.snakepit.agynt.voice.VoiceRecoveryMode
+import us.snakepit.agynt.voice.VoiceTurnAction
+import us.snakepit.agynt.voice.VoiceTurnCoordinator
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.io.File
 import java.util.UUID
@@ -150,13 +155,16 @@ class AgyntViewModel internal constructor(
     val detectedPushDistributor: StateFlow<UnifiedPushDistributor?> = _detectedPushDistributor.asStateFlow()
     val pendingActionGuard: StateFlow<PendingActionGuard?> = actionGuardBroker.pendingGuard
 
-    private val voiceEngine = AndroidVoiceEngine(
+    private val voiceEngine: AndroidVoiceEngine = AndroidVoiceEngine(
         context = app,
         initialSpeed = preferences.voiceSpeed.value,
         initialVoiceId = preferences.voiceId.value,
         onVoiceModeUtterance = { utterance -> handleVoiceUtterance(utterance) },
-        onVoiceError = { msg -> _statusMessage.value = msg },
-        onVoiceRecoveryError = { banner -> _voiceRecoveryBanner.value = banner },
+        onVoiceRecoveryError = { banner ->
+            if (!voiceEngine.state.value.isActive) {
+                _voiceRecoveryBanner.value = banner
+            }
+        },
         onSpeedChanged = { speed -> preferences.setVoiceSpeed(speed) },
         onVoiceSelected = { id -> preferences.setVoiceId(id) },
     )
@@ -390,20 +398,35 @@ class AgyntViewModel internal constructor(
                     val needsApproval = guard != null || st.status == "awaiting_approval"
                     val busy = needsApproval || st.status == "streaming" || st.status == "connecting"
 
-                    // Auto-speak completed assistant reply in Voice Mode
-                    if (voiceEngine.state.value.isActive) {
-                        if (st.status == "streaming" || st.status == "connecting") {
-                            wasStreamingForVoice = true
-                            voiceEngine.setWorkingHint("Thinking...")
-                        } else if (wasStreamingForVoice && st.status == "idle") {
-                            wasStreamingForVoice = false
-                            val lastAssistant = st.items.lastOrNull { it is TimelineItem.AssistantMessage } as? TimelineItem.AssistantMessage
-                            if (lastAssistant != null && lastAssistant.id != lastSpokenMessageId) {
-                                lastSpokenMessageId = lastAssistant.id
-                                voiceEngine.speak(lastAssistant.text)
+                    // Auto-speak completed assistant reply in Voice Mode and recover from stalls
+                    val voiceSt = voiceEngine.state.value
+                    if (voiceSt.isActive) {
+                        val lastAssistant = st.items.lastOrNull { it is TimelineItem.AssistantMessage } as? TimelineItem.AssistantMessage
+                        when (
+                            val action = VoiceTurnCoordinator.resolve(
+                                status = st.status,
+                                needsApproval = needsApproval,
+                                wasStreamingForVoice = wasStreamingForVoice,
+                                isEngineProcessing = voiceSt.phase == VoiceModePhase.PROCESSING,
+                                lastAssistantId = lastAssistant?.id,
+                                lastAssistantText = lastAssistant?.text,
+                                lastSpokenMessageId = lastSpokenMessageId,
+                            )
+                        ) {
+                            is VoiceTurnAction.KeepWorking -> {
+                                wasStreamingForVoice = true
+                                voiceEngine.setWorkingHint(action.hint)
                             }
-                        } else if (needsApproval) {
-                            voiceEngine.setWorkingHint("Waiting for your approval...")
+                            is VoiceTurnAction.Speak -> {
+                                wasStreamingForVoice = false
+                                lastSpokenMessageId = action.messageId
+                                voiceEngine.speak(action.text)
+                            }
+                            VoiceTurnAction.ResumeListening -> {
+                                wasStreamingForVoice = false
+                                voiceEngine.resumeListening()
+                            }
+                            VoiceTurnAction.None -> Unit
                         }
                     } else {
                         wasStreamingForVoice = false
@@ -1346,6 +1369,10 @@ class AgyntViewModel internal constructor(
                 localController.sendPrompt(trimmed)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to start local agy session."
+                if (voiceEngine.state.value.isActive) {
+                    wasStreamingForVoice = false
+                    voiceEngine.resumeListening()
+                }
             }
         }
     }
@@ -1357,10 +1384,18 @@ class AgyntViewModel internal constructor(
             withContext(Dispatchers.IO) { conversationStore.clearDraft(conversationId) }
             val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
                 _statusMessage.value = "Remote host no longer exists."
+                if (voiceEngine.state.value.isActive) {
+                    wasStreamingForVoice = false
+                    voiceEngine.resumeListening()
+                }
                 return@launch
             }
             val auth = loadAuthForHost(host) ?: run {
                 _statusMessage.value = "SSH key not found in vault."
+                if (voiceEngine.state.value.isActive) {
+                    wasStreamingForVoice = false
+                    voiceEngine.resumeListening()
+                }
                 return@launch
             }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
@@ -1396,6 +1431,10 @@ class AgyntViewModel internal constructor(
                 ctrl.sendPrompt(prompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "SSH connection failed."
+                if (voiceEngine.state.value.isActive) {
+                    wasStreamingForVoice = false
+                    voiceEngine.resumeListening()
+                }
             }
         }
     }
@@ -1675,6 +1714,10 @@ class AgyntViewModel internal constructor(
         actionGuardBroker.cancelAll()
         detachedJob?.cancel()
         viewModelScope.launch { currentController().cancelTurn() }
+        if (voiceEngine.state.value.isActive && voiceEngine.state.value.phase == VoiceModePhase.PROCESSING) {
+            wasStreamingForVoice = false
+            voiceEngine.resumeListening()
+        }
     }
 
     fun selectConfigOption(configId: String, value: String) {
@@ -1923,6 +1966,10 @@ class AgyntViewModel internal constructor(
                 ctrl.sendPrompt(prompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Cloud agent request failed."
+                if (voiceEngine.state.value.isActive) {
+                    wasStreamingForVoice = false
+                    voiceEngine.resumeListening()
+                }
             }
         }
     }
@@ -2005,6 +2052,13 @@ class AgyntViewModel internal constructor(
     fun setShowVoicePicker(show: Boolean) = voiceEngine.setShowVoicePicker(show)
     fun selectVoice(voiceId: String) = voiceEngine.selectVoice(voiceId)
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeakingAndListen()
+    fun retryVoiceListening() = voiceEngine.retryListening()
+    fun onAudioPermissionDenied(permanentlyDenied: Boolean) {
+        _voiceRecoveryBanner.value = VoiceErrorMapper.toPermissionDeniedBanner(
+            permanentlyDenied = permanentlyDenied,
+            mode = VoiceRecoveryMode.VOICE,
+        )
+    }
     fun dismissVoiceRecoveryBanner() { _voiceRecoveryBanner.value = null }
 
     private fun handleVoiceUtterance(utterance: String) {

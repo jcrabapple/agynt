@@ -197,6 +197,7 @@ fun ChatConsoleScreen(
     onSetShowVoicePicker: (Boolean) -> Unit,
     onSelectVoice: (String) -> Unit,
     onInterruptVoiceSpeaking: () -> Unit,
+    onRetryVoiceListening: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -249,6 +250,7 @@ fun ChatConsoleScreen(
         onSetShowVoicePicker = onSetShowVoicePicker,
         onSelectVoice = onSelectVoice,
         onInterruptVoiceSpeaking = onInterruptVoiceSpeaking,
+        onRetryVoiceListening = onRetryVoiceListening,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
         onPruneBackups = onPruneBackups,
@@ -314,6 +316,7 @@ internal fun ChatConsoleScreenContent(
     onSetShowVoicePicker: (Boolean) -> Unit,
     onSelectVoice: (String) -> Unit,
     onInterruptVoiceSpeaking: () -> Unit,
+    onRetryVoiceListening: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -891,12 +894,14 @@ internal fun ChatConsoleScreenContent(
                 )
             }
 
-            voiceRecoveryBanner?.let { banner ->
-                VoiceRecoveryBanner(
-                    banner = banner,
-                    onAction = { onVoiceRecoveryAction(banner.action) },
-                    onDismiss = onDismissVoiceRecoveryBanner,
-                )
+            if (!voiceState.isActive) {
+                voiceRecoveryBanner?.let { banner ->
+                    VoiceRecoveryBanner(
+                        banner = banner,
+                        onAction = { onVoiceRecoveryAction(banner.action) },
+                        onDismiss = onDismissVoiceRecoveryBanner,
+                    )
+                }
             }
             if (voiceState.isActive) {
                 VoiceModeCallPanel(
@@ -907,6 +912,7 @@ internal fun ChatConsoleScreenContent(
                     onOpenVoicePicker = { onSetShowVoicePicker(true) },
                     onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
                     onInterruptSpeaking = onInterruptVoiceSpeaking,
+                    onRetryListening = onRetryVoiceListening,
                     onEndCall = onStopVoiceMode,
                 )
             }

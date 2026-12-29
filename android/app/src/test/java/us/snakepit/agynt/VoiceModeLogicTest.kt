@@ -3,14 +3,21 @@ package us.snakepit.agynt
 import android.speech.SpeechRecognizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.snakepit.agynt.voice.VoiceCommandParser
+import us.snakepit.agynt.voice.VoiceDescriptor
 import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
+import us.snakepit.agynt.voice.VoiceLabelFormatter
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryMode
+import us.snakepit.agynt.voice.VoiceRetryPolicy
 import us.snakepit.agynt.voice.VoiceSpeechFormatter
+import us.snakepit.agynt.voice.VoiceTurnAction
+import us.snakepit.agynt.voice.VoiceTurnCoordinator
+import java.util.Locale
 
 class VoiceModeLogicTest {
 
@@ -74,5 +81,122 @@ class VoiceModeLogicTest {
             VoiceRecoveryMode.DICTATE,
         )
         assertEquals(VoiceRecoveryAction.RETRY, retryBanner.action)
+    }
+
+    @Test
+    fun buildsPermissionDeniedBannerForRationaleAndPermanentDenial() {
+        val retryBanner = VoiceErrorMapper.toPermissionDeniedBanner(permanentlyDenied = false)
+        assertEquals(VoiceRecoveryAction.RETRY, retryBanner.action)
+        assertEquals("Retry", retryBanner.actionLabel)
+
+        val settingsBanner = VoiceErrorMapper.toPermissionDeniedBanner(permanentlyDenied = true)
+        assertEquals(VoiceRecoveryAction.OPEN_SETTINGS, settingsBanner.action)
+        assertEquals("Open Settings", settingsBanner.actionLabel)
+    }
+
+    @Test
+    fun computesExponentialBackoffCappedAtThreeRetries() {
+        assertEquals(1_000L, VoiceRetryPolicy.nextBackoffDelayMs(1))
+        assertEquals(2_000L, VoiceRetryPolicy.nextBackoffDelayMs(2))
+        assertEquals(4_000L, VoiceRetryPolicy.nextBackoffDelayMs(3))
+        assertNull(VoiceRetryPolicy.nextBackoffDelayMs(4))
+        assertNull(VoiceRetryPolicy.nextBackoffDelayMs(0))
+    }
+
+    @Test
+    fun formatsDistinctVoiceLabelsWithCountryTierAndDeduplication() {
+        val options = VoiceLabelFormatter.formatOptions(
+            voices = listOf(
+                VoiceDescriptor("en-us-x-sfg-local", Locale.US, isNetwork = false),
+                VoiceDescriptor("en-us-x-tpf-local", Locale.US, isNetwork = false),
+                VoiceDescriptor("en-us-x-sfg-network", Locale.US, isNetwork = true),
+                VoiceDescriptor("en-gb-x-rjs-local", Locale.UK, isNetwork = false),
+                VoiceDescriptor("en-US-language", Locale.US, isNetwork = false),
+                VoiceDescriptor("en_US_default", Locale.US, isNetwork = false),
+            ),
+            displayLocale = Locale.US,
+        )
+
+        assertEquals(6, options.size)
+        assertEquals(6, options.map { it.displayName }.toSet().size)
+        assertEquals("English (United States) · SFG · Local", options[0].displayName)
+        assertEquals("English (United States) · TPF · Local", options[1].displayName)
+        assertEquals("English (United States) · SFG · Network", options[2].displayName)
+        assertEquals("English (United Kingdom) · RJS · Local", options[3].displayName)
+        assertEquals("English (United States) · Local #1", options[4].displayName)
+        assertEquals("English (United States) · Local #2", options[5].displayName)
+    }
+
+    @Test
+    fun resolvesTurnTransitionsWithoutStrandingInProcessing() {
+        // Approval takes precedence even if session status is still streaming
+        assertEquals(
+            VoiceTurnAction.KeepWorking("Waiting for your approval..."),
+            VoiceTurnCoordinator.resolve(
+                status = "streaming",
+                needsApproval = true,
+                wasStreamingForVoice = true,
+                isEngineProcessing = true,
+                lastAssistantId = null,
+                lastAssistantText = null,
+                lastSpokenMessageId = null,
+            ),
+        )
+
+        // Error resumes listening
+        assertEquals(
+            VoiceTurnAction.ResumeListening,
+            VoiceTurnCoordinator.resolve(
+                status = "error",
+                needsApproval = false,
+                wasStreamingForVoice = true,
+                isEngineProcessing = true,
+                lastAssistantId = null,
+                lastAssistantText = null,
+                lastSpokenMessageId = null,
+            ),
+        )
+
+        // Cancelled turn (idle with no new assistant message) resumes listening
+        assertEquals(
+            VoiceTurnAction.ResumeListening,
+            VoiceTurnCoordinator.resolve(
+                status = "idle",
+                needsApproval = false,
+                wasStreamingForVoice = true,
+                isEngineProcessing = true,
+                lastAssistantId = "m1",
+                lastAssistantText = "Previous reply",
+                lastSpokenMessageId = "m1",
+            ),
+        )
+
+        // Empty assistant reply resumes listening
+        assertEquals(
+            VoiceTurnAction.ResumeListening,
+            VoiceTurnCoordinator.resolve(
+                status = "idle",
+                needsApproval = false,
+                wasStreamingForVoice = true,
+                isEngineProcessing = true,
+                lastAssistantId = "m2",
+                lastAssistantText = "   ",
+                lastSpokenMessageId = "m1",
+            ),
+        )
+
+        // Normal new assistant reply speaks
+        assertEquals(
+            VoiceTurnAction.Speak("m3", "You have two meetings."),
+            VoiceTurnCoordinator.resolve(
+                status = "idle",
+                needsApproval = false,
+                wasStreamingForVoice = true,
+                isEngineProcessing = true,
+                lastAssistantId = "m3",
+                lastAssistantText = "You have two meetings.",
+                lastSpokenMessageId = "m1",
+            ),
+        )
     }
 }

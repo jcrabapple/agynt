@@ -64,6 +64,8 @@ import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.voice.VoiceRecoveryAction
+import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
 private val starterPrompts = listOf(
     "Summarize what's in my memory files",
@@ -81,6 +83,9 @@ fun ChatsHubScreen(
     searchResults: List<ConversationSearchHit>,
     unreadInboxCount: Int,
     statusMessage: String?,
+    voiceRecoveryBanner: VoiceRecoveryBannerState? = null,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit = {},
+    onDismissVoiceRecoveryBanner: () -> Unit = {},
     onNewChat: () -> Unit,
     onStartVoiceMode: () -> Unit,
     onOpenInbox: () -> Unit,
@@ -316,6 +321,15 @@ fun ChatsHubScreen(
                     )
                 }
             }
+        }
+
+        voiceRecoveryBanner?.let { banner ->
+            VoiceRecoveryBanner(
+                banner = banner,
+                onAction = { onVoiceRecoveryAction(banner.action) },
+                onDismiss = onDismissVoiceRecoveryBanner,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
         }
 
         if (unreadInboxCount > 0 && !isSearching) {

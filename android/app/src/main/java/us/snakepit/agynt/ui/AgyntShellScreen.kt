@@ -155,6 +155,7 @@ fun AgyntShellRoute(
         bootstrapState = bootstrapState,
         vm = vm,
         onStartVoiceMode = onStartVoiceMode,
+        onVoiceRecoveryAction = onVoiceRecoveryAction,
     )
 }
 
@@ -163,6 +164,7 @@ private fun AgyntTabsRoute(
     bootstrapState: BootstrapState.Ready,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
     val colors = AgyntTheme.colors
     val currentTab by vm.currentTab.collectAsState()
@@ -177,6 +179,7 @@ private fun AgyntTabsRoute(
                 agyVersion = bootstrapState.agyVersion,
                 vm = vm,
                 onStartVoiceMode = onStartVoiceMode,
+                onVoiceRecoveryAction = onVoiceRecoveryAction,
             )
             AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
             AgyntTab.MIND -> MindRoute(
@@ -309,6 +312,7 @@ private fun ChatConsoleRoute(
         onSetShowVoicePicker = vm::setShowVoicePicker,
         onSelectVoice = vm::selectVoice,
         onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
+        onRetryVoiceListening = vm::retryVoiceListening,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onPruneBackups = vm::pruneOldBackups,
@@ -350,6 +354,7 @@ private fun ChatsHubRoute(
     agyVersion: String,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val conversations by vm.conversations.collectAsState()
@@ -358,6 +363,8 @@ private fun ChatsHubRoute(
     val chatSearchResults by vm.chatSearchResults.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
+    val voiceState by vm.voiceState.collectAsState()
+    val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onStartWithPrompt: (String) -> Unit = remember(vm) { { prompt -> vm.startNewConversation(prompt) } }
@@ -382,6 +389,9 @@ private fun ChatsHubRoute(
         searchResults = chatSearchResults,
         unreadInboxCount = unreadInboxCount,
         statusMessage = statusMessage,
+        voiceRecoveryBanner = if (!voiceState.isActive) voiceRecoveryBanner else null,
+        onVoiceRecoveryAction = onVoiceRecoveryAction,
+        onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onNewChat = onNewChat,
         onStartVoiceMode = onStartVoiceMode,
         onOpenInbox = onOpenInbox,

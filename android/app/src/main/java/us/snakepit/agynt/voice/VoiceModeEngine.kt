@@ -52,6 +52,7 @@ data class VoiceModeUiState(
     val availableVoices: List<VoiceOption> = emptyList(),
     val showVoicePicker: Boolean = false,
     val errorMessage: String? = null,
+    val isRetryPaused: Boolean = false,
 )
 
 enum class VoiceRecoveryAction {
@@ -75,11 +76,142 @@ data class VoiceRecoveryBannerState(
     },
 )
 
+object VoiceRetryPolicy {
+    const val MAX_AUTO_RETRIES = 3
+    private val BACKOFF_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
+
+    fun nextBackoffDelayMs(consecutiveErrors: Int): Long? {
+        if (consecutiveErrors <= 0 || consecutiveErrors > MAX_AUTO_RETRIES) return null
+        return BACKOFF_DELAYS_MS[consecutiveErrors - 1]
+    }
+}
+
+data class VoiceDescriptor(
+    val id: String,
+    val locale: Locale,
+    val isNetwork: Boolean,
+)
+
+object VoiceLabelFormatter {
+    private val ignoredTokens = setOf("x", "local", "network", "language", "default", "tts")
+
+    fun formatOptions(
+        voices: List<VoiceDescriptor>,
+        displayLocale: Locale = Locale.getDefault(),
+    ): List<VoiceOption> {
+        val baseLabels = voices.map { v ->
+            val language = v.locale.getDisplayLanguage(displayLocale)
+                .ifBlank { v.locale.language }
+                .replaceFirstChar { it.titlecase(displayLocale) }
+            val country = v.locale.getDisplayCountry(displayLocale).takeIf { it.isNotBlank() }
+            val localePart = if (country != null) "$language ($country)" else language
+            val tier = if (v.isNetwork) "Network" else "Local"
+            val variant = extractVariantToken(v.id, v.locale)
+            val label = if (variant != null) {
+                "$localePart · $variant · $tier"
+            } else {
+                "$localePart · $tier"
+            }
+            v to label
+        }
+
+        val totals = baseLabels.groupingBy { it.second }.eachCount()
+        val seen = mutableMapOf<String, Int>()
+        return baseLabels.map { (v, base) ->
+            val finalLabel = if ((totals[base] ?: 0) > 1) {
+                val n = (seen[base] ?: 0) + 1
+                seen[base] = n
+                "$base #$n"
+            } else {
+                base
+            }
+            VoiceOption(
+                id = v.id,
+                displayName = finalLabel,
+                localeTag = v.locale.toLanguageTag(),
+            )
+        }
+    }
+
+    private fun extractVariantToken(voiceId: String, locale: Locale): String? {
+        val langLower = locale.language.lowercase(Locale.US)
+        val countryLower = locale.country.lowercase(Locale.US)
+        val tokens = voiceId
+            .split('-', '_')
+            .map { it.trim() }
+            .filter { token ->
+                if (token.isEmpty()) return@filter false
+                val low = token.lowercase(Locale.US)
+                low !in ignoredTokens && low != langLower && low != countryLower
+            }
+        if (tokens.isEmpty()) return null
+        val chosen = tokens.last()
+        return if (chosen.length <= 4 && chosen.all { it.isLetterOrDigit() }) {
+            chosen.uppercase(Locale.US)
+        } else {
+            chosen.replaceFirstChar { it.titlecase(Locale.US) }
+        }
+    }
+}
+
+sealed interface VoiceTurnAction {
+    data object None : VoiceTurnAction
+    data class KeepWorking(val hint: String) : VoiceTurnAction
+    data class Speak(val messageId: String, val text: String) : VoiceTurnAction
+    data object ResumeListening : VoiceTurnAction
+}
+
+object VoiceTurnCoordinator {
+    fun resolve(
+        status: String,
+        needsApproval: Boolean,
+        wasStreamingForVoice: Boolean,
+        isEngineProcessing: Boolean,
+        lastAssistantId: String?,
+        lastAssistantText: String?,
+        lastSpokenMessageId: String?,
+    ): VoiceTurnAction {
+        if (needsApproval) {
+            return VoiceTurnAction.KeepWorking("Waiting for your approval...")
+        }
+        if (status == "streaming" || status == "connecting") {
+            return VoiceTurnAction.KeepWorking("Thinking...")
+        }
+        if (status == "error") {
+            return if (wasStreamingForVoice || isEngineProcessing) {
+                VoiceTurnAction.ResumeListening
+            } else {
+                VoiceTurnAction.None
+            }
+        }
+        if (wasStreamingForVoice && status == "idle") {
+            val text = lastAssistantText.orEmpty()
+            val hasNewMessage = lastAssistantId != null && lastAssistantId != lastSpokenMessageId
+            if (hasNewMessage && VoiceSpeechFormatter.toSpokenText(text).isNotBlank()) {
+                return VoiceTurnAction.Speak(lastAssistantId, text)
+            }
+            return VoiceTurnAction.ResumeListening
+        }
+        return VoiceTurnAction.None
+    }
+}
+
 object VoiceErrorMapper {
     const val UNAVAILABLE_MESSAGE = "Speech recognition service is unavailable on this device."
     const val INIT_FAILED_MESSAGE = "Unable to initialize speech recognition on this device."
     const val START_FAILED_MESSAGE = "Couldn't start microphone listening. Please try again."
     const val PERMISSION_REQUIRED_MESSAGE = "Microphone access is needed for voice chat and dictation."
+    const val PERMISSION_PERMANENTLY_DENIED_MESSAGE =
+        "Microphone access is blocked. Enable it in Settings to use Voice Mode."
+
+    fun toPermissionDeniedBanner(
+        permanentlyDenied: Boolean,
+        mode: VoiceRecoveryMode = VoiceRecoveryMode.VOICE,
+    ): VoiceRecoveryBannerState = VoiceRecoveryBannerState(
+        message = if (permanentlyDenied) PERMISSION_PERMANENTLY_DENIED_MESSAGE else PERMISSION_REQUIRED_MESSAGE,
+        action = if (permanentlyDenied) VoiceRecoveryAction.OPEN_SETTINGS else VoiceRecoveryAction.RETRY,
+        mode = mode,
+    )
 
     fun toUserMessage(errorCode: Int): String = when (errorCode) {
         SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
@@ -259,6 +391,8 @@ class AndroidVoiceEngine(
     private var elapsedTicker: Runnable? = null
     private var voiceStartedAtMs: Long = 0L
     private var isRestartScheduled = false
+    private var pendingRestartRunnable: Runnable? = null
+    private var consecutiveErrorCount = 0
 
     @Volatile
     private var isReleased = false
@@ -298,7 +432,7 @@ class AndroidVoiceEngine(
                                         statusHint = if (it.micMuted) "Microphone muted" else "Listening. Ask anything.",
                                     )
                                 }
-                                if (!_state.value.micMuted) {
+                                if (!_state.value.micMuted && !_state.value.isRetryPaused) {
                                     startListeningInternal()
                                 }
                             }
@@ -338,24 +472,23 @@ class AndroidVoiceEngine(
     private fun refreshAvailableVoices() {
         val rawVoices: Set<Voice> = runCatching { tts?.voices.orEmpty() }.getOrDefault(emptySet())
         val localeLang = Locale.getDefault().language
-        val options = rawVoices
+        val descriptors = rawVoices
             .filter { !it.isNetworkConnectionRequired || it.locale.language == localeLang }
             .sortedWith(
                 compareByDescending<Voice> { it.locale.language == localeLang }
+                    .thenBy { it.locale.country }
+                    .thenBy { it.isNetworkConnectionRequired }
                     .thenBy { it.name },
             )
             .take(18)
-            .mapIndexed { idx, v ->
-                val pretty = v.name
-                    .substringAfterLast('-')
-                    .replace('_', ' ')
-                    .replaceFirstChar { it.uppercase() }
-                VoiceOption(
+            .map { v ->
+                VoiceDescriptor(
                     id = v.name,
-                    displayName = "Voice ${idx + 1} · ${v.locale.displayLanguage} ($pretty)",
-                    localeTag = v.locale.toLanguageTag(),
+                    locale = v.locale,
+                    isNetwork = v.isNetworkConnectionRequired,
                 )
             }
+        val options = VoiceLabelFormatter.formatOptions(descriptors)
         val currentId = runCatching { tts?.voice?.name }.getOrNull()
         _state.update {
             it.copy(
@@ -382,6 +515,7 @@ class AndroidVoiceEngine(
             }
             if (_state.value.isActive) {
                 initializeTtsIfNeeded()
+                consecutiveErrorCount = 0
                 _state.update {
                     it.copy(
                         isDictating = false,
@@ -389,6 +523,7 @@ class AndroidVoiceEngine(
                         phase = VoiceModePhase.CONNECTING,
                         statusHint = "Connecting...",
                         errorMessage = null,
+                        isRetryPaused = false,
                     )
                 }
                 if (startListeningInternal()) {
@@ -399,6 +534,7 @@ class AndroidVoiceEngine(
             }
             stopDictationInternal()
             initializeTtsIfNeeded()
+            consecutiveErrorCount = 0
             voiceStartedAtMs = System.currentTimeMillis()
             _state.update {
                 it.copy(
@@ -412,19 +548,29 @@ class AndroidVoiceEngine(
                     lastSpokenReply = "",
                     statusHint = "Connecting...",
                     errorMessage = null,
+                    isRetryPaused = false,
                 )
             }
             if (startListeningInternal()) {
                 startElapsedTimer()
             } else {
+                val failureMsg = _state.value.errorMessage ?: VoiceErrorMapper.START_FAILED_MESSAGE
                 voiceStartedAtMs = 0L
                 _state.update {
                     it.copy(
                         isActive = false,
                         phase = VoiceModePhase.IDLE,
                         statusHint = "Listening. Ask anything.",
+                        isRetryPaused = false,
                     )
                 }
+                reportError(
+                    VoiceRecoveryBannerState(
+                        message = failureMsg,
+                        action = VoiceRecoveryAction.RETRY,
+                        mode = VoiceRecoveryMode.VOICE,
+                    ),
+                )
             }
         }
     }
@@ -436,23 +582,29 @@ class AndroidVoiceEngine(
             _state.value.elapsedSeconds
         }
         mainHandler.post {
-            stopElapsedTimer()
-            stopListeningInternal()
-            tts?.stop()
-            voiceStartedAtMs = 0L
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    isDictating = false,
-                    phase = VoiceModePhase.IDLE,
-                    rmsLevel = 0f,
-                    partialTranscript = "",
-                    showVoicePicker = false,
-                    errorMessage = null,
-                )
-            }
+            stopVoiceModeInternal()
         }
         return duration
+    }
+
+    private fun stopVoiceModeInternal() {
+        stopElapsedTimer()
+        stopListeningInternal()
+        tts?.stop()
+        voiceStartedAtMs = 0L
+        consecutiveErrorCount = 0
+        _state.update {
+            it.copy(
+                isActive = false,
+                isDictating = false,
+                phase = VoiceModePhase.IDLE,
+                rmsLevel = 0f,
+                partialTranscript = "",
+                showVoicePicker = false,
+                errorMessage = null,
+                isRetryPaused = false,
+            )
+        }
     }
 
     private fun stopDictationInternal() {
@@ -464,10 +616,15 @@ class AndroidVoiceEngine(
     fun toggleMicMuted() {
         mainHandler.post {
             val nextMuted = !_state.value.micMuted
+            if (!nextMuted) {
+                consecutiveErrorCount = 0
+            }
             _state.update {
                 it.copy(
                     micMuted = nextMuted,
                     rmsLevel = if (nextMuted) 0f else it.rmsLevel,
+                    isRetryPaused = if (!nextMuted) false else it.isRetryPaused,
+                    errorMessage = if (!nextMuted) null else it.errorMessage,
                     statusHint = if (nextMuted) "Microphone muted" else "Listening. Ask anything.",
                 )
             }
@@ -508,13 +665,18 @@ class AndroidVoiceEngine(
             if (match != null) tts?.voice = match
             _state.update { it.copy(selectedVoiceId = voiceId) }
             onVoiceSelected(voiceId)
-            if (preview && ttsReady) {
-                tts?.speak(
+            if (preview && ttsReady && !_state.value.agentMuted) {
+                stopListeningInternal()
+                tts?.setSpeechRate(_state.value.speed)
+                val result = tts?.speak(
                     "Hi, I'm Agynt. Ready when you are.",
                     TextToSpeech.QUEUE_FLUSH,
                     null,
                     "preview_${UUID.randomUUID()}",
                 )
+                if (result != TextToSpeech.SUCCESS && _state.value.isActive && !_state.value.micMuted && !_state.value.isRetryPaused) {
+                    startListeningInternal()
+                }
             }
         }
     }
@@ -534,13 +696,57 @@ class AndroidVoiceEngine(
     }
 
     fun setWorkingHint(hint: String) {
-        if (!_state.value.isActive) return
-        _state.update { it.copy(phase = VoiceModePhase.PROCESSING, statusHint = hint) }
+        mainHandler.post {
+            if (isReleased || !_state.value.isActive) return@post
+            _state.update { it.copy(phase = VoiceModePhase.PROCESSING, statusHint = hint) }
+            val cur = _state.value
+            if (!cur.micMuted && !cur.isRetryPaused && speechRecognizer == null && !isRestartScheduled) {
+                scheduleListenRestart(250L)
+            }
+        }
+    }
+
+    fun resumeListening(hint: String? = null) {
+        mainHandler.post {
+            if (isReleased || !_state.value.isActive) return@post
+            val cur = _state.value
+            val nextHint = hint ?: if (cur.micMuted) "Microphone muted" else "Listening. Ask anything."
+            _state.update {
+                it.copy(
+                    phase = VoiceModePhase.LISTENING,
+                    partialTranscript = "",
+                    statusHint = nextHint,
+                )
+            }
+            if (!cur.micMuted && !cur.isRetryPaused && speechRecognizer == null && !isRestartScheduled) {
+                startListeningInternal()
+            }
+        }
+    }
+
+    fun retryListening() {
+        mainHandler.post {
+            if (isReleased || !_state.value.isActive) return@post
+            consecutiveErrorCount = 0
+            _state.update {
+                it.copy(
+                    micMuted = false,
+                    isRetryPaused = false,
+                    errorMessage = null,
+                    phase = VoiceModePhase.CONNECTING,
+                    statusHint = "Reconnecting...",
+                )
+            }
+            startListeningInternal()
+        }
     }
 
     fun speak(rawText: String, interruptMic: Boolean = true) {
         val spoken = VoiceSpeechFormatter.toSpokenText(rawText)
-        if (spoken.isBlank()) return
+        if (spoken.isBlank()) {
+            resumeListening()
+            return
+        }
         mainHandler.post {
             _state.update { it.copy(lastSpokenReply = spoken) }
             if (!_state.value.isActive) return@post
@@ -551,7 +757,7 @@ class AndroidVoiceEngine(
                         statusHint = if (it.micMuted) "Microphone muted" else "Listening. Ask anything.",
                     )
                 }
-                if (!_state.value.micMuted) startListeningInternal()
+                if (!_state.value.micMuted && !_state.value.isRetryPaused) startListeningInternal()
                 return@post
             }
             if (interruptMic) stopListeningInternal()
@@ -561,7 +767,10 @@ class AndroidVoiceEngine(
                 return@post
             }
             tts?.setSpeechRate(_state.value.speed)
-            tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "agt_${UUID.randomUUID()}")
+            val result = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "agt_${UUID.randomUUID()}")
+            if (result != TextToSpeech.SUCCESS) {
+                resumeListening()
+            }
         }
     }
 
@@ -569,7 +778,15 @@ class AndroidVoiceEngine(
         mainHandler.post {
             tts?.stop()
             if (_state.value.isActive && !_state.value.micMuted) {
-                _state.update { it.copy(phase = VoiceModePhase.LISTENING, statusHint = "Listening. Ask anything.") }
+                consecutiveErrorCount = 0
+                _state.update {
+                    it.copy(
+                        phase = VoiceModePhase.LISTENING,
+                        isRetryPaused = false,
+                        errorMessage = null,
+                        statusHint = "Listening. Ask anything.",
+                    )
+                }
                 startListeningInternal()
             }
         }
@@ -577,7 +794,9 @@ class AndroidVoiceEngine(
 
     private fun reportError(banner: VoiceRecoveryBannerState) {
         onVoiceError(banner.message)
-        onVoiceRecoveryError(banner)
+        if (!_state.value.isActive) {
+            onVoiceRecoveryError(banner)
+        }
     }
 
     internal fun handleRecognitionError(error: Int) {
@@ -600,14 +819,31 @@ class AndroidVoiceEngine(
                 scheduleListenRestart(350L)
             } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 val banner = VoiceErrorMapper.toRecoveryBanner(error, VoiceRecoveryMode.VOICE)
-                _state.update { it.copy(errorMessage = banner.message) }
-                reportError(banner)
-                stopVoiceMode()
+                stopVoiceModeInternal()
+                onVoiceRecoveryError(banner)
             } else {
-                val banner = VoiceErrorMapper.toRecoveryBanner(error, VoiceRecoveryMode.VOICE)
-                _state.update { it.copy(errorMessage = banner.message) }
-                reportError(banner)
-                scheduleListenRestart(900L)
+                val msg = VoiceErrorMapper.toUserMessage(error)
+                consecutiveErrorCount += 1
+                val delayMs = VoiceRetryPolicy.nextBackoffDelayMs(consecutiveErrorCount)
+                if (delayMs != null) {
+                    _state.update {
+                        it.copy(
+                            errorMessage = msg,
+                            isRetryPaused = false,
+                            statusHint = "Retrying ($consecutiveErrorCount/${VoiceRetryPolicy.MAX_AUTO_RETRIES})...",
+                        )
+                    }
+                    scheduleListenRestart(delayMs)
+                } else {
+                    stopListeningInternal()
+                    _state.update {
+                        it.copy(
+                            errorMessage = msg,
+                            isRetryPaused = true,
+                            statusHint = "Voice recognition paused. Tap Retry to try again.",
+                        )
+                    }
+                }
             }
         }
     }
@@ -624,18 +860,34 @@ class AndroidVoiceEngine(
         val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
         if (recognizer == null) {
             val msg = VoiceErrorMapper.INIT_FAILED_MESSAGE
-            _state.update { it.copy(errorMessage = msg) }
+            _state.update {
+                it.copy(
+                    errorMessage = msg,
+                    isRetryPaused = it.isActive,
+                )
+            }
             reportError(VoiceRecoveryBannerState(msg, VoiceRecoveryAction.RETRY, mode))
             return false
         }
         speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                consecutiveErrorCount = 0
                 _state.update {
+                    val keepProcessing = it.isActive && it.phase == VoiceModePhase.PROCESSING
                     it.copy(
-                        phase = if (it.isActive) VoiceModePhase.LISTENING else it.phase,
-                        statusHint = if (it.micMuted) "Microphone muted" else "Listening. Ask anything.",
+                        phase = when {
+                            !it.isActive -> it.phase
+                            keepProcessing -> VoiceModePhase.PROCESSING
+                            else -> VoiceModePhase.LISTENING
+                        },
+                        statusHint = when {
+                            keepProcessing -> it.statusHint
+                            it.micMuted -> "Microphone muted"
+                            else -> "Listening. Ask anything."
+                        },
                         errorMessage = null,
+                        isRetryPaused = false,
                     )
                 }
             }
@@ -671,15 +923,21 @@ class AndroidVoiceEngine(
 
                 if (cur.isActive) {
                     if (best.isNotEmpty()) {
+                        consecutiveErrorCount = 0
                         _state.update {
                             it.copy(
                                 phase = VoiceModePhase.PROCESSING,
                                 partialTranscript = best,
                                 statusHint = "Heard: $best",
+                                errorMessage = null,
+                                isRetryPaused = false,
                             )
                         }
                         onVoiceModeUtterance(best)
-                    } else if (!cur.micMuted) {
+                        if (!cur.micMuted) {
+                            scheduleListenRestart(350L)
+                        }
+                    } else if (!cur.micMuted && !cur.isRetryPaused) {
                         scheduleListenRestart(250L)
                     }
                 }
@@ -710,7 +968,12 @@ class AndroidVoiceEngine(
             stopListeningInternal()
             val err = started.exceptionOrNull()
             val msg = err?.message?.takeIf { it.isNotBlank() } ?: VoiceErrorMapper.START_FAILED_MESSAGE
-            _state.update { it.copy(errorMessage = msg) }
+            _state.update {
+                it.copy(
+                    errorMessage = msg,
+                    isRetryPaused = it.isActive,
+                )
+            }
             reportError(VoiceRecoveryBannerState(msg, VoiceRecoveryAction.RETRY, mode))
             return false
         }
@@ -720,20 +983,22 @@ class AndroidVoiceEngine(
     private fun scheduleListenRestart(delayMs: Long) {
         if (isReleased || isRestartScheduled) return
         isRestartScheduled = true
-        mainHandler.postDelayed(
-            {
-                isRestartScheduled = false
-                if (isReleased) return@postDelayed
-                val cur = _state.value
-                if (cur.isActive && !cur.micMuted && cur.phase != VoiceModePhase.SPEAKING) {
-                    startListeningInternal()
-                }
-            },
-            delayMs,
-        )
+        val runnable = Runnable {
+            pendingRestartRunnable = null
+            isRestartScheduled = false
+            if (isReleased) return@Runnable
+            val cur = _state.value
+            if (cur.isActive && !cur.micMuted && !cur.isRetryPaused && cur.phase != VoiceModePhase.SPEAKING) {
+                startListeningInternal()
+            }
+        }
+        pendingRestartRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun stopListeningInternal() {
+        pendingRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRestartRunnable = null
         isRestartScheduled = false
         speechRecognizer?.let { rec ->
             runCatching { rec.cancel() }

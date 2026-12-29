@@ -18,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -75,6 +76,12 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 if (granted) {
                     vm.startVoiceMode()
+                } else {
+                    val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO,
+                    )
+                    vm.onAudioPermissionDenied(permanentlyDenied = !showRationale)
                 }
             }
             val saveMarkdownExportLauncher = rememberLauncherForActivityResult(
