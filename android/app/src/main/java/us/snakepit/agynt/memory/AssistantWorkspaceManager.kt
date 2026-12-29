@@ -431,22 +431,31 @@ class AssistantWorkspaceManager(
     fun exportZip(outputStream: OutputStream): Int {
         seedIfMissing()
         val root = workspaceDir.canonicalFile
+        val rootPath = root.toPath().normalize()
         var count = 0
         ZipOutputStream(outputStream.buffered()).use { zos ->
             root.walkTopDown()
                 .onEnter { dir ->
-                    dir == root || (
-                        !Files.isSymbolicLink(dir.toPath()) &&
-                            !(dir.parentFile == root && (dir.name == "shared" || dir.name == "incoming"))
-                        )
+                    if (dir == root) return@onEnter true
+                    if (Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                    if (dir.parentFile == root && (dir.name == "shared" || dir.name == "incoming")) {
+                        return@onEnter false
+                    }
+                    runCatching { dir.canonicalFile.toPath().normalize().startsWith(rootPath) }
+                        .getOrDefault(false)
                 }
                 .forEach { file ->
                     if (file == root || Files.isSymbolicLink(file.toPath())) return@forEach
-                    val rel = root.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                    val rel = rootPath.relativize(file.toPath()).toString().replace('\\', '/')
                     if (rel == "shared" || rel.startsWith("shared/") || rel == "incoming" || rel.startsWith("incoming/")) {
                         return@forEach
                     }
                     if (file.isFile) {
+                        val canonicalPath = runCatching { file.canonicalFile.toPath().normalize() }
+                            .getOrNull() ?: return@forEach
+                        if (Files.isSymbolicLink(file.toPath()) || !canonicalPath.startsWith(rootPath)) {
+                            return@forEach
+                        }
                         val entry = ZipEntry(rel)
                         zos.putNextEntry(entry)
                         file.inputStream().use { it.copyTo(zos) }
