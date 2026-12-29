@@ -1,6 +1,9 @@
 package us.snakepit.agynt.memory
 
 import org.apache.commons.compress.archivers.zip.ZipFile
+import us.snakepit.agynt.data.BuiltinPersonas
+import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.PersonaSlugValidator
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -84,6 +87,7 @@ class AssistantWorkspaceManager(
         File(workspaceDir, "notes").mkdirs()
         val skillsDir = File(workspaceDir, SKILLS_DIR)
         skillsDir.mkdirs()
+        File(workspaceDir, "personas").mkdirs()
 
         val soul = File(workspaceDir, "SOUL.md")
         if (!soul.exists()) {
@@ -116,6 +120,140 @@ class AssistantWorkspaceManager(
                     resolvedAgentFile.writeText(existingProfile + sep + SKILLS_PROFILE_PARAGRAPH + "\n")
                 }
             }
+        }
+    }
+
+    /**
+     * Reads Markdown instructions for a persona from `/root/agynt/personas/<slug>.md`.
+     * For the built-in `agynt` persona, falls back to `SOUL.md` if `personas/agynt.md`
+     * has not been created yet so existing user edits to `SOUL.md` are preserved.
+     */
+    fun readPersonaInstructions(slug: String): String {
+        val validSlug = PersonaSlugValidator.requireValid(slug)
+        seedIfMissing()
+        val personaRel = "personas/$validSlug.md"
+        val personaFile = resolveSafeFile(personaRel)
+        if (personaFile.isFile) {
+            return readFile(personaRel)
+        }
+        if (validSlug == BuiltinPersonas.SLUG_AGYNT) {
+            val soulFile = resolveSafeFile("SOUL.md")
+            if (soulFile.isFile) {
+                return readFile("SOUL.md")
+            }
+        }
+        return BuiltinPersonas.defaultInstructionsFor(validSlug)
+    }
+
+    /**
+     * Writes `/root/agynt/personas/<slug>.md` (and mirrors `SOUL.md` for `agynt`)
+     * and syncs `.gemini/config/agents/<slug>.md` with YAML frontmatter so
+     * `agy acp --stdio --agent <slug>` loads the exact persona profile.
+     */
+    fun writePersonaAndSyncAgent(persona: PersonaRecord, instructionsMarkdown: String) {
+        val validSlug = PersonaSlugValidator.requireValid(persona.slug)
+        seedIfMissing()
+        val cleanBody = instructionsMarkdown.trimEnd() + "\n"
+        writeFile("personas/$validSlug.md", cleanBody)
+        if (validSlug == BuiltinPersonas.SLUG_AGYNT) {
+            writeRawWorkspaceFile("SOUL.md", cleanBody)
+        }
+        writeAgentProfile(persona.copy(slug = validSlug), cleanBody)
+    }
+
+    /**
+     * Ensures every persona in SQLite has a Markdown file under `/root/agynt/personas/<slug>.md`
+     * and a synced agent file under `.gemini/config/agents/<slug>.md`.
+     * Preserves any existing user edits to `SOUL.md` for the default `agynt` persona.
+     */
+    fun syncAllPersonas(personas: List<PersonaRecord>) {
+        seedIfMissing()
+        for (persona in personas) {
+            val validSlug = runCatching { PersonaSlugValidator.requireValid(persona.slug) }.getOrNull() ?: continue
+            val personaRel = "personas/$validSlug.md"
+            val personaFile = resolveSafeFile(personaRel)
+            val instructions = when {
+                personaFile.isFile -> readFile(personaRel)
+                validSlug == BuiltinPersonas.SLUG_AGYNT && resolveSafeFile("SOUL.md").isFile -> {
+                    val soulContent = readFile("SOUL.md")
+                    writeRawWorkspaceFile(personaRel, soulContent)
+                    soulContent
+                }
+                else -> {
+                    val seeded = BuiltinPersonas.defaultInstructionsFor(validSlug)
+                    writeRawWorkspaceFile(personaRel, seeded)
+                    seeded
+                }
+            }
+            writeAgentProfile(persona.copy(slug = validSlug), instructions)
+        }
+    }
+
+    /**
+     * Deletes a custom persona's prompt file and synced agent profile.
+     * Refuses to delete the built-in `agynt` persona.
+     */
+    fun deletePersonaFiles(slug: String) {
+        val validSlug = PersonaSlugValidator.requireValid(slug)
+        if (validSlug == BuiltinPersonas.SLUG_AGYNT) {
+            throw SecurityException("Built-in agynt persona files cannot be deleted.")
+        }
+        val promptFile = resolveSafeFile("personas/$validSlug.md")
+        if (promptFile.isFile) {
+            promptFile.delete()
+        }
+        val agentTarget = resolveAgentFileForSlug(validSlug)
+        if (agentTarget != null) {
+            runCatching { Files.deleteIfExists(agentTarget.toPath()) }
+        }
+    }
+
+    private fun resolveAgentFileForSlug(slug: String): File? {
+        val parent = agentFile.parentFile ?: return null
+        return resolveAgentFileForHost(File(parent, "$slug.md"))
+    }
+
+    private fun writeAgentProfile(persona: PersonaRecord, instructionsMarkdown: String) {
+        val target = resolveAgentFileForSlug(persona.slug) ?: return
+        target.parentFile?.mkdirs()
+        val profileContent = buildAgentProfileMarkdown(persona, instructionsMarkdown)
+        val temp = File.createTempFile(".agynt_agent_", ".md", target.parentFile)
+        try {
+            temp.writeText(profileContent, Charsets.UTF_8)
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+        } catch (t: Throwable) {
+            temp.delete()
+            throw t
+        }
+    }
+
+    private fun buildAgentProfileMarkdown(persona: PersonaRecord, instructionsMarkdown: String): String {
+        val cleanDisplayName = persona.displayName
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .trim()
+            .ifEmpty { persona.slug }
+        val cleanDesc = persona.description
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .trim()
+            .ifEmpty { "$cleanDisplayName persona running on-device via Agynt." }
+        val quotedDesc = "\"" + cleanDesc.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        val body = instructionsMarkdown.trim()
+        return buildString {
+            appendLine("---")
+            appendLine("name: ${persona.slug}")
+            appendLine("description: $quotedDesc")
+            appendLine("---")
+            appendLine()
+            if (body.isNotEmpty()) {
+                appendLine(body)
+                appendLine()
+            }
+            appendLine(SHARED_RUNTIME_INSTRUCTIONS)
         }
     }
 
@@ -177,6 +315,35 @@ class AssistantWorkspaceManager(
     }
 
     fun writeFile(relativePath: String, content: String) {
+        val normalized = normalizeRelativePath(relativePath)
+        writeRawWorkspaceFile(normalized, content)
+        if (normalized == "SOUL.md") {
+            // Keep default agynt persona file and synced agent profile aligned when SOUL.md is edited directly.
+            val personasDir = File(workspaceDir, "personas")
+            if (personasDir.isDirectory) {
+                writeRawWorkspaceFile("personas/${BuiltinPersonas.SLUG_AGYNT}.md", content)
+                val existingAgentFile = resolveAgentFileForSlug(BuiltinPersonas.SLUG_AGYNT)
+                val existingDesc = existingAgentFile?.takeIf { it.isFile }?.let { file ->
+                    runCatching {
+                        file.useLines { lines ->
+                            lines.drop(1).takeWhile { it.trim() != "---" }
+                                .firstOrNull { it.trimStart().startsWith("description:") }
+                                ?.substringAfter(":")?.trim()
+                                ?.removeSurrounding("\"")
+                                ?.replace("\\\"", "\"")
+                                ?.replace("\\\\", "\\")
+                        }
+                    }.getOrNull()
+                }
+                val defaultPersona = BuiltinPersonas.defaults().first().let { def ->
+                    if (!existingDesc.isNullOrBlank()) def.copy(description = existingDesc) else def
+                }
+                writeAgentProfile(defaultPersona, content)
+            }
+        }
+    }
+
+    private fun writeRawWorkspaceFile(relativePath: String, content: String) {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_FILE_BYTES) {
             throw IOException("File content exceeds 2 MiB limit.")
@@ -776,6 +943,16 @@ class AssistantWorkspaceManager(
 
         private const val DEFAULT_USER = "# User Profile\n\nAdd preferences, timezone, and context here.\n"
         private const val DEFAULT_MEMORY = "# Memory\n\nDurable facts learned over time.\n"
+
+        private val SHARED_RUNTIME_INSTRUCTIONS = """
+            At the start of conversations involving personal context, read `/root/agynt/USER.md` and `/root/agynt/MEMORY.md` if relevant.
+            $SKILLS_PROFILE_PARAGRAPH
+            You have access to the `agynt-android` MCP tools (scoped to the groups enabled for this persona and Mind settings) for phone status, notes, reminders, share inbox, clipboard, calendar, opening links, drafting email/SMS, and posting notifications.
+            You can also inspect configured remote workstations via `remote_hosts_list` and hand off coding tasks to Project Mode via `dispatch_remote_task` (requires user approval).
+            If Screen Automation (Tier 3) is enabled globally and for this persona, you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, and `app_launch`; sensitive controls always require explicit one-time approval.
+            Actions that write to external apps, hand off tasks, or notify the user require explicit approval through Agynt's Action Guard card.
+            Keep replies concise, clear, and well-suited to a mobile screen.
+        """.trimIndent()
 
         private val DEFAULT_AGENT_PROFILE = """
             ---

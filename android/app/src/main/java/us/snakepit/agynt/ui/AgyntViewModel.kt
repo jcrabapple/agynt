@@ -34,6 +34,7 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.AttachmentStagingManager
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationExporter
 import us.snakepit.agynt.data.ConversationPersistSnapshot
@@ -47,6 +48,8 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.PersonaSlugValidator
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -121,6 +124,7 @@ class AgyntViewModel internal constructor(
     private val authFlow = app.authFlow
     private val conversationStore = app.conversationStore
     private val permissionRuleStore = app.permissionRuleStore
+    private val personaStore = app.personaStore
     private val remoteHostStore = app.remoteHostStore
     private val routineStore = app.routineStore
     private val shareInboxStore = app.shareInboxStore
@@ -146,22 +150,10 @@ class AgyntViewModel internal constructor(
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
 
-    private val localTransport = LocalProotAcpTransport(
-        runtimeManager = runtimeManager,
-        agentName = AgyCliContract.GUEST_AGENT_NAME,
-        guestCwd = AgyCliContract.GUEST_WORKSPACE,
-        onBeforeConnect = {
-            app.syncMcpConfig()
-            _mcpConfigDirty.value = false
-        },
-    )
-    private val localController = AcpSessionController(
-        transport = localTransport,
-        target = ExecutionTarget.LocalAssistant(AgyCliContract.GUEST_WORKSPACE),
-        clientName = "agynt-android",
-        clientVersion = BuildConfig.VERSION_NAME,
-        scope = viewModelScope,
-    )
+    private var localAgentSlug: String = BuiltinPersonas.SLUG_AGYNT
+    private var localTransport: LocalProotAcpTransport = createLocalTransport(localAgentSlug)
+    private var localController: AcpSessionController = createLocalController(localTransport)
+    private var localStateObserverJob: Job? = null
 
     private var remoteController: AcpSessionController? = null
     private var remoteTransport: SshExecAcpTransport? = null
@@ -379,6 +371,12 @@ class AgyntViewModel internal constructor(
     private val _mcpTestResult = MutableStateFlow<McpTestResult?>(null)
     val mcpTestResult: StateFlow<McpTestResult?> = _mcpTestResult.asStateFlow()
 
+    private val _personas = MutableStateFlow<List<PersonaRecord>>(emptyList())
+    val personas: StateFlow<List<PersonaRecord>> = _personas.asStateFlow()
+
+    private val _activePersonaSlug = MutableStateFlow(BuiltinPersonas.SLUG_AGYNT)
+    val activePersonaSlug: StateFlow<String> = _activePersonaSlug.asStateFlow()
+
     private val _pendingShare = MutableStateFlow<PendingSharePayload?>(null)
     val pendingShare: StateFlow<PendingSharePayload?> = _pendingShare.asStateFlow()
 
@@ -493,14 +491,7 @@ class AgyntViewModel internal constructor(
                 previousWasReady = isReady
             }
         }
-        viewModelScope.launch {
-            localController.state.collect { st ->
-                if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
-                    _sessionState.value = st
-                }
-                _runtimeAwake.value = st.transportState is TransportState.Connected
-            }
-        }
+        observeLocalController(localController)
         viewModelScope.launch {
             combine(_sessionState, pendingActionGuard) { st, guard -> st to guard }
                 .collect { (st, guard) ->
@@ -610,6 +601,7 @@ class AgyntViewModel internal constructor(
         if (tab == AgyntTab.MIND) {
             refreshMemoryFiles()
             refreshSkills()
+            refreshPersonas()
             viewModelScope.launch(ioDispatcher) { refreshPermissionRules() }
             refreshPushDistributor()
             viewModelScope.launch(ioDispatcher) { refreshRoutineData() }
@@ -948,9 +940,11 @@ class AgyntViewModel internal constructor(
 
     // ── Conversations & Project Mode ─────────────────────────────────────────
 
-    fun startNewConversation(initialPrompt: String? = null) {
+    fun startNewConversation(initialPrompt: String? = null, personaSlug: String? = null) {
         persistenceScheduler.flushNow(_activeConversationId.value)
         detachRemoteController(force = false)
+        val resolvedSlug = resolveAvailablePersonaSlug(personaSlug ?: _activePersonaSlug.value)
+        val ctrl = ensureLocalControllerForPersona(resolvedSlug)
         val convId = "conv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
         val record = ConversationRecord(
@@ -958,6 +952,7 @@ class AgyntViewModel internal constructor(
             mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
             title = "New Chat",
+            agentId = resolvedSlug,
             updatedAt = now,
             createdAt = now,
         )
@@ -977,13 +972,110 @@ class AgyntViewModel internal constructor(
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
-        localController.restoreCachedView(null, "New Chat", emptyList())
-        _sessionState.value = localController.state.value
+        ctrl.restoreCachedView(null, "New Chat", emptyList())
+        _sessionState.value = ctrl.state.value
 
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.upsertConversation(record)
             refreshAllData()
             if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
+        }
+    }
+
+    fun switchPersona(targetSlug: String) {
+        if (isLocalSessionBusy()) {
+            _statusMessage.value = "Finish or stop the current response before switching personas."
+            return
+        }
+        val resolvedSlug = resolveAvailablePersonaSlug(targetSlug)
+        startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
+    }
+
+    private fun isLocalSessionBusy(): Boolean {
+        val st = localController.state.value.status
+        return pendingActionGuard.value != null ||
+            st == "streaming" ||
+            st == "connecting" ||
+            st == "awaiting_approval"
+    }
+
+    private fun createLocalTransport(agentSlug: String): LocalProotAcpTransport =
+        LocalProotAcpTransport(
+            runtimeManager = runtimeManager,
+            agentName = agentSlug,
+            guestCwd = AgyCliContract.GUEST_WORKSPACE,
+            onBeforeConnect = {
+                app.syncPersonasToWorkspace()
+                app.syncMcpConfig()
+                _mcpConfigDirty.value = false
+            },
+        )
+
+    private fun createLocalController(transport: LocalProotAcpTransport): AcpSessionController =
+        AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant(AgyCliContract.GUEST_WORKSPACE),
+            clientName = "agynt-android",
+            clientVersion = BuildConfig.VERSION_NAME,
+            scope = viewModelScope,
+        )
+
+    private fun observeLocalController(ctrl: AcpSessionController) {
+        localStateObserverJob?.cancel()
+        localStateObserverJob = viewModelScope.launch {
+            ctrl.state.collect { st ->
+                if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+                    _sessionState.value = st
+                }
+                _runtimeAwake.value = st.transportState is TransportState.Connected
+            }
+        }
+    }
+
+    private fun resolveAvailablePersonaSlug(requestedSlug: String?): String {
+        val clean = requestedSlug?.trim()?.takeIf { it.isNotEmpty() } ?: BuiltinPersonas.SLUG_AGYNT
+        val known = _personas.value
+        if (known.isEmpty()) return clean
+        return known.firstOrNull { it.slug == clean }?.slug ?: BuiltinPersonas.SLUG_AGYNT
+    }
+
+    private fun applyActivePersonaScope(slug: String) {
+        _activePersonaSlug.value = slug
+        val persona = _personas.value.firstOrNull { it.slug == slug }
+        app.activePersonaToolGroups = persona?.enabledToolGroups
+    }
+
+    private fun ensureLocalControllerForPersona(agentSlug: String): AcpSessionController {
+        val resolved = resolveAvailablePersonaSlug(agentSlug)
+        applyActivePersonaScope(resolved)
+        if (localAgentSlug == resolved) {
+            return localController
+        }
+        persistenceScheduler.flushNow(_activeConversationId.value)
+        val oldController = localController
+        localAgentSlug = resolved
+        val nextTransport = createLocalTransport(resolved)
+        val nextController = createLocalController(nextTransport)
+        localTransport = nextTransport
+        localController = nextController
+        observeLocalController(nextController)
+        _runtimeAwake.value = false
+        _mcpConfigDirty.value = false
+        viewModelScope.launch {
+            runCatching { oldController.disconnectPreservingView() }
+        }
+        return nextController
+    }
+
+    private suspend fun applyPersonaDefaults(ctrl: AcpSessionController, agentSlug: String) {
+        val persona = _personas.value.firstOrNull { it.slug == agentSlug }
+            ?: withContext(Dispatchers.IO) { personaStore.getPersonaBySlug(agentSlug) }
+            ?: return
+        persona.defaultModelId?.takeIf { it.isNotBlank() }?.let { modelId ->
+            runCatching { ctrl.setConfigOption("model", modelId) }
+        }
+        persona.defaultThoughtLevel?.takeIf { it.isNotBlank() }?.let { effort ->
+            runCatching { ctrl.setConfigOption("thought_level", effort) }
         }
     }
 
@@ -1438,6 +1530,8 @@ class AgyntViewModel internal constructor(
             } else {
                 detachRemoteController(force = false)
                 detachCloudController()
+                val resolvedSlug = resolveAvailablePersonaSlug(record.agentId)
+                val ctrl = ensureLocalControllerForPersona(resolvedSlug)
                 _activeConversationId.value = record.conversationId
                 _activeConversationMode.value = record.mode
                 _activeWorkspacePath.value = record.workspacePath
@@ -1446,8 +1540,8 @@ class AgyntViewModel internal constructor(
                 _stackedSkills.value = emptyList()
                 _activeHostId.value = null
                 _activeHostLabel.value = null
-                localController.restoreCachedView(record.acpSessionId, record.title, messages)
-                _sessionState.value = localController.state.value
+                ctrl.restoreCachedView(record.acpSessionId, record.title, messages)
+                _sessionState.value = ctrl.state.value
                 refreshSkills()
             }
             _pendingScrollToMessageSeq.value = targetMessageSeq
@@ -1721,9 +1815,12 @@ class AgyntViewModel internal constructor(
         val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
         viewModelScope.launch {
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
+            val resolvedSlug = resolveAvailablePersonaSlug(record?.agentId ?: _activePersonaSlug.value)
+            val ctrl = ensureLocalControllerForPersona(resolvedSlug)
+            val existingSessionId = record?.acpSessionId
             val existingItems = _sessionState.value.items
-            val needsSeed = record?.acpSessionId.isNullOrBlank() &&
-                localController.state.value.sessionId.isNullOrBlank() &&
+            val needsSeed = existingSessionId.isNullOrBlank() &&
+                ctrl.state.value.sessionId.isNullOrBlank() &&
                 existingItems.isNotEmpty()
             val wirePrompt = if (needsSeed) {
                 MessageActionsHelper.buildSeededPrompt(existingItems, assembledPrompt)
@@ -1731,18 +1828,28 @@ class AgyntViewModel internal constructor(
                 assembledPrompt
             }
             try {
-                val sid = localController.attachOrResume(
-                    acpSessionId = record?.acpSessionId ?: localController.state.value.sessionId,
+                val sid = ctrl.attachOrResume(
+                    acpSessionId = existingSessionId ?: ctrl.state.value.sessionId,
                     cwd = AgyCliContract.GUEST_WORKSPACE,
                 )
+                val isFreshSession = existingSessionId.isNullOrBlank() || existingSessionId != sid
+                if (isFreshSession) {
+                    applyPersonaDefaults(ctrl, resolvedSlug)
+                }
                 withContext(Dispatchers.IO) {
                     conversationStore.getConversation(activeId)?.let { existing ->
-                        if (existing.acpSessionId != sid) {
-                            conversationStore.upsertConversation(existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()))
+                        if (existing.acpSessionId != sid || existing.agentId != resolvedSlug) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    agentId = resolvedSlug,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
                         }
                     }
                 }
-                localController.sendPrompt(
+                ctrl.sendPrompt(
                     text = displayPrompt,
                     wirePromptText = wirePrompt,
                     attachments = attachments,
@@ -1953,19 +2060,26 @@ class AgyntViewModel internal constructor(
                 }
             }
             try {
-                val sid = localController.startFreshSessionWithItems(
+                val resolvedSlug = resolveAvailablePersonaSlug(_activePersonaSlug.value)
+                val ctrl = ensureLocalControllerForPersona(resolvedSlug)
+                val sid = ctrl.startFreshSessionWithItems(
                     cwd = AgyCliContract.GUEST_WORKSPACE,
                     title = currentTitle,
                     retainedItems = plan.retainedItems,
                 )
+                applyPersonaDefaults(ctrl, resolvedSlug)
                 withContext(Dispatchers.IO) {
                     conversationStore.getConversation(activeId)?.let { existing ->
                         conversationStore.upsertConversation(
-                            existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
+                            existing.copy(
+                                acpSessionId = sid,
+                                agentId = resolvedSlug,
+                                updatedAt = ConversationStore.nowIso(),
+                            ),
                         )
                     }
                 }
-                localController.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to re-seed local agy session."
             }
@@ -2597,6 +2711,131 @@ class AgyntViewModel internal constructor(
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
 
+    // ── Persona Management ───────────────────────────────────────────────────
+
+    suspend fun readPersonaInstructions(slug: String): String = withContext(ioDispatcher) {
+        runCatching { workspaceManager.readPersonaInstructions(slug) }.getOrDefault("")
+    }
+
+    fun savePersona(
+        existingPersonaId: String?,
+        displayName: String,
+        slugInput: String,
+        description: String,
+        iconKey: String,
+        defaultModelId: String?,
+        defaultThoughtLevel: String?,
+        enabledToolGroups: Set<PhoneToolGroup>,
+        instructions: String,
+        switchAfterCreate: Boolean = false,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val existing = existingPersonaId?.let { personaStore.getPersonaById(it) }
+                val existingSlugs = personaStore.listPersonas().map { it.slug }.toSet()
+                val resolvedSlug = if (existing != null) {
+                    existing.slug
+                } else {
+                    val requested = slugInput.trim()
+                    if (requested.isNotEmpty()) {
+                        val valid = PersonaSlugValidator.requireValid(requested)
+                        if (valid in existingSlugs) {
+                            throw IllegalArgumentException("A persona with slug '$valid' already exists.")
+                        }
+                        valid
+                    } else {
+                        PersonaSlugValidator.uniqueSlug(displayName, existingSlugs)
+                    }
+                }
+                val now = ConversationStore.nowIso()
+                val record = PersonaRecord(
+                    personaId = existing?.personaId ?: "persona_${UUID.randomUUID().toString().take(8)}",
+                    slug = resolvedSlug,
+                    displayName = displayName.trim().ifEmpty { resolvedSlug },
+                    description = description.trim(),
+                    iconKey = iconKey.ifBlank { PersonaRecord.ICON_AUTO_AWESOME },
+                    defaultModelId = defaultModelId?.trim()?.takeIf { it.isNotEmpty() },
+                    defaultThoughtLevel = defaultThoughtLevel?.trim()?.takeIf { it.isNotEmpty() },
+                    enabledToolGroups = enabledToolGroups,
+                    promptFilePath = "personas/$resolvedSlug.md",
+                    isBuiltin = existing?.isBuiltin ?: false,
+                    updatedAt = now,
+                    createdAt = existing?.createdAt ?: now,
+                )
+                val saved = personaStore.upsertPersona(record)
+                workspaceManager.writePersonaAndSyncAgent(saved, instructions)
+                refreshPersonasSync()
+                if (saved.slug == _activePersonaSlug.value) {
+                    app.activePersonaToolGroups = saved.enabledToolGroups
+                }
+                _memoryFiles.value = workspaceManager.listFiles()
+                _statusMessage.value = if (existing == null) {
+                    "Created persona \"${saved.displayName}\"."
+                } else {
+                    "Updated persona \"${saved.displayName}\"."
+                }
+                if (existing == null && switchAfterCreate) {
+                    withContext(Dispatchers.Main) {
+                        switchPersona(saved.slug)
+                    }
+                }
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Failed to save persona."
+            }
+        }
+    }
+
+    fun duplicatePersona(personaId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val source = personaStore.getPersonaById(personaId)
+                    ?: throw IllegalArgumentException("Persona not found.")
+                val sourceInstructions = workspaceManager.readPersonaInstructions(source.slug)
+                val duplicated = personaStore.duplicatePersona(personaId)
+                    ?: throw IllegalStateException("Could not duplicate persona.")
+                workspaceManager.writePersonaAndSyncAgent(duplicated, sourceInstructions)
+                refreshPersonasSync()
+                _statusMessage.value = "Duplicated as \"${duplicated.displayName}\"."
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Could not duplicate persona."
+            }
+        }
+    }
+
+    fun deletePersona(personaId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val target = personaStore.getPersonaById(personaId) ?: return@runCatching
+                personaStore.deletePersona(personaId)
+                workspaceManager.deletePersonaFiles(target.slug)
+                refreshPersonasSync()
+                if (_activePersonaSlug.value == target.slug) {
+                    withContext(Dispatchers.Main) {
+                        ensureLocalControllerForPersona(BuiltinPersonas.SLUG_AGYNT)
+                    }
+                }
+                _statusMessage.value = "Deleted persona \"${target.displayName}\"."
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Could not delete persona."
+            }
+        }
+    }
+
+    fun refreshPersonas() {
+        viewModelScope.launch(ioDispatcher) { refreshPersonasSync() }
+    }
+
+    private fun refreshPersonasSync() {
+        val list = runCatching { personaStore.listPersonas() }.getOrDefault(emptyList())
+        _personas.value = list
+        val currentSlug = _activePersonaSlug.value
+        val active = list.firstOrNull { it.slug == currentSlug }
+            ?: list.firstOrNull { it.isDefaultAgynt }
+        if (active != null) {
+            app.activePersonaToolGroups = active.enabledToolGroups
+        }
+    }
+
     fun revokePermissionRule(ruleId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             permissionRuleStore.deleteRule(ruleId)
@@ -2669,6 +2908,14 @@ class AgyntViewModel internal constructor(
                 _memoryFiles.value = workspaceManager.listFiles()
                 syncSkillsList()
                 if (result.includesSoul) {
+                    val soulContent = runCatching { workspaceManager.readFile("SOUL.md") }.getOrNull()
+                    if (soulContent != null) {
+                        val agyntPersona = personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
+                            ?: BuiltinPersonas.defaults().first()
+                        runCatching { workspaceManager.writePersonaAndSyncAgent(agyntPersona, soulContent) }
+                    }
+                    app.syncPersonasToWorkspace()
+                    refreshPersonasSync()
                     _backupSoulRestoreCount.value += 1
                 }
                 _statusMessage.value = "Imported ${result.fileCount} memory file(s)." 
@@ -2695,7 +2942,17 @@ class AgyntViewModel internal constructor(
             } else {
                 runCatching {
                     val soulMarkdown = AssistantWorkspaceManager.buildSoulMarkdown(assistantName, tone)
-                    workspaceManager.writeFile("SOUL.md", soulMarkdown)
+                    val cleanName = assistantName.trim().ifEmpty { "Agynt" }
+                    val existingAgynt = personaStore.getPersonaById("builtin_agynt")
+                        ?: personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
+                    if (existingAgynt != null) {
+                        val updatedAgynt = existingAgynt.copy(displayName = cleanName)
+                        personaStore.upsertPersona(updatedAgynt)
+                        workspaceManager.writePersonaAndSyncAgent(updatedAgynt, soulMarkdown)
+                        refreshPersonasSync()
+                    } else {
+                        workspaceManager.writeFile("SOUL.md", soulMarkdown)
+                    }
                     _memoryFiles.value = workspaceManager.listFiles()
                 }.onFailure {
                     _statusMessage.value = it.message ?: "Could not save SOUL.md."
@@ -3647,6 +3904,8 @@ class AgyntViewModel internal constructor(
         val allConvos = conversationStore.listConversations(null)
         _conversations.value = allConvos
         rerunActiveChatSearch()
+        app.mcpInitJob.join()
+        refreshPersonasSync()
         if (!checkedReturningUserPersonalization) {
             checkedReturningUserPersonalization = true
             if (!preferences.hasCompletedPersonalization.value && _backupSoulRestoreCount.value == 0) {
@@ -3697,10 +3956,6 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private suspend fun refreshMcpServers() = withContext(ioDispatcher) {
-        _mcpServers.value = mcpServerStore.listServers()
-    }
-
     private suspend fun refreshPermissionRules() = withContext(ioDispatcher) {
         _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
     }
@@ -3724,7 +3979,7 @@ class AgyntViewModel internal constructor(
                 mode = activeMode,
                 hostId = _activeHostId.value,
                 workspacePath = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
-                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) AgyCliContract.GUEST_AGENT_NAME else null,
+                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) _activePersonaSlug.value else null,
                 state = st,
                 fallbackTitle = "New Chat",
                 deriveTitleFromFirstUserMessage = true,

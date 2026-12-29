@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -57,6 +59,8 @@ import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -95,10 +99,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
@@ -139,6 +145,8 @@ fun MindScreen(
     memorySearchResults: List<MemorySearchHit>,
     skills: List<SkillEntry>,
     skillImporting: Boolean,
+    personas: List<PersonaRecord> = emptyList(),
+    activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     statusMessage: String?,
     bootstrapLogs: List<String>,
     stderrTail: List<String>,
@@ -176,6 +184,11 @@ fun MindScreen(
     onSaveMemoryFile: (String, String) -> Unit,
     onCreateNote: (String, String) -> Unit,
     onDeleteMemoryFile: (String) -> Unit,
+    onReadPersonaInstructions: suspend (String) -> String = { "" },
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onDuplicatePersona: (String) -> Unit = {},
+    onDeletePersona: (String) -> Unit = {},
+    onStartChatWithPersona: (String) -> Unit = {},
     onExportMemoryZip: (Uri) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
     onReadSkill: suspend (String) -> String,
@@ -291,6 +304,11 @@ fun MindScreen(
     var showUpdateConfirm by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showDoctorSheet by remember { mutableStateOf(false) }
+    var showCreatePersonaDialog by remember { mutableStateOf(false) }
+    var editingPersona by remember { mutableStateOf<PersonaRecord?>(null) }
+    var editingPersonaInstructions by remember { mutableStateOf("") }
+    var openPersonaJob by remember { mutableStateOf<Job?>(null) }
+    var pendingDeletePersona by remember { mutableStateOf<PersonaRecord?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
@@ -379,8 +397,7 @@ fun MindScreen(
                     }
                 }
             }
-            val enabledCount = skills.count { it.enabled }
-            Column(
+            val enabledCount = skills.count { it.enabled }            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.cardExpressive)
@@ -522,6 +539,188 @@ fun MindScreen(
                                     checked = skill.enabled,
                                     onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Personas section
+        item(key = "personas_section") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Personas",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                        )
+                        Text(
+                            text = "Specialized agent profiles synced to agy --agent",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    TextButton(
+                        onClick = { showCreatePersonaDialog = true },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New Persona")
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    personas.forEach { persona ->
+                        val visual = personaVisualStyle(persona.iconKey, colors)
+                        val isActive = persona.slug == activePersonaSlug
+                        var menuExpanded by remember(persona.personaId) { mutableStateOf(false) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .border(
+                                    width = if (isActive) 1.dp else 0.dp,
+                                    color = if (isActive) colors.signalSky.copy(alpha = 0.6f) else colors.hairline.copy(alpha = 0f),
+                                    shape = AgyntShapes.compactRow,
+                                )
+                                .clickable {
+                                    openPersonaJob?.cancel()
+                                    openPersonaJob = scope.launch {
+                                        editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                                        editingPersona = persona
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(visual.badgeBg),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = visual.icon,
+                                    contentDescription = null,
+                                    tint = visual.iconTint,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = persona.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "@${persona.slug}",
+                                        style = AgyntTextStyles.monoMicro,
+                                        color = colors.inkMuted,
+                                        maxLines = 1,
+                                    )
+                                    if (persona.isBuiltin) {
+                                        Text(
+                                            text = "built-in",
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.signalSky,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = formatPersonaSummary(persona, enabledToolGroups),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { menuExpanded = true },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "Persona options",
+                                        tint = colors.inkSecondary,
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false },
+                                    containerColor = colors.stratumElevated,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Start chat") },
+                                        leadingIcon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onStartChatWithPersona(persona.slug)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Edit") },
+                                        leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            openPersonaJob?.cancel()
+                                            openPersonaJob = scope.launch {
+                                                editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                                                editingPersona = persona
+                                            }
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Duplicate") },
+                                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onDuplicatePersona(persona.personaId)
+                                        },
+                                    )
+                                    if (!persona.isBuiltin) {
+                                        DropdownMenuItem(
+                                            text = { Text("Delete", color = colors.signalCrimson) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Rounded.Delete,
+                                                    contentDescription = null,
+                                                    tint = colors.signalCrimson,
+                                                )
+                                            },
+                                            onClick = {
+                                                menuExpanded = false
+                                                pendingDeletePersona = persona
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2157,6 +2356,83 @@ fun MindScreen(
                 historyRoutine = null
                 onClearRoutineRunsHistory()
                 onOpenConversation(convId)
+            },
+        )
+    }
+
+    if (showCreatePersonaDialog) {
+        PersonaEditorDialog(
+            editingPersona = null,
+            initialInstructions = "",
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { showCreatePersonaDialog = false },
+            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+                showCreatePersonaDialog = false
+                onSavePersona(
+                    null,
+                    displayName,
+                    slugInput,
+                    description,
+                    iconKey,
+                    modelId,
+                    thoughtLevel,
+                    toolGroups,
+                    instructions,
+                    false,
+                )
+            },
+        )
+    }
+
+    editingPersona?.let { target ->
+        PersonaEditorDialog(
+            editingPersona = target,
+            initialInstructions = editingPersonaInstructions,
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { editingPersona = null },
+            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+                editingPersona = null
+                onSavePersona(
+                    target.personaId,
+                    displayName,
+                    slugInput,
+                    description,
+                    iconKey,
+                    modelId,
+                    thoughtLevel,
+                    toolGroups,
+                    instructions,
+                    false,
+                )
+            },
+        )
+    }
+
+    pendingDeletePersona?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeletePersona = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete ${target.displayName}?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Removes @${target.slug} and its persona prompt file. Existing conversations stay in history and fall back to Agynt.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeletePersona = null
+                        onDeletePersona(target.personaId)
+                    },
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeletePersona = null }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
             },
         )
     }

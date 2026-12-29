@@ -42,6 +42,7 @@ import us.snakepit.agynt.data.ExportOptions
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -328,6 +329,9 @@ private fun ChatConsoleRoute(
     val statusMessage by vm.statusMessage.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val personas by vm.personas.collectAsState()
+    val activePersonaSlug by vm.activePersonaSlug.collectAsState()
+    val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
 
@@ -363,6 +367,9 @@ private fun ChatConsoleRoute(
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
         doctorRunning = doctorRunning,
+        personas = personas,
+        activePersonaSlug = activePersonaSlug,
+        enabledToolGroups = enabledToolGroups,
         pendingActionGuard = pendingActionGuard,
         remoteDiffText = remoteDiffText,
         remoteDiffLoading = remoteDiffLoading,
@@ -421,6 +428,8 @@ private fun ChatConsoleRoute(
         onPruneBackups = vm::pruneOldBackups,
         onSignOut = vm::signOut,
         onOpenMind = onOpenMind,
+        onSwitchPersona = vm::switchPersona,
+        onSavePersona = vm::savePersona,
         composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
@@ -503,6 +512,7 @@ private fun ChatsHubRoute(
 ) {
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val conversations by vm.conversations.collectAsState()
+    val personas by vm.personas.collectAsState()
     val chatModeFilter by vm.chatModeFilter.collectAsState()
     val chatSearchQuery by vm.chatSearchQuery.collectAsState()
     val chatSearchResults by vm.chatSearchResults.collectAsState()
@@ -529,6 +539,7 @@ private fun ChatsHubRoute(
         agyVersion = agyVersion,
         runtimeAwake = runtimeAwake,
         conversations = conversations,
+        personas = personas,
         modeFilter = chatModeFilter,
         searchQuery = chatSearchQuery,
         searchResults = chatSearchResults,
@@ -622,6 +633,8 @@ private fun MindRoute(
     val memorySearchResults by vm.memorySearchResults.collectAsState()
     val skills by vm.skills.collectAsState()
     val skillImporting by vm.skillImporting.collectAsState()
+    val personas by vm.personas.collectAsState()
+    val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
@@ -662,6 +675,8 @@ private fun MindRoute(
         memorySearchResults = memorySearchResults,
         skills = skills,
         skillImporting = skillImporting,
+        personas = personas,
+        activePersonaSlug = activePersonaSlug,
         statusMessage = statusMessage,
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
@@ -709,6 +724,14 @@ private fun MindRoute(
         onImportSkillMarkdown = vm::importSkillMarkdown,
         onImportSkillFile = vm::importSkillFile,
         onImportSkillFromGitHub = vm::importSkillFromGitHub,
+        onReadPersonaInstructions = vm::readPersonaInstructions,
+        onSavePersona = vm::savePersona,
+        onDuplicatePersona = vm::duplicatePersona,
+        onDeletePersona = vm::deletePersona,
+        onStartChatWithPersona = { slug ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.startNewConversation(personaSlug = slug)
+        },
         onSelectTheme = vm::setThemePreset,
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,

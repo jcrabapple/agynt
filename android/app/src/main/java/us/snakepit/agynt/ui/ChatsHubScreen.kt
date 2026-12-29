@@ -58,9 +58,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationSearchHit
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -72,6 +74,7 @@ fun ChatsHubScreen(
     agyVersion: String,
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
+    personas: List<PersonaRecord> = emptyList(),
     modeFilter: ChatModeFilter,
     searchQuery: String,
     searchResults: List<ConversationSearchHit>,
@@ -453,9 +456,17 @@ fun ChatsHubScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(filteredConversations, key = { it.conversationId }) { convo ->
+                    val badgePersona = if (convo.mode == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+                        val resolvedSlug = convo.agentId?.takeIf { it.isNotBlank() } ?: BuiltinPersonas.SLUG_AGYNT
+                        personas.firstOrNull { it.slug == resolvedSlug }
+                            ?: personas.firstOrNull { it.isDefaultAgynt }
+                    } else {
+                        null
+                    }
                     ConversationRowCard(
                         conversation = convo,
                         searchHit = null,
+                        persona = badgePersona,
                         onClick = { onOpenConversation(convo.conversationId) },
                         onTogglePin = { onTogglePin(convo.conversationId, !convo.isPinned) },
                         onRename = {
@@ -537,6 +548,7 @@ fun ChatsHubScreen(
 private fun ConversationRowCard(
     conversation: ConversationRecord,
     searchHit: ConversationSearchHit?,
+    persona: PersonaRecord? = null,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
@@ -609,7 +621,11 @@ private fun ConversationRowCard(
                     color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (persona != null) {
+                    PersonaBadgePill(persona = persona)
+                }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
