@@ -1067,11 +1067,11 @@ class AcpSessionController(
 
         private fun extractToolDetail(update: JsonObject): String? {
             val diff = update["diff"]?.jsonPrimitive?.contentOrNull
-            if (!diff.isNullOrBlank()) return diff.take(1500)
+            if (!diff.isNullOrBlank()) return diff.take(32_000)
             val rawInput = update["rawInput"] as? JsonObject
             if (rawInput != null && rawInput.isNotEmpty()) return rawInput.toString().take(800)
             val rawOutput = update["rawOutput"]?.toString()
-            if (!rawOutput.isNullOrBlank()) return rawOutput.take(800)
+            if (!rawOutput.isNullOrBlank()) return rawOutput.take(8_000)
             return null
         }
     }

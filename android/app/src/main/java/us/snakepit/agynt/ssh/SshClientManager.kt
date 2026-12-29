@@ -405,13 +405,51 @@ class SshClientManager {
         auth: SshAuthConfig,
         workspacePath: String,
     ): String = withContext(Dispatchers.IO) {
-        val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
-        val cmd = "cd $cwdQuoted && git status --short && echo '' && git diff"
+        val cmd = SshGitCommandBuilder.buildFetchGitDiffCommand(workspacePath)
         val res = runOneShot(host, auth, cmd, timeoutMs = 20_000L)
         if (res.exitCode != 0 && res.stdout.isBlank()) {
             throw IllegalStateException(res.stderr.ifBlank { "git diff failed (exit ${res.exitCode})" })
         }
         res.stdout
+    }
+
+    suspend fun stageFile(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        relativePath: String,
+    ): Unit = withContext(Dispatchers.IO) {
+        val cmd = SshGitCommandBuilder.buildStageFileCommand(workspacePath, relativePath)
+        val res = runOneShot(host, auth, cmd, timeoutMs = 20_000L)
+        if (res.exitCode != 0) {
+            throw IllegalStateException(res.stderr.ifBlank { "git add failed (exit ${res.exitCode})" })
+        }
+    }
+
+    suspend fun unstageFile(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        relativePath: String,
+    ): Unit = withContext(Dispatchers.IO) {
+        val cmd = SshGitCommandBuilder.buildUnstageFileCommand(workspacePath, relativePath)
+        val res = runOneShot(host, auth, cmd, timeoutMs = 20_000L)
+        if (res.exitCode != 0) {
+            throw IllegalStateException(res.stderr.ifBlank { "git unstage failed (exit ${res.exitCode})" })
+        }
+    }
+
+    suspend fun revertFile(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        relativePath: String,
+    ): Unit = withContext(Dispatchers.IO) {
+        val cmd = SshGitCommandBuilder.buildRevertFileCommand(workspacePath, relativePath)
+        val res = runOneShot(host, auth, cmd, timeoutMs = 20_000L)
+        if (res.exitCode != 0) {
+            throw IllegalStateException(res.stderr.ifBlank { "git revert failed (exit ${res.exitCode})" })
+        }
     }
 
     /**

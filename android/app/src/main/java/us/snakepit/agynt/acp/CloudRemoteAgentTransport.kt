@@ -37,6 +37,7 @@ data class CloudStreamEvent(
     val finalResponse: String? = null,
     val toolTitle: String? = null,
     val toolStatus: String? = null,
+    val toolDetail: String? = null,
 )
 
 /**
@@ -111,12 +112,25 @@ object CloudStreamJsonParser {
                     } else {
                         null
                     }
+                    val toolDetail = if (stepType == "tool") {
+                        step["diff"]?.jsonPrimitive?.contentOrNull
+                            ?: step["output"]?.jsonPrimitive?.contentOrNull
+                            ?: step["detail"]?.jsonPrimitive?.contentOrNull
+                            ?: (step["tool_info"] as? JsonObject)?.let { info ->
+                                info["diff"]?.jsonPrimitive?.contentOrNull
+                                    ?: info["output"]?.jsonPrimitive?.contentOrNull
+                                    ?: info["result"]?.jsonPrimitive?.contentOrNull
+                            }
+                    } else {
+                        null
+                    }
                     if (cid == null && delta == null && toolTitle == null) null
                     else CloudStreamEvent(
                         conversationId = cid,
                         textDelta = delta,
                         toolTitle = toolTitle,
                         toolStatus = toolStatus,
+                        toolDetail = toolDetail,
                     )
                 }
                 "result" -> {
@@ -143,6 +157,13 @@ object CloudStreamJsonParser {
             ?: (obj["tool_call"] as? JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull
         val toolStatus = obj["tool_status"]?.jsonPrimitive?.contentOrNull
             ?: (obj["tool_call"] as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
+        val toolDetail = obj["diff"]?.jsonPrimitive?.contentOrNull
+            ?: obj["tool_output"]?.jsonPrimitive?.contentOrNull
+            ?: (obj["tool_call"] as? JsonObject)?.let { tc ->
+                tc["diff"]?.jsonPrimitive?.contentOrNull
+                    ?: tc["output"]?.jsonPrimitive?.contentOrNull
+                    ?: tc["detail"]?.jsonPrimitive?.contentOrNull
+            }
         if (cid == null && delta == null && finalResp == null && toolTitle == null) return null
         return CloudStreamEvent(
             conversationId = cid,
@@ -150,6 +171,7 @@ object CloudStreamJsonParser {
             finalResponse = finalResp,
             toolTitle = toolTitle,
             toolStatus = toolStatus,
+            toolDetail = toolDetail,
         )
     }
 }
@@ -358,6 +380,9 @@ class CloudRemoteAgentTransport(
                                                 put("title", ev.toolTitle)
                                                 put("kind", "other")
                                                 put("status", ev.toolStatus ?: "completed")
+                                                if (!ev.toolDetail.isNullOrBlank()) {
+                                                    put("diff", ev.toolDetail)
+                                                }
                                             },
                                         )
                                     },
