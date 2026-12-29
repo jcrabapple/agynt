@@ -26,6 +26,8 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.ConversationPersistSnapshot
+import us.snakepit.agynt.data.ConversationPersistenceScheduler
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
@@ -107,7 +109,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private var cloudStateObserverJob: Job? = null
     private var detachedJob: Job? = null
     private var detachedConvId: String? = null
-    private var lastBackgroundPersistSig: String = ""
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
 
@@ -269,7 +270,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val _remoteFilesLoading = MutableStateFlow(false)
     val remoteFilesLoading: StateFlow<Boolean> = _remoteFilesLoading.asStateFlow()
 
-    private var lastPersistedSignature: String = ""
+    private val persistenceScheduler = ConversationPersistenceScheduler(
+        scope = viewModelScope,
+        conversationStore = conversationStore,
+        ioDispatcher = Dispatchers.IO,
+        onConversationsListInvalidated = { mode ->
+            refreshConversationListsForMode(mode)
+        },
+        onWidgetsInvalidated = {
+            AgyntWidgets.refreshAll(app)
+        },
+    )
 
     private fun currentController(): AcpSessionController = when {
         _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && remoteController != null ->
@@ -379,6 +390,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             foregroundTracker.isInForeground.collect { inForeground ->
+                if (!inForeground) {
+                    persistenceScheduler.flushAllNow()
+                }
                 val st = _sessionState.value
                 val busy = pendingActionGuard.value != null ||
                     st.status == "streaming" ||
@@ -692,6 +706,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         projectId: String? = null,
         initialPrompt: String? = null,
     ) {
+        persistenceScheduler.flushNow(_activeConversationId.value)
         detachRemoteController(force = true)
         detachCloudController()
         val cleanProject = projectName?.trim()?.takeIf { it.isNotEmpty() }
@@ -715,7 +730,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = cleanProject ?: "default"
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
-        lastPersistedSignature = ""
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.CloudRemoteAgent(cleanProject),
             title = title,
@@ -730,6 +744,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     // ── Conversations & Project Mode ─────────────────────────────────────────
 
     fun startNewConversation(initialPrompt: String? = null) {
+        persistenceScheduler.flushNow(_activeConversationId.value)
         detachRemoteController(force = false)
         val convId = "conv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
@@ -748,7 +763,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
-        lastPersistedSignature = ""
         localController.restoreCachedView(null, "New Chat", emptyList())
         _sessionState.value = localController.state.value
 
@@ -766,6 +780,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         projectId: String? = null,
         initialPrompt: String? = null,
     ) {
+        persistenceScheduler.flushNow(_activeConversationId.value)
         detachRemoteController(force = true)
         val convId = "pconv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
@@ -787,7 +802,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = workspacePath
         _activeAttachMode.value = attachMode
         _activeDraft.value = ""
-        lastPersistedSignature = ""
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.RemoteSsh(host.hostId, workspacePath, attachMode),
             title = folderName,
@@ -1014,6 +1028,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConversation(conversationId: String) {
+        val previousActiveId = _activeConversationId.value
+        if (previousActiveId != null && previousActiveId != conversationId) {
+            persistenceScheduler.flushNow(previousActiveId)
+        }
         viewModelScope.launch {
             val (record, messages, draft) = withContext(Dispatchers.IO) {
                 Triple(
@@ -1035,7 +1053,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     _activeWorkspacePath.value = remoteTransport?.resolvedWorkspacePath ?: record.workspacePath
                     _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
                     _activeDraft.value = draft
-                    lastPersistedSignature = ""
                     _sessionState.value = remoteController!!.state.value
                 } else {
                     detachRemoteController(force = true)
@@ -1050,7 +1067,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         RemoteAttachMode.ACP_DIRECT
                     }
                     _activeDraft.value = draft
-                    lastPersistedSignature = ""
                     _sessionState.value = SessionUiState(
                         sessionId = record.acpSessionId,
                         target = ExecutionTarget.RemoteSsh(record.hostId, record.workspacePath, _activeAttachMode.value),
@@ -1070,7 +1086,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 _activeWorkspacePath.value = record.workspacePath
                 _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
                 _activeDraft.value = draft
-                lastPersistedSignature = ""
                 _sessionState.value = cloudController?.state?.value ?: SessionUiState(
                     sessionId = record.acpSessionId,
                     target = ExecutionTarget.CloudRemoteAgent(record.workspacePath.takeUnless { it == "default" }),
@@ -1084,7 +1099,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 _activeConversationMode.value = record.mode
                 _activeWorkspacePath.value = record.workspacePath
                 _activeDraft.value = draft
-                lastPersistedSignature = ""
                 _activeHostId.value = null
                 _activeHostLabel.value = null
                 localController.restoreCachedView(record.acpSessionId, record.title, messages)
@@ -1096,6 +1110,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun backToHub() {
         val activeId = _activeConversationId.value
         if (activeId != null) {
+            persistenceScheduler.flushNow(activeId)
             val currentDraft = _activeDraft.value
             viewModelScope.launch(Dispatchers.IO) {
                 conversationStore.saveDraft(activeId, currentDraft)
@@ -1304,7 +1319,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 if (isViewingThis) {
                     _sessionState.value = st
                 }
-                if (st.items.isNotEmpty() || st.sessionId != null) {
+                if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
                     persistRemoteBackgroundSnapshot(conversationId, host.hostId, transport.resolvedWorkspacePath, st)
                 }
                 val cardStatus = when (st.status) {
@@ -1336,60 +1351,19 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         workspacePath: String,
         st: SessionUiState,
     ) {
-        val lastItemText = st.items.lastOrNull()?.let {
-            when (it) {
-                is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
-                is TimelineItem.SystemNotice -> it.message
-                is TimelineItem.HandoffCard -> it.promptPreview
-                else -> ""
-            }
-        }.orEmpty()
-        val sig = "$conversationId|${st.sessionId}|${st.title}|${st.status}|${st.items.size}|${lastItemText.length}"
-        if (sig == lastBackgroundPersistSig) return
-        lastBackgroundPersistSig = sig
-
-        val preview = st.items.lastOrNull {
-            it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
-        }?.let {
-            when (it) {
-                is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
-                else -> ""
-            }
-        }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = conversationStore.getConversation(conversationId)
-            val now = ConversationStore.nowIso()
-            val derivedTitle = when {
-                st.title.isNotBlank() && st.title != "New Chat" -> st.title
-                existing != null && existing.title != "New Chat" -> existing.title
-                else -> workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { "Remote Project" }
-            }
-            conversationStore.upsertConversation(
-                ConversationRecord(
-                    conversationId = conversationId,
-                    mode = ConversationRecord.MODE_PROJECT_SSH,
-                    hostId = existing?.hostId ?: hostId,
-                    projectId = existing?.projectId,
-                    acpSessionId = st.sessionId ?: existing?.acpSessionId,
-                    workspacePath = workspacePath,
-                    title = derivedTitle,
-                    preview = preview.ifBlank { existing?.preview.orEmpty() },
-                    status = st.status,
-                    modelId = st.configOptions.firstOrNull { it.id == "model" }?.currentValue ?: existing?.modelId,
-                    thoughtLevel = st.configOptions.firstOrNull { it.id == "thought_level" }?.currentValue ?: existing?.thoughtLevel,
-                    agentId = existing?.agentId,
-                    parentConversationId = existing?.parentConversationId,
-                    isPinned = existing?.isPinned ?: false,
-                    updatedAt = now,
-                    createdAt = existing?.createdAt ?: now,
-                ),
-            )
-            if (st.items.isNotEmpty()) conversationStore.replaceMessages(conversationId, st.items)
-            _projectConversations.value = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
-        }
+        val fallbackTitle = workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { "Remote Project" }
+        persistenceScheduler.schedule(
+            ConversationPersistSnapshot(
+                conversationId = conversationId,
+                mode = ConversationRecord.MODE_PROJECT_SSH,
+                hostId = hostId,
+                workspacePath = workspacePath,
+                agentId = null,
+                state = st,
+                fallbackTitle = fallbackTitle,
+                deriveTitleFromFirstUserMessage = false,
+            ),
+        )
     }
 
     private fun scheduleRemoteReconnect() {
@@ -1562,6 +1536,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteConversation(conversationId: String) {
+        persistenceScheduler.cancel(conversationId)
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.deleteConversation(conversationId)
             if (_activeConversationId.value == conversationId) _activeConversationId.value = null
@@ -2095,72 +2070,35 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
     }
 
-    private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
-        val lastItemText = st.items.lastOrNull()?.let {
-            when (it) {
-                is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
-                is TimelineItem.SystemNotice -> it.message
-                is TimelineItem.HandoffCard -> it.promptPreview
-                else -> ""
-            }
-        }.orEmpty()
-        val sig = "$conversationId|${st.sessionId}|${st.title}|${st.status}|${st.items.size}|${lastItemText.length}"
-        if (sig == lastPersistedSignature) return
-        lastPersistedSignature = sig
-
-        val preview = st.items.lastOrNull {
-            it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
-        }?.let {
-            when (it) {
-                is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
-                else -> ""
-            }
-        }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = conversationStore.getConversation(conversationId)
-            val now = ConversationStore.nowIso()
-            val derivedTitle = when {
-                st.title.isNotBlank() && st.title != "New Chat" -> st.title
-                existing != null && existing.title != "New Chat" -> existing.title
-                else -> st.items.firstOrNull { it is TimelineItem.UserMessage }
-                    ?.let { (it as TimelineItem.UserMessage).text.replace('\n', ' ').trim().take(48) }
-                    ?.ifBlank { "New Chat" }
-                    ?: "New Chat"
-            }
-            conversationStore.upsertConversation(
-                ConversationRecord(
-                    conversationId = conversationId,
-                    mode = existing?.mode ?: _activeConversationMode.value,
-                    hostId = existing?.hostId ?: _activeHostId.value,
-                    projectId = existing?.projectId,
-                    acpSessionId = st.sessionId ?: existing?.acpSessionId,
-                    workspacePath = existing?.workspacePath ?: _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
-                    title = derivedTitle,
-                    preview = preview,
-                    status = st.status,
-                    modelId = st.configOptions.firstOrNull { it.id == "model" }?.currentValue ?: existing?.modelId,
-                    thoughtLevel = st.configOptions.firstOrNull { it.id == "thought_level" }?.currentValue ?: existing?.thoughtLevel,
-                    agentId = existing?.agentId ?: if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) AgyCliContract.GUEST_AGENT_NAME else null,
-                    parentConversationId = existing?.parentConversationId,
-                    isPinned = existing?.isPinned ?: false,
-                    updatedAt = now,
-                    createdAt = existing?.createdAt ?: now,
-                ),
-            )
-            if (st.items.isNotEmpty()) conversationStore.replaceMessages(conversationId, st.items)
+    private fun refreshConversationListsForMode(mode: String) {
+        if (mode == ConversationRecord.MODE_ASSISTANT_LOCAL) {
             _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+        } else {
             val sshConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
             val cloudConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_CLOUD)
             _projectConversations.value = (sshConvos + cloudConvos)
                 .sortedWith(compareByDescending<ConversationRecord> { it.isPinned }.thenByDescending { it.updatedAt })
-            AgyntWidgets.refreshAll(app)
         }
     }
 
+    private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
+        val activeMode = _activeConversationMode.value
+        persistenceScheduler.schedule(
+            ConversationPersistSnapshot(
+                conversationId = conversationId,
+                mode = activeMode,
+                hostId = _activeHostId.value,
+                workspacePath = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
+                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) AgyCliContract.GUEST_AGENT_NAME else null,
+                state = st,
+                fallbackTitle = "New Chat",
+                deriveTitleFromFirstUserMessage = true,
+            ),
+        )
+    }
+
     override fun onCleared() {
+        persistenceScheduler.flushAllForShutdown()
         app.remoteTaskDispatcher = null
         app.onInboxChanged = null
         app.onPushStateChanged = null
