@@ -19,10 +19,12 @@ import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
+import us.snakepit.agynt.data.ShareInboxRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.service.ShareAttachmentIngestor
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.TimeZone
@@ -108,19 +110,8 @@ class AndroidPhoneToolBackend(
         return "Created reminder '${rec.title}' (${rec.reminderId}) for ${Instant.ofEpochMilli(triggerAtMs)}$suffix"
     }
 
-    override fun shareInboxList(limit: Int): String {
-        val items = shareInboxStore.listRecent(limit)
-        if (items.isEmpty()) return "Share inbox is empty."
-        return items.joinToString("\n\n") { s ->
-            buildString {
-                append("[${s.shareId}] ")
-                if (!s.subject.isNullOrBlank()) append("${s.subject} — ")
-                append(s.textContent.take(300))
-                if (!s.sourceUri.isNullOrBlank()) append("\nuri: ${s.sourceUri}")
-                if (!s.savedNotePath.isNullOrBlank()) append("\nsaved: ${s.savedNotePath}")
-            }
-        }
-    }
+    override fun shareInboxList(limit: Int): String =
+        formatShareInboxRecords(shareInboxStore.listRecent(limit))
 
     override fun clipboardRead(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -314,5 +305,29 @@ class AndroidPhoneToolBackend(
             }
         }
         return fallback
+    }
+
+    companion object {
+        fun formatShareInboxRecords(items: List<ShareInboxRecord>): String {
+            if (items.isEmpty()) return "Share inbox is empty."
+            return items.joinToString("\n\n") { s ->
+                buildString {
+                    append("[${s.shareId}] ")
+                    if (!s.subject.isNullOrBlank()) append("${s.subject} — ")
+                    val text = s.textContent.take(300)
+                    if (text.isNotBlank()) {
+                        append(text)
+                    } else if (s.attachments.isNotEmpty()) {
+                        append("${s.attachments.size} attachment(s)")
+                    }
+                    s.attachments.forEach { att ->
+                        append(
+                            "\nfile: ${att.guestPath} (${att.displayName}, ${att.mimeType}, ${ShareAttachmentIngestor.formatFileSize(att.sizeBytes)})",
+                        )
+                    }
+                    if (!s.savedNotePath.isNullOrBlank()) append("\nsaved: ${s.savedNotePath}")
+                }.trimEnd()
+            }
+        }
     }
 }

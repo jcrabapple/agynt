@@ -151,8 +151,12 @@ class MainActivity : ComponentActivity() {
                     )
 
                     pendingShare?.let { share ->
+                        val hasActiveLocalChat = activeConversationId != null &&
+                            activeConversationMode == us.snakepit.agynt.data.ConversationRecord.MODE_ASSISTANT_LOCAL
                         ShareIntakeSheet(
                             payload = share,
+                            workspaceDir = vm.workspaceDir,
+                            hasActiveLocalChat = hasActiveLocalChat,
                             onAskAgynt = vm::askAgyntAboutShare,
                             onSaveToNotes = vm::saveShareToNotes,
                             onDismiss = vm::dismissPendingShare,

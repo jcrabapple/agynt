@@ -11,9 +11,11 @@ data class PendingSharePayload(
     val subject: String? = null,
     val mimeType: String? = null,
     val uris: List<Uri> = emptyList(),
+    val attachments: List<SharedAttachment> = emptyList(),
+    val ingestionWarnings: List<String> = emptyList(),
 ) {
     val hasContent: Boolean
-        get() = text.isNotBlank() || !subject.isNullOrBlank() || uris.isNotEmpty()
+        get() = text.isNotBlank() || !subject.isNullOrBlank() || uris.isNotEmpty() || attachments.isNotEmpty()
 
     fun formattedText(): String {
         val cleanSubj = subject?.trim().orEmpty()
