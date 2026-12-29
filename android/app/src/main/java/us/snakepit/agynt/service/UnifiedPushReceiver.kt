@@ -8,6 +8,7 @@ import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -18,9 +19,19 @@ class UnifiedPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         val app = context.applicationContext as? AgyntApp ?: return
+        if (app.preferences.upDistributorPackage.value.isNullOrBlank()) {
+            return
+        }
         val expectedToken = app.preferences.getUpToken()
         val incomingToken = intent.getStringExtra(EXTRA_TOKEN)
-        if (expectedToken != null && incomingToken != null && incomingToken != expectedToken) {
+        if (expectedToken.isNullOrBlank() || incomingToken.isNullOrBlank()) {
+            return
+        }
+        if (!MessageDigest.isEqual(
+                expectedToken.toByteArray(StandardCharsets.UTF_8),
+                incomingToken.toByteArray(StandardCharsets.UTF_8),
+            )
+        ) {
             return
         }
 

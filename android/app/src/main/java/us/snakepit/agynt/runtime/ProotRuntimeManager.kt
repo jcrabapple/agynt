@@ -104,7 +104,7 @@ object AgyBackupPruner {
 class ProotRuntimeManager(private val context: Context) {
 
     val paths = ProotPaths(
-        nativeLibDir = File(context.applicationInfo.nativeLibraryDir),
+        nativeLibDir = File(context.applicationInfo.nativeLibraryDir ?: File(context.filesDir, "native-lib").absolutePath),
         prootLibDir = File(context.filesDir, "proot-lib"),
         rootfsDir = File(context.filesDir, "rootfs"),
         homeDir = File(context.filesDir, "home"),

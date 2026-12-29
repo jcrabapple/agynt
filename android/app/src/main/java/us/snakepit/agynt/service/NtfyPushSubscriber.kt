@@ -89,12 +89,12 @@ class NtfyPushSubscriber(
     private val sshKeyVault: SshKeyVault,
     private val routineStore: RoutineStore,
     private val onInboxUpdated: () -> Unit = {},
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
+    private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // streaming NDJSON
-        .build()
+        .build(),
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -157,24 +157,22 @@ class NtfyPushSubscriber(
     }
 
     suspend fun sendTestAlert(): Result<String> = withContext(Dispatchers.IO) {
-        val token = runCatching {
-            sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-
         val upEndpoint = preferences.upEndpoint.value?.trim()?.takeIf { it.isNotEmpty() }
         if (upEndpoint != null) {
+            val parsedEndpoint = UnifiedPushEndpointParser.parse(upEndpoint)
+                ?: return@withContext Result.failure(
+                    IllegalArgumentException("UnifiedPush endpoint must be a valid public HTTPS URL."),
+                )
             val payload = buildJsonObject {
                 put("title", "Agynt Test Alert")
                 put("message", "Connected to Agynt via ntfy UnifiedPush!")
             }.toString()
             return@withContext runCatching {
-                val reqBuilder = Request.Builder()
-                    .url(upEndpoint)
+                val request = Request.Builder()
+                    .url(parsedEndpoint.fullEndpoint)
                     .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (token != null) {
-                    reqBuilder.header("Authorization", "Bearer $token")
-                }
-                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    .build()
+                client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("ntfy returned HTTP ${resp.code}")
                     }
@@ -184,6 +182,10 @@ class NtfyPushSubscriber(
                 throw IllegalStateException(SecretRedactor.redact(t.message ?: "Failed to send test alert."))
             }
         }
+
+        val token = runCatching {
+            sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem
+        }.getOrNull()?.takeIf { it.isNotBlank() }
 
         val topic = preferences.ntfyTopic.value.trim().trim('/')
         if (topic.isEmpty()) {
