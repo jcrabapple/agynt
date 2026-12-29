@@ -2,6 +2,7 @@ package us.snakepit.agynt.data
 
 import android.content.ContentValues
 import android.database.Cursor
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -10,8 +11,14 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.TimelineItem
 import java.time.Instant
+
+data class ComposerDraft(
+    val text: String = "",
+    val attachments: List<ComposerAttachment> = emptyList(),
+)
 
 /**
  * Thread-safe SQLite repository for conversations, timeline messages, and composer drafts.
@@ -148,16 +155,25 @@ class ConversationStore(
         out
     }
 
-    fun saveDraft(conversationId: String, text: String) = synchronized(lock) {
-        if (text.isEmpty()) {
+    fun saveDraft(
+        conversationId: String,
+        text: String,
+        attachments: List<ComposerAttachment> = emptyList(),
+    ) = synchronized(lock) {
+        if (text.isEmpty() && attachments.isEmpty()) {
             clearDraft(conversationId)
             return@synchronized
+        }
+        val attachmentsJson = if (attachments.isEmpty()) {
+            "[]"
+        } else {
+            json.encodeToString(ListSerializer(ComposerAttachment.serializer()), attachments)
         }
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("conversation_id", conversationId)
             put("draft_text", text)
-            put("attachments_json", "[]")
+            put("attachments_json", attachmentsJson)
             put("updated_at", nowIso())
         }
         db.insertWithOnConflict(
@@ -168,14 +184,47 @@ class ConversationStore(
         )
     }
 
-    fun loadDraft(conversationId: String): String = synchronized(lock) {
+    fun loadDraft(conversationId: String): String = loadComposerDraft(conversationId).text
+
+    fun loadComposerDraft(conversationId: String): ComposerDraft = synchronized(lock) {
         val db = dbHelper.readableDatabase
         db.rawQuery(
-            "SELECT draft_text FROM composer_drafts WHERE conversation_id = ? LIMIT 1",
+            "SELECT draft_text, attachments_json FROM composer_drafts WHERE conversation_id = ? LIMIT 1",
             arrayOf(conversationId),
         ).use { c ->
-            if (c.moveToFirst()) c.getString(0) else ""
+            if (c.moveToFirst()) {
+                val text = c.getString(0).orEmpty()
+                val rawAttachments = c.getString(1).orEmpty()
+                val attachments = decodeAttachments(rawAttachments)
+                ComposerDraft(text = text, attachments = attachments)
+            } else {
+                ComposerDraft()
+            }
         }
+    }
+
+    fun listReferencedAttachmentPaths(): Set<String> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val paths = mutableSetOf<String>()
+        db.rawQuery("SELECT attachments_json FROM composer_drafts", emptyArray()).use { c ->
+            while (c.moveToNext()) {
+                decodeAttachments(c.getString(0).orEmpty()).forEach { att ->
+                    if (att.localPath.isNotBlank()) paths.add(att.localPath)
+                }
+            }
+        }
+        db.rawQuery("SELECT metadata_json FROM messages WHERE role = 'user'", emptyArray()).use { c ->
+            while (c.moveToNext()) {
+                val meta = runCatching { json.parseToJsonElement(c.getString(0).orEmpty()).jsonObject }.getOrNull()
+                val attEl = meta?.get("attachments") ?: continue
+                runCatching {
+                    json.decodeFromJsonElement(ListSerializer(ComposerAttachment.serializer()), attEl)
+                }.getOrDefault(emptyList()).forEach { att ->
+                    if (att.localPath.isNotBlank()) paths.add(att.localPath)
+                }
+            }
+        }
+        paths
     }
 
     fun clearDraft(conversationId: String) = synchronized(lock) {
@@ -183,11 +232,26 @@ class ConversationStore(
         db.delete("composer_drafts", "conversation_id = ?", arrayOf(conversationId))
     }
 
+    private fun decodeAttachments(raw: String): List<ComposerAttachment> {
+        if (raw.isBlank() || raw == "[]") return emptyList()
+        return runCatching {
+            json.decodeFromString(ListSerializer(ComposerAttachment.serializer()), raw)
+        }.getOrDefault(emptyList())
+    }
+
     private fun encodeTimelineItem(item: TimelineItem): Triple<String, String, JsonObject> = when (item) {
         is TimelineItem.UserMessage -> Triple(
             "user",
             item.text,
-            buildJsonObject { put("id", item.id) },
+            buildJsonObject {
+                put("id", item.id)
+                if (item.attachments.isNotEmpty()) {
+                    put(
+                        "attachments",
+                        json.encodeToJsonElement(ListSerializer(ComposerAttachment.serializer()), item.attachments),
+                    )
+                }
+            },
         )
         is TimelineItem.AssistantMessage -> Triple(
             "assistant",
@@ -241,7 +305,14 @@ class ConversationStore(
             .getOrDefault(buildJsonObject {})
         val id = meta["id"]?.jsonPrimitive?.contentOrNull ?: "m_$seq"
         return when (role) {
-            "user" -> TimelineItem.UserMessage(id = id, text = content)
+            "user" -> {
+                val attachments = meta["attachments"]?.let { el ->
+                    runCatching {
+                        json.decodeFromJsonElement(ListSerializer(ComposerAttachment.serializer()), el)
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
+                TimelineItem.UserMessage(id = id, text = content, attachments = attachments)
+            }
             "assistant" -> TimelineItem.AssistantMessage(id = id, text = content)
             "thought" -> TimelineItem.ThoughtBlock(id = id, text = content)
             "tool" -> TimelineItem.ToolCallBlock(

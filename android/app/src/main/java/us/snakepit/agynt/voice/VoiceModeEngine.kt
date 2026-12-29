@@ -169,6 +169,21 @@ object VoiceSpeechFormatter {
             clipped
         }
     }
+
+    /**
+     * Merges a live or final dictation segment onto an existing composer draft prefix
+     * without duplicating spaces or mangling punctuation.
+     */
+    fun mergeDictationText(baseDraft: String, spoken: String): String {
+        val cleanSpoken = spoken.trim()
+        if (cleanSpoken.isEmpty()) return baseDraft
+        if (baseDraft.isBlank()) return cleanSpoken
+        if (baseDraft.endsWith("\n")) {
+            return "$baseDraft$cleanSpoken"
+        }
+        val trimmedBase = baseDraft.trimEnd()
+        return "$trimmedBase $cleanSpoken"
+    }
 }
 
 object VoiceCommandParser {
@@ -429,6 +444,50 @@ class AndroidVoiceEngine(
         }
     }
 
+    fun startDictation() {
+        mainHandler.post {
+            if (isReleased) return@post
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                val msg = VoiceErrorMapper.UNAVAILABLE_MESSAGE
+                _state.update { it.copy(errorMessage = msg) }
+                reportError(
+                    VoiceRecoveryBannerState(
+                        message = msg,
+                        action = VoiceRecoveryAction.RETRY,
+                        mode = VoiceRecoveryMode.DICTATE,
+                    ),
+                )
+                return@post
+            }
+            if (_state.value.isDictating) return@post
+
+            // Keep inline dictation and full Voice Mode strictly mutually exclusive.
+            if (_state.value.isActive) {
+                stopVoiceModeInternal()
+            }
+
+            _state.update {
+                it.copy(
+                    isActive = false,
+                    isDictating = true,
+                    phase = VoiceModePhase.IDLE,
+                    rmsLevel = 0f,
+                    partialTranscript = "",
+                    errorMessage = null,
+                )
+            }
+            if (!startListeningInternal()) {
+                _state.update { it.copy(isDictating = false, rmsLevel = 0f, partialTranscript = "") }
+            }
+        }
+    }
+
+    fun stopDictation() {
+        mainHandler.post {
+            stopDictationInternal()
+        }
+    }
+
     fun stopVoiceMode(): Long {
         val duration = if (voiceStartedAtMs > 0L) {
             ((System.currentTimeMillis() - voiceStartedAtMs) / 1000L).coerceAtLeast(0L)
@@ -436,23 +495,27 @@ class AndroidVoiceEngine(
             _state.value.elapsedSeconds
         }
         mainHandler.post {
-            stopElapsedTimer()
-            stopListeningInternal()
-            tts?.stop()
-            voiceStartedAtMs = 0L
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    isDictating = false,
-                    phase = VoiceModePhase.IDLE,
-                    rmsLevel = 0f,
-                    partialTranscript = "",
-                    showVoicePicker = false,
-                    errorMessage = null,
-                )
-            }
+            stopVoiceModeInternal()
         }
         return duration
+    }
+
+    private fun stopVoiceModeInternal() {
+        stopElapsedTimer()
+        stopListeningInternal()
+        tts?.stop()
+        voiceStartedAtMs = 0L
+        _state.update {
+            it.copy(
+                isActive = false,
+                isDictating = false,
+                phase = VoiceModePhase.IDLE,
+                rmsLevel = 0f,
+                partialTranscript = "",
+                showVoicePicker = false,
+                errorMessage = null,
+            )
+        }
     }
 
     private fun stopDictationInternal() {

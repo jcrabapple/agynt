@@ -26,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
@@ -73,6 +74,8 @@ fun AgyntShellScreen(
     remoteHosts: List<RemoteHostRecord>,
     pinnedProjects: List<PinnedProjectRecord>,
     activeDraft: String,
+    activeAttachments: List<ComposerAttachment>,
+    composerNotice: String?,
     sessionState: SessionUiState,
     runtimeAwake: Boolean,
     isReconnecting: Boolean,
@@ -125,6 +128,10 @@ fun AgyntShellScreen(
     onRenameConversation: (String, String) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onDraftChange: (String) -> Unit,
+    onStageAttachmentUris: (List<Uri>) -> Unit,
+    onRemoveStagedAttachment: (String) -> Unit,
+    onClearComposerNotice: () -> Unit,
+    onCreateQuickNote: (String, String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onReconnectRemote: () -> Unit,
@@ -148,6 +155,8 @@ fun AgyntShellScreen(
     onOpenPinnedProject: (PinnedProjectRecord) -> Unit,
     onStartVoiceMode: () -> Unit,
     onStopVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit,
+    onStopDictation: () -> Unit,
     onToggleVoiceMicMuted: () -> Unit,
     onToggleVoiceAgentMuted: () -> Unit,
     onCycleVoiceSpeed: () -> Unit,
@@ -209,6 +218,8 @@ fun AgyntShellScreen(
             isReconnecting = isReconnecting,
             runtimeAwake = runtimeAwake,
             draftText = activeDraft,
+            stagedAttachments = activeAttachments,
+            composerNotice = composerNotice,
             bootstrapLogs = bootstrapLogs,
             pendingActionGuard = pendingActionGuard,
             remoteDiffText = remoteDiffText,
@@ -220,6 +231,10 @@ fun AgyntShellScreen(
             voiceRecoveryBanner = voiceRecoveryBanner,
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
+            onStageAttachmentUris = onStageAttachmentUris,
+            onRemoveStagedAttachment = onRemoveStagedAttachment,
+            onClearComposerNotice = onClearComposerNotice,
+            onCreateQuickNote = onCreateQuickNote,
             onSendPrompt = onSendPrompt,
             onCancelTurn = onCancelTurn,
             onNewChat = onNewChat,
@@ -234,6 +249,8 @@ fun AgyntShellScreen(
             onResolveActionGuard = onResolveActionGuard,
             onStartVoiceMode = onStartVoiceMode,
             onStopVoiceMode = onStopVoiceMode,
+            onStartDictation = onStartDictation,
+            onStopDictation = onStopDictation,
             onToggleVoiceMicMuted = onToggleVoiceMicMuted,
             onToggleVoiceAgentMuted = onToggleVoiceAgentMuted,
             onCycleVoiceSpeed = onCycleVoiceSpeed,

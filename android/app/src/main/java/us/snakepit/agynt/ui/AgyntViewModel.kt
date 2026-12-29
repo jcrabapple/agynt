@@ -19,6 +19,7 @@ import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.LocalProotAcpTransport
 import us.snakepit.agynt.acp.PermissionDecision
@@ -26,6 +27,7 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
@@ -62,6 +64,7 @@ import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceIntent
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import us.snakepit.agynt.voice.VoiceSpeechFormatter
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.UUID
 
@@ -78,6 +81,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val sshClient = app.sshClientManager
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
+    private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
@@ -110,6 +114,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private var lastBackgroundPersistSig: String = ""
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
+    private var dictationBaseDraft: String = ""
 
     private val idleReaper = IdleProcessReaper(
         scope = viewModelScope,
@@ -138,6 +143,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         context = app,
         initialSpeed = preferences.voiceSpeed.value,
         initialVoiceId = preferences.voiceId.value,
+        onDictationPartial = { partial -> handleDictationPartial(partial) },
+        onDictationFinal = { finalText -> handleDictationFinal(finalText) },
         onVoiceModeUtterance = { utterance -> handleVoiceUtterance(utterance) },
         onVoiceError = { msg -> _statusMessage.value = msg },
         onVoiceRecoveryError = { banner -> _voiceRecoveryBanner.value = banner },
@@ -217,6 +224,12 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _activeDraft = MutableStateFlow("")
     val activeDraft: StateFlow<String> = _activeDraft.asStateFlow()
+
+    private val _activeAttachments = MutableStateFlow<List<ComposerAttachment>>(emptyList())
+    val activeAttachments: StateFlow<List<ComposerAttachment>> = _activeAttachments.asStateFlow()
+
+    private val _composerNotice = MutableStateFlow<String?>(null)
+    val composerNotice: StateFlow<String?> = _composerNotice.asStateFlow()
 
     private val _runtimeAwake = MutableStateFlow(false)
     val runtimeAwake: StateFlow<Boolean> = _runtimeAwake.asStateFlow()
@@ -715,6 +728,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = cleanProject ?: "default"
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         lastPersistedSignature = ""
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.CloudRemoteAgent(cleanProject),
@@ -748,6 +764,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         lastPersistedSignature = ""
         localController.restoreCachedView(null, "New Chat", emptyList())
         _sessionState.value = localController.state.value
@@ -787,6 +806,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = workspacePath
         _activeAttachMode.value = attachMode
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         lastPersistedSignature = ""
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.RemoteSsh(host.hostId, workspacePath, attachMode),
@@ -1014,12 +1036,14 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConversation(conversationId: String) {
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
+        _composerNotice.value = null
         viewModelScope.launch {
             val (record, messages, draft) = withContext(Dispatchers.IO) {
                 Triple(
                     conversationStore.getConversation(conversationId),
                     conversationStore.loadMessages(conversationId),
-                    conversationStore.loadDraft(conversationId),
+                    conversationStore.loadComposerDraft(conversationId),
                 )
             }
             if (record == null) return@launch
@@ -1034,7 +1058,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     _activeHostLabel.value = host?.label ?: "Remote"
                     _activeWorkspacePath.value = remoteTransport?.resolvedWorkspacePath ?: record.workspacePath
                     _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                    _activeDraft.value = draft
+                    _activeDraft.value = draft.text
+                    _activeAttachments.value = draft.attachments
                     lastPersistedSignature = ""
                     _sessionState.value = remoteController!!.state.value
                 } else {
@@ -1049,7 +1074,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         RemoteAttachMode.ACP_DIRECT
                     }
-                    _activeDraft.value = draft
+                    _activeDraft.value = draft.text
+                    _activeAttachments.value = draft.attachments
                     lastPersistedSignature = ""
                     _sessionState.value = SessionUiState(
                         sessionId = record.acpSessionId,
@@ -1069,7 +1095,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 _activeHostLabel.value = record.workspacePath
                 _activeWorkspacePath.value = record.workspacePath
                 _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                _activeDraft.value = draft
+                _activeDraft.value = draft.text
+                _activeAttachments.value = draft.attachments
                 lastPersistedSignature = ""
                 _sessionState.value = cloudController?.state?.value ?: SessionUiState(
                     sessionId = record.acpSessionId,
@@ -1083,7 +1110,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 _activeConversationId.value = record.conversationId
                 _activeConversationMode.value = record.mode
                 _activeWorkspacePath.value = record.workspacePath
-                _activeDraft.value = draft
+                _activeDraft.value = draft.text
+                _activeAttachments.value = draft.attachments
                 lastPersistedSignature = ""
                 _activeHostId.value = null
                 _activeHostLabel.value = null
@@ -1094,14 +1122,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun backToHub() {
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         val activeId = _activeConversationId.value
         if (activeId != null) {
             val currentDraft = _activeDraft.value
+            val currentAttachments = _activeAttachments.value
             viewModelScope.launch(Dispatchers.IO) {
-                conversationStore.saveDraft(activeId, currentDraft)
+                conversationStore.saveDraft(activeId, currentDraft, currentAttachments)
                 refreshAllData()
             }
         }
+        _composerNotice.value = null
         detachRemoteController(force = false)
         _activeConversationId.value = null
     }
@@ -1109,20 +1140,96 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun onDraftChange(text: String) {
         _activeDraft.value = text
         val activeId = _activeConversationId.value ?: return
-        viewModelScope.launch(Dispatchers.IO) { conversationStore.saveDraft(activeId, text) }
+        val currentAttachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, text, currentAttachments)
+        }
+    }
+
+    fun clearComposerNotice() {
+        _composerNotice.value = null
+    }
+
+    fun stageAttachmentUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
+            _composerNotice.value = "File attachments are not yet supported in Cloud mode."
+            return
+        }
+        val activeId = _activeConversationId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val added = mutableListOf<ComposerAttachment>()
+            val errors = mutableListOf<String>()
+            uris.forEach { uri ->
+                attachmentStagingManager.stageUri(app.contentResolver, uri)
+                    .onSuccess { added.add(it) }
+                    .onFailure { err -> errors.add(err.message ?: "Failed to attach file.") }
+            }
+            if (added.isNotEmpty()) {
+                val updated = _activeAttachments.value + added
+                _activeAttachments.value = updated
+                if (activeId != null) {
+                    conversationStore.saveDraft(activeId, _activeDraft.value, updated)
+                }
+            }
+            if (errors.isNotEmpty()) {
+                _composerNotice.value = errors.first()
+            } else {
+                _composerNotice.value = null
+            }
+        }
+    }
+
+    fun removeStagedAttachment(attachmentId: String) {
+        val current = _activeAttachments.value
+        val updated = current.filterNot { it.id == attachmentId }
+        if (updated.size == current.size) return
+        _activeAttachments.value = updated
+        val activeId = _activeConversationId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            if (activeId != null) {
+                conversationStore.saveDraft(activeId, _activeDraft.value, updated)
+            }
+            attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
+        }
+    }
+
+    fun createQuickNote(title: String, content: String) {
+        val cleanTitle = title.trim().ifEmpty { "Quick Note" }
+        val cleanBody = content.trim()
+        if (cleanBody.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val created = workspaceManager.createNote(cleanTitle, "# $cleanTitle\n\n$cleanBody\n")
+                _memoryFiles.value = workspaceManager.listFiles()
+                _composerNotice.value = "Saved note to ${created.relativePath}"
+            }.onFailure { err ->
+                _composerNotice.value = err.message ?: "Could not save quick note."
+            }
+        }
     }
 
     fun sendPrompt(text: String) {
+        if (voiceEngine.state.value.isDictating) {
+            voiceEngine.stopDictation()
+        }
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val attachments = _activeAttachments.value
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
+            _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
+            return
+        }
         val activeId = _activeConversationId.value ?: run {
             startNewConversation(trimmed)
             return
         }
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-            sendRemotePrompt(activeId, trimmed)
+            sendRemotePrompt(activeId, trimmed, attachments)
             return
         }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
@@ -1145,14 +1252,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                localController.sendPrompt(trimmed)
+                localController.sendPrompt(trimmed, attachments)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to start local agy session."
             }
         }
     }
 
-    private fun sendRemotePrompt(conversationId: String, prompt: String) {
+    private fun sendRemotePrompt(
+        conversationId: String,
+        prompt: String,
+        attachments: List<ComposerAttachment> = emptyList(),
+    ) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
         viewModelScope.launch {
@@ -1195,7 +1306,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 if (_activeConversationId.value == conversationId) {
                     _activeWorkspacePath.value = resolvedCwd
                 }
-                ctrl.sendPrompt(prompt)
+                ctrl.sendPrompt(prompt, attachments)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "SSH connection failed."
             }
@@ -1564,7 +1675,11 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.deleteConversation(conversationId)
-            if (_activeConversationId.value == conversationId) _activeConversationId.value = null
+            attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
+            if (_activeConversationId.value == conversationId) {
+                _activeConversationId.value = null
+                _activeAttachments.value = emptyList()
+            }
             refreshAllData()
         }
     }
@@ -1837,6 +1952,38 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun stopVoiceMode() {
         wasStreamingForVoice = false
         voiceEngine.stopVoiceMode()
+    }
+
+    fun startDictation() {
+        _voiceRecoveryBanner.value = null
+        wasStreamingForVoice = false
+        dictationBaseDraft = _activeDraft.value
+        voiceEngine.startDictation()
+    }
+
+    fun stopDictation() {
+        voiceEngine.stopDictation()
+        val activeId = _activeConversationId.value ?: return
+        val draft = _activeDraft.value
+        val attachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, draft, attachments)
+        }
+    }
+
+    private fun handleDictationPartial(partial: String) {
+        _activeDraft.value = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial)
+    }
+
+    private fun handleDictationFinal(finalText: String) {
+        val merged = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, finalText)
+        _activeDraft.value = merged
+        dictationBaseDraft = merged
+        val activeId = _activeConversationId.value ?: return
+        val attachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, merged, attachments)
+        }
     }
 
     fun toggleVoiceMicMuted() = voiceEngine.toggleMicMuted()
@@ -2126,7 +2273,11 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 st.title.isNotBlank() && st.title != "New Chat" -> st.title
                 existing != null && existing.title != "New Chat" -> existing.title
                 else -> st.items.firstOrNull { it is TimelineItem.UserMessage }
-                    ?.let { (it as TimelineItem.UserMessage).text.replace('\n', ' ').trim().take(48) }
+                    ?.let { item ->
+                        val msg = item as TimelineItem.UserMessage
+                        msg.text.replace('\n', ' ').trim().take(48)
+                            .ifBlank { msg.attachments.firstOrNull()?.displayName?.take(48).orEmpty() }
+                    }
                     ?.ifBlank { "New Chat" }
                     ?: "New Chat"
             }

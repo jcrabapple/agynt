@@ -25,6 +25,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.data.AttachmentStagingManager
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -285,32 +286,49 @@ class AcpSessionController(
     }
 
     suspend fun sendPrompt(text: String) {
+        sendPrompt(text = text, attachments = emptyList())
+    }
+
+    suspend fun sendPrompt(
+        text: String,
+        attachments: List<ComposerAttachment>,
+        imageEncoder: (ComposerAttachment) -> Pair<String, String>? = { att ->
+            AttachmentStagingManager.encodeImageToBase64(att.localPath)
+        },
+    ) {
         val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
 
-        appendItem(TimelineItem.UserMessage(nextItemId("u"), trimmed))
+        appendItem(TimelineItem.UserMessage(nextItemId("u"), trimmed, attachments))
         _state.update { it.copy(status = "streaming", errorMessage = null) }
 
+        val structuredBlocks = buildPromptBlocks(trimmed, attachments, imageEncoder)
+
         try {
-            val result = sendRequest(
-                method = "session/prompt",
-                params = buildJsonObject {
-                    put("sessionId", sid)
-                    put(
-                        "prompt",
-                        buildJsonArray {
-                            add(
-                                buildJsonObject {
-                                    put("type", "text")
-                                    put("text", trimmed)
-                                },
-                            )
-                        },
-                    )
-                },
-                timeoutMs = null,
-            ) as? JsonObject
+            val result = try {
+                sendRequest(
+                    method = "session/prompt",
+                    params = buildJsonObject {
+                        put("sessionId", sid)
+                        put("prompt", structuredBlocks)
+                    },
+                    timeoutMs = null,
+                ) as? JsonObject
+            } catch (rpc: AcpRpcException) {
+                if (attachments.isEmpty() || !isMultimodalRejection(rpc)) throw rpc
+                // Older agents that reject multimodal content blocks fall back to a
+                // plain text prompt referencing the staged `/root/agynt/incoming/` files.
+                val fallbackPrompt = buildFallbackPromptBlocks(trimmed, attachments)
+                sendRequest(
+                    method = "session/prompt",
+                    params = buildJsonObject {
+                        put("sessionId", sid)
+                        put("prompt", fallbackPrompt)
+                    },
+                    timeoutMs = null,
+                ) as? JsonObject
+            }
             val stopReason = result?.get("stopReason")?.jsonPrimitive?.contentOrNull
             if (stopReason == "cancelled") {
                 appendItem(TimelineItem.SystemNotice(nextItemId("sys"), "Turn cancelled."))
@@ -338,6 +356,79 @@ class AcpSessionController(
                 ),
             )
         }
+    }
+
+    private fun buildPromptBlocks(
+        trimmedText: String,
+        attachments: List<ComposerAttachment>,
+        imageEncoder: (ComposerAttachment) -> Pair<String, String>?,
+    ): JsonArray = buildJsonArray {
+        if (trimmedText.isNotEmpty()) {
+            add(
+                buildJsonObject {
+                    put("type", "text")
+                    put("text", trimmedText)
+                },
+            )
+        }
+        attachments.forEach { att ->
+            if (att.isImage) {
+                val encoded = runCatching { imageEncoder(att) }.getOrNull()
+                if (encoded != null) {
+                    val (b64, encodedMime) = encoded
+                    add(
+                        buildJsonObject {
+                            put("type", "image")
+                            put("data", b64)
+                            put("mimeType", encodedMime)
+                        },
+                    )
+                } else {
+                    add(buildResourceLinkBlock(att))
+                }
+            } else {
+                add(buildResourceLinkBlock(att))
+            }
+        }
+    }
+
+    private fun buildResourceLinkBlock(att: ComposerAttachment): JsonObject = buildJsonObject {
+        put("type", "resource_link")
+        put("uri", "file://${att.guestPath}")
+        put("name", att.displayName)
+        put("mimeType", att.mimeType)
+    }
+
+    private fun buildFallbackPromptBlocks(
+        trimmedText: String,
+        attachments: List<ComposerAttachment>,
+    ): JsonArray = buildJsonArray {
+        val combined = buildString {
+            if (trimmedText.isNotEmpty()) {
+                appendLine(trimmedText)
+                appendLine()
+            }
+            appendLine("Attached files staged in workspace:")
+            attachments.forEach { att ->
+                appendLine("- ${att.displayName} (${att.mimeType}): ${att.guestPath}")
+            }
+        }.trim()
+        add(
+            buildJsonObject {
+                put("type", "text")
+                put("text", combined)
+            },
+        )
+    }
+
+    private fun isMultimodalRejection(rpc: AcpRpcException): Boolean {
+        if (rpc.code == -32602 || rpc.code == -32601) return true
+        val lower = rpc.message.lowercase()
+        return lower.contains("image") ||
+            lower.contains("resource") ||
+            lower.contains("unsupported") ||
+            lower.contains("content") ||
+            lower.contains("invalid")
     }
 
     fun appendExternalItem(item: TimelineItem) {

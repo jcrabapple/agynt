@@ -33,11 +33,13 @@ import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.OnboardingScreen
 import us.snakepit.agynt.ui.ShareIntakeSheet
 import us.snakepit.agynt.voice.VoiceRecoveryAction
+import us.snakepit.agynt.voice.VoiceRecoveryMode
 
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
+    private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -63,6 +65,8 @@ class MainActivity : ComponentActivity() {
             val activeAttachMode by vm.activeAttachMode.collectAsState()
             val isReconnecting by vm.isReconnecting.collectAsState()
             val activeDraft by vm.activeDraft.collectAsState()
+            val activeAttachments by vm.activeAttachments.collectAsState()
+            val composerNotice by vm.composerNotice.collectAsState()
             val runtimeAwake by vm.runtimeAwake.collectAsState()
             val memoryFiles by vm.memoryFiles.collectAsState()
             val memorySearchResults by vm.memorySearchResults.collectAsState()
@@ -121,8 +125,14 @@ class MainActivity : ComponentActivity() {
             val audioPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
             ) { granted ->
+                val targetMode = pendingAudioMode ?: VoiceRecoveryMode.VOICE
+                pendingAudioMode = null
                 if (granted) {
-                    vm.startVoiceMode()
+                    if (targetMode == VoiceRecoveryMode.DICTATE) {
+                        vm.startDictation()
+                    } else {
+                        vm.startVoiceMode()
+                    }
                 }
             }
             val startVoiceWithPermission: () -> Unit = {
@@ -133,6 +143,19 @@ class MainActivity : ComponentActivity() {
                 if (granted) {
                     vm.startVoiceMode()
                 } else {
+                    pendingAudioMode = VoiceRecoveryMode.VOICE
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+            val startDictationWithPermission: () -> Unit = {
+                val granted = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    vm.startDictation()
+                } else {
+                    pendingAudioMode = VoiceRecoveryMode.DICTATE
                     audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
@@ -191,6 +214,8 @@ class MainActivity : ComponentActivity() {
                         remoteHosts = remoteHosts,
                         pinnedProjects = pinnedProjects,
                         activeDraft = activeDraft,
+                        activeAttachments = activeAttachments,
+                        composerNotice = composerNotice,
                         sessionState = sessionState,
                         runtimeAwake = runtimeAwake,
                         isReconnecting = isReconnecting,
@@ -243,6 +268,10 @@ class MainActivity : ComponentActivity() {
                         onRenameConversation = vm::renameConversation,
                         onDeleteConversation = vm::deleteConversation,
                         onDraftChange = vm::onDraftChange,
+                        onStageAttachmentUris = vm::stageAttachmentUris,
+                        onRemoveStagedAttachment = vm::removeStagedAttachment,
+                        onClearComposerNotice = vm::clearComposerNotice,
+                        onCreateQuickNote = vm::createQuickNote,
                         onSendPrompt = vm::sendPrompt,
                         onCancelTurn = vm::cancelTurn,
                         onReconnectRemote = vm::reconnectRemote,
@@ -266,6 +295,8 @@ class MainActivity : ComponentActivity() {
                         onOpenPinnedProject = vm::openPinnedProject,
                         onStartVoiceMode = startVoiceWithPermission,
                         onStopVoiceMode = vm::stopVoiceMode,
+                        onStartDictation = startDictationWithPermission,
+                        onStopDictation = vm::stopDictation,
                         onToggleVoiceMicMuted = vm::toggleVoiceMicMuted,
                         onToggleVoiceAgentMuted = vm::toggleVoiceAgentMuted,
                         onCycleVoiceSpeed = vm::cycleVoiceSpeed,
@@ -274,6 +305,7 @@ class MainActivity : ComponentActivity() {
                         onSelectVoice = vm::selectVoice,
                         onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
                         onVoiceRecoveryAction = { action ->
+                            val retryMode = voiceRecoveryBanner?.mode ?: VoiceRecoveryMode.VOICE
                             vm.dismissVoiceRecoveryBanner()
                             if (action == VoiceRecoveryAction.OPEN_SETTINGS) {
                                 runCatching {
@@ -284,6 +316,8 @@ class MainActivity : ComponentActivity() {
                                         ),
                                     )
                                 }
+                            } else if (retryMode == VoiceRecoveryMode.DICTATE) {
+                                startDictationWithPermission()
                             } else {
                                 startVoiceWithPermission()
                             }
