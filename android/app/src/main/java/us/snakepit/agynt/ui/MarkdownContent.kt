@@ -78,7 +78,7 @@ object AgyntMarkdownParser {
     private val previewItalicRegex = Regex("""\*([^*\n]+)\*""")
 
     fun toPlainPreview(markdown: String, maxChars: Int = 160): String {
-        if (maxChars <= 0) return markdown.take(maxChars)
+        if (maxChars <= 0) return ""
         if (markdown.isEmpty()) return ""
 
         val out = StringBuilder(minOf(maxChars + 16, markdown.length))

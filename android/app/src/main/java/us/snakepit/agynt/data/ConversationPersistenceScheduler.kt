@@ -65,6 +65,7 @@ class ConversationPersistenceScheduler(
 
     private val stateLock = Any()
     private val writers = mutableMapOf<String, ConversationWriterState>()
+    private val cancelledIds = mutableSetOf<String>()
 
     fun schedule(
         snapshot: ConversationPersistSnapshot,
@@ -72,6 +73,7 @@ class ConversationPersistenceScheduler(
     ) {
         val st = snapshot.state
         synchronized(stateLock) {
+            cancelledIds.remove(snapshot.conversationId)
             val entry = writers.getOrPut(snapshot.conversationId) { ConversationWriterState() }
             if (entry.cancelled) {
                 entry.cancelled = false
@@ -160,6 +162,7 @@ class ConversationPersistenceScheduler(
 
     fun cancel(conversationId: String) {
         synchronized(stateLock) {
+            cancelledIds.add(conversationId)
             val entry = writers.remove(conversationId) ?: return
             entry.cancelled = true
             entry.pending = null
@@ -168,6 +171,26 @@ class ConversationPersistenceScheduler(
             entry.workerJob?.cancel()
             entry.workerJob = null
         }
+    }
+
+    suspend fun cancelAllAndJoin() {
+        val jobs = mutableListOf<Job>()
+        synchronized(stateLock) {
+            writers.forEach { (id, entry) ->
+                cancelledIds.add(id)
+                entry.cancelled = true
+                entry.pending = null
+                entry.immediateRequested = false
+                entry.wakeSignal?.complete(Unit)
+                entry.workerJob?.let {
+                    jobs.add(it)
+                    it.cancel()
+                }
+                entry.workerJob = null
+            }
+            writers.clear()
+        }
+        jobs.forEach { job -> runCatching { job.join() } }
     }
 
     private suspend fun runWriterLoop(entry: ConversationWriterState) {
@@ -216,8 +239,19 @@ class ConversationPersistenceScheduler(
             }
 
             val snapshot = snapshotToWrite ?: continue
+            val isCancelled = synchronized(stateLock) {
+                entry.cancelled || cancelledIds.contains(snapshot.conversationId)
+            }
+            if (isCancelled) {
+                continue
+            }
             withContext(NonCancellable) {
-                persistSnapshot(snapshot)
+                val stillCancelled = synchronized(stateLock) {
+                    entry.cancelled || cancelledIds.contains(snapshot.conversationId)
+                }
+                if (!stillCancelled) {
+                    persistSnapshot(snapshot)
+                }
             }
             synchronized(stateLock) {
                 entry.hasFlushed = true
@@ -227,6 +261,9 @@ class ConversationPersistenceScheduler(
     }
 
     private fun persistSnapshot(snapshot: ConversationPersistSnapshot) {
+        synchronized(stateLock) {
+            if (cancelledIds.contains(snapshot.conversationId)) return
+        }
         val existing = conversationStore.getConversation(snapshot.conversationId)
         val now = ConversationStore.nowIso()
         val st = snapshot.state

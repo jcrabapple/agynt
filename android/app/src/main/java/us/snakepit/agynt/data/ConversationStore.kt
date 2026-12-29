@@ -38,6 +38,10 @@ class ConversationStore(
     private val lock = Any()
     private val persistedMessageHashes = mutableMapOf<String, MutableList<MessageRowFingerprint>>()
 
+    fun clearCaches() = synchronized(lock) {
+        persistedMessageHashes.clear()
+    }
+
     fun upsertConversation(record: ConversationRecord) = synchronized(lock) {
         val db = dbHelper.writableDatabase
         val updateValues = ContentValues().apply {
