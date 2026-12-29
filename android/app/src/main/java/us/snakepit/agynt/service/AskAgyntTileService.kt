@@ -5,15 +5,21 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.MainActivity
 
 class AskAgyntTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val app = applicationContext as? AgyntApp
+        val isActive = app?.isSessionActive == true || AgyntSessionService.isRunning
         qsTile?.apply {
-            state = Tile.STATE_ACTIVE
+            state = if (isActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "Ask Agynt"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                subtitle = "Voice"
+            }
             updateTile()
         }
     }

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/at_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg_card"
@@ -36,7 +37,10 @@
         android:id="@+id/at_empty"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:minHeight="48dp"
         android:paddingTop="8dp"
+        android:paddingBottom="8dp"
         android:text="No conversations yet. Tap to open Agynt."
         android:textColor="@color/widget_ink_secondary"
         android:textSize="12sp"

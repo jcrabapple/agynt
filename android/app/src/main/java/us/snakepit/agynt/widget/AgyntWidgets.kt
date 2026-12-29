@@ -7,12 +7,15 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.R
@@ -128,10 +131,16 @@ object AgyntWidgets {
 
         val views = RemoteViews(context.packageName, R.layout.widget_active_tasks)
         views.setTextViewText(R.id.at_summary, state.summaryLine)
-        views.setOnClickPendingIntent(
-            R.id.at_header,
-            activityPendingIntent(context, 9200, null),
-        )
+        val summaryColorRes = when {
+            convos.any { it.status == "awaiting_approval" } -> R.color.widget_amber
+            convos.any { it.status == "streaming" || it.status == "connecting" } -> R.color.widget_emerald
+            else -> R.color.widget_sky
+        }
+        views.setTextColor(R.id.at_summary, context.getColor(summaryColorRes))
+        val openAppPi = activityPendingIntent(context, 9200, null)
+        views.setOnClickPendingIntent(R.id.at_root, openAppPi)
+        views.setOnClickPendingIntent(R.id.at_header, openAppPi)
+        views.setOnClickPendingIntent(R.id.at_empty, openAppPi)
 
         val rowIds = listOf(
             Triple(R.id.at_row_1, R.id.at_row_1_title, R.id.at_row_1_sub) to R.id.at_row_1_dot,
@@ -156,10 +165,15 @@ object AgyntWidgets {
                 views.setTextViewText(subId, row.subtitle)
                 views.setImageViewResource(
                     dotId,
-                    when {
-                        row.isActive -> R.drawable.widget_dot_emerald
-                        row.isRemoteOrCloud -> R.drawable.widget_dot_sky
-                        else -> R.drawable.widget_dot_muted
+                    when (row.status) {
+                        ActiveTaskStatus.APPROVAL -> R.drawable.widget_dot_amber
+                        ActiveTaskStatus.RUNNING -> R.drawable.widget_dot_emerald
+                        ActiveTaskStatus.ERROR -> R.drawable.widget_dot_crimson
+                        ActiveTaskStatus.IDLE -> if (row.isRemoteOrCloud) {
+                            R.drawable.widget_dot_sky
+                        } else {
+                            R.drawable.widget_dot_muted
+                        }
                     },
                 )
                 views.setOnClickPendingIntent(
@@ -173,7 +187,10 @@ object AgyntWidgets {
         }
     }
 
-    internal fun renderQuotaGauge(context: Context) {
+    internal fun renderQuotaGauge(
+        context: Context,
+        syncStatus: QuotaSyncStatus = QuotaSyncStatus.IDLE,
+    ) {
         val manager = AppWidgetManager.getInstance(context) ?: return
         val ids = manager.getAppWidgetIds(ComponentName(context, QuotaGaugeWidgetProvider::class.java))
         if (ids.isEmpty()) return
@@ -182,10 +199,16 @@ object AgyntWidgets {
         val raw = app?.preferences?.cachedQuotaJson?.value
         val fetchedAt = app?.preferences?.cachedQuotaFetchedAt?.value
         val snapshot = raw?.let { AgyQuotaParser.parse(it, fetchedAt) }
-        val state = AgyntWidgetModels.buildQuotaGaugeState(snapshot)
+        val state = AgyntWidgetModels.buildQuotaGaugeState(snapshot, syncStatus = syncStatus)
 
         val views = RemoteViews(context.packageName, R.layout.widget_quota_gauge)
         views.setTextViewText(R.id.qg_subtitle, state.subtitle)
+        views.setTextColor(
+            R.id.qg_subtitle,
+            context.getColor(
+                if (syncStatus == QuotaSyncStatus.FAILED) R.color.widget_crimson else R.color.widget_ink_secondary,
+            ),
+        )
         views.setTextViewText(R.id.qg_gemini_5h_pct, state.gemini5hPct)
         views.setTextViewText(R.id.qg_gemini_5h_reset, state.gemini5hReset)
         views.setProgressBar(R.id.qg_gemini_5h_bar, 100, state.gemini5hProgress, false)
@@ -194,12 +217,22 @@ object AgyntWidgets {
         views.setTextViewText(R.id.qg_3p_5h_pct, state.thirdParty5hPct)
         views.setProgressBar(R.id.qg_3p_5h_bar, 100, state.thirdParty5hProgress, false)
 
-        val colorRes = when (state.gemini5hTier) {
-            QuotaTier.CRITICAL -> R.color.widget_crimson
-            QuotaTier.WARNING -> R.color.widget_amber
-            QuotaTier.HEALTHY -> R.color.widget_sky
+        val g5Color = context.getColor(tierColorRes(state.gemini5hTier))
+        val gwColor = context.getColor(tierColorRes(state.geminiWeeklyTier))
+        val tp5Color = context.getColor(tierColorRes(state.thirdParty5hTier))
+
+        views.setTextColor(R.id.qg_gemini_5h_pct, g5Color)
+        views.setTextColor(
+            R.id.qg_gemini_weekly_pct,
+            if (state.geminiWeeklyTier == QuotaTier.HEALTHY) context.getColor(R.color.widget_ink_primary) else gwColor,
+        )
+        views.setTextColor(R.id.qg_3p_5h_pct, tp5Color)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            views.setColorStateList(R.id.qg_gemini_5h_bar, "setProgressTintList", ColorStateList.valueOf(g5Color))
+            views.setColorStateList(R.id.qg_gemini_weekly_bar, "setProgressTintList", ColorStateList.valueOf(gwColor))
+            views.setColorStateList(R.id.qg_3p_5h_bar, "setProgressTintList", ColorStateList.valueOf(tp5Color))
         }
-        views.setTextColor(R.id.qg_gemini_5h_pct, context.getColor(colorRes))
 
         val refreshIntent = Intent(context, QuotaRefreshReceiver::class.java).apply {
             action = ACTION_REFRESH_QUOTA
@@ -218,6 +251,12 @@ object AgyntWidgets {
         synchronized(updateLock) {
             manager.updateAppWidget(ids, views)
         }
+    }
+
+    private fun tierColorRes(tier: QuotaTier): Int = when (tier) {
+        QuotaTier.CRITICAL -> R.color.widget_crimson
+        QuotaTier.WARNING -> R.color.widget_amber
+        QuotaTier.HEALTHY -> R.color.widget_sky
     }
 
     private fun activityPendingIntent(
@@ -301,18 +340,29 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
         if (!tryAcquireRefreshSlot()) return
 
         val targetScope = scopeOverride ?: (appCtx as? AgyntApp)?.appScope ?: defaultScope
-        goAsyncOn(
-            scope = targetScope,
-            onFinally = { refreshInFlight.set(false) },
-        ) {
-            val res = quotaRunner(appCtx)
-            if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
-                (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
-                    res.stdout,
-                    ConversationStore.nowIso(),
-                )
+        targetScope.launch {
+            var succeeded = false
+            try {
+                runCatching { AgyntWidgets.renderQuotaGauge(appCtx, QuotaSyncStatus.SYNCING) }
+                val res = quotaRunner(appCtx)
+                if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
+                    (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
+                        res.stdout,
+                        ConversationStore.nowIso(),
+                    )
+                    succeeded = true
+                }
+            } catch (_: Throwable) {
+                succeeded = false
+            } finally {
+                refreshInFlight.set(false)
+                runCatching {
+                    AgyntWidgets.renderQuotaGauge(
+                        appCtx,
+                        if (succeeded) QuotaSyncStatus.IDLE else QuotaSyncStatus.FAILED,
+                    )
+                }
             }
-            AgyntWidgets.renderQuotaGauge(appCtx)
         }
     }
 

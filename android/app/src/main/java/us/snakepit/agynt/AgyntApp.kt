@@ -114,6 +114,12 @@ class AgyntApp : Application() {
     var onRoutineFinished: ((routineId: String, title: String, status: String, summary: String) -> Unit)? = null
 
     @Volatile
+    var onStopActiveSession: (() -> Unit)? = null
+
+    @Volatile
+    var isSessionActive: Boolean = false
+
+    @Volatile
     var isInteractiveChatActive: Boolean = false
 
     @Volatile
