@@ -138,6 +138,42 @@ class NtfyAndCloudParserTest {
         assertNull(UnifiedPushEndpointParser.parse("not a url"))
         assertNull(UnifiedPushEndpointParser.parse("https://ntfy.sh/"))
         assertNull(UnifiedPushEndpointParser.parse("ftp://ntfy.sh/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("http://ntfy.sh/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("http://127.0.0.1:18080/agynt-inert-marker"))
+        assertNull(UnifiedPushEndpointParser.parse("https://localhost/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://sub.localhost/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://localhost./up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://127.0.0.1/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://127.0.0.2:8443/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[::1]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[::ffff:127.0.0.1]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://0.0.0.0/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[::]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://169.254.169.254/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[fe80::1]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://10.0.0.1/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://172.16.0.1/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://192.168.1.50/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[fc00::1]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://[fd12:3456::1]/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://2130706433/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://0x7f000001/up123"))
+        assertNull(UnifiedPushEndpointParser.parse("https://ntfy.sh@127.0.0.1/up123"))
+
+        val publicIpv4 = UnifiedPushEndpointParser.parse("https://1.1.1.1/up123?up=1")
+        assertNotNull(publicIpv4)
+        assertEquals("https://1.1.1.1", publicIpv4!!.serverUrl)
+        assertEquals("up123", publicIpv4.topic)
+
+        val optedInPrivate = UnifiedPushEndpointParser.parse(
+            "https://192.168.1.50:8443/upLan?up=1",
+            allowPrivateHosts = true,
+        )
+        assertNotNull(optedInPrivate)
+        assertEquals("https://192.168.1.50:8443", optedInPrivate!!.serverUrl)
+        assertEquals("upLan", optedInPrivate.topic)
+        assertNull(UnifiedPushEndpointParser.parse("https://127.0.0.1/up123", allowPrivateHosts = true))
+        assertNull(UnifiedPushEndpointParser.parse("http://192.168.1.50/upLan", allowPrivateHosts = true))
 
         val ntfyEnvelope = UnifiedPushPayloadParser.parse(
             """{"id":"z1","time":1700000000,"event":"message","title":"Build","message":"APK ready"}""",
