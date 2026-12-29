@@ -5,10 +5,14 @@ import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -24,9 +28,19 @@ import us.snakepit.agynt.security.SshCryptoInit
 import us.snakepit.agynt.security.SshKeyVault
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MissingSshCredentialsException(
+    message: String = "Host or SSH key unavailable.",
+) : IllegalStateException(message)
 
 /**
  * Pure JVM/Android zero-gateway SSH client built on `com.github.mwiede:jsch`.
@@ -34,9 +48,200 @@ import java.nio.charset.StandardCharsets
  * Tailscale SSH (`none`), 3-leg Antigravity onboarding probes, SFTP browsing,
  * git diffs, `@file` search, and detached `agy server` execution.
  */
-class SshClientManager {
+class SshClientManager(
+    private val idleTtlMs: Long = DEFAULT_IDLE_TTL_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+
+    internal data class SessionPoolKey(
+        val hostId: String,
+        val hostname: String,
+        val port: Int,
+        val username: String,
+        val authType: String,
+        val hostKeySha256: String?,
+    )
+
+    private class PooledSession(
+        val session: Session,
+        val createdAtMs: Long,
+        @Volatile var lastUsedAtMs: Long,
+    )
+
+    private class PoolSlot {
+        val mutex = Mutex()
+        @Volatile
+        var entry: PooledSession? = null
+        @Volatile
+        var invalidated: Boolean = false
+    }
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val sessionPool = ConcurrentHashMap<SessionPoolKey, PoolSlot>()
+
+    private fun poolKeyFor(host: RemoteHostRecord): SessionPoolKey = SessionPoolKey(
+        hostId = host.hostId,
+        hostname = host.hostname,
+        port = host.port,
+        username = host.username,
+        authType = host.authType,
+        hostKeySha256 = host.hostKeySha256?.trim()?.ifEmpty { null },
+    )
+
+    private fun isExpired(entry: PooledSession, nowMs: Long): Boolean =
+        idleTtlMs <= 0L || (nowMs - entry.lastUsedAtMs) >= idleTtlMs
+
+    private fun evictExpiredSlots(nowMs: Long, skipKey: SessionPoolKey) {
+        val iterator = sessionPool.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, slot) = iterator.next()
+            if (key == skipKey) continue
+            val current = slot.entry ?: continue
+            if (!current.session.isConnected || isExpired(current, nowMs)) {
+                if (slot.mutex.tryLock()) {
+                    try {
+                        val lockedCurrent = slot.entry
+                        if (lockedCurrent != null && (!lockedCurrent.session.isConnected || isExpired(lockedCurrent, nowMs))) {
+                            slot.entry = null
+                            runCatching { lockedCurrent.session.disconnect() }
+                        }
+                    } finally {
+                        slot.mutex.unlock()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun acquirePooledSession(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        forceFresh: Boolean = false,
+    ): Pair<PooledSession, Boolean> {
+        val key = poolKeyFor(host)
+        val now = clockMs()
+        evictExpiredSlots(now, skipKey = key)
+
+        while (true) {
+            val slot = sessionPool.computeIfAbsent(key) { PoolSlot() }
+            val result = slot.mutex.withLock {
+                if (slot.invalidated) {
+                    return@withLock null
+                }
+                val currentNow = clockMs()
+                val existing = slot.entry
+                if (!forceFresh && existing != null && existing.session.isConnected && !isExpired(existing, currentNow)) {
+                    existing.lastUsedAtMs = currentNow
+                    return@withLock existing to true
+                }
+                if (existing != null) {
+                    slot.entry = null
+                    runCatching { existing.session.disconnect() }
+                }
+                val auth = authProvider() ?: throw MissingSshCredentialsException()
+                val (session, _) = openSession(host, auth)
+                val openedAt = clockMs()
+                val fresh = PooledSession(
+                    session = session,
+                    createdAtMs = openedAt,
+                    lastUsedAtMs = openedAt,
+                )
+                if (!slot.invalidated) {
+                    slot.entry = fresh
+                }
+                fresh to false
+            }
+            if (result != null) return result
+        }
+    }
+
+    private suspend fun evictPooledSession(host: RemoteHostRecord, broken: PooledSession) {
+        val key = poolKeyFor(host)
+        val slot = sessionPool[key]
+        if (slot != null) {
+            slot.mutex.withLock {
+                if (slot.entry === broken) {
+                    slot.entry = null
+                }
+            }
+        }
+        runCatching { broken.session.disconnect() }
+    }
+
+    private fun isRetryableSessionFailure(t: Throwable, session: Session): Boolean {
+        if (t is CancellationException) return false
+        if (t is HostKeyMismatchException || t is HostKeyUnverifiedException || t is MissingSshCredentialsException) {
+            return false
+        }
+        if (!session.isConnected) return true
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is JSchException || cur is IOException) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private suspend fun <T> withPooledSession(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        block: (Session) -> T,
+    ): T {
+        val (pooled, fromPool) = acquirePooledSession(host, authProvider, forceFresh = false)
+        return try {
+            val out = block(pooled.session)
+            pooled.lastUsedAtMs = clockMs()
+            out
+        } catch (t: Throwable) {
+            if (!fromPool || !isRetryableSessionFailure(t, pooled.session)) {
+                if (!pooled.session.isConnected) {
+                    evictPooledSession(host, pooled)
+                }
+                throw t
+            }
+            evictPooledSession(host, pooled)
+            val (fresh, _) = acquirePooledSession(host, authProvider, forceFresh = true)
+            try {
+                val out = block(fresh.session)
+                fresh.lastUsedAtMs = clockMs()
+                out
+            } catch (retryErr: Throwable) {
+                if (!fresh.session.isConnected) {
+                    evictPooledSession(host, fresh)
+                }
+                throw retryErr
+            }
+        }
+    }
+
+    fun invalidateHost(hostId: String) {
+        val keys = sessionPool.keys.filter { it.hostId == hostId }
+        for (key in keys) {
+            val slot = sessionPool.remove(key) ?: continue
+            slot.invalidated = true
+            val entry = slot.entry
+            slot.entry = null
+            if (entry != null) {
+                runCatching { entry.session.disconnect() }
+            }
+        }
+    }
+
+    fun closeAll() {
+        val keys = sessionPool.keys.toList()
+        for (key in keys) {
+            val slot = sessionPool.remove(key) ?: continue
+            slot.invalidated = true
+            val entry = slot.entry
+            slot.entry = null
+            if (entry != null) {
+                runCatching { entry.session.disconnect() }
+            }
+        }
+    }
+
+    internal fun activePooledSessionCount(): Int =
+        sessionPool.values.count { it.entry?.session?.isConnected == true }
 
     internal fun openSession(
         host: RemoteHostRecord,
@@ -90,6 +295,18 @@ class SshClientManager {
         }
 
         val session = jsch.getSession(host.username, host.hostname, host.port)
+        session.setSocketFactory(
+            object : com.jcraft.jsch.SocketFactory {
+                override fun createSocket(h: String, p: Int): java.net.Socket =
+                    java.net.Socket(h, p).apply { tcpNoDelay = true }
+
+                override fun getInputStream(socket: java.net.Socket): java.io.InputStream =
+                    socket.getInputStream()
+
+                override fun getOutputStream(socket: java.net.Socket): java.io.OutputStream =
+                    socket.getOutputStream()
+            },
+        )
         session.setConfig("StrictHostKeyChecking", "yes")
         session.setConfig("HashKnownHosts", "yes")
         session.serverAliveInterval = 15_000
@@ -337,12 +554,21 @@ class SshClientManager {
         auth: SshAuthConfig,
         command: String,
         timeoutMs: Long = 20_000L,
+    ): SshExecResult = runOneShot(
+        host = host,
+        authProvider = { auth },
+        command = command,
+        timeoutMs = timeoutMs,
+    )
+
+    suspend fun runOneShot(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        command: String,
+        timeoutMs: Long = 20_000L,
     ): SshExecResult = withContext(Dispatchers.IO) {
-        val (session, _) = openSession(host, auth)
-        try {
+        withPooledSession(host, authProvider) { session ->
             execOnSession(session, REMOTE_PATH_EXPORT + command, timeoutMs)
-        } finally {
-            runCatching { session.disconnect() }
         }
     }
 
@@ -350,35 +576,45 @@ class SshClientManager {
         host: RemoteHostRecord,
         auth: SshAuthConfig,
         path: String,
+    ): List<RemoteDirEntry> = listDirectory(
+        host = host,
+        authProvider = { auth },
+        path = path,
+    )
+
+    suspend fun listDirectory(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        path: String,
     ): List<RemoteDirEntry> = withContext(Dispatchers.IO) {
-        val (session, _) = openSession(host, auth)
-        var sftp: ChannelSftp? = null
-        try {
-            val ch = session.openChannel("sftp") as ChannelSftp
-            sftp = ch
-            ch.connect(15_000)
-            val resolved = when {
-                path.isBlank() || path == "~" -> ch.home
-                path.startsWith("~/") -> "${ch.home}/${path.removePrefix("~/")}"
-                else -> path
-            }
-            @Suppress("UNCHECKED_CAST")
-            val raw = ch.ls(resolved) as VectorLike
-            raw.filterIsInstance<ChannelSftp.LsEntry>()
-                .filter { it.filename != "." && it.filename != ".." }
-                .map { entry ->
-                    val base = resolved.trimEnd('/')
-                    val full = if (base.isEmpty()) "/${entry.filename}" else "$base/${entry.filename}"
-                    RemoteDirEntry(
-                        name = entry.filename,
-                        fullPath = full,
-                        isDirectory = entry.attrs.isDir,
-                    )
+        withPooledSession(host, authProvider) { session ->
+            var sftp: ChannelSftp? = null
+            try {
+                val ch = session.openChannel("sftp") as ChannelSftp
+                sftp = ch
+                ch.connect(15_000)
+                val resolved = when {
+                    path.isBlank() || path == "~" -> ch.home
+                    path.startsWith("~/") -> "${ch.home}/${path.removePrefix("~/")}"
+                    else -> path
                 }
-                .sortedWith(compareByDescending<RemoteDirEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
-        } finally {
-            runCatching { sftp?.disconnect() }
-            runCatching { session.disconnect() }
+                @Suppress("UNCHECKED_CAST")
+                val raw = ch.ls(resolved) as VectorLike
+                raw.filterIsInstance<ChannelSftp.LsEntry>()
+                    .filter { it.filename != "." && it.filename != ".." }
+                    .map { entry ->
+                        val base = resolved.trimEnd('/')
+                        val full = if (base.isEmpty()) "/${entry.filename}" else "$base/${entry.filename}"
+                        RemoteDirEntry(
+                            name = entry.filename,
+                            fullPath = full,
+                            isDirectory = entry.attrs.isDir,
+                        )
+                    }
+                    .sortedWith(compareByDescending<RemoteDirEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
+            } finally {
+                runCatching { sftp?.disconnect() }
+            }
         }
     }
 
@@ -387,16 +623,31 @@ class SshClientManager {
         auth: SshAuthConfig,
         workspacePath: String,
         query: String = "",
+        maxResults: Int = 100,
+    ): List<String> = listWorkspaceFiles(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+        query = query,
+        maxResults = maxResults,
+    )
+
+    suspend fun listWorkspaceFiles(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
+        query: String = "",
+        maxResults: Int = 100,
     ): List<String> = withContext(Dispatchers.IO) {
         val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
         val cmd = "cd $cwdQuoted && (rg --files --hidden -g '!.git' 2>/dev/null || find . -maxdepth 4 -not -path '*/.git/*' -type f | sed 's|^\\./||') | head -n 400"
-        val res = runOneShot(host, auth, cmd, timeoutMs = 15_000L)
+        val res = runOneShot(host, authProvider, cmd, timeoutMs = 15_000L)
         if (res.exitCode != 0 && res.stdout.isBlank()) return@withContext emptyList()
         val q = query.trim().lowercase()
         res.stdout.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && (q.isEmpty() || it.lowercase().contains(q)) }
-            .take(100)
+            .take(maxResults)
             .toList()
     }
 
@@ -404,10 +655,20 @@ class SshClientManager {
         host: RemoteHostRecord,
         auth: SshAuthConfig,
         workspacePath: String,
+    ): String = fetchGitDiff(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+    )
+
+    suspend fun fetchGitDiff(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
     ): String = withContext(Dispatchers.IO) {
         val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
         val cmd = "cd $cwdQuoted && git status --short && echo '' && git diff"
-        val res = runOneShot(host, auth, cmd, timeoutMs = 20_000L)
+        val res = runOneShot(host, authProvider, cmd, timeoutMs = 20_000L)
         if (res.exitCode != 0 && res.stdout.isBlank()) {
             throw IllegalStateException(res.stderr.ifBlank { "git diff failed (exit ${res.exitCode})" })
         }
@@ -554,6 +815,8 @@ class SshClientManager {
 
     internal fun execOnSession(session: Session, command: String, timeoutMs: Long): SshExecResult {
         var channel: ChannelExec? = null
+        val timedOut = AtomicBoolean(false)
+        var timeoutFuture: java.util.concurrent.ScheduledFuture<*>? = null
         return try {
             val ch = session.openChannel("exec") as ChannelExec
             channel = ch
@@ -561,39 +824,65 @@ class SshClientManager {
             val stdout = ch.inputStream
             val stderrBuf = ByteArrayOutputStream()
             ch.setErrStream(stderrBuf)
-            ch.connect(15_000)
+            val connectTimeout = timeoutMs.coerceIn(1_000L, 15_000L).toInt()
+            ch.connect(connectTimeout)
+
+            val deadline = System.currentTimeMillis() + timeoutMs
+            timeoutFuture = timeoutScheduler.schedule(
+                {
+                    timedOut.set(true)
+                    runCatching { ch.disconnect() }
+                },
+                timeoutMs.coerceAtLeast(1L),
+                TimeUnit.MILLISECONDS,
+            )
 
             val outBuf = ByteArrayOutputStream()
             val buf = ByteArray(8_192)
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                while (stdout.available() > 0) {
+            try {
+                while (true) {
                     val n = stdout.read(buf)
-                    if (n <= 0) break
-                    if (outBuf.size() < 2 * 1024 * 1024) {
-                        outBuf.write(buf, 0, n)
+                    if (n == -1) break
+                    if (n > 0 && outBuf.size() < MAX_EXEC_STDOUT_BYTES) {
+                        val remaining = MAX_EXEC_STDOUT_BYTES - outBuf.size()
+                        outBuf.write(buf, 0, minOf(n, remaining))
                     }
                 }
-                if (ch.isClosed) {
-                    if (stdout.available() > 0) continue
-                    break
+            } catch (ioe: IOException) {
+                if (!timedOut.get() && !session.isConnected) {
+                    throw ioe
                 }
-                Thread.sleep(25)
             }
+
+            while (!timedOut.get() && !ch.isClosed && System.currentTimeMillis() < deadline) {
+                if (!session.isConnected) {
+                    throw IOException("SSH session disconnected before channel closed")
+                }
+                Thread.sleep(1)
+            }
+
+            val didTimeout = timedOut.get() || !ch.isClosed
             SshExecResult(
-                exitCode = if (ch.isClosed) ch.exitStatus else -1,
+                exitCode = if (!didTimeout && ch.isClosed) ch.exitStatus else -1,
                 stdout = outBuf.toString(StandardCharsets.UTF_8.name()),
                 stderr = stderrBuf.toString(StandardCharsets.UTF_8.name()),
-                timedOut = !ch.isClosed,
+                timedOut = didTimeout,
             )
         } finally {
+            timeoutFuture?.cancel(false)
             runCatching { channel?.disconnect() }
         }
     }
 
     companion object {
+        const val DEFAULT_IDLE_TTL_MS = 120_000L
+        const val MAX_EXEC_STDOUT_BYTES = 2 * 1024 * 1024
         const val REMOTE_PATH_EXPORT =
             "export PATH=\"\$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH\"; "
+
+        private val timeoutScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "agynt-ssh-exec-timeout").apply { isDaemon = true }
+        }
 
         fun formatSshError(t: Throwable, host: RemoteHostRecord, auth: SshAuthConfig): String {
             val combined = buildString {

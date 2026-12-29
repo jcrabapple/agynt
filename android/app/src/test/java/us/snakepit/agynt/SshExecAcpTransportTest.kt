@@ -1,5 +1,7 @@
 package us.snakepit.agynt
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -10,7 +12,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.apache.sshd.common.config.keys.KeyUtils
+import org.apache.sshd.common.session.Session as MinaSession
+import org.apache.sshd.common.session.SessionListener
 import org.apache.sshd.common.util.buffer.ByteArrayBuffer
+import org.apache.sshd.core.CoreModuleProperties
 import org.apache.sshd.server.Environment
 import org.apache.sshd.server.ExitCallback
 import org.apache.sshd.server.SshServer
@@ -71,6 +76,8 @@ class SshExecAcpTransportTest {
         acceptedClientKey: PublicKey? = null,
         sftpRoot: File = tempFolder.root,
         loadCalls: AtomicInteger = AtomicInteger(0),
+        fixedPort: Int = 0,
+        sessionCreatedCounter: AtomicInteger? = null,
     ): Pair<SshServer, String> {
         SshCryptoInit.ensureBouncyCastle()
         val hostKeyFile = File(tempFolder.root, "hostkey_${System.nanoTime()}.ser").toPath()
@@ -81,7 +88,8 @@ class SshExecAcpTransportTest {
 
         val sshd = SshServer.setUpDefaultServer().apply {
             host = "127.0.0.1"
-            port = 0
+            port = fixedPort
+            CoreModuleProperties.TCP_NODELAY.set(this, true)
             setKeyPairProvider(keyProvider)
             if (allowNoneAuth) {
                 userAuthFactories = listOf(UserAuthNoneFactory.INSTANCE)
@@ -89,6 +97,15 @@ class SshExecAcpTransportTest {
                 publickeyAuthenticator = PublickeyAuthenticator { _, key, _ ->
                     acceptedClientKey != null && KeyUtils.compareKeys(key, acceptedClientKey)
                 }
+            }
+            if (sessionCreatedCounter != null) {
+                addSessionListener(
+                    object : SessionListener {
+                        override fun sessionCreated(session: MinaSession) {
+                            sessionCreatedCounter.incrementAndGet()
+                        }
+                    },
+                )
             }
             commandFactory = CommandFactory { _, cmd ->
                 MockRemoteCommand(cmd, json, loadCalls)
@@ -142,6 +159,24 @@ class SshExecAcpTransportTest {
                     } else if (cmd.contains("login --status")) {
                         val reply = "BIN:/usr/local/bin/agy\nVER:1.6.5\nAUTH:OK\n"
                         out.write(reply.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    } else if (cmd.contains("git status --short")) {
+                        val diff = " M src/Main.kt\n\ndiff --git a/src/Main.kt b/src/Main.kt\n+println(\"ok\")\n"
+                        out.write(diff.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    } else if (cmd.contains("rg --files")) {
+                        val files = "src/Main.kt\nsrc/SshClientManager.kt\nREADME.md\n"
+                        out.write(files.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    } else if (cmd.contains("sleep-forever")) {
+                        Thread.sleep(5_000)
+                    } else if (cmd.contains("exit-code-7")) {
+                        out.write("partial-output\n".toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                        exitCallback?.onExit(7)
+                        return@thread
+                    } else if (cmd.contains("echo-ping")) {
+                        out.write("pong\n".toByteArray(StandardCharsets.UTF_8))
                         out.flush()
                     }
                     exitCallback?.onExit(0)
@@ -442,6 +477,284 @@ class SshExecAcpTransportTest {
             )
             assertTrue("Got: $dnsHint", dnsHint.contains("Could not find"))
         } finally {
+            sshd.stop(true)
+        }
+    }
+
+    @Test
+    fun pooledSessionReusesSingleHandshakeAndInvokesLazyAuthProviderOnce() = runBlocking {
+        val vault = SshKeyVault(File(tempFolder.root, "vault_pool.json"), NoopCipher)
+        val kp = vault.generateEd25519Keypair("agynt@pool")
+        val clientPubKey = parseOpenSshPublicKey(kp.publicKeyOpenSsh)
+        val sftpRoot = tempFolder.newFolder("pool_workspace")
+        File(sftpRoot, "src").mkdirs()
+        File(sftpRoot, "README.md").writeText("hello")
+
+        val sessionCounter = AtomicInteger(0)
+        val (sshd, expectedFp) = startEmbeddedSshd(
+            allowNoneAuth = false,
+            acceptedClientKey = clientPubKey,
+            sftpRoot = sftpRoot,
+            sessionCreatedCounter = sessionCounter,
+        )
+        var nowMs = 1_000L
+        val client = SshClientManager(idleTtlMs = 120_000L, clockMs = { nowMs })
+        val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_ED25519_GENERATED)
+        val keyAuth = SshAuthConfig.KeyAuth(kp.privateKeyPem)
+        val authCalls = AtomicInteger(0)
+        val lazyAuth: suspend () -> SshAuthConfig? = {
+            authCalls.incrementAndGet()
+            keyAuth
+        }
+
+        try {
+            // 5 sequential runOneShot and listDirectory calls against the same host
+            val r1 = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, r1.exitCode)
+            assertEquals("pong\n", r1.stdout)
+
+            val d1 = client.listDirectory(host, lazyAuth, "/")
+            assertEquals(2, d1.size)
+
+            val r2 = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, r2.exitCode)
+
+            val d2 = client.listDirectory(host, lazyAuth, "/")
+            assertEquals(2, d2.size)
+
+            val r3 = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, r3.exitCode)
+
+            assertEquals("Expected exactly 1 SSH session for 5 sequential calls", 1, sessionCounter.get())
+            assertEquals("Expected lazy authProvider to run exactly once", 1, authCalls.get())
+
+            // Concurrent calls also share the same pooled session
+            val concurrentResults = (1..4).map {
+                async { client.runOneShot(host, lazyAuth, "echo-ping") }
+            }.awaitAll()
+            assertTrue(concurrentResults.all { it.exitCode == 0 && it.stdout == "pong\n" })
+            assertEquals("Expected still 1 SSH session after concurrent calls", 1, sessionCounter.get())
+            assertEquals("Expected still 1 authProvider call after concurrent calls", 1, authCalls.get())
+
+            // Advancing clock past idle TTL evicts the session and triggers 1 new handshake
+            nowMs += 120_001L
+            val afterTtl = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, afterTtl.exitCode)
+            assertEquals("Expected new session after idle TTL expiration", 2, sessionCounter.get())
+            assertEquals("Expected authProvider to run on TTL reconnect", 2, authCalls.get())
+
+            // invalidateHost evicts the host's pooled session
+            client.invalidateHost(host.hostId)
+            assertEquals(0, client.activePooledSessionCount())
+            val afterInvalidate = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, afterInvalidate.exitCode)
+            assertEquals("Expected new session after invalidateHost", 3, sessionCounter.get())
+            assertEquals(3, authCalls.get())
+
+            // closeAll disconnects all pooled sessions
+            client.closeAll()
+            assertEquals(0, client.activePooledSessionCount())
+        } finally {
+            client.closeAll()
+            sshd.stop(true)
+        }
+    }
+
+    @Test
+    fun staleSessionRecoveryReconnectsOnceAndEnforcesStrictTofuOnHostKeyChange() = runBlocking {
+        val sessionCounter = AtomicInteger(0)
+        val (sshd, expectedFp) = startEmbeddedSshd(
+            allowNoneAuth = true,
+            sessionCreatedCounter = sessionCounter,
+        )
+        val port = sshd.port
+        val client = SshClientManager()
+        val host = hostRecord(port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+        val authCalls = AtomicInteger(0)
+        val lazyAuth: suspend () -> SshAuthConfig? = {
+            authCalls.incrementAndGet()
+            SshAuthConfig.TailscaleSsh
+        }
+
+        var restartedSshd: SshServer? = null
+        try {
+            // 1. Warm up pooled session
+            val first = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, first.exitCode)
+            assertEquals("pong\n", first.stdout)
+            assertEquals(1, sessionCounter.get())
+            assertEquals(1, authCalls.get())
+
+            // 2. Forcibly close server-side session(s)
+            sshd.activeSessions.forEach { it.close(true) }
+            Thread.sleep(80)
+
+            // 3. Second call detects dead session, reconnects once, and succeeds
+            val second = client.runOneShot(host, lazyAuth, "echo-ping")
+            assertEquals(0, second.exitCode)
+            assertEquals("pong\n", second.stdout)
+            assertEquals("Expected exactly 1 reconnect after forced server close", 2, sessionCounter.get())
+            assertEquals("Expected lazy authProvider to run on reconnect", 2, authCalls.get())
+
+            // 4. Stop server and restart on the SAME port with a brand-new host key
+            sshd.stop(true)
+            val (newSshd, newFp) = startEmbeddedSshd(
+                allowNoneAuth = true,
+                fixedPort = port,
+            )
+            restartedSshd = newSshd
+            assertFalse("Expected new server to have a distinct host key fingerprint", newFp == expectedFp)
+
+            // 5. Next call must detect stale session, attempt reconnect, and reject mismatched key
+            var mismatch: HostKeyMismatchException? = null
+            try {
+                client.runOneShot(host, lazyAuth, "echo-ping")
+            } catch (e: HostKeyMismatchException) {
+                mismatch = e
+            }
+            assertEquals(expectedFp, mismatch?.expectedSha256)
+            assertEquals(newFp, mismatch?.actualSha256)
+        } finally {
+            client.closeAll()
+            runCatching { sshd.stop(true) }
+            runCatching { restartedSshd?.stop(true) }
+        }
+    }
+
+    @Test
+    fun execOnSessionUsesBlockingReadUnder25msFloorAndPreservesExitCodeAndTimeout() = runBlocking {
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true)
+        val client = SshClientManager()
+        val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+        val (session, _) = client.openSession(host, SshAuthConfig.TailscaleSsh)
+        try {
+            // Warm up channel execution
+            val warm = client.execOnSession(session, "echo-ping", timeoutMs = 5_000L)
+            assertEquals(0, warm.exitCode)
+            assertEquals("pong\n", warm.stdout)
+            assertFalse(warm.timedOut)
+
+            // Measure 5 fast commands and assert completion well under the prior 25 ms polling floor
+            val durationsMs = (1..5).map {
+                val startNs = System.nanoTime()
+                val res = client.execOnSession(session, "echo-ping", timeoutMs = 5_000L)
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                assertEquals(0, res.exitCode)
+                assertEquals("pong\n", res.stdout)
+                assertFalse(res.timedOut)
+                elapsedMs
+            }.sorted()
+            val medianMs = durationsMs[durationsMs.size / 2]
+            println("[BlockingReadBenchmark] durationsMs=$durationsMs medianMs=$medianMs")
+            assertTrue(
+                "Expected median fast execOnSession latency well under 25 ms polling floor, got ${medianMs}ms ($durationsMs)",
+                medianMs < 15.0,
+            )
+
+            // Non-zero exit code equivalence
+            val nonZero = client.execOnSession(session, "exit-code-7", timeoutMs = 5_000L)
+            assertEquals(7, nonZero.exitCode)
+            assertEquals("partial-output\n", nonZero.stdout)
+            assertFalse(nonZero.timedOut)
+
+            // Timeout enforcement disconnects channel and returns timedOut=true, exitCode=-1
+            val timedOut = client.execOnSession(session, "sleep-forever", timeoutMs = 80L)
+            assertTrue("Expected timedOut=true for slow command", timedOut.timedOut)
+            assertEquals(-1, timedOut.exitCode)
+        } finally {
+            runCatching { session.disconnect() }
+            sshd.stop(true)
+        }
+    }
+
+    @Test
+    fun benchmarkTenConsecutiveHelperOperationsConfirmsO1HandshakesAndLatencyReduction() = runBlocking {
+        val vault = SshKeyVault(File(tempFolder.root, "vault_bench.json"), NoopCipher)
+        val kp = vault.generateEd25519Keypair("agynt@bench")
+        val clientPubKey = parseOpenSshPublicKey(kp.publicKeyOpenSsh)
+        vault.storeKey("ssh_h1", kp.privateKeyPem, publicKeyOpenSsh = kp.publicKeyOpenSsh)
+
+        val sftpRoot = tempFolder.newFolder("bench_workspace")
+        File(sftpRoot, "src").mkdirs()
+        File(sftpRoot, "README.md").writeText("benchmark")
+
+        val sessionCounter = AtomicInteger(0)
+        val (sshd, expectedFp) = startEmbeddedSshd(
+            allowNoneAuth = false,
+            acceptedClientKey = clientPubKey,
+            sftpRoot = sftpRoot,
+            sessionCreatedCounter = sessionCounter,
+        )
+        val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_ED25519_GENERATED)
+            .copy(vaultKeyRef = "ssh_h1")
+
+        val vaultLoads = AtomicInteger(0)
+        vault.onVaultAccess = { vaultLoads.incrementAndGet() }
+
+        suspend fun loadAuthFromVault(): SshAuthConfig {
+            val cred = vault.loadKey(host.vaultKeyRef!!)!!
+            return SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
+        }
+
+        try {
+            // BEFORE: 10 consecutive helper operations with unpooled sessions + per-op vault decrypt
+            sessionCounter.set(0)
+            vaultLoads.set(0)
+            val beforeStartNs = System.nanoTime()
+            for (i in 0 until 10) {
+                val unpooledClient = SshClientManager()
+                try {
+                    val auth = loadAuthFromVault()
+                    when (i % 3) {
+                        0 -> assertEquals(2, unpooledClient.listDirectory(host, auth, "/").size)
+                        1 -> assertTrue(unpooledClient.fetchGitDiff(host, auth, "/").contains("src/Main.kt"))
+                        else -> assertEquals(3, unpooledClient.listWorkspaceFiles(host, auth, "/").size)
+                    }
+                } finally {
+                    unpooledClient.closeAll()
+                }
+            }
+            val beforeMs = (System.nanoTime() - beforeStartNs) / 1_000_000.0
+            val beforeHandshakes = sessionCounter.get()
+            val beforeVaultLoads = vaultLoads.get()
+
+            // AFTER: 10 consecutive identical helper operations with pooled SshClientManager + lazy authProvider
+            sessionCounter.set(0)
+            vaultLoads.set(0)
+            val pooledClient = SshClientManager()
+            val afterStartNs = System.nanoTime()
+            try {
+                for (i in 0 until 10) {
+                    when (i % 3) {
+                        0 -> assertEquals(2, pooledClient.listDirectory(host, ::loadAuthFromVault, "/").size)
+                        1 -> assertTrue(pooledClient.fetchGitDiff(host, ::loadAuthFromVault, "/").contains("src/Main.kt"))
+                        else -> assertEquals(3, pooledClient.listWorkspaceFiles(host, ::loadAuthFromVault, "/").size)
+                    }
+                }
+            } finally {
+                pooledClient.closeAll()
+            }
+            val afterMs = (System.nanoTime() - afterStartNs) / 1_000_000.0
+            val afterHandshakes = sessionCounter.get()
+            val afterVaultLoads = vaultLoads.get()
+
+            println(
+                "[SshPoolBenchmark] 10 helper ops: " +
+                    "BEFORE(handshakes=$beforeHandshakes, vaultLoads=$beforeVaultLoads, elapsedMs=${"%.2f".format(beforeMs)}) vs " +
+                    "AFTER(handshakes=$afterHandshakes, vaultLoads=$afterVaultLoads, elapsedMs=${"%.2f".format(afterMs)}) " +
+                    "speedup=${"%.2f".format(beforeMs / afterMs.coerceAtLeast(0.01))}x",
+            )
+
+            assertEquals("Before baseline should run 10 SSH handshakes", 10, beforeHandshakes)
+            assertEquals("Before baseline should run 10 SshKeyVault.loadKey calls", 10, beforeVaultLoads)
+            assertEquals("Pooled client should run 1 SSH handshake", 1, afterHandshakes)
+            assertEquals("Pooled client should run 1 SshKeyVault.loadKey call", 1, afterVaultLoads)
+            assertTrue(
+                "Expected pooled execution (${afterMs}ms) to be faster than unpooled baseline (${beforeMs}ms)",
+                afterMs < beforeMs,
+            )
+        } finally {
+            vault.onVaultAccess = null
             sshd.stop(true)
         }
     }
