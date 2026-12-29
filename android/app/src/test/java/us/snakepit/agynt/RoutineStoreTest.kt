@@ -55,7 +55,7 @@ class RoutineStoreTest {
                 InboxItemRecord("i1", InboxItemRecord.SOURCE_ROUTINE, "Morning", "Summary 1", "rconv_1", false, "2026-12-29T07:30:00Z"),
             )
             store.addInboxItem(
-                InboxItemRecord("i2", InboxItemRecord.SOURCE_PUSH_HOOK, "Aurora", "Build passed", null, false, "2026-12-29T08:00:00Z"),
+                InboxItemRecord("i2", InboxItemRecord.SOURCE_PUSH_HOOK, "Workstation", "Build passed", null, false, "2026-12-29T08:00:00Z"),
             )
             assertEquals(2, store.unreadCount())
             assertEquals("i2", store.listInboxItems().first().itemId)

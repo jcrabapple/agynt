@@ -32,10 +32,10 @@ class RemoteHostStoreTest {
                 label = "Devbox",
                 hostname = "devbox.tail.ts.net",
                 port = 2222,
-                username = "jason",
+                username = "dev",
                 authType = RemoteHostRecord.AUTH_ED25519_GENERATED,
                 vaultKeyRef = "vault_h_devbox",
-                agyBinPath = "/home/jason/.local/bin/agy",
+                agyBinPath = "/home/dev/.local/bin/agy",
                 defaultWorkspace = "~/projects",
                 createdAt = "2026-12-29T01:00:00Z",
             )

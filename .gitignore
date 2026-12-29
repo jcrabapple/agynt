@@ -36,3 +36,6 @@ agy.*
 # OS
 .DS_Store
 Thumbs.db
+
+# Local Agent Instructions
+AGENTS.md

@@ -137,7 +137,7 @@ class SshExecAcpTransportTest {
                     if (cmd.contains("acp --stdio")) {
                         runAcpLoop(inp, out)
                     } else if (cmd.contains("&& pwd")) {
-                        out.write("/home/jason/projects/agynt\n".toByteArray(StandardCharsets.UTF_8))
+                        out.write("/home/dev/projects/agynt\n".toByteArray(StandardCharsets.UTF_8))
                         out.flush()
                     } else if (cmd.contains("login --status")) {
                         val reply = "BIN:/usr/local/bin/agy\nVER:1.6.5\nAUTH:OK\n"
@@ -283,7 +283,7 @@ class SshExecAcpTransportTest {
         label = "Test Host",
         hostname = "127.0.0.1",
         port = port,
-        username = "jason",
+        username = "dev",
         authType = authType,
         hostKeySha256 = pinnedFp,
         agyBinPath = "/usr/local/bin/agy",
@@ -394,7 +394,7 @@ class SshExecAcpTransportTest {
             val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
             val transport = SshExecAcpTransport(client, host, SshAuthConfig.TailscaleSsh, "~/projects/agynt")
             transport.connect()
-            assertEquals("/home/jason/projects/agynt", transport.resolvedWorkspacePath)
+            assertEquals("/home/dev/projects/agynt", transport.resolvedWorkspacePath)
             transport.disconnect(graceful = true)
         } finally {
             sshd.stop(true)

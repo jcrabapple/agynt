@@ -20,11 +20,11 @@ class NtfyAndCloudParserTest {
     fun parsesNtfyMessageEventsAndGeneratesHookSnippet() {
         assertNull(NtfyPushParser.parseLine("""{"id":"1","event":"keepalive","time":123}"""))
         val msg = NtfyPushParser.parseLine(
-            """{"id":"abc","time":1700000000,"event":"message","title":"Aurora","message":"Tests green"}""",
+            """{"id":"abc","time":1700000000,"event":"message","title":"Workstation","message":"Tests green"}""",
         )
         assertNotNull(msg)
         assertEquals("abc", msg!!.id)
-        assertEquals("Aurora", msg.title)
+        assertEquals("Workstation", msg.title)
         assertEquals("Tests green", msg.message)
 
         val snippet = NtfyHookSnippetGenerator.generateCurlSnippet("https://ntfy.sh/", "/my-topic/", hasAuthToken = true)
@@ -72,7 +72,7 @@ class NtfyAndCloudParserTest {
         assertTrue(cmd.none { it == "-p" })
 
         val initEv = CloudStreamJsonParser.parseLine(
-            """{"event":"init","conversation_id":"3c765cde-39c0-4294-a567-6b012a10f0e5","init":{"cwd":"/var/home/jason"}}""",
+            """{"event":"init","conversation_id":"3c765cde-39c0-4294-a567-6b012a10f0e5","init":{"cwd":"/home/dev"}}""",
         )
         assertEquals("3c765cde-39c0-4294-a567-6b012a10f0e5", initEv!!.conversationId)
 
@@ -145,8 +145,8 @@ class NtfyAndCloudParserTest {
         assertEquals("Build", ntfyEnvelope!!.title)
         assertEquals("APK ready", ntfyEnvelope.message)
 
-        val plainJson = UnifiedPushPayloadParser.parse("""{"title":"Aurora","message":"Tests passed"}""")
-        assertEquals("Aurora", plainJson!!.title)
+        val plainJson = UnifiedPushPayloadParser.parse("""{"title":"Workstation","message":"Tests passed"}""")
+        assertEquals("Workstation", plainJson!!.title)
         assertEquals("Tests passed", plainJson.message)
 
         val plainJsonNoTitle = UnifiedPushPayloadParser.parse("""{"message":"Done"}""")

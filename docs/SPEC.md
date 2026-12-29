@@ -103,7 +103,7 @@ Agynt exposes two clear, first-class modes without hiding either behind develope
    - Unlocks coding-friendly affordances when active: unified/word diff viewer, `Files Changed` summary card, `@file` remote autocomplete (via SFTP/SSH `rg`), workspace selector, and model/effort/mode selector (`default`, `accept-edits`, `plan`).
 3. **Conversational Handoff (Assistant → Project Mode)**
    - The local Assistant has a built-in MCP tool `dispatch_remote_task(host_id, workspace, prompt, execution_mode)` (part of `agynt-android-mcp`).
-   - When the user says in Assistant Mode: *"Have my workstation investigate the flaky test in feedecho"*, the local assistant prompts for confirmation (if needed), creates a new Project Mode session targeting that host/workspace, and inserts a live **Linked Project Card** right inside the Assistant chat that opens the Project Mode thread in one tap.
+   - When the user says in Assistant Mode: *"Have my workstation investigate the flaky test in my-app"*, the local assistant prompts for confirmation (if needed), creates a new Project Mode session targeting that host/workspace, and inserts a live **Linked Project Card** right inside the Assistant chat that opens the Project Mode thread in one tap.
 
 ### D5 — Hermes-Inspired Personal Memory & Workspace (`/root/agynt/`)
 Inside `filesDir/home/agynt/` (mounted as `/root/agynt` in `proot`), Agynt initializes a structured, transparent, human-editable assistant home:

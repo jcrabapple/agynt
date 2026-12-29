@@ -205,3 +205,11 @@ PRs and issues are welcome! Please keep these invariants intact:
 - `proot`, `libtalloc`, and `libandroid-shmem` binaries in `jniLibs/` are fetched from official [Termux](https://termux.dev/) packages via [`scripts/fetch_proot_libs.sh`](scripts/fetch_proot_libs.sh).
 - Debian Bookworm rootfs archives are downloaded at runtime from [termux/proot-distro](https://github.com/termux/proot-distro) with pinned SHA-256 verification.
 - SSH support uses [`com.github.mwiede:jsch`](https://github.com/mwiede/jsch) and [BouncyCastle](https://www.bouncycastle.org/).
+
+---
+
+## License
+
+Agynt's source code is licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+
+The standalone native executables packaged in `android/app/src/main/jniLibs/` (`proot` GPL-2.0-or-later, `libtalloc` LGPL-3.0-or-later, `libandroid-shmem` Apache-2.0) are executed as separate processes and remain under their respective upstream open-source licenses.

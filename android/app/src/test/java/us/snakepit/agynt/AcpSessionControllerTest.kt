@@ -400,10 +400,10 @@ class AcpSessionControllerTest {
         )
         controller.appendExternalItem(TimelineItem.UserMessage("u1", "Check repo"))
         controller.appendExternalItem(
-            TimelineItem.HandoffCard("ho1", "pconv_a", "Aurora", "/home/jason/projects/agynt", "git status", "starting"),
+            TimelineItem.HandoffCard("ho1", "pconv_a", "Workstation", "/home/dev/projects/agynt", "git status", "starting"),
         )
         controller.appendExternalItem(
-            TimelineItem.HandoffCard("ho2", "pconv_b", "Aurora", "/tmp", "ls", "starting"),
+            TimelineItem.HandoffCard("ho2", "pconv_b", "Workstation", "/tmp", "ls", "starting"),
         )
 
         controller.updateHandoffCardStatus("pconv_a", "running")

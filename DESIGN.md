@@ -17,7 +17,7 @@ While [Gravity Well](../gravity-well/DESIGN.md) is an engineering command consol
 2. **Clear, Unmistakable Mode Identity (Assistant vs. Project Mode):**
    - A compact top pill toggles or identifies context at a glance:
      - **Assistant Mode** (`On Device` · warm amber/cyan soft dot) — clean chat, memory, voice, phone tools.
-     - **Project Mode** (`workstation · feedecho` or `Cloud · repo` · emerald/violet live pill) — automatically surfaces coding affordances (Files Changed summary, diff viewer, `@file` picker, model/effort switcher, background-run toggle).
+     - **Project Mode** (`workstation · my-app` or `Cloud · repo` · emerald/violet live pill) — automatically surfaces coding affordances (Files Changed summary, diff viewer, `@file` picker, model/effort switcher, background-run toggle).
 3. **Zero Modal Fatigue:**
    - Tool approvals (both Android MCP actions and remote SSH `agy` commands) dock cleanly directly above the composer so the conversation remains readable and scrollable.
    - Buddy-style **Action Guard Cards** for external/destructive Android actions use clear plain-English summaries (*"Create calendar event: Dentist — Tue 2:00 PM"*) rather than raw JSON payloads (with raw payload 1 tap away under `Details`).
