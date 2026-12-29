@@ -223,6 +223,8 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 "ALTER TABLE share_inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
             )
         }
+        createV3SearchIndex(db)
+        backfillSearchIndex(db)
     }
 
     internal fun tableExists(db: SQLiteDatabase, table: String): Boolean {
@@ -245,6 +247,78 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         }
         return false
     }
+
+    internal fun createV3SearchIndex(db: SQLiteDatabase, forceFts4: Boolean = false) {
+        if (!forceFts4) {
+            val fts5Created = runCatching {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+                        conversation_id UNINDEXED,
+                        message_seq UNINDEXED,
+                        role UNINDEXED,
+                        title,
+                        body,
+                        tokenize = 'unicode61'
+                    )
+                    """.trimIndent(),
+                )
+            }.isSuccess
+            if (fts5Created) return
+        }
+
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts4(
+                conversation_id,
+                message_seq,
+                role,
+                title,
+                body,
+                notindexed=conversation_id,
+                notindexed=message_seq,
+                notindexed=role,
+                tokenize=unicode61
+            )
+            """.trimIndent(),
+        )
+    }
+
+    internal fun backfillSearchIndex(db: SQLiteDatabase) {
+        if (!tableExists(db, "search_index")) return
+        db.execSQL("DELETE FROM search_index")
+        if (tableExists(db, "conversations")) {
+            db.execSQL(
+                """
+                INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+                SELECT conversation_id, 0, 'title', title, preview
+                FROM conversations
+                """.trimIndent(),
+            )
+        }
+        if (tableExists(db, "messages")) {
+            db.execSQL(
+                """
+                INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+                SELECT conversation_id, seq, role, '', content_markdown
+                FROM messages
+                WHERE content_markdown != ''
+                """.trimIndent(),
+            )
+        }
+    }
+
+    fun isUsingFts5(db: SQLiteDatabase): Boolean =
+        db.rawQuery(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'search_index' LIMIT 1",
+            null,
+        ).use { c ->
+            if (c.moveToFirst()) {
+                c.getString(0)?.contains("fts5", ignoreCase = true) == true
+            } else {
+                false
+            }
+        }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {

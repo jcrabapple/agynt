@@ -2,6 +2,7 @@ package us.snakepit.agynt.data
 
 import android.content.ContentValues
 import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -14,7 +15,7 @@ import us.snakepit.agynt.acp.TimelineItem
 import java.time.Instant
 
 /**
- * Thread-safe SQLite repository for conversations, timeline messages, and composer drafts.
+ * Thread-safe SQLite repository for conversations, timeline messages, full-text search, and composer drafts.
  */
 class ConversationStore(
     private val dbHelper: AgyntDbHelper,
@@ -33,13 +34,34 @@ class ConversationStore(
         val hash2: Long,
         val primaryLength: Int,
         val secondaryLength: Int,
+        val searchableBodyHash: Long,
+        val searchableBodyLength: Int,
+        val ftsRowId: Long? = null,
+    ) {
+        fun contentEquals(other: MessageRowFingerprint): Boolean =
+            hash1 == other.hash1 &&
+                hash2 == other.hash2 &&
+                primaryLength == other.primaryLength &&
+                secondaryLength == other.secondaryLength
+
+        fun searchableEquals(other: MessageRowFingerprint): Boolean =
+            searchableBodyHash == other.searchableBodyHash &&
+                searchableBodyLength == other.searchableBodyLength
+    }
+
+    private data class HeaderIndexState(
+        val title: String,
+        val preview: String,
+        val ftsRowId: Long?,
     )
 
     private val lock = Any()
     private val persistedMessageHashes = mutableMapOf<String, MutableList<MessageRowFingerprint>>()
+    private val persistedHeaders = mutableMapOf<String, HeaderIndexState>()
 
     fun clearCaches() = synchronized(lock) {
         persistedMessageHashes.clear()
+        persistedHeaders.clear()
     }
 
     fun upsertConversation(record: ConversationRecord) = synchronized(lock) {
@@ -75,7 +97,25 @@ class ConversationStore(
                 }
                 db.insert("conversations", null, insertValues)
             }
+            val cachedHeader = persistedHeaders[record.conversationId]
+            if (updated == 0 || cachedHeader == null || cachedHeader.title != record.title || cachedHeader.preview != record.preview) {
+                val newRowId = syncConversationHeaderIndex(
+                    db = db,
+                    conversationId = record.conversationId,
+                    title = record.title,
+                    preview = record.preview,
+                    cachedRowId = cachedHeader?.ftsRowId,
+                )
+                persistedHeaders[record.conversationId] = HeaderIndexState(
+                    title = record.title,
+                    preview = record.preview,
+                    ftsRowId = newRowId,
+                )
+            }
             db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            persistedHeaders.remove(record.conversationId)
+            throw t
         } finally {
             db.endTransaction()
         }
@@ -110,11 +150,36 @@ class ConversationStore(
 
     fun updateTitle(conversationId: String, title: String) = synchronized(lock) {
         val db = dbHelper.writableDatabase
+        val cleanTitle = title.trim().ifEmpty { "New Chat" }
         val values = ContentValues().apply {
-            put("title", title.trim().ifEmpty { "New Chat" })
+            put("title", cleanTitle)
             put("updated_at", nowIso())
         }
-        db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
+        db.beginTransaction()
+        try {
+            val updated = db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
+            if (updated > 0) {
+                val preview = db.rawQuery(
+                    "SELECT preview FROM conversations WHERE conversation_id = ? LIMIT 1",
+                    arrayOf(conversationId),
+                ).use { c -> if (c.moveToFirst()) c.getString(0).orEmpty() else "" }
+                val newRowId = syncConversationHeaderIndex(
+                    db = db,
+                    conversationId = conversationId,
+                    title = cleanTitle,
+                    preview = preview,
+                    cachedRowId = persistedHeaders[conversationId]?.ftsRowId,
+                )
+                persistedHeaders[conversationId] = HeaderIndexState(
+                    title = cleanTitle,
+                    preview = preview,
+                    ftsRowId = newRowId,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun setPinned(conversationId: String, pinned: Boolean) = synchronized(lock) {
@@ -129,10 +194,12 @@ class ConversationStore(
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
+            db.delete("search_index", "conversation_id = ?", arrayOf(conversationId))
             db.delete("composer_drafts", "conversation_id = ?", arrayOf(conversationId))
             db.delete("conversations", "conversation_id = ?", arrayOf(conversationId))
             db.setTransactionSuccessful()
             persistedMessageHashes.remove(conversationId)
+            persistedHeaders.remove(conversationId)
         } finally {
             db.endTransaction()
         }
@@ -145,17 +212,24 @@ class ConversationStore(
         db.beginTransaction()
         try {
             db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+            db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
             items.forEachIndexed { idx, item ->
+                val seq = idx + 1
                 val (role, content, meta) = encodeTimelineItem(item)
                 val values = ContentValues().apply {
                     put("conversation_id", conversationId)
-                    put("seq", idx + 1)
+                    put("seq", seq)
                     put("role", role)
                     put("content_markdown", content)
                     put("metadata_json", meta.toString())
                     put("created_at", ts)
                 }
                 db.insert("messages", null, values)
+
+                val searchableBody = extractSearchableBody(item)
+                if (searchableBody.isNotBlank()) {
+                    insertSearchIndexRow(db, conversationId, seq, role, "", searchableBody)
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -165,7 +239,10 @@ class ConversationStore(
 
     fun syncMessages(conversationId: String, items: List<TimelineItem>): SyncMessagesResult = synchronized(lock) {
         val db = dbHelper.writableDatabase
-        val newHashes = items.map { fingerprintTimelineItem(it) }
+        val searchableBodies = items.map { extractSearchableBody(it) }
+        val newHashes = items.mapIndexed { idx, item ->
+            fingerprintTimelineItem(item, searchableBodies[idx])
+        }
 
         var cached = persistedMessageHashes[conversationId]
         var forceFullRewrite = false
@@ -173,6 +250,15 @@ class ConversationStore(
             val loaded = mutableListOf<MessageRowFingerprint>()
             var contiguous = true
             var expectedSeq = 1
+            val ftsRowIdsBySeq = mutableMapOf<Int, Long>()
+            db.rawQuery(
+                "SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0",
+                arrayOf(conversationId),
+            ).use { fc ->
+                while (fc.moveToNext()) {
+                    ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
+                }
+            }
             db.rawQuery(
                 "SELECT seq, role, content_markdown, metadata_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
                 arrayOf(conversationId),
@@ -186,7 +272,14 @@ class ConversationStore(
                     val role = c.getString(1)
                     val content = c.getString(2)
                     val metaRaw = c.getString(3)
-                    loaded.add(fingerprintTimelineItem(decodeTimelineItem(seq, role, content, metaRaw)))
+                    val decoded = decodeTimelineItem(seq, role, content, metaRaw)
+                    loaded.add(
+                        fingerprintTimelineItem(
+                            decoded,
+                            extractSearchableBody(decoded),
+                            ftsRowId = ftsRowIdsBySeq[seq],
+                        ),
+                    )
                     expectedSeq++
                 }
             }
@@ -202,24 +295,37 @@ class ConversationStore(
             val ts = nowIso()
             var inserted = 0
             var deleted = 0
+            val updatedHashes = mutableListOf<MessageRowFingerprint>()
             db.beginTransaction()
             try {
                 deleted = db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+                db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
                 items.forEachIndexed { idx, item ->
+                    val seq = idx + 1
                     val (role, content, meta) = encodeTimelineItem(item)
                     val values = ContentValues().apply {
                         put("conversation_id", conversationId)
-                        put("seq", idx + 1)
+                        put("seq", seq)
                         put("role", role)
                         put("content_markdown", content)
                         put("metadata_json", meta.toString())
                         put("created_at", ts)
                     }
                     db.insert("messages", null, values)
+                    val body = searchableBodies[idx]
+                    val ftsRowId = if (body.isNotBlank()) {
+                        insertSearchIndexRow(db, conversationId, seq, role, "", body)
+                    } else {
+                        null
+                    }
+                    updatedHashes.add(newHashes[idx].copy(ftsRowId = ftsRowId))
                     inserted++
                 }
                 db.setTransactionSuccessful()
-                persistedMessageHashes[conversationId] = newHashes.toMutableList()
+                persistedMessageHashes[conversationId] = updatedHashes
+            } catch (t: Throwable) {
+                persistedMessageHashes.remove(conversationId)
+                throw t
             } finally {
                 db.endTransaction()
             }
@@ -233,7 +339,7 @@ class ConversationStore(
 
         val changedIndices = mutableListOf<Int>()
         for (i in 0 until commonSize) {
-            if (existing[i] != newHashes[i]) {
+            if (!existing[i].contentEquals(newHashes[i])) {
                 changedIndices.add(i)
             }
         }
@@ -248,6 +354,10 @@ class ConversationStore(
         var inserted = 0
         var updated = 0
         var deleted = 0
+        val nextHashes = ArrayList<MessageRowFingerprint>(newSize)
+        for (i in 0 until commonSize) {
+            nextHashes.add(existing[i])
+        }
 
         db.beginTransaction()
         try {
@@ -277,39 +387,78 @@ class ConversationStore(
                     db.insert("messages", null, insertValues)
                     inserted++
                 }
+                val oldFp = existing[idx]
+                val newFp = newHashes[idx]
+                val newFtsRowId = if (!oldFp.searchableEquals(newFp) || rowsAffected == 0) {
+                    deleteSearchIndexRow(db, conversationId, seq, oldFp.ftsRowId)
+                    val body = searchableBodies[idx]
+                    if (body.isNotBlank()) {
+                        insertSearchIndexRow(db, conversationId, seq, role, "", body)
+                    } else {
+                        null
+                    }
+                } else {
+                    oldFp.ftsRowId
+                }
+                nextHashes[idx] = newFp.copy(ftsRowId = newFtsRowId)
             }
 
             if (hasAppends) {
                 for (idx in existingSize until newSize) {
                     val item = items[idx]
+                    val seq = idx + 1
                     val (role, content, meta) = encodeTimelineItem(item)
                     val values = ContentValues().apply {
                         put("conversation_id", conversationId)
-                        put("seq", idx + 1)
+                        put("seq", seq)
                         put("role", role)
                         put("content_markdown", content)
                         put("metadata_json", meta.toString())
                         put("created_at", ts)
                     }
                     db.insert("messages", null, values)
+                    val body = searchableBodies[idx]
+                    val ftsRowId = if (body.isNotBlank()) {
+                        insertSearchIndexRow(db, conversationId, seq, role, "", body)
+                    } else {
+                        null
+                    }
+                    nextHashes.add(newHashes[idx].copy(ftsRowId = ftsRowId))
                     inserted++
                 }
             }
 
             if (hasTruncate) {
-                deleted = if (newSize == 0) {
-                    db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+                if (newSize == 0) {
+                    deleted = db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+                    db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
                 } else {
-                    db.delete(
+                    deleted = db.delete(
                         "messages",
                         "conversation_id = ? AND seq > ?",
                         arrayOf(conversationId, newSize.toString()),
                     )
+                    var hadMissingRowId = false
+                    for (idx in newSize until existingSize) {
+                        val rowId = existing[idx].ftsRowId
+                        if (rowId != null) {
+                            db.delete("search_index", "rowid = ?", arrayOf(rowId.toString()))
+                        } else if (existing[idx].searchableBodyLength > 0) {
+                            hadMissingRowId = true
+                        }
+                    }
+                    if (hadMissingRowId) {
+                        db.delete(
+                            "search_index",
+                            "conversation_id = ? AND message_seq > ?",
+                            arrayOf(conversationId, newSize.toString()),
+                        )
+                    }
                 }
             }
 
             db.setTransactionSuccessful()
-            persistedMessageHashes[conversationId] = newHashes.toMutableList()
+            persistedMessageHashes[conversationId] = nextHashes
         } catch (t: Throwable) {
             persistedMessageHashes.remove(conversationId)
             throw t
@@ -319,12 +468,271 @@ class ConversationStore(
         SyncMessagesResult(inserted = inserted, updated = updated, deleted = deleted)
     }
 
+    fun searchConversations(
+        query: String,
+        modeFilter: ChatModeFilter = ChatModeFilter.ALL,
+    ): List<ConversationSearchHit> = synchronized(lock) {
+        val terms = FtsQuerySanitizer.extractTerms(query)
+        val ftsQuery = FtsQuerySanitizer.buildFtsMatchQuery(query)
+        if (terms.isEmpty() || ftsQuery.isEmpty()) return emptyList()
+
+        val db = dbHelper.readableDatabase
+        val allowedModes = modeFilter.allowedModes()
+
+        val rows = runCatching {
+            querySearchIndexFts(db, ftsQuery, allowedModes)
+        }.getOrElse {
+            querySearchFallbackLike(db, terms, allowedModes)
+        }
+
+        if (rows.isEmpty()) return emptyList()
+
+        val grouped = linkedMapOf<String, MutableList<RawSearchRow>>()
+        for (row in rows) {
+            grouped.getOrPut(row.conversation.conversationId) { mutableListOf() }.add(row)
+        }
+
+        grouped.values.map { convRows ->
+            val convo = convRows.first().conversation
+            var totalMatches = 0
+            var bestMessageRow: RawSearchRow? = null
+            var bestPriority = Int.MIN_VALUE
+
+            for (row in convRows) {
+                val combinedText = if (row.messageSeq == 0) {
+                    "${row.indexedTitle} ${row.indexedBody}".trim()
+                } else {
+                    row.indexedBody
+                }
+                val count = FtsQuerySanitizer.countOccurrences(combinedText, terms).coerceAtLeast(1)
+                totalMatches += count
+
+                if (row.messageSeq > 0) {
+                    val priority = rolePriority(row.role) * 1000 + count
+                    if (priority > bestPriority || (priority == bestPriority && bestMessageRow != null && row.messageSeq > bestMessageRow.messageSeq)) {
+                        bestPriority = priority
+                        bestMessageRow = row
+                    }
+                }
+            }
+
+            val snippetSource = when {
+                bestMessageRow != null -> bestMessageRow.indexedBody
+                convo.preview.isNotBlank() -> convo.preview
+                else -> convo.title
+            }
+            val snippet = FtsQuerySanitizer.extractSnippet(
+                plainText = stripMarkdownForSnippet(snippetSource),
+                terms = terms,
+                maxChars = 140,
+            )
+
+            ConversationSearchHit(
+                conversation = convo,
+                matchCount = totalMatches.coerceAtLeast(1),
+                matchedMessageSeq = bestMessageRow?.messageSeq,
+                snippet = snippet,
+                matchedTerms = terms,
+            )
+        }.sortedWith(
+            compareByDescending<ConversationSearchHit> { it.conversation.isPinned }
+                .thenByDescending { it.conversation.updatedAt },
+        )
+    }
+
+    private data class RawSearchRow(
+        val conversation: ConversationRecord,
+        val messageSeq: Int,
+        val role: String,
+        val indexedTitle: String,
+        val indexedBody: String,
+    )
+
+    private fun querySearchIndexFts(
+        db: SQLiteDatabase,
+        ftsQuery: String,
+        allowedModes: Set<String>?,
+    ): List<RawSearchRow> {
+        val args = mutableListOf(ftsQuery)
+        val modeClause = if (allowedModes != null && allowedModes.isNotEmpty()) {
+            val placeholders = allowedModes.joinToString(",") { "?" }
+            args.addAll(allowedModes)
+            "AND c.mode IN ($placeholders)"
+        } else {
+            ""
+        }
+        val sql = """
+            SELECT
+                search_index.message_seq AS fts_seq,
+                search_index.role AS fts_role,
+                search_index.title AS fts_title,
+                search_index.body AS fts_body,
+                c.*
+            FROM search_index
+            INNER JOIN conversations c ON c.conversation_id = search_index.conversation_id
+            WHERE search_index MATCH ?
+            $modeClause
+        """.trimIndent()
+
+        val out = mutableListOf<RawSearchRow>()
+        db.rawQuery(sql, args.toTypedArray()).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    RawSearchRow(
+                        conversation = c.toConversationRecord(),
+                        messageSeq = c.getInt(c.getColumnIndexOrThrow("fts_seq")),
+                        role = c.getString(c.getColumnIndexOrThrow("fts_role")).orEmpty(),
+                        indexedTitle = c.getString(c.getColumnIndexOrThrow("fts_title")).orEmpty(),
+                        indexedBody = c.getString(c.getColumnIndexOrThrow("fts_body")).orEmpty(),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun querySearchFallbackLike(
+        db: SQLiteDatabase,
+        terms: List<String>,
+        allowedModes: Set<String>?,
+    ): List<RawSearchRow> {
+        val pattern = "%${terms.first()}%"
+        val args = mutableListOf(pattern, pattern)
+        val modeClause = if (allowedModes != null && allowedModes.isNotEmpty()) {
+            val placeholders = allowedModes.joinToString(",") { "?" }
+            args.addAll(allowedModes)
+            "AND c.mode IN ($placeholders)"
+        } else {
+            ""
+        }
+        val sql = """
+            SELECT
+                0 AS fts_seq,
+                'title' AS fts_role,
+                c.title AS fts_title,
+                c.preview AS fts_body,
+                c.*
+            FROM conversations c
+            WHERE (LOWER(c.title) LIKE ? OR LOWER(c.preview) LIKE ?)
+            $modeClause
+        """.trimIndent()
+        val out = mutableListOf<RawSearchRow>()
+        db.rawQuery(sql, args.toTypedArray()).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    RawSearchRow(
+                        conversation = c.toConversationRecord(),
+                        messageSeq = 0,
+                        role = "title",
+                        indexedTitle = c.getString(c.getColumnIndexOrThrow("fts_title")).orEmpty(),
+                        indexedBody = c.getString(c.getColumnIndexOrThrow("fts_body")).orEmpty(),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun syncConversationHeaderIndex(
+        db: SQLiteDatabase,
+        conversationId: String,
+        title: String,
+        preview: String,
+        cachedRowId: Long? = null,
+    ): Long {
+        if (cachedRowId != null) {
+            val removed = db.delete("search_index", "rowid = ?", arrayOf(cachedRowId.toString()))
+            if (removed == 0) {
+                db.delete("search_index", "conversation_id = ? AND message_seq = 0", arrayOf(conversationId))
+            }
+        } else {
+            db.delete("search_index", "conversation_id = ? AND message_seq = 0", arrayOf(conversationId))
+        }
+        return insertSearchIndexRow(db, conversationId, 0, "title", title, preview)
+    }
+
+    private fun deleteSearchIndexRow(
+        db: SQLiteDatabase,
+        conversationId: String,
+        messageSeq: Int,
+        cachedRowId: Long?,
+    ) {
+        if (cachedRowId != null) {
+            val removed = db.delete("search_index", "rowid = ?", arrayOf(cachedRowId.toString()))
+            if (removed > 0) return
+        }
+        db.delete(
+            "search_index",
+            "conversation_id = ? AND message_seq = ?",
+            arrayOf(conversationId, messageSeq.toString()),
+        )
+    }
+
+    private fun insertSearchIndexRow(
+        db: SQLiteDatabase,
+        conversationId: String,
+        messageSeq: Int,
+        role: String,
+        title: String,
+        body: String,
+    ): Long {
+        val values = ContentValues().apply {
+            put("conversation_id", conversationId)
+            put("message_seq", messageSeq)
+            put("role", role)
+            put("title", title)
+            put("body", body)
+        }
+        return db.insert("search_index", null, values)
+    }
+
+    private fun extractSearchableBody(item: TimelineItem): String = when (item) {
+        is TimelineItem.UserMessage -> item.text
+        is TimelineItem.AssistantMessage -> item.text
+        is TimelineItem.ThoughtBlock -> item.text
+        is TimelineItem.ToolCallBlock -> listOf(item.title, item.detail).filter { it.isNotBlank() }.joinToString(" ")
+        is TimelineItem.SystemNotice -> item.message
+        is TimelineItem.HandoffCard -> listOf(item.hostLabel, item.workspacePath, item.promptPreview)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+    }
+
+    private fun rolePriority(role: String): Int = when (role) {
+        "assistant" -> 4
+        "user" -> 3
+        "handoff" -> 2
+        "tool", "thought" -> 1
+        else -> 0
+    }
+
+    private fun stripMarkdownForSnippet(markdown: String): String = markdown
+        .replace("\r\n", "\n")
+        .replace(Regex("""(?m)^\s*(?:```|~~~).*$"""), " ")
+        .replace(Regex("""\[([^\]\n]+)\]\(([^\s)]+)\)"""), "$1")
+        .replace(Regex("""(?m)^\s*#{1,6}\s+"""), "")
+        .replace(Regex("""(?m)^\s*>\s?"""), "")
+        .replace("`", "")
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+
     fun loadMessages(conversationId: String): List<TimelineItem> = synchronized(lock) {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<TimelineItem>()
         val fingerprints = mutableListOf<MessageRowFingerprint>()
         var contiguous = true
         var expectedSeq = 1
+        val ftsRowIdsBySeq = mutableMapOf<Int, Long>()
+        db.rawQuery(
+            "SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0",
+            arrayOf(conversationId),
+        ).use { fc ->
+            while (fc.moveToNext()) {
+                ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
+            }
+        }
         db.rawQuery(
             "SELECT seq, role, content_markdown, metadata_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
             arrayOf(conversationId),
@@ -338,7 +746,13 @@ class ConversationStore(
                 out.add(item)
                 if (contiguous) {
                     if (seq == expectedSeq) {
-                        fingerprints.add(fingerprintTimelineItem(item))
+                        fingerprints.add(
+                            fingerprintTimelineItem(
+                                item,
+                                extractSearchableBody(item),
+                                ftsRowId = ftsRowIdsBySeq[seq],
+                            ),
+                        )
                         expectedSeq++
                     } else {
                         contiguous = false
@@ -387,7 +801,11 @@ class ConversationStore(
         db.delete("composer_drafts", "conversation_id = ?", arrayOf(conversationId))
     }
 
-    private fun fingerprintTimelineItem(item: TimelineItem): MessageRowFingerprint {
+    private fun fingerprintTimelineItem(
+        item: TimelineItem,
+        searchableBody: String = extractSearchableBody(item),
+        ftsRowId: Long? = null,
+    ): MessageRowFingerprint {
         var h1 = FNV1A_OFFSET_BASIS
         var h2 = ALT_OFFSET_BASIS
         fun mixString(s: String) {
@@ -399,24 +817,29 @@ class ConversationStore(
                 h2 = (h2 * 131L) + ch
             }
         }
+        var bodyHash = FNV1A_OFFSET_BASIS
+        for (i in searchableBody.indices) {
+            bodyHash = (bodyHash xor searchableBody[i].code.toLong()) * FNV1A_PRIME
+        }
+        val bodyLen = searchableBody.length
         return when (item) {
             is TimelineItem.UserMessage -> {
                 mixString("user")
                 mixString(item.id)
                 mixString(item.text)
-                MessageRowFingerprint(h1, h2, item.text.length, item.id.length)
+                MessageRowFingerprint(h1, h2, item.text.length, item.id.length, bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.AssistantMessage -> {
                 mixString("assistant")
                 mixString(item.id)
                 mixString(item.text)
-                MessageRowFingerprint(h1, h2, item.text.length, item.id.length)
+                MessageRowFingerprint(h1, h2, item.text.length, item.id.length, bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.ThoughtBlock -> {
                 mixString("thought")
                 mixString(item.id)
                 mixString(item.text)
-                MessageRowFingerprint(h1, h2, item.text.length, item.id.length)
+                MessageRowFingerprint(h1, h2, item.text.length, item.id.length, bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.ToolCallBlock -> {
                 mixString("tool")
@@ -426,14 +849,14 @@ class ConversationStore(
                 mixString(item.kind)
                 mixString(item.status)
                 mixString(item.detail)
-                MessageRowFingerprint(h1, h2, item.detail.length, item.status.length + item.title.length)
+                MessageRowFingerprint(h1, h2, item.detail.length, item.status.length + item.title.length, bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.SystemNotice -> {
                 mixString("system")
                 mixString(item.id)
                 mixString(item.message)
                 mixString(if (item.isError) "1" else "0")
-                MessageRowFingerprint(h1, h2, item.message.length, if (item.isError) 1 else 0)
+                MessageRowFingerprint(h1, h2, item.message.length, if (item.isError) 1 else 0, bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.HandoffCard -> {
                 mixString("handoff")
@@ -443,7 +866,7 @@ class ConversationStore(
                 mixString(item.workspacePath)
                 mixString(item.promptPreview)
                 mixString(item.status)
-                MessageRowFingerprint(h1, h2, item.promptPreview.length, item.status.length)
+                MessageRowFingerprint(h1, h2, item.promptPreview.length, item.status.length, bodyHash, bodyLen, ftsRowId)
             }
         }
     }

@@ -19,10 +19,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.net.Uri
+import us.snakepit.agynt.data.ConversationExporter
+import us.snakepit.agynt.data.ExportFormat
+import us.snakepit.agynt.data.ExportOptions
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ShareIntentParser
@@ -30,6 +34,7 @@ import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntShellRoute
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
+import us.snakepit.agynt.ui.ExportChatRoute
 import us.snakepit.agynt.ui.OnboardingRoute
 import us.snakepit.agynt.ui.ShareIntakeRoute
 import us.snakepit.agynt.voice.VoiceRecoveryAction
@@ -38,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
+    private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -69,6 +75,24 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 if (granted) {
                     vm.startVoiceMode()
+                }
+            }
+            val saveMarkdownExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument(ExportFormat.MARKDOWN.mimeType),
+            ) { uri ->
+                val pending = pendingSaveExport
+                pendingSaveExport = null
+                if (uri != null && pending != null) {
+                    vm.exportConversationToUri(pending.first, pending.second, uri)
+                }
+            }
+            val saveJsonExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument(ExportFormat.JSON.mimeType),
+            ) { uri ->
+                val pending = pendingSaveExport
+                pendingSaveExport = null
+                if (uri != null && pending != null) {
+                    vm.exportConversationToUri(pending.first, pending.second, uri)
                 }
             }
             val startVoiceWithPermission: () -> Unit = remember(audioPermissionLauncher, vm) {
@@ -153,6 +177,34 @@ class MainActivity : ComponentActivity() {
                     pendingShare?.let { share ->
                         ShareIntakeRoute(share = share, vm = vm)
                     }
+
+                    ExportChatRoute(
+                        vm = vm,
+                        onSaveToDevice = { convoId, convoTitle, options ->
+                            pendingSaveExport = convoId to options
+                            val suggested = ConversationExporter.suggestFilename(convoTitle, options.format)
+                            when (options.format) {
+                                ExportFormat.MARKDOWN -> saveMarkdownExportLauncher.launch(suggested)
+                                ExportFormat.JSON -> saveJsonExportLauncher.launch(suggested)
+                            }
+                        },
+                        onShareFile = { convoId, convoTitle, options ->
+                            vm.prepareConversationShareFile(convoId, options) { file, format ->
+                                val uri = FileProvider.getUriForFile(
+                                    this@MainActivity,
+                                    "$packageName.fileprovider",
+                                    file,
+                                )
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = format.mimeType
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    putExtra(Intent.EXTRA_SUBJECT, convoTitle)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(shareIntent, "Share chat"))
+                            }
+                        },
+                    )
                 } else {
                     OnboardingRoute(
                         bootstrapState = bootstrapState,

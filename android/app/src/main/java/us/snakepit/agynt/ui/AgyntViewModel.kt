@@ -27,10 +27,16 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.ChatModeFilter
+import us.snakepit.agynt.data.ConversationExporter
 import us.snakepit.agynt.data.ConversationPersistSnapshot
 import us.snakepit.agynt.data.ConversationPersistenceScheduler
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.ExportFormat
+import us.snakepit.agynt.data.ExportOptions
+import java.io.File
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -201,6 +207,26 @@ class AgyntViewModel internal constructor(
     private val _conversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val conversations: StateFlow<List<ConversationRecord>> = _conversations.asStateFlow()
 
+    private val _chatModeFilter = MutableStateFlow(ChatModeFilter.ALL)
+    val chatModeFilter: StateFlow<ChatModeFilter> = _chatModeFilter.asStateFlow()
+
+    private val _chatSearchQuery = MutableStateFlow("")
+    val chatSearchQuery: StateFlow<String> = _chatSearchQuery.asStateFlow()
+
+    private val _chatSearchResults = MutableStateFlow<List<ConversationSearchHit>>(emptyList())
+    val chatSearchResults: StateFlow<List<ConversationSearchHit>> = _chatSearchResults.asStateFlow()
+
+    private val _pendingScrollToMessageSeq = MutableStateFlow<Int?>(null)
+    val pendingScrollToMessageSeq: StateFlow<Int?> = _pendingScrollToMessageSeq.asStateFlow()
+
+    private val _pendingInitialFindQuery = MutableStateFlow<String?>(null)
+    val pendingInitialFindQuery: StateFlow<String?> = _pendingInitialFindQuery.asStateFlow()
+
+    private val _exportTargetConversation = MutableStateFlow<ConversationRecord?>(null)
+    val exportTargetConversation: StateFlow<ConversationRecord?> = _exportTargetConversation.asStateFlow()
+
+    private var chatSearchJob: Job? = null
+
     private val _projectConversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val projectConversations: StateFlow<List<ConversationRecord>> = _projectConversations.asStateFlow()
 
@@ -317,7 +343,8 @@ class AgyntViewModel internal constructor(
             _runningRoutineIds.value = _runningRoutineIds.value - routineId
             viewModelScope.launch(Dispatchers.IO) {
                 refreshRoutineData()
-                _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+                _conversations.value = conversationStore.listConversations(null)
+                rerunActiveChatSearch()
             }
             if (_currentTab.value == AgyntTab.MIND) {
                 _statusMessage.value = when (status) {
@@ -1066,11 +1093,125 @@ class AgyntViewModel internal constructor(
         return "Dispatched task to ${host.label} ($workspacePath) as conversation $newConvId. A linked Project card has been added to chat."
     }
 
-    fun openConversation(conversationId: String) {
+    fun setChatModeFilter(filter: ChatModeFilter) {
+        if (_chatModeFilter.value == filter) return
+        _chatModeFilter.value = filter
+        if (_chatSearchQuery.value.isNotBlank()) {
+            runChatSearch(_chatSearchQuery.value, filter)
+        }
+    }
+
+    fun setChatSearchQuery(query: String) {
+        _chatSearchQuery.value = query
+        if (query.isBlank()) {
+            chatSearchJob?.cancel()
+            _chatSearchResults.value = emptyList()
+        } else {
+            runChatSearch(query, _chatModeFilter.value)
+        }
+    }
+
+    private fun runChatSearch(query: String, filter: ChatModeFilter) {
+        chatSearchJob?.cancel()
+        chatSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(80)
+            _chatSearchResults.value = conversationStore.searchConversations(query, filter)
+        }
+    }
+
+    private fun rerunActiveChatSearch() {
+        val query = _chatSearchQuery.value
+        if (query.isNotBlank()) {
+            _chatSearchResults.value = conversationStore.searchConversations(query, _chatModeFilter.value)
+        }
+    }
+
+    fun consumePendingScrollTarget() {
+        _pendingScrollToMessageSeq.value = null
+        _pendingInitialFindQuery.value = null
+    }
+
+    fun requestExportConversation(conversationId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val record = conversationStore.getConversation(conversationId)
+            if (record != null) {
+                _exportTargetConversation.value = record
+            }
+        }
+    }
+
+    fun dismissExportSheet() {
+        _exportTargetConversation.value = null
+    }
+
+    fun exportConversationToUri(
+        conversationId: String,
+        options: ExportOptions,
+        uri: Uri,
+    ) {
+        _exportTargetConversation.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val (record, items) = loadConversationForExport(conversationId)
+                    ?: throw IllegalStateException("Conversation not found.")
+                val payload = ConversationExporter.export(record, items, options)
+                app.contentResolver.openOutputStream(uri)?.use { stream ->
+                    stream.write(payload.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Could not open export destination.")
+                _statusMessage.value = "Saved ${ConversationExporter.suggestFilename(record.title, options.format)}"
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "Export failed."
+            }
+        }
+    }
+
+    fun prepareConversationShareFile(
+        conversationId: String,
+        options: ExportOptions,
+        onReady: (File, ExportFormat) -> Unit,
+    ) {
+        _exportTargetConversation.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val (record, items) = loadConversationForExport(conversationId)
+                    ?: throw IllegalStateException("Conversation not found.")
+                val payload = ConversationExporter.export(record, items, options)
+                val exportDir = File(app.cacheDir, "exports").apply { mkdirs() }
+                // Clean up stale cached exports older than 1 hour
+                val cutoff = System.currentTimeMillis() - 3_600_000L
+                exportDir.listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach { it.delete() }
+                val fileName = ConversationExporter.suggestFilename(record.title, options.format)
+                val outFile = File(exportDir, fileName)
+                outFile.writeText(payload, Charsets.UTF_8)
+                withContext(Dispatchers.Main) {
+                    onReady(outFile, options.format)
+                }
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "Could not prepare share file."
+            }
+        }
+    }
+
+    private fun loadConversationForExport(conversationId: String): Pair<ConversationRecord, List<TimelineItem>>? {
+        val record = conversationStore.getConversation(conversationId) ?: return null
+        val liveItems = if (_activeConversationId.value == conversationId && _sessionState.value.items.isNotEmpty()) {
+            _sessionState.value.items
+        } else {
+            conversationStore.loadMessages(conversationId)
+        }
+        return record to liveItems
+    }
+
+    fun openConversation(
+        conversationId: String,
+        targetMessageSeq: Int? = null,
+        initialFindQuery: String? = null,
+    ) {
         val previousActiveId = _activeConversationId.value
         if (previousActiveId != null && previousActiveId != conversationId) {
             persistenceScheduler.flushNow(previousActiveId)
         }
+        val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         viewModelScope.launch {
             val (record, messages, draft) = withContext(Dispatchers.IO) {
                 Triple(
@@ -1143,6 +1284,8 @@ class AgyntViewModel internal constructor(
                 localController.restoreCachedView(record.acpSessionId, record.title, messages)
                 _sessionState.value = localController.state.value
             }
+            _pendingScrollToMessageSeq.value = targetMessageSeq
+            _pendingInitialFindQuery.value = cleanFindQuery
         }
     }
 
@@ -1158,6 +1301,8 @@ class AgyntViewModel internal constructor(
         }
         detachRemoteController(force = false)
         _activeConversationId.value = null
+        _pendingScrollToMessageSeq.value = null
+        _pendingInitialFindQuery.value = null
     }
 
     fun onDraftChange(text: String) {
@@ -2078,7 +2223,8 @@ class AgyntViewModel internal constructor(
     }
 
     private suspend fun refreshAllData() = withContext(ioDispatcher) {
-        _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+        _conversations.value = conversationStore.listConversations(null)
+        rerunActiveChatSearch()
         refreshRemoteData()
         refreshRoutineData(refreshWidgets = false)
         refreshMemoryFiles()
@@ -2113,14 +2259,14 @@ class AgyntViewModel internal constructor(
     }
 
     private fun refreshConversationListsForMode(mode: String) {
-        if (mode == ConversationRecord.MODE_ASSISTANT_LOCAL) {
-            _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
-        } else {
+        _conversations.value = conversationStore.listConversations(null)
+        if (mode != ConversationRecord.MODE_ASSISTANT_LOCAL) {
             val sshConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
             val cloudConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_CLOUD)
             _projectConversations.value = (sshConvos + cloudConvos)
                 .sortedWith(compareByDescending<ConversationRecord> { it.isPinned }.thenByDescending { it.updatedAt })
         }
+        rerunActiveChatSearch()
     }
 
     private fun persistActiveConversation(conversationId: String, st: SessionUiState) {

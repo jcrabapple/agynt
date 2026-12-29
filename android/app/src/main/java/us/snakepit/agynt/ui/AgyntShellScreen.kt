@@ -33,7 +33,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.data.ChatModeFilter
+import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationSearchHit
+import us.snakepit.agynt.data.ExportOptions
+import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -107,6 +112,28 @@ fun OnboardingRoute(
 }
 
 @Composable
+fun ExportChatRoute(
+    vm: AgyntViewModel,
+    onSaveToDevice: (conversationId: String, title: String, options: ExportOptions) -> Unit,
+    onShareFile: (conversationId: String, title: String, options: ExportOptions) -> Unit,
+) {
+    val exportTarget by vm.exportTargetConversation.collectAsState()
+    exportTarget?.let { convo ->
+        ExportChatBottomSheet(
+            conversationTitle = convo.title,
+            onDismiss = vm::dismissExportSheet,
+            onSaveToDevice = { options ->
+                vm.dismissExportSheet()
+                onSaveToDevice(convo.conversationId, convo.title, options)
+            },
+            onShareFile = { options ->
+                onShareFile(convo.conversationId, convo.title, options)
+            },
+        )
+    }
+}
+
+@Composable
 fun AgyntShellRoute(
     bootstrapState: BootstrapState.Ready,
     vm: AgyntViewModel,
@@ -118,6 +145,7 @@ fun AgyntShellRoute(
     if (activeConversationId != null) {
         ChatConsoleRoute(
             bootstrapState = bootstrapState,
+            activeConversationId = activeConversationId!!,
             vm = vm,
             onStartVoiceMode = onStartVoiceMode,
             onVoiceRecoveryAction = onVoiceRecoveryAction,
@@ -197,6 +225,7 @@ private fun AgyntTabsRoute(
 @Composable
 private fun ChatConsoleRoute(
     bootstrapState: BootstrapState.Ready,
+    activeConversationId: String,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
@@ -217,6 +246,8 @@ private fun ChatConsoleRoute(
     val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
+    val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
+    val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -224,6 +255,10 @@ private fun ChatConsoleRoute(
             vm.backToHub()
             vm.selectTab(AgyntTab.MIND)
         }
+    }
+    val onOpenConversation: (String) -> Unit = remember(vm) { { id -> vm.openConversation(id) } }
+    val onExportChat: () -> Unit = remember(vm, activeConversationId) {
+        { vm.requestExportConversation(activeConversationId) }
     }
     val onAppendFileMention: (String) -> Unit = remember(vm) {
         { filePath ->
@@ -252,10 +287,14 @@ private fun ChatConsoleRoute(
         remoteFilesLoading = remoteFilesLoading,
         voiceState = voiceState,
         voiceRecoveryBanner = voiceRecoveryBanner,
+        pendingScrollToMessageSeq = pendingScrollToMessageSeq,
+        pendingInitialFindQuery = pendingInitialFindQuery,
+        onConsumePendingScrollTarget = vm::consumePendingScrollTarget,
+        onExportChat = onExportChat,
         onBack = vm::backToHub,
         onAppendFileMention = onAppendFileMention,
         onNewChat = onNewChat,
-        onOpenConversation = vm::openConversation,
+        onOpenConversation = onOpenConversation,
         onReconnectRemote = vm::reconnectRemote,
         onToggleAttachMode = vm::toggleAttachMode,
         onFetchRemoteDiff = vm::fetchRemoteDiff,
@@ -316,26 +355,49 @@ private fun ChatsHubRoute(
 ) {
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val conversations by vm.conversations.collectAsState()
+    val chatModeFilter by vm.chatModeFilter.collectAsState()
+    val chatSearchQuery by vm.chatSearchQuery.collectAsState()
+    val chatSearchResults by vm.chatSearchResults.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+    val statusMessage by vm.statusMessage.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onStartWithPrompt: (String) -> Unit = remember(vm) { { prompt -> vm.startNewConversation(prompt) } }
     val onOpenInbox = remember(vm) { { vm.selectTab(AgyntTab.MIND) } }
+    val onOpenConversation: (String) -> Unit = remember(vm) { { id -> vm.openConversation(id) } }
+    val onOpenSearchResult: (ConversationSearchHit) -> Unit = remember(vm) {
+        { hit ->
+            vm.openConversation(
+                conversationId = hit.conversation.conversationId,
+                targetMessageSeq = hit.matchedMessageSeq,
+                initialFindQuery = vm.chatSearchQuery.value,
+            )
+        }
+    }
 
     ChatsHubScreen(
         agyVersion = agyVersion,
         runtimeAwake = runtimeAwake,
         conversations = conversations,
+        modeFilter = chatModeFilter,
+        searchQuery = chatSearchQuery,
+        searchResults = chatSearchResults,
         unreadInboxCount = unreadInboxCount,
+        statusMessage = statusMessage,
         onNewChat = onNewChat,
         onStartVoiceMode = onStartVoiceMode,
         onOpenInbox = onOpenInbox,
         onMarkAllInboxRead = vm::markAllInboxRead,
         onStartWithPrompt = onStartWithPrompt,
-        onOpenConversation = vm::openConversation,
+        onSelectModeFilter = vm::setChatModeFilter,
+        onSearchQueryChange = vm::setChatSearchQuery,
+        onOpenConversation = onOpenConversation,
+        onOpenSearchResult = onOpenSearchResult,
         onTogglePin = vm::togglePinConversation,
         onRenameConversation = vm::renameConversation,
+        onExportConversation = vm::requestExportConversation,
         onDeleteConversation = vm::deleteConversation,
+        onClearStatusMessage = vm::clearStatusMessage,
     )
 }
 
@@ -388,7 +450,7 @@ private fun ProjectsRoute(
         onPinCloudProject = vm::pinCloudProject,
         onOpenPinnedProject = vm::openPinnedProject,
         onDeletePinnedProject = vm::deletePinnedProject,
-        onOpenConversation = vm::openConversation,
+        onOpenConversation = remember(vm) { { id: String -> vm.openConversation(id) } },
         onOpenFolderBrowser = vm::openFolderBrowser,
         onNavigateFolder = vm::navigateFolder,
         onCloseFolderBrowser = vm::closeFolderBrowser,
@@ -502,6 +564,11 @@ fun AgyntShellScreen(
     activeWorkspacePath: String?,
     activeAttachMode: RemoteAttachMode,
     conversations: List<ConversationRecord>,
+    chatModeFilter: ChatModeFilter,
+    chatSearchQuery: String,
+    chatSearchResults: List<ConversationSearchHit>,
+    pendingScrollToMessageSeq: Int?,
+    pendingInitialFindQuery: String?,
     projectConversations: List<ConversationRecord>,
     remoteHosts: List<RemoteHostRecord>,
     pinnedProjects: List<PinnedProjectRecord>,
@@ -552,7 +619,12 @@ fun AgyntShellScreen(
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
+    onSelectChatModeFilter: (ChatModeFilter) -> Unit,
+    onChatSearchQueryChange: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
+    onOpenSearchResult: (ConversationSearchHit) -> Unit,
+    onConsumePendingScrollTarget: () -> Unit,
+    onRequestExportConversation: (String) -> Unit,
     onBackToHub: () -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
     onRenameConversation: (String, String) -> Unit,
@@ -651,6 +723,10 @@ fun AgyntShellScreen(
             remoteFilesLoading = remoteFilesLoading,
             voiceState = voiceState,
             voiceRecoveryBanner = voiceRecoveryBanner,
+            pendingScrollToMessageSeq = pendingScrollToMessageSeq,
+            pendingInitialFindQuery = pendingInitialFindQuery,
+            onConsumePendingScrollTarget = onConsumePendingScrollTarget,
+            onExportChat = { onRequestExportConversation(activeConversationId) },
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
             onSendPrompt = onSendPrompt,
@@ -696,16 +772,25 @@ fun AgyntShellScreen(
                 agyVersion = bootstrapState.agyVersion,
                 runtimeAwake = runtimeAwake,
                 conversations = conversations,
+                modeFilter = chatModeFilter,
+                searchQuery = chatSearchQuery,
+                searchResults = chatSearchResults,
                 unreadInboxCount = unreadInboxCount,
+                statusMessage = statusMessage,
                 onNewChat = onNewChat,
                 onStartVoiceMode = onStartVoiceMode,
                 onOpenInbox = { onSelectTab(AgyntTab.MIND) },
                 onMarkAllInboxRead = onMarkAllInboxRead,
                 onStartWithPrompt = onStartWithPrompt,
+                onSelectModeFilter = onSelectChatModeFilter,
+                onSearchQueryChange = onChatSearchQueryChange,
                 onOpenConversation = onOpenConversation,
+                onOpenSearchResult = onOpenSearchResult,
                 onTogglePin = onTogglePin,
                 onRenameConversation = onRenameConversation,
+                onExportConversation = onRequestExportConversation,
                 onDeleteConversation = onDeleteConversation,
+                onClearStatusMessage = onClearStatusMessage,
             )
             AgyntTab.PROJECTS -> ProjectsScreen(
                 hosts = remoteHosts,
