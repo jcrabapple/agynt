@@ -34,6 +34,7 @@ import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
@@ -49,6 +50,8 @@ import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.RoutineRunnerService
 import us.snakepit.agynt.service.RoutineScheduler
+import us.snakepit.agynt.service.ShareAttachmentIngestor
+import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ssh.RemoteAttachMode
@@ -63,6 +66,7 @@ import us.snakepit.agynt.voice.VoiceIntent
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 import us.snakepit.agynt.widget.AgyntWidgets
+import java.io.File
 import java.util.UUID
 
 class AgyntViewModel(application: Application) : AndroidViewModel(application) {
@@ -177,6 +181,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     val mcpPort: Int
         get() = app.mcpServer.port
+
+    val workspaceDir: File
+        get() = workspaceManager.workspaceDir
 
     private val _disableSeccomp = MutableStateFlow(runtimeManager.disableSeccomp)
     val disableSeccomp: StateFlow<Boolean> = _disableSeccomp.asStateFlow()
@@ -431,40 +438,61 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleIncomingShare(payload: PendingSharePayload) {
         viewModelScope.launch(Dispatchers.IO) {
+            workspaceManager.seedIfMissing()
+            val shareId = ShareInboxStore.newShareId()
+            val ingestor = ShareAttachmentIngestor(
+                workspaceDir = workspaceManager.workspaceDir,
+                ownAuthority = "${app.packageName}.fileprovider",
+            )
+            val result = ingestor.ingest(
+                contentResolver = app.contentResolver,
+                shareId = shareId,
+                uris = payload.uris,
+                fallbackMimeType = payload.mimeType,
+            )
             val saved = shareInboxStore.addShare(
+                shareId = shareId,
                 subject = payload.subject,
                 textContent = payload.text,
                 mimeType = payload.mimeType,
-                sourceUri = payload.uris.firstOrNull()?.toString(),
+                sourceUri = null,
+                attachments = result.attachments,
             )
-            _pendingShare.value = payload.copy(shareId = saved.shareId)
+            _pendingShare.value = payload.copy(
+                shareId = saved.shareId,
+                attachments = result.attachments,
+                ingestionWarnings = result.warnings,
+            )
         }
     }
 
     fun dismissPendingShare() { _pendingShare.value = null }
 
-    fun askAgyntAboutShare(payload: PendingSharePayload, instruction: String) {
+    fun askAgyntAboutShare(
+        payload: PendingSharePayload,
+        instruction: String,
+        useCurrentChat: Boolean = false,
+    ) {
         _pendingShare.value = null
-        val content = payload.formattedText().ifBlank { payload.uris.joinToString("\n") { it.toString() } }
-        val prompt = buildString {
-            if (instruction.isNotBlank()) { appendLine(instruction.trim()); appendLine() }
-            append(content)
-        }
+        val prompt = SharePromptFormatter.buildAskPrompt(payload, instruction)
+        if (prompt.isBlank()) return
         payload.shareId?.let { id -> viewModelScope.launch(Dispatchers.IO) { shareInboxStore.markConsumed(id) } }
         _currentTab.value = AgyntTab.CHAT
-        startNewConversation(prompt)
+        val canUseCurrentLocal = useCurrentChat &&
+            _activeConversationId.value != null &&
+            _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+        if (canUseCurrentLocal) {
+            sendPrompt(prompt)
+        } else {
+            startNewConversation(prompt)
+        }
     }
 
     fun saveShareToNotes(payload: PendingSharePayload) {
         _pendingShare.value = null
         viewModelScope.launch(Dispatchers.IO) {
-            val title = payload.subject?.ifBlank { null } ?: "Shared Clipping"
-            val body = buildString {
-                appendLine("# $title"); appendLine()
-                val text = payload.formattedText()
-                if (text.isNotBlank()) appendLine(text)
-                if (payload.uris.isNotEmpty()) { appendLine(); payload.uris.forEach { appendLine("- $it") } }
-            }
+            val title = SharePromptFormatter.noteTitleFor(payload)
+            val body = SharePromptFormatter.buildNoteMarkdown(payload)
             val created = workspaceManager.createNote(title, body)
             payload.shareId?.let { shareInboxStore.markSavedToNote(it, created.relativePath) }
             _memoryFiles.value = workspaceManager.listFiles()

@@ -124,4 +124,29 @@ class AssistantWorkspaceManagerTest {
             home.deleteRecursively()
         }
     }
+
+    @Test
+    fun exportZipExcludesSharedBinaryAttachmentsFolder() {
+        val src = Files.createTempDirectory("agynt-zip-shared-src").toFile()
+        val dst = Files.createTempDirectory("agynt-zip-shared-dst").toFile()
+        try {
+            val srcMgr = AssistantWorkspaceManager(File(src, "agynt"), File(src, "agents/agynt.md"))
+            srcMgr.seedIfMissing()
+            srcMgr.createNote("Receipt", "See [receipt.pdf](../shared/shr_abc/receipt.pdf)")
+
+            // Write a file inside shared/ larger than MAX_FILE_BYTES (2 MiB).
+            val sharedDir = File(src, "agynt/shared/shr_abc").apply { mkdirs() }
+            File(sharedDir, "big-photo.jpg").writeBytes(ByteArray(AssistantWorkspaceManager.MAX_FILE_BYTES + 1024))
+
+            val zipBytes = ByteArrayOutputStream().also { srcMgr.exportZip(it) }.toByteArray()
+            val dstMgr = AssistantWorkspaceManager(File(dst, "agynt"), File(dst, "agents/agynt.md"))
+            val imported = dstMgr.importZip(ByteArrayInputStream(zipBytes))
+            assertTrue(imported >= 4)
+            assertTrue(dstMgr.readFile("notes/receipt.md").contains("../shared/shr_abc/receipt.pdf"))
+            assertFalse(File(dst, "agynt/shared/shr_abc/big-photo.jpg").exists())
+        } finally {
+            src.deleteRecursively()
+            dst.deleteRecursively()
+        }
+    }
 }

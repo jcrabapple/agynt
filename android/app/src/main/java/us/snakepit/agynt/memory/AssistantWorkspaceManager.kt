@@ -205,6 +205,7 @@ class AssistantWorkspaceManager(
             root.walkTopDown().forEach { file ->
                 if (file == root || Files.isSymbolicLink(file.toPath())) return@forEach
                 val rel = root.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                if (rel == "shared" || rel.startsWith("shared/")) return@forEach
                 if (file.isFile) {
                     val entry = ZipEntry(rel)
                     zos.putNextEntry(entry)

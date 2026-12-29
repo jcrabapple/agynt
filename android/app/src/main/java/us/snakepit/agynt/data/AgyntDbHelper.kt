@@ -172,6 +172,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
 
         createV2Tables(db)
+        upgradeToV3(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -203,14 +204,37 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun upgradeToV3(db: SQLiteDatabase) {
+        if (!hasColumn(db, "share_inbox", "attachments_json")) {
+            db.execSQL(
+                "ALTER TABLE share_inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+            )
+        }
+    }
+
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIndex = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIndex >= 0 && cursor.getString(nameIndex) == column) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
+        }
+        if (oldVersion < 3) {
+            upgradeToV3(db)
         }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
     }
 }
