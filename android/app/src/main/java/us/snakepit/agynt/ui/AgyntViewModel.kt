@@ -36,7 +36,6 @@ import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.ExportFormat
 import us.snakepit.agynt.data.ExportOptions
-import java.io.File
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
