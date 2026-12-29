@@ -87,4 +87,43 @@ class ConversationStoreTest {
             helper.close()
         }
     }
+
+    @Test
+    fun roundTripsSystemNoticeRecoveryMetadataWithoutSchemaMigration() {
+        val (helper, store) = newStore()
+        try {
+            val conv = ConversationRecord(
+                conversationId = "c_recovery",
+                workspacePath = "/repo",
+                title = "Fix auth",
+                updatedAt = "2026-12-29T03:00:00Z",
+                createdAt = "2026-12-29T03:00:00Z",
+            )
+            store.upsertConversation(conv)
+            store.replaceMessages(
+                "c_recovery",
+                listOf(
+                    TimelineItem.UserMessage("u1", "Patch refreshToken"),
+                    TimelineItem.SystemNotice(
+                        id = "err_1",
+                        message = "Connection lost mid-reply.",
+                        isError = true,
+                        recoveryAction = "reconnect",
+                        failedPrompt = "Patch refreshToken",
+                        technicalDetail = "Remote agy acp disconnected (exit 255)",
+                    ),
+                ),
+            )
+            val loaded = store.loadMessages("c_recovery")
+            assertEquals(2, loaded.size)
+            val notice = loaded[1] as TimelineItem.SystemNotice
+            assertTrue(notice.isError)
+            assertEquals("Connection lost mid-reply.", notice.message)
+            assertEquals("reconnect", notice.recoveryAction)
+            assertEquals("Patch refreshToken", notice.failedPrompt)
+            assertEquals("Remote agy acp disconnected (exit 255)", notice.technicalDetail)
+        } finally {
+            helper.close()
+        }
+    }
 }

@@ -1,12 +1,15 @@
 package us.snakepit.agynt.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,8 +40,10 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
@@ -47,6 +52,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -81,6 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import us.snakepit.agynt.acp.ChatRecoveryAction
+import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PendingQuestion
@@ -161,6 +169,9 @@ fun ChatConsoleScreen(
     remoteDiffError: String?,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
+    remoteFilesError: String?,
+    chatRecoveryState: ChatRecoveryState?,
+    statusMessage: String?,
     voiceState: VoiceModeUiState,
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     onBack: () -> Unit,
@@ -173,6 +184,9 @@ fun ChatConsoleScreen(
     onToggleAttachMode: () -> Unit,
     onFetchRemoteDiff: () -> Unit,
     onFetchRemoteFiles: (String) -> Unit,
+    onChatRecoveryAction: (ChatRecoveryAction) -> Unit,
+    onDismissChatRecovery: () -> Unit,
+    onClearStatusMessage: () -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
@@ -202,6 +216,9 @@ fun ChatConsoleScreen(
     val listState = rememberLazyListState()
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
+    val lastUserPrompt = remember(sessionState.items) {
+        (sessionState.items.lastOrNull { it is TimelineItem.UserMessage } as? TimelineItem.UserMessage)?.text
+    }
 
     LaunchedEffect(displayEntries.size) {
         if (displayEntries.isNotEmpty()) {
@@ -273,7 +290,11 @@ fun ChatConsoleScreen(
                         isProjectMode -> {
                             val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
                             val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
-                            val statusTag = if (isReconnecting) " · reconnecting" else ""
+                            val statusTag = when {
+                                isReconnecting -> " · reconnecting"
+                                sessionState.transportState is TransportState.Error -> " · disconnected"
+                                else -> ""
+                            }
                             "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
                         }
                         runtimeAwake -> "On Device · agy ${bootstrapState.agyVersion}"
@@ -474,7 +495,13 @@ fun ChatConsoleScreen(
                             body = item.detail.ifBlank { "kind: ${item.kind}" },
                             mono = true,
                         )
-                        is TimelineItem.SystemNotice -> ChatNoticeBanner(item.message, item.isError)
+                        is TimelineItem.SystemNotice -> ChatNoticeBanner(
+                            notice = item,
+                            isProjectMode = isProjectMode,
+                            fallbackPrompt = lastUserPrompt,
+                            onReconnect = onReconnectRemote,
+                            onResend = onSendPrompt,
+                        )
                         is TimelineItem.HandoffCard -> HandoffLinkCard(
                             card = item,
                             onOpen = { onOpenConversation(item.targetConversationId) },
@@ -539,6 +566,19 @@ fun ChatConsoleScreen(
                     banner = banner,
                     onAction = { onVoiceRecoveryAction(banner.action) },
                     onDismiss = onDismissVoiceRecoveryBanner,
+                )
+            }
+            if (!statusMessage.isNullOrBlank()) {
+                ChatStatusBanner(
+                    message = statusMessage,
+                    onDismiss = onClearStatusMessage,
+                )
+            }
+            chatRecoveryState?.let { recovery ->
+                ChatRecoveryCard(
+                    state = recovery,
+                    onAction = onChatRecoveryAction,
+                    onDismiss = onDismissChatRecovery,
                 )
             }
             if (voiceState.isActive) {
@@ -722,7 +762,85 @@ fun ChatConsoleScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (remoteFilesLoading) {
-                    Text("Searching via SSH...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        LoadingIndicator(modifier = Modifier.size(20.dp), color = colors.signalSky)
+                        Text("Searching via SSH...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                    }
+                } else if (!remoteFilesError.isNullOrBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.signalCrimsonDim)
+                            .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = colors.signalCrimson,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = remoteFilesError,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Button(
+                            onClick = { onFetchRemoteFiles(fileFilter) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalCrimson,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text("Retry")
+                        }
+                    }
+                } else if (remoteFiles.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (fileFilter.isBlank()) {
+                                "No files found in this workspace."
+                            } else {
+                                "No files match \"$fileFilter\"."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkSecondary,
+                        )
+                        if (fileFilter.isNotBlank()) {
+                            TextButton(
+                                onClick = {
+                                    fileFilter = ""
+                                    onFetchRemoteFiles("")
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Clear filter", color = colors.signalSky)
+                            }
+                        }
+                    }
                 } else {
                     Column(
                         modifier = Modifier
@@ -936,20 +1054,243 @@ private fun ChatExpandableChip(
 }
 
 @Composable
-private fun ChatNoticeBanner(message: String, isError: Boolean) {
+private fun ChatNoticeBanner(
+    notice: TimelineItem.SystemNotice,
+    isProjectMode: Boolean,
+    fallbackPrompt: String?,
+    onReconnect: () -> Unit,
+    onResend: (String) -> Unit,
+) {
     val colors = AgyntTheme.colors
-    Box(
+    val isError = notice.isError
+    val resendPrompt = notice.failedPrompt?.takeIf { it.isNotBlank() } ?: fallbackPrompt?.takeIf { it.isNotBlank() }
+    val showReconnect = isError && isProjectMode && notice.recoveryAction == "reconnect"
+    val showResend = isError && resendPrompt != null
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
             .background(if (isError) colors.signalCrimsonDim else colors.stratumRaised)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .then(
+                if (isError) {
+                    Modifier.border(1.dp, colors.signalCrimson.copy(alpha = 0.35f), AgyntShapes.compactRow)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(
+                start = 14.dp,
+                end = if (showReconnect || showResend) 6.dp else 14.dp,
+                top = if (showReconnect || showResend) 4.dp else 10.dp,
+                bottom = if (showReconnect || showResend) 4.dp else 10.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (isError) {
+            Icon(
+                imageVector = if (notice.recoveryAction == "reconnect") Icons.Rounded.WifiOff else Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = colors.signalCrimson,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Text(
+            text = notice.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isError) colors.signalCrimson else colors.inkSecondary,
+            modifier = Modifier.weight(1f),
+        )
+        if (showReconnect) {
+            TextButton(
+                onClick = onReconnect,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Reconnect", color = colors.signalCrimson)
+            }
+        }
+        if (showResend) {
+            TextButton(
+                onClick = { onResend(resendPrompt) },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Resend", color = colors.signalCrimson)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatRecoveryCard(
+    state: ChatRecoveryState,
+    onAction: (ChatRecoveryAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var showDetails by remember(state) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardRow)
+            .background(colors.signalCrimsonDim)
+            .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.cardRow)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = colors.signalCrimson,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = state.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.inkPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Text(
+            text = state.summary,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.inkSecondary,
+            modifier = Modifier.padding(end = 8.dp),
+        )
+
+        AnimatedVisibility(visible = showDetails && !state.technicalDetail.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumWell)
+                    .padding(10.dp),
+            ) {
+                Text(
+                    text = state.technicalDetail.orEmpty(),
+                    style = AgyntTextStyles.monoCode,
+                    color = colors.inkSecondary,
+                )
+            }
+        }
+
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 8.dp, top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { onAction(state.primaryAction) },
+                shape = AgyntShapes.pill,
+                modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalCrimson,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Text(state.primaryLabel, style = MaterialTheme.typography.labelLarge)
+            }
+
+            if (state.secondaryAction != null && !state.secondaryLabel.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { onAction(state.secondaryAction) },
+                    shape = AgyntShapes.pill,
+                    border = BorderStroke(1.dp, colors.hairlineStrong),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(state.secondaryLabel, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                }
+            }
+
+            if (state.tertiaryAction != null && !state.tertiaryLabel.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { onAction(state.tertiaryAction) },
+                    shape = AgyntShapes.pill,
+                    border = BorderStroke(1.dp, colors.hairlineStrong),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(state.tertiaryLabel, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                }
+            }
+
+            if (!state.technicalDetail.isNullOrBlank()) {
+                TextButton(
+                    onClick = { showDetails = !showDetails },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = if (showDetails) "Hide details" else "Details",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = if (showDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatStatusBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.signalSkyDim)
+            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.compactRow)
+            .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
             text = message,
             style = MaterialTheme.typography.bodyMedium,
-            color = if (isError) colors.signalCrimson else colors.inkSecondary,
+            color = colors.inkPrimary,
+            modifier = Modifier.weight(1f),
         )
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss",
+                tint = colors.signalSky,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

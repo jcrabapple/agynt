@@ -68,6 +68,8 @@ fun ChatsHubScreen(
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
     unreadInboxCount: Int,
+    statusMessage: String? = null,
+    onClearStatusMessage: () -> Unit = {},
     onNewChat: () -> Unit,
     onStartVoiceMode: () -> Unit,
     onOpenInbox: () -> Unit,
@@ -157,6 +159,33 @@ fun ChatsHubScreen(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.signalSkyDim)
+                    .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.compactRow)
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onClearStatusMessage,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Dismiss", color = colors.signalSky)
                 }
             }
         }

@@ -216,6 +216,9 @@ class ConversationStore(
             buildJsonObject {
                 put("id", item.id)
                 put("isError", item.isError)
+                item.recoveryAction?.let { put("recoveryAction", it) }
+                item.failedPrompt?.let { put("failedPrompt", it) }
+                item.technicalDetail?.let { put("technicalDetail", it) }
             },
         )
         is TimelineItem.HandoffCard -> Triple(
@@ -264,6 +267,9 @@ class ConversationStore(
                 id = id,
                 message = content,
                 isError = meta["isError"]?.jsonPrimitive?.booleanOrNull ?: false,
+                recoveryAction = meta["recoveryAction"]?.jsonPrimitive?.contentOrNull,
+                failedPrompt = meta["failedPrompt"]?.jsonPrimitive?.contentOrNull,
+                technicalDetail = meta["technicalDetail"]?.jsonPrimitive?.contentOrNull,
             )
         }
     }

@@ -18,6 +18,9 @@ import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.AcpSessionController
+import us.snakepit.agynt.acp.ChatErrorMapper
+import us.snakepit.agynt.acp.ChatRecoveryAction
+import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.LocalProotAcpTransport
@@ -268,7 +271,13 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
     private val _remoteFilesLoading = MutableStateFlow(false)
     val remoteFilesLoading: StateFlow<Boolean> = _remoteFilesLoading.asStateFlow()
+    private val _remoteFilesError = MutableStateFlow<String?>(null)
+    val remoteFilesError: StateFlow<String?> = _remoteFilesError.asStateFlow()
 
+    private val _chatRecoveryState = MutableStateFlow<ChatRecoveryState?>(null)
+    val chatRecoveryState: StateFlow<ChatRecoveryState?> = _chatRecoveryState.asStateFlow()
+
+    private var lastFailedPrompt: String? = null
     private var lastPersistedSignature: String = ""
 
     private fun currentController(): AcpSessionController = when {
@@ -1014,6 +1023,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConversation(conversationId: String) {
+        _chatRecoveryState.value = null
+        _remoteFilesError.value = null
+        lastFailedPrompt = null
         viewModelScope.launch {
             val (record, messages, draft) = withContext(Dispatchers.IO) {
                 Triple(
@@ -1103,7 +1115,68 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         detachRemoteController(force = false)
+        _chatRecoveryState.value = null
+        _remoteFilesError.value = null
+        lastFailedPrompt = null
         _activeConversationId.value = null
+    }
+
+    fun dismissChatRecovery() {
+        _chatRecoveryState.value = null
+    }
+
+    fun handleChatRecoveryAction(action: ChatRecoveryAction) {
+        when (action) {
+            ChatRecoveryAction.RECONNECT -> reconnectRemote()
+            ChatRecoveryAction.RETRY_SEND -> {
+                val prompt = _activeDraft.value.trim().ifEmpty { lastFailedPrompt.orEmpty() }
+                if (prompt.isNotEmpty()) {
+                    sendPrompt(prompt)
+                } else {
+                    _chatRecoveryState.value = null
+                }
+            }
+            ChatRecoveryAction.SWITCH_TO_BACKGROUND -> {
+                _activeAttachMode.value = RemoteAttachMode.SERVER_DETACHED
+                _chatRecoveryState.value = null
+                _statusMessage.value = "Switched to Background (agy server) mode."
+            }
+            ChatRecoveryAction.OPEN_PROJECTS -> {
+                backToHub()
+                selectTab(AgyntTab.PROJECTS)
+            }
+            ChatRecoveryAction.OPEN_MIND -> {
+                backToHub()
+                selectTab(AgyntTab.MIND)
+            }
+            ChatRecoveryAction.DISMISS -> _chatRecoveryState.value = null
+        }
+    }
+
+    private fun clearDraftAfterDispatch(conversationId: String, sentPrompt: String) {
+        if (_activeConversationId.value == conversationId && _activeDraft.value.trim() == sentPrompt.trim()) {
+            _activeDraft.value = ""
+        }
+        _chatRecoveryState.value = null
+        lastFailedPrompt = null
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.clearDraft(conversationId)
+        }
+    }
+
+    private suspend fun preserveDraftOnFailure(conversationId: String, prompt: String) {
+        lastFailedPrompt = prompt
+        if (_activeConversationId.value == conversationId && _activeDraft.value.isBlank()) {
+            _activeDraft.value = prompt
+        }
+        val toPersist = if (_activeConversationId.value == conversationId) {
+            _activeDraft.value.ifBlank { prompt }
+        } else {
+            prompt
+        }
+        withContext(Dispatchers.IO) {
+            conversationStore.saveDraft(conversationId, toPersist)
+        }
     }
 
     fun onDraftChange(text: String) {
@@ -1119,7 +1192,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             startNewConversation(trimmed)
             return
         }
-        _activeDraft.value = ""
+        _chatRecoveryState.value = null
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
             sendRemotePrompt(activeId, trimmed)
@@ -1131,7 +1204,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { conversationStore.clearDraft(activeId) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
             try {
                 val sid = localController.attachOrResume(
@@ -1145,9 +1217,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                localController.sendPrompt(trimmed)
+                localController.sendPrompt(trimmed) {
+                    clearDraftAfterDispatch(activeId, trimmed)
+                }
             } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Failed to start local agy session."
+                if (t is CancellationException) throw t
+                preserveDraftOnFailure(activeId, trimmed)
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    hasDraft = true,
+                )
             }
         }
     }
@@ -1156,13 +1236,22 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { conversationStore.clearDraft(conversationId) }
             val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
-                _statusMessage.value = "Remote host no longer exists."
+                preserveDraftOnFailure(conversationId, prompt)
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    rawMessage = "Remote host no longer exists.",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = true,
+                )
                 return@launch
             }
             val auth = loadAuthForHost(host) ?: run {
-                _statusMessage.value = "SSH key not found in vault."
+                preserveDraftOnFailure(conversationId, prompt)
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    rawMessage = "SSH key not found in vault.",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = true,
+                )
                 return@launch
             }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
@@ -1195,9 +1284,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 if (_activeConversationId.value == conversationId) {
                     _activeWorkspacePath.value = resolvedCwd
                 }
-                ctrl.sendPrompt(prompt)
+                ctrl.sendPrompt(prompt) {
+                    clearDraftAfterDispatch(conversationId, prompt)
+                }
             } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "SSH connection failed."
+                if (t is CancellationException) throw t
+                preserveDraftOnFailure(conversationId, prompt)
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = true,
+                    canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                )
             }
         }
     }
@@ -1212,6 +1310,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         detachedJob?.cancel()
         detachedConvId = conversationId
+        clearDraftAfterDispatch(conversationId, prompt)
         val userItem = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(8)}", prompt)
         val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
         _sessionState.value = _sessionState.value.copy(
@@ -1241,7 +1340,23 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }.onSuccess { res ->
                 val notice = if (res.exitCode != 0 && accum.isBlank()) {
-                    listOf(TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }, isError = true))
+                    preserveDraftOnFailure(conversationId, prompt)
+                    val mapped = ChatErrorMapper.mapRecoveryError(
+                        rawMessage = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" },
+                        mode = ConversationRecord.MODE_PROJECT_SSH,
+                        hasDraft = true,
+                    )
+                    _chatRecoveryState.value = mapped
+                    listOf(
+                        TimelineItem.SystemNotice(
+                            id = "err_${UUID.randomUUID().toString().take(6)}",
+                            message = mapped.summary,
+                            isError = true,
+                            recoveryAction = "resend",
+                            failedPrompt = prompt,
+                            technicalDetail = mapped.technicalDetail,
+                        ),
+                    )
                 } else emptyList()
                 _sessionState.value = _sessionState.value.copy(
                     sessionId = sid,
@@ -1249,8 +1364,25 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     status = "idle",
                 )
             }.onFailure { t ->
+                if (t is CancellationException) throw t
+                if (accum.isBlank()) {
+                    preserveDraftOnFailure(conversationId, prompt)
+                }
+                val mapped = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = accum.isBlank(),
+                )
+                _chatRecoveryState.value = mapped
                 _sessionState.value = _sessionState.value.copy(
-                    items = _sessionState.value.items + TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", t.message ?: "Detached SSH error", isError = true),
+                    items = _sessionState.value.items + TimelineItem.SystemNotice(
+                        id = "err_${UUID.randomUUID().toString().take(6)}",
+                        message = mapped.summary,
+                        isError = true,
+                        recoveryAction = "resend",
+                        failedPrompt = prompt,
+                        technicalDetail = mapped.technicalDetail,
+                    ),
                     status = "error",
                 )
             }
@@ -1397,21 +1529,41 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         remoteReconnectJob = viewModelScope.launch {
             _isReconnecting.value = true
             val delays = listOf(1_500L, 3_000L, 6_000L)
+            var reconnected = false
+            var lastError: Throwable? = null
             for (waitMs in delays) {
                 delay(waitMs)
-                if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH) break
+                if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH) {
+                    _isReconnecting.value = false
+                    return@launch
+                }
                 val workspace = _activeWorkspacePath.value ?: break
                 val ctrl = remoteController ?: break
-                val ok = runCatching {
+                val attempt = runCatching {
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
                         ctrl.initialize()
                     }
                     val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
                     ctrl.attachOrResume(ctrl.state.value.sessionId, resolvedCwd)
-                }.isSuccess
-                if (ok) break
+                }
+                if (attempt.isSuccess) {
+                    reconnected = true
+                    _chatRecoveryState.value = null
+                    break
+                } else {
+                    lastError = attempt.exceptionOrNull()
+                }
             }
             _isReconnecting.value = false
+            if (!reconnected && _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
+                val transportErr = (remoteController?.state?.value?.transportState as? TransportState.Error)?.message
+                _chatRecoveryState.value = ChatErrorMapper.forSshReconnectExhausted(
+                    lastError = lastError,
+                    rawMessage = transportErr,
+                    hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
+                    canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                )
+            }
         }
     }
 
@@ -1419,12 +1571,26 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
         val convId = _activeConversationId.value ?: return
+        remoteReconnectJob?.cancel()
         viewModelScope.launch {
             _isReconnecting.value = true
+            _chatRecoveryState.value = null
             val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
             val auth = host?.let { loadAuthForHost(it) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(convId) }
-            if (host != null && auth != null) {
+            if (host == null) {
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    rawMessage = "Remote host no longer exists.",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = _activeDraft.value.isNotBlank(),
+                )
+            } else if (auth == null) {
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    rawMessage = "SSH key not found in vault.",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    hasDraft = _activeDraft.value.isNotBlank(),
+                )
+            } else {
                 runCatching {
                     val ctrl = ensureRemoteController(convId, host, auth, workspace, record?.acpSessionId)
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
@@ -1442,8 +1608,15 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     }
+                }.onSuccess {
+                    _chatRecoveryState.value = null
                 }.onFailure { t ->
-                    _statusMessage.value = t.message ?: "SSH reconnect failed."
+                    _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                        throwable = t,
+                        mode = ConversationRecord.MODE_PROJECT_SSH,
+                        hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
+                        canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                    )
                 }
             }
             _isReconnecting.value = false
@@ -1481,15 +1654,25 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
         _remoteFilesLoading.value = true
+        _remoteFilesError.value = null
         viewModelScope.launch {
             val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
             val auth = host?.let { loadAuthForHost(it) }
             if (host == null || auth == null) {
+                _remoteFiles.value = emptyList()
+                _remoteFilesError.value = ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable.")
                 _remoteFilesLoading.value = false
                 return@launch
             }
-            _remoteFiles.value = runCatching { sshClient.listWorkspaceFiles(host, auth, workspace, query) }
-                .getOrDefault(emptyList())
+            runCatching { sshClient.listWorkspaceFiles(host, auth, workspace, query) }
+                .onSuccess { files ->
+                    _remoteFiles.value = files
+                    _remoteFilesError.value = null
+                }
+                .onFailure { t ->
+                    _remoteFiles.value = emptyList()
+                    _remoteFilesError.value = ChatErrorMapper.mapRemoteFilesError(t)
+                }
             _remoteFilesLoading.value = false
         }
     }
@@ -1534,7 +1717,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 ctrl.setConfigOption(configId, value)
             } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Failed to update model setting."
+                _statusMessage.value = ChatErrorMapper.mapConfigError(t)
             }
         }
     }
@@ -1748,7 +1931,6 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendCloudPrompt(conversationId: String, prompt: String) {
         val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { conversationStore.clearDraft(conversationId) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             try {
@@ -1761,9 +1943,17 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                ctrl.sendPrompt(prompt)
+                ctrl.sendPrompt(prompt) {
+                    clearDraftAfterDispatch(conversationId, prompt)
+                }
             } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Cloud agent request failed."
+                if (t is CancellationException) throw t
+                preserveDraftOnFailure(conversationId, prompt)
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_PROJECT_CLOUD,
+                    hasDraft = true,
+                )
             }
         }
     }

@@ -26,6 +26,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
+import us.snakepit.agynt.acp.ChatRecoveryAction
+import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
@@ -100,6 +102,8 @@ fun AgyntShellScreen(
     remoteDiffError: String?,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
+    remoteFilesError: String?,
+    chatRecoveryState: ChatRecoveryState?,
     voiceState: VoiceModeUiState,
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     routines: List<RoutineRecord>,
@@ -131,6 +135,8 @@ fun AgyntShellScreen(
     onToggleAttachMode: () -> Unit,
     onFetchRemoteDiff: () -> Unit,
     onFetchRemoteFiles: (String) -> Unit,
+    onChatRecoveryAction: (ChatRecoveryAction) -> Unit,
+    onDismissChatRecovery: () -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
@@ -216,6 +222,9 @@ fun AgyntShellScreen(
             remoteDiffError = remoteDiffError,
             remoteFiles = remoteFiles,
             remoteFilesLoading = remoteFilesLoading,
+            remoteFilesError = remoteFilesError,
+            chatRecoveryState = chatRecoveryState,
+            statusMessage = statusMessage,
             voiceState = voiceState,
             voiceRecoveryBanner = voiceRecoveryBanner,
             onBack = onBackToHub,
@@ -228,6 +237,9 @@ fun AgyntShellScreen(
             onToggleAttachMode = onToggleAttachMode,
             onFetchRemoteDiff = onFetchRemoteDiff,
             onFetchRemoteFiles = onFetchRemoteFiles,
+            onChatRecoveryAction = onChatRecoveryAction,
+            onDismissChatRecovery = onDismissChatRecovery,
+            onClearStatusMessage = onClearStatusMessage,
             onSelectConfigOption = onSelectConfigOption,
             onResolvePermission = onResolvePermission,
             onResolveQuestion = onResolveQuestion,
@@ -264,6 +276,8 @@ fun AgyntShellScreen(
                 runtimeAwake = runtimeAwake,
                 conversations = conversations,
                 unreadInboxCount = unreadInboxCount,
+                statusMessage = statusMessage,
+                onClearStatusMessage = onClearStatusMessage,
                 onNewChat = onNewChat,
                 onStartVoiceMode = onStartVoiceMode,
                 onOpenInbox = { onSelectTab(AgyntTab.MIND) },

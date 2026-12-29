@@ -106,6 +106,9 @@ sealed interface TimelineItem {
         override val id: String,
         val message: String,
         val isError: Boolean = false,
+        val recoveryAction: String? = null,
+        val failedPrompt: String? = null,
+        val technicalDetail: String? = null,
     ) : TimelineItem
 
     data class HandoffCard(

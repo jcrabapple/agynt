@@ -284,14 +284,16 @@ class AcpSessionController(
         }
     }
 
-    suspend fun sendPrompt(text: String) {
+    suspend fun sendPrompt(text: String, onDispatched: (() -> Unit)? = null) {
         val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
-        appendItem(TimelineItem.UserMessage(nextItemId("u"), trimmed))
+        val userItemId = nextItemId("u")
+        appendItem(TimelineItem.UserMessage(userItemId, trimmed))
         _state.update { it.copy(status = "streaming", errorMessage = null) }
 
+        var dispatched = false
         try {
             val result = sendRequest(
                 method = "session/prompt",
@@ -310,6 +312,10 @@ class AcpSessionController(
                     )
                 },
                 timeoutMs = null,
+                onSent = {
+                    dispatched = true
+                    onDispatched?.invoke()
+                },
             ) as? JsonObject
             val stopReason = result?.get("stopReason")?.jsonPrimitive?.contentOrNull
             if (stopReason == "cancelled") {
@@ -324,17 +330,31 @@ class AcpSessionController(
             }
         } catch (t: Throwable) {
             cancelPendingGates()
+            if (!dispatched) {
+                _state.update { current ->
+                    current.copy(
+                        items = current.items.filterNot { it.id == userItemId },
+                        status = "error",
+                        errorMessage = t.message ?: "Prompt failed.",
+                    )
+                }
+                throw t
+            }
+            val mapped = ChatErrorMapper.mapMidTurnError(t, target)
             _state.update {
                 it.copy(
                     status = "error",
-                    errorMessage = t.message ?: "Prompt failed.",
+                    errorMessage = mapped.summary,
                 )
             }
             appendItem(
                 TimelineItem.SystemNotice(
                     id = nextItemId("err"),
-                    message = t.message ?: "Prompt failed.",
+                    message = mapped.summary,
                     isError = true,
+                    recoveryAction = mapped.recoveryAction,
+                    failedPrompt = trimmed,
+                    technicalDetail = mapped.technicalDetail,
                 ),
             )
         }
@@ -478,6 +498,7 @@ class AcpSessionController(
         method: String,
         params: JsonObject,
         timeoutMs: Long?,
+        onSent: (() -> Unit)? = null,
     ): JsonElement? {
         val id = nextRequestId.getAndIncrement()
         val key = id.toString()
@@ -491,6 +512,7 @@ class AcpSessionController(
         }
         return try {
             transport.send(frame)
+            onSent?.invoke()
             if (timeoutMs != null) {
                 withTimeout(timeoutMs) { deferred.await() }
             } else {

@@ -86,6 +86,8 @@ class MainActivity : ComponentActivity() {
             val remoteDiffError by vm.remoteDiffError.collectAsState()
             val remoteFiles by vm.remoteFiles.collectAsState()
             val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
+            val remoteFilesError by vm.remoteFilesError.collectAsState()
+            val chatRecoveryState by vm.chatRecoveryState.collectAsState()
             val voiceState by vm.voiceState.collectAsState()
             val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
             val routines by vm.routines.collectAsState()
@@ -218,6 +220,8 @@ class MainActivity : ComponentActivity() {
                         remoteDiffError = remoteDiffError,
                         remoteFiles = remoteFiles,
                         remoteFilesLoading = remoteFilesLoading,
+                        remoteFilesError = remoteFilesError,
+                        chatRecoveryState = chatRecoveryState,
                         voiceState = voiceState,
                         voiceRecoveryBanner = voiceRecoveryBanner,
                         routines = routines,
@@ -249,6 +253,8 @@ class MainActivity : ComponentActivity() {
                         onToggleAttachMode = vm::toggleAttachMode,
                         onFetchRemoteDiff = vm::fetchRemoteDiff,
                         onFetchRemoteFiles = vm::fetchRemoteFiles,
+                        onChatRecoveryAction = vm::handleChatRecoveryAction,
+                        onDismissChatRecovery = vm::dismissChatRecovery,
                         onSelectConfigOption = vm::selectConfigOption,
                         onResolvePermission = vm::resolvePermission,
                         onResolveQuestion = vm::resolveQuestion,
