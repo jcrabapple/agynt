@@ -32,7 +32,10 @@ import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -44,10 +47,12 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,7 +67,9 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,10 +96,12 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.service.RoutineFrequency
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -201,6 +210,13 @@ fun MindScreen(
     ) {
         notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
     }
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AgyntNotifications.hasNotificationPermission(context)
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     var searchQuery by remember { mutableStateOf("") }
     var editingEntry by remember { mutableStateOf<MemoryFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
@@ -210,7 +226,11 @@ fun MindScreen(
     var showAddRoutineSheet by remember { mutableStateOf(false) }
     var routineTitle by remember { mutableStateOf("") }
     var routinePrompt by remember { mutableStateOf("") }
-    var routineSchedule by remember { mutableStateOf("daily@07:30") }
+    var routineFrequency by remember { mutableStateOf(RoutineFrequency.DAILY) }
+    var routineHour by remember { mutableStateOf(7) }
+    var routineMinute by remember { mutableStateOf(30) }
+    var routineIntervalHours by remember { mutableStateOf(6) }
+    var showRoutineTimePicker by remember { mutableStateOf(false) }
     var routineWifi by remember { mutableStateOf(false) }
     var routineCharging by remember { mutableStateOf(false) }
     var ntfyEnabledDraft by remember(ntfyEnabled) { mutableStateOf(ntfyEnabled) }
@@ -254,7 +274,7 @@ fun MindScreen(
                     color = colors.inkPrimary,
                 )
                 Text(
-                    text = "Memory, preferences, and on-device runtime",
+                    text = "Memory, routines, and assistant settings",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                 )
@@ -461,7 +481,7 @@ fun MindScreen(
                         Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
                         val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
                         Text(
-                            text = if (quotaRefreshing) "Refreshing from local agy..." else age?.let { "Synced $it" } ?: "Tap refresh to read agy usage",
+                            text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -586,7 +606,10 @@ fun MindScreen(
                         onClick = {
                             routineTitle = ""
                             routinePrompt = ""
-                            routineSchedule = "daily@07:30"
+                            routineFrequency = RoutineFrequency.DAILY
+                            routineHour = 7
+                            routineMinute = 30
+                            routineIntervalHours = 6
                             routineWifi = false
                             routineCharging = false
                             showAddRoutineSheet = true
@@ -600,7 +623,7 @@ fun MindScreen(
                 }
                 if (routines.isEmpty()) {
                     Text(
-                        text = "Schedule recurring check-ins like a Morning Briefing. Replies starting with [SILENT] skip notifications.",
+                        text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkMuted,
                     )
@@ -647,8 +670,13 @@ fun MindScreen(
                                 } else {
                                     AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
                                 }
+                                val statusPrefix = when (rt.lastStatus) {
+                                    "error" -> "Failed"
+                                    "silent" -> "Quiet run"
+                                    else -> "Last run"
+                                }
                                 Text(
-                                    text = "${rt.lastStatus ?: "last"}: $displayedSummary",
+                                    text = "$statusPrefix: $displayedSummary",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (rt.lastStatus == "error") colors.signalCrimson else colors.inkSecondary,
                                     maxLines = 3,
@@ -717,7 +745,7 @@ fun MindScreen(
                             Text(
                                 text = when {
                                     activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
-                                    ntfyConnected -> "Connected (SSE stream)"
+                                    ntfyConnected -> "Connected (live updates)"
                                     ntfyEnabled -> "Connecting..."
                                     else -> "Disabled (optional)"
                                 },
@@ -795,7 +823,10 @@ fun MindScreen(
                                 )
                             }
                             Button(
-                                onClick = onAutoConfigureNtfy,
+                                onClick = {
+                                    requestNotificationsIfNeeded()
+                                    onAutoConfigureNtfy()
+                                },
                                 shape = AgyntShapes.pill,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             ) {
@@ -826,7 +857,7 @@ fun MindScreen(
                     OutlinedTextField(
                         value = ntfyTokenDraft,
                         onValueChange = { ntfyTokenDraft = it },
-                        label = { Text(if (hasNtfyToken) "Bearer token (saved in KeyStore — blank keeps)" else "Bearer token (optional)") },
+                        label = { Text(if (hasNtfyToken) "Bearer token (saved securely — blank keeps)" else "Bearer token (optional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -836,6 +867,7 @@ fun MindScreen(
                     ) {
                         Button(
                             onClick = {
+                                if (ntfyEnabledDraft) requestNotificationsIfNeeded()
                                 onSaveNtfyConfig(
                                     ntfyEnabledDraft,
                                     ntfyServerDraft,
@@ -926,7 +958,7 @@ fun MindScreen(
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "Shows an ongoing notification while a turn runs to protect proot from being killed.",
+                            text = "Shows an ongoing notification while a task runs so Android keeps it active.",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -1032,7 +1064,7 @@ fun MindScreen(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Idle runtime auto-sleep",
+                        text = "Idle assistant auto-sleep",
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.inkPrimary,
                     )
@@ -1057,7 +1089,7 @@ fun MindScreen(
                     ) {
                         Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Sleep Runtime Now")
+                        Text("Put Assistant to Sleep")
                     }
                 }
             }
@@ -1080,13 +1112,13 @@ fun MindScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Phone Tools (MCP)",
+                            text = "Phone Tools",
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = if (mcpPort > 0) "Loopback active · 127.0.0.1:$mcpPort" else "Loopback server stopped",
-                            style = AgyntTextStyles.monoMicro,
+                            text = if (mcpPort > 0) "On-device tools ready" else "On-device tools paused",
+                            style = MaterialTheme.typography.labelSmall,
                             color = if (mcpPort > 0) colors.signalEmerald else colors.inkMuted,
                         )
                     }
@@ -1189,12 +1221,17 @@ fun MindScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = rule.toolName,
-                                        style = AgyntTextStyles.monoMicro,
+                                        text = PhoneToolRegistry.displayNameForTool(rule.toolName),
+                                        style = MaterialTheme.typography.labelLarge,
                                         color = colors.inkPrimary,
                                     )
+                                    val scopeLabel = if (rule.scope.isBlank() || rule.scope == "*") {
+                                        "Always allowed"
+                                    } else {
+                                        "Always allowed · ${rule.scope}"
+                                    }
                                     Text(
-                                        text = "Always allowed · ${rule.scope}",
+                                        text = scopeLabel,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.inkMuted,
                                     )
@@ -1224,7 +1261,7 @@ fun MindScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Runtime & Storage",
+                    text = "Assistant & Storage",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
                 )
@@ -1236,10 +1273,10 @@ fun MindScreen(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    StorageRow("agy version", bootstrapState.agyVersion)
-                    StorageRow("Debian rootfs", formatMb(storage.rootfsBytes))
-                    StorageRow("agy binary", formatMb(storage.agyBinaryBytes))
-                    StorageRow("Old agy backups", formatMb(storage.oldBackupsBytes))
+                    StorageRow("Assistant version", bootstrapState.agyVersion)
+                    StorageRow("System files", formatMb(storage.rootfsBytes))
+                    StorageRow("Assistant engine", formatMb(storage.agyBinaryBytes))
+                    StorageRow("Old backups", formatMb(storage.oldBackupsBytes))
                     StorageRow("Home & memory", formatMb(storage.homeBytes))
                     StorageRow("Cache", formatMb(storage.cacheBytes))
                     StorageRow("Total", formatMb(storage.totalBytes))
@@ -1257,7 +1294,7 @@ fun MindScreen(
                     ) {
                         Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Update agy")
+                        Text("Check for Updates")
                     }
                     OutlinedButton(
                         onClick = onPruneBackups,
@@ -1334,8 +1371,13 @@ fun MindScreen(
                                 .background(colors.stratumWell)
                                 .padding(12.dp),
                         ) {
+                            val diagLines = buildList {
+                                if (mcpPort > 0) add("Local tool bridge: 127.0.0.1:$mcpPort")
+                                addAll(stderrTail)
+                                addAll(bootstrapLogs.takeLast(15))
+                            }
                             Text(
-                                text = (stderrTail + bootstrapLogs.takeLast(15))
+                                text = diagLines
                                     .joinToString("\n")
                                     .ifBlank { "No diagnostic logs." },
                                 style = AgyntTextStyles.monoCode,
@@ -1427,7 +1469,7 @@ fun MindScreen(
             title = { Text("Enable Screen Automation?", color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Optional Tier 3 tools let your on-device Agynt read the active screen layout and tap, type, scroll, or launch apps.\n\n" +
+                    "Optional screen tools let Agynt read what's on your screen and tap, type, scroll, or open apps.\n\n" +
                         "Privacy guarantees:\n" +
                         "• Read strictly on demand when you ask (no background scraping)\n" +
                         "• Password and PIN fields are automatically redacted\n" +
@@ -1506,6 +1548,13 @@ fun MindScreen(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
+        val computedSchedule = RoutineSchedule.buildScheduleString(
+            frequency = routineFrequency,
+            hour = routineHour,
+            minute = routineMinute,
+            intervalHours = routineIntervalHours,
+        )
+        val schedulePreview = RoutineSchedule.formatSchedulePreview(computedSchedule) ?: ""
         ModalBottomSheet(
             onDismissRequest = { showAddRoutineSheet = false },
             sheetState = routineSheetState,
@@ -1515,30 +1564,48 @@ fun MindScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("New Scheduled Routine", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                Text(
+                    text = "New Routine",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val morningSelected = routineTitle == "Morning Briefing"
                     FilterChip(
-                        selected = routineTitle == "Morning Briefing",
+                        selected = morningSelected,
                         onClick = {
                             routineTitle = "Morning Briefing"
-                            routinePrompt = "Summarize today's calendar events, reminders, and notes in /root/agynt/. Reply concisely."
-                            routineSchedule = "daily@07:30"
+                            routinePrompt = "Summarize today's calendar events, reminders, and recent notes concisely."
+                            routineFrequency = RoutineFrequency.DAILY
+                            routineHour = 7
+                            routineMinute = 30
                         },
+                        leadingIcon = if (morningSelected) {
+                            { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else null,
                         label = { Text("Morning Briefing") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
+                    val eveningSelected = routineTitle == "Evening Tidy"
                     FilterChip(
-                        selected = routineTitle == "Evening Tidy",
+                        selected = eveningSelected,
                         onClick = {
                             routineTitle = "Evening Tidy"
-                            routinePrompt = "Review today's notes and suggest durable updates for MEMORY.md. Reply [SILENT] if nothing needs attention."
-                            routineSchedule = "daily@21:00"
+                            routinePrompt = "Review unfinished tasks from today and suggest a calm plan for tomorrow."
+                            routineFrequency = RoutineFrequency.DAILY
+                            routineHour = 21
+                            routineMinute = 0
                         },
+                        leadingIcon = if (eveningSelected) {
+                            { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else null,
                         label = { Text("Evening Tidy") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
@@ -1557,35 +1624,183 @@ fun MindScreen(
                     minLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = routineSchedule,
-                    onValueChange = { routineSchedule = it },
-                    label = { Text("Schedule (daily@HH:mm, weekdays@HH:mm, every:6h)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+
+                // Structured schedule picker
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Schedule",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.pill)
+                            .background(colors.stratumWell)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        RoutineFrequency.entries.forEach { freq ->
+                            val selected = routineFrequency == freq
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.pill)
+                                    .background(if (selected) colors.stratumElevated else androidx.compose.ui.graphics.Color.Transparent)
+                                    .clickable { routineFrequency = freq }
+                                    .padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = freq.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) colors.signalSky else colors.inkSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    if (routineFrequency == RoutineFrequency.EVERY_N_HOURS) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Interval",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkPrimary,
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { if (routineIntervalHours > 1) routineIntervalHours-- },
+                                    enabled = routineIntervalHours > 1,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease hours")
+                                }
+                                Text(
+                                    text = if (routineIntervalHours == 1) "1 hr" else "$routineIntervalHours hrs",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalSky,
+                                )
+                                IconButton(
+                                    onClick = { if (routineIntervalHours < 24) routineIntervalHours++ },
+                                    enabled = routineIntervalHours < 24,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = "Increase hours")
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .clickable { showRoutineTimePicker = true }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Time",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkPrimary,
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = RoutineSchedule.formatLocalTime(routineHour, routineMinute),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalSky,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "Choose time",
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = schedulePreview,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.signalEmerald,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = routineWifi,
                         onClick = { routineWifi = !routineWifi },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
                         label = { Text("Require Wi-Fi") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                     FilterChip(
                         selected = routineCharging,
                         onClick = { routineCharging = !routineCharging },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
                         label = { Text("Require charging") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
                 Button(
                     onClick = {
-                        onSaveRoutine(routineTitle, routinePrompt, routineSchedule, routineWifi, routineCharging)
+                        requestNotificationsIfNeeded()
+                        onSaveRoutine(routineTitle, routinePrompt, computedSchedule, routineWifi, routineCharging)
                         showAddRoutineSheet = false
                     },
-                    enabled = routineTitle.isNotBlank() && routinePrompt.isNotBlank(),
+                    enabled = routineTitle.isNotBlank() &&
+                        routinePrompt.isNotBlank() &&
+                        RoutineSchedule.isValid(computedSchedule),
                     shape = AgyntShapes.pill,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
                 ) {
                     Text("Save Routine")
                 }
@@ -1594,14 +1809,43 @@ fun MindScreen(
         }
     }
 
+    if (showRoutineTimePicker) {
+        val timePickerState = rememberTimePickerState(
+            initialHour = routineHour,
+            initialMinute = routineMinute,
+        )
+        AlertDialog(
+            onDismissRequest = { showRoutineTimePicker = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Choose Time", color = colors.inkPrimary) },
+            text = { TimePicker(state = timePickerState) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        routineHour = timePickerState.hour
+                        routineMinute = timePickerState.minute
+                        showRoutineTimePicker = false
+                    },
+                ) {
+                    Text("Done", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRoutineTimePicker = false }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
     if (showUpdateConfirm) {
         AlertDialog(
             onDismissRequest = { showUpdateConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Update Antigravity CLI?", color = colors.inkPrimary) },
+            title = { Text("Update Assistant?", color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Runs `agy update` inside the on-device Debian runtime, verifies the new binary, and prunes old backup files.",
+                    "Downloads and installs the latest on-device assistant update, verifies it, and clears old backups.",
                     color = colors.inkSecondary,
                 )
             },

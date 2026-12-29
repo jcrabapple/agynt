@@ -3,7 +3,6 @@ package us.snakepit.agynt
 import android.Manifest
 import android.content.Intent
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -24,7 +23,6 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import android.net.Uri
 import us.snakepit.agynt.runtime.BootstrapState
-import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ShareIntentParser
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntShellScreen
@@ -74,6 +72,7 @@ class MainActivity : ComponentActivity() {
             val pendingActionGuard by vm.pendingActionGuard.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
             val probeInProgress by vm.probeInProgress.collectAsState()
+            val probeProgress by vm.probeProgress.collectAsState()
             val lastProbeResult by vm.lastProbeResult.collectAsState()
             val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
             val browsingHost by vm.browsingHost.collectAsState()
@@ -115,9 +114,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            val notifPermissionLauncher = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.RequestPermission(),
-            ) { }
             val audioPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
             ) { granted ->
@@ -134,18 +130,6 @@ class MainActivity : ComponentActivity() {
                     vm.startVoiceMode()
                 } else {
                     audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
-
-            LaunchedEffect(bootstrapState is BootstrapState.Ready) {
-                if (
-                    bootstrapState is BootstrapState.Ready &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    !AgyntNotifications.hasNotificationPermission(this@MainActivity) &&
-                    !vm.hasPromptedNotifications
-                ) {
-                    vm.markNotificationsPrompted()
-                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
 
@@ -206,6 +190,7 @@ class MainActivity : ComponentActivity() {
                         permissionRules = permissionRules,
                         pendingActionGuard = pendingActionGuard,
                         probeInProgress = probeInProgress,
+                        probeProgress = probeProgress,
                         lastProbeResult = lastProbeResult,
                         pendingTofuFingerprint = pendingTofuFingerprint,
                         browsingHost = browsingHost,

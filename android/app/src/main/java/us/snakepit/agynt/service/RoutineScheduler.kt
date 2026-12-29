@@ -34,7 +34,8 @@ object RoutineScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val triggerAtMs = RoutineSchedule.computeNextTriggerMs(routine.cronOrSchedule, nowMs)
+        val triggerAtMs = RoutineSchedule.computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs)
+            ?: return false
         return try {
             if (ReminderScheduler.canScheduleExactAlarms(context)) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)

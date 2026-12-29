@@ -16,6 +16,9 @@ import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.PhoneToolGroup
 import java.net.URI
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 data class PhoneToolResult(
     val text: String,
@@ -63,6 +66,7 @@ class PhoneToolRegistry(
     private val backend: PhoneToolBackend,
     private val enabledGroupsProvider: () -> Set<PhoneToolGroup>,
     private val actionGuardBroker: ActionGuardBroker,
+    private val zoneIdProvider: () -> ZoneId = { ZoneId.systemDefault() },
 ) {
     val definitions: List<PhoneToolDefinition> = listOf(
         // Tier 1: Device, Notes & Reminders
@@ -341,7 +345,9 @@ class PhoneToolRegistry(
                     val endIso = args["end_iso"]?.jsonPrimitive?.contentOrNull
                     val endMs = if (!endIso.isNullOrBlank()) parseIsoToEpochMs(endIso) else startMs + 3_600_000L
                     val description = args.optString("description")
-                    val summary = "$title\nStarts: ${Instant.ofEpochMilli(startMs)}" +
+                    val localStart = Instant.ofEpochMilli(startMs).atZone(zoneIdProvider())
+                    val formattedStart = localStart.format(DateTimeFormatter.ofPattern("EEE, MMM d · h:mm a", Locale.getDefault()))
+                    val summary = "$title\n$formattedStart" +
                         (if (description.isNotBlank()) "\n$description" else "")
                     if (!approve("calendar_create_event", "Create calendar event", summary, args)) {
                         return denied()
@@ -394,8 +400,8 @@ class PhoneToolRegistry(
                     val workspacePath = args.reqString("workspace_path")
                     val prompt = args.reqString("prompt")
                     val background = args["background"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
-                    val summary = "Host: $hostId\nWorkspace: $workspacePath\nMode: ${if (background) "Background (agy server)" else "Interactive ACP"}\n\n${prompt.take(240)}"
-                    if (!approve("dispatch_remote_task", "Start remote Project Mode task", summary, args)) {
+                    val summary = "Host: $hostId\nWorkspace: $workspacePath\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
+                    if (!approve("dispatch_remote_task", "Start remote project task", summary, args)) {
                         return denied()
                     }
                     PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, prompt, background))
@@ -408,16 +414,23 @@ class PhoneToolRegistry(
                     val nodeId = args.reqString("node_id")
                     val node = backend.screenDescribeNode(nodeId)
                     val check = SensitiveUiActionDetector.inspect("screen_tap", node)
-                    val label = node?.let {
+                    val targetDescription = if (node != null) {
+                        val controlType = formatControlType(node.className)
+                        val shownText = if (node.password) "[PASSWORD]" else node.text.ifBlank { node.contentDescription }
+                        val appLabel = node.packageName.takeIf { it.isNotBlank() }?.let { formatAppLabel(it) }
                         buildString {
-                            append(it.className.substringAfterLast('.').ifBlank { "Node" })
-                            val shownText = if (it.password) "[PASSWORD]" else it.text.ifBlank { it.contentDescription }
-                            if (shownText.isNotBlank()) append(" \"${shownText.take(80)}\"")
-                            if (it.packageName.isNotBlank()) append(" in ${it.packageName}")
+                            if (shownText.isNotBlank()) {
+                                append("\"${shownText.take(80)}\" $controlType")
+                            } else {
+                                append(controlType)
+                            }
+                            if (!appLabel.isNullOrBlank()) append(" in $appLabel")
                         }
-                    } ?: nodeId
+                    } else {
+                        "on-screen item"
+                    }
                     val summary = buildString {
-                        append("Tap $nodeId ($label)")
+                        append("Tap $targetDescription")
                         if (check.isSensitive && !check.reason.isNullOrBlank()) {
                             append("\nWarning: ${check.reason}")
                         }
@@ -441,9 +454,17 @@ class PhoneToolRegistry(
                     } else {
                         args.toString()
                     }
+                    val fieldName = node?.let { it.contentDescription.ifBlank { it.text } }?.take(60)?.ifBlank { null }
+                    val appLabel = node?.packageName?.takeIf { it.isNotBlank() }?.let { formatAppLabel(it) }
+                    val targetField = when {
+                        node?.password == true && fieldName != null -> "\"$fieldName\" password field"
+                        node?.password == true -> "password field"
+                        fieldName != null -> "\"$fieldName\" field"
+                        else -> "text field"
+                    }
                     val summary = buildString {
-                        append("Enter text into $nodeId")
-                        if (node?.packageName?.isNotBlank() == true) append(" (${node.packageName})")
+                        append("Enter text into $targetField")
+                        if (!appLabel.isNullOrBlank()) append(" in $appLabel")
                         append(":\n$displayedText")
                         if (check.isSensitive && !check.reason.isNullOrBlank()) {
                             append("\nWarning: ${check.reason}")
@@ -477,12 +498,12 @@ class PhoneToolRegistry(
                     }
                     val check = SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = pkg)
                     val summary = buildString {
-                        append("Launch app: $pkg")
+                        append("Open ${formatAppLabel(pkg)}")
                         if (check.isSensitive && !check.reason.isNullOrBlank()) {
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve("app_launch", "Launch Android app", summary, args, allowSavedRule = !check.isSensitive)) {
+                    if (!approve("app_launch", "Open app", summary, args, allowSavedRule = !check.isSensitive)) {
                         return denied()
                     }
                     PhoneToolResult(backend.appLaunch(pkg))
@@ -567,6 +588,61 @@ class PhoneToolRegistry(
         )
         if (required.isNotEmpty()) {
             put("required", buildJsonArray { required.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        }
+    }
+
+    companion object {
+        fun displayNameForTool(toolName: String): String = when (toolName.trim().lowercase(Locale.US)) {
+            "device_status" -> "Check device status"
+            "notes_search" -> "Search notes & memory"
+            "notes_append" -> "Save to notes"
+            "reminders_list" -> "Read reminders"
+            "reminders_create" -> "Create reminder"
+            "share_inbox_list" -> "Read shared items"
+            "clipboard_read" -> "Read clipboard"
+            "clipboard_write" -> "Copy to clipboard"
+            "calendar_list_events" -> "Read calendar events"
+            "calendar_create_event" -> "Create calendar event"
+            "intent_open_url" -> "Open link in browser"
+            "intent_compose_email" -> "Draft email"
+            "intent_compose_sms" -> "Draft text message"
+            "notification_post" -> "Post notification"
+            "remote_hosts_list" -> "List remote hosts"
+            "dispatch_remote_task" -> "Start remote project task"
+            "screen_read_tree" -> "Read screen layout"
+            "screen_tap" -> "Tap on screen"
+            "screen_type" -> "Type into screen field"
+            "screen_scroll" -> "Scroll screen"
+            "app_launch" -> "Open app"
+            else -> toolName.split('_', '-').filter { it.isNotBlank() }
+                .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
+                .ifBlank { toolName }
+        }
+
+        internal fun formatControlType(className: String): String {
+            val simple = className.substringAfterLast('.').lowercase(Locale.US)
+            return when {
+                "button" in simple -> "button"
+                "edittext" in simple || "textfield" in simple -> "text field"
+                "checkbox" in simple -> "checkbox"
+                "switch" in simple || "toggle" in simple -> "switch"
+                "tab" in simple -> "tab"
+                "image" in simple -> "icon"
+                else -> "item"
+            }
+        }
+
+        internal fun formatAppLabel(packageName: String): String {
+            val segments = packageName.trim().split('.').filter { it.isNotBlank() }
+            val candidate = segments.lastOrNull {
+                it.lowercase(Locale.US) !in setOf("android", "app", "mobile", "client", "main", "ui")
+            } ?: segments.lastOrNull() ?: packageName
+            return candidate
+                .replace(Regex("([a-z])([A-Z])"), "$1 $2")
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .trim()
+                .replaceFirstChar { it.uppercase() }
         }
     }
 }

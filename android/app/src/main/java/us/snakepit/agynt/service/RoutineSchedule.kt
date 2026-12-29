@@ -9,7 +9,20 @@ import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+enum class RoutineFrequency(val label: String) {
+    DAILY("Daily"),
+    WEEKDAYS("Weekdays"),
+    EVERY_N_HOURS("Every N hours"),
+}
+
+sealed interface ParsedSchedule {
+    data class Daily(val hour: Int, val minute: Int) : ParsedSchedule
+    data class Weekdays(val hour: Int, val minute: Int) : ParsedSchedule
+    data class EveryHours(val hours: Int) : ParsedSchedule
+}
 
 data class ParsedRoutineOutput(
     val conversationId: String?,
@@ -29,64 +42,115 @@ object RoutineSchedule {
     private val timeRegex = Regex("""^(\d{1,2}):(\d{2})$""")
     private val everyRegex = Regex("""^every:(\d+)h$""", RegexOption.IGNORE_CASE)
 
-    fun computeNextTriggerMs(
-        schedule: String,
-        nowMs: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault(),
-    ): Long {
+    fun parseOrNull(schedule: String): ParsedSchedule? {
         val raw = schedule.trim()
+        if (raw.isEmpty()) return null
+
         everyRegex.matchEntire(raw)?.let { match ->
-            val hours = (match.groupValues[1].toIntOrNull() ?: 6).coerceIn(1, 24)
-            return nowMs + hours * 3_600_000L
+            val hours = match.groupValues[1].toIntOrNull() ?: return null
+            if (hours !in 1..24) return null
+            return ParsedSchedule.EveryHours(hours)
         }
 
         val parts = raw.split("@", limit = 2)
         if (parts.size == 2) {
             val mode = parts[0].trim().lowercase(Locale.US)
-            val timeMatch = timeRegex.matchEntire(parts[1].trim())
-            if (timeMatch != null) {
-                val hour = (timeMatch.groupValues[1].toIntOrNull() ?: 7).coerceIn(0, 23)
-                val minute = (timeMatch.groupValues[2].toIntOrNull() ?: 30).coerceIn(0, 59)
-                val targetTime = LocalTime.of(hour, minute)
+            val timeMatch = timeRegex.matchEntire(parts[1].trim()) ?: return null
+            val hour = timeMatch.groupValues[1].toIntOrNull() ?: return null
+            val minute = timeMatch.groupValues[2].toIntOrNull() ?: return null
+            if (hour !in 0..23 || minute !in 0..59) return null
+            return when (mode) {
+                "daily" -> ParsedSchedule.Daily(hour, minute)
+                "weekdays" -> ParsedSchedule.Weekdays(hour, minute)
+                else -> null
+            }
+        }
+
+        return null
+    }
+
+    fun isValid(schedule: String): Boolean = parseOrNull(schedule) != null
+
+    fun validate(schedule: String): String? {
+        if (schedule.isBlank()) return "Choose a schedule before saving."
+        return if (parseOrNull(schedule) != null) {
+            null
+        } else {
+            "Invalid schedule. Choose Daily, Weekdays, or Every 1–24 hours."
+        }
+    }
+
+    fun buildScheduleString(
+        frequency: RoutineFrequency,
+        hour: Int,
+        minute: Int,
+        intervalHours: Int,
+    ): String = when (frequency) {
+        RoutineFrequency.DAILY -> String.format(Locale.US, "daily@%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        RoutineFrequency.WEEKDAYS -> String.format(Locale.US, "weekdays@%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        RoutineFrequency.EVERY_N_HOURS -> "every:${intervalHours.coerceIn(1, 24)}h"
+    }
+
+    fun computeNextTriggerMsOrNull(
+        schedule: String,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long? {
+        val parsed = parseOrNull(schedule) ?: return null
+        return when (parsed) {
+            is ParsedSchedule.EveryHours -> nowMs + parsed.hours * 3_600_000L
+            is ParsedSchedule.Daily -> {
+                val targetTime = LocalTime.of(parsed.hour, parsed.minute)
                 val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), zoneId)
                 var candidate = nowZdt.with(targetTime).withSecond(0).withNano(0)
                 if (!candidate.isAfter(nowZdt)) {
                     candidate = candidate.plusDays(1)
                 }
-                if (mode == "weekdays") {
-                    while (candidate.dayOfWeek == DayOfWeek.SATURDAY || candidate.dayOfWeek == DayOfWeek.SUNDAY) {
-                        candidate = candidate.plusDays(1)
-                    }
+                candidate.toInstant().toEpochMilli()
+            }
+            is ParsedSchedule.Weekdays -> {
+                val targetTime = LocalTime.of(parsed.hour, parsed.minute)
+                val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), zoneId)
+                var candidate = nowZdt.with(targetTime).withSecond(0).withNano(0)
+                if (!candidate.isAfter(nowZdt)) {
+                    candidate = candidate.plusDays(1)
                 }
-                return candidate.toInstant().toEpochMilli()
+                while (candidate.dayOfWeek == DayOfWeek.SATURDAY || candidate.dayOfWeek == DayOfWeek.SUNDAY) {
+                    candidate = candidate.plusDays(1)
+                }
+                candidate.toInstant().toEpochMilli()
             }
         }
-
-        // Safe fallback: 24h from now
-        return nowMs + 86_400_000L
     }
 
+    fun computeNextTriggerMs(
+        schedule: String,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long = computeNextTriggerMsOrNull(schedule, nowMs, zoneId)
+        ?: throw IllegalArgumentException("Invalid routine schedule: $schedule")
+
     fun formatScheduleLabel(schedule: String): String {
-        val raw = schedule.trim()
-        everyRegex.matchEntire(raw)?.let { match ->
-            val hours = (match.groupValues[1].toIntOrNull() ?: 6).coerceIn(1, 24)
-            return "Every ${hours}h"
+        val parsed = parseOrNull(schedule) ?: return "Invalid schedule"
+        return when (parsed) {
+            is ParsedSchedule.EveryHours -> "Every ${parsed.hours}h"
+            is ParsedSchedule.Daily -> String.format(Locale.US, "Daily at %02d:%02d", parsed.hour, parsed.minute)
+            is ParsedSchedule.Weekdays -> String.format(Locale.US, "Weekdays at %02d:%02d", parsed.hour, parsed.minute)
         }
-        val parts = raw.split("@", limit = 2)
-        if (parts.size == 2) {
-            val mode = parts[0].trim().lowercase(Locale.US)
-            val timeMatch = timeRegex.matchEntire(parts[1].trim())
-            if (timeMatch != null) {
-                val hh = (timeMatch.groupValues[1].toIntOrNull() ?: 0).coerceIn(0, 23)
-                val mm = (timeMatch.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
-                val formatted = String.format(Locale.US, "%02d:%02d", hh, mm)
-                return when (mode) {
-                    "weekdays" -> "Weekdays at $formatted"
-                    else -> "Daily at $formatted"
-                }
-            }
+    }
+
+    fun formatLocalTime(hour: Int, minute: Int, locale: Locale = Locale.getDefault()): String {
+        val time = LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+        return time.format(DateTimeFormatter.ofPattern("h:mm a", locale))
+    }
+
+    fun formatSchedulePreview(schedule: String, locale: Locale = Locale.getDefault()): String? {
+        val parsed = parseOrNull(schedule) ?: return null
+        return when (parsed) {
+            is ParsedSchedule.Daily -> "Runs every day at ${formatLocalTime(parsed.hour, parsed.minute, locale)}"
+            is ParsedSchedule.Weekdays -> "Runs Monday through Friday at ${formatLocalTime(parsed.hour, parsed.minute, locale)}"
+            is ParsedSchedule.EveryHours -> if (parsed.hours == 1) "Runs every hour" else "Runs every ${parsed.hours} hours"
         }
-        return raw.ifEmpty { "Daily at 07:30" }
     }
 }
 

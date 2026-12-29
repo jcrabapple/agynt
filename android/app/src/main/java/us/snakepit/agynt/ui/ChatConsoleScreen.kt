@@ -276,8 +276,8 @@ fun ChatConsoleScreen(
                             val statusTag = if (isReconnecting) " · reconnecting" else ""
                             "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
                         }
-                        runtimeAwake -> "On Device · agy ${bootstrapState.agyVersion}"
-                        else -> "Sleeping · sends wake"
+                        runtimeAwake -> "On Device"
+                        else -> "On Device · Ready"
                     }
                     Box(
                         modifier = Modifier
@@ -347,9 +347,9 @@ fun ChatConsoleScreen(
                             text = {
                                 Text(
                                     if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) {
-                                        "Mode: Background (agy server)"
+                                        "Mode: Background run"
                                     } else {
-                                        "Mode: Interactive SSH ACP"
+                                        "Mode: Live interactive"
                                     },
                                 )
                             },
@@ -492,7 +492,7 @@ fun ChatConsoleScreen(
                     ) {
                         LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
                         Text(
-                            text = if (sessionState.status == "connecting") "Waking local agy..." else "Thinking...",
+                            text = if (sessionState.status == "connecting") "Starting assistant..." else "Thinking...",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -815,7 +815,7 @@ private fun ModelOptionsSheet(
         )
         if (options.isEmpty()) {
             Text(
-                text = "Send a message first to wake the local runtime and load available options.",
+                text = "Send a message first to start the assistant and load available options.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkSecondary,
             )
@@ -1268,7 +1268,7 @@ private fun ChatDiagnosticsSheet(
         }
 
         Text(
-            text = "ACP stderr tail (redacted)",
+            text = "Assistant error log (redacted)",
             style = MaterialTheme.typography.labelLarge,
             color = colors.inkSecondary,
         )

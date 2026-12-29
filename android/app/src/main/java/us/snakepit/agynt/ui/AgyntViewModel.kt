@@ -48,6 +48,7 @@ import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.RoutineRunnerService
+import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
@@ -55,6 +56,7 @@ import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshExecAcpTransport
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.voice.AndroidVoiceEngine
@@ -239,6 +241,8 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     // Host onboarding / TOFU state
     private val _probeInProgress = MutableStateFlow(false)
     val probeInProgress: StateFlow<Boolean> = _probeInProgress.asStateFlow()
+    private val _probeProgress = MutableStateFlow(SshProbeProgress())
+    val probeProgress: StateFlow<SshProbeProgress> = _probeProgress.asStateFlow()
     private val _lastProbeResult = MutableStateFlow<SshProbeResult?>(null)
     val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
     private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
@@ -479,12 +483,14 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearProbeState() {
         _lastProbeResult.value = null
+        _probeProgress.value = SshProbeProgress()
         _pendingTofuFingerprint.value = null
         _probeInProgress.value = false
     }
 
     fun dismissTofu() {
         _pendingTofuFingerprint.value = null
+        _probeProgress.value = SshProbeProgress()
         _probeInProgress.value = false
     }
 
@@ -496,24 +502,35 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun verifyAndSaveHost(draft: HostDraftRequest) {
         viewModelScope.launch {
             _probeInProgress.value = true
+            _probeProgress.value = SshProbeProgress()
             _lastProbeResult.value = null
-            val auth = resolveDraftAuth(draft)
+            val existingHost = draft.hostId?.let { id ->
+                withContext(Dispatchers.IO) { remoteHostStore.getHost(id) }
+            }
+            val auth = resolveDraftAuth(draft, existingHost)
             if (auth == null) {
                 _probeInProgress.value = false
                 _lastProbeResult.value = SshProbeResult(false, errorLeg = 1, errorMessage = "Missing SSH key credentials.")
                 return@launch
             }
+            val endpointUnchanged = existingHost != null &&
+                existingHost.hostname == draft.hostname &&
+                existingHost.port == draft.port
             val tempHost = RemoteHostRecord(
-                hostId = draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
+                hostId = existingHost?.hostId ?: draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
                 label = draft.label,
                 hostname = draft.hostname,
                 port = draft.port,
                 username = draft.username,
                 authType = draft.authType,
+                vaultKeyRef = existingHost?.vaultKeyRef,
+                hostKeySha256 = if (endpointUnchanged) existingHost.hostKeySha256 else null,
                 defaultWorkspace = draft.defaultWorkspace,
-                createdAt = ConversationStore.nowIso(),
+                createdAt = existingHost?.createdAt ?: ConversationStore.nowIso(),
             )
-            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint)
+            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint) { progress ->
+                _probeProgress.value = progress
+            }
             _lastProbeResult.value = result
             _probeInProgress.value = false
 
@@ -527,13 +544,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     var keyRef: String? = null
                     when (auth) {
                         is SshAuthConfig.KeyAuth -> {
-                            keyRef = "ssh_${tempHost.hostId}"
-                            sshKeyVault.storeKey(
-                                keyRef = keyRef,
-                                privateKeyPem = auth.privateKeyPem,
-                                passphrase = auth.passphrase,
-                                publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
-                            )
+                            val providedNewKey = draft.generatedKeypair != null || !draft.importedPrivateKeyPem.isNullOrBlank()
+                            if (providedNewKey || existingHost?.vaultKeyRef == null) {
+                                keyRef = "ssh_${tempHost.hostId}"
+                                sshKeyVault.storeKey(
+                                    keyRef = keyRef,
+                                    privateKeyPem = auth.privateKeyPem,
+                                    passphrase = auth.passphrase,
+                                    publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
+                                )
+                            } else {
+                                keyRef = existingHost.vaultKeyRef
+                            }
                         }
                         SshAuthConfig.TailscaleSsh -> Unit
                     }
@@ -548,7 +570,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     refreshRemoteData()
                 }
-                _statusMessage.value = "Verified & saved ${tempHost.label} (agy ${result.agyVersion})."
+                _statusMessage.value = "Verified & saved ${tempHost.label}."
             }
         }
     }
@@ -571,9 +593,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     refreshRemoteData()
                 }
-                _statusMessage.value = "${host.label} ready (agy ${res.agyVersion})."
+                _statusMessage.value = "${host.label} ready."
             } else {
-                _statusMessage.value = res.errorMessage ?: "Verification failed on leg ${res.errorLeg}."
+                _statusMessage.value = res.errorMessage ?: "Verification failed on step ${res.errorLeg}."
             }
         }
     }
@@ -1729,11 +1751,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markNotificationsPrompted() = preferences.markNotificationsPrompted()
 
-    private suspend fun resolveDraftAuth(draft: HostDraftRequest): SshAuthConfig? = withContext(Dispatchers.IO) {
+    private suspend fun resolveDraftAuth(
+        draft: HostDraftRequest,
+        existingHost: RemoteHostRecord? = null,
+    ): SshAuthConfig? = withContext(Dispatchers.IO) {
         when (draft.authType) {
             RemoteHostRecord.AUTH_TAILSCALE_SSH -> SshAuthConfig.TailscaleSsh
-            RemoteHostRecord.AUTH_ED25519_GENERATED -> draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
-            RemoteHostRecord.AUTH_IMPORTED_KEY -> draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
+            RemoteHostRecord.AUTH_ED25519_GENERATED ->
+                draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
+                    ?: existingHost?.let { loadAuthForHost(it) }
+            RemoteHostRecord.AUTH_IMPORTED_KEY ->
+                draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
+                    ?: existingHost?.let { loadAuthForHost(it) }
             else -> null
         }
     }
@@ -1897,12 +1926,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val cleanTitle = title.trim().ifEmpty { return }
         val cleanPrompt = prompt.trim().ifEmpty { return }
+        val cleanSchedule = schedule.trim()
+        val validationError = RoutineSchedule.validate(cleanSchedule)
+        if (validationError != null) {
+            _statusMessage.value = validationError
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val rec = RoutineRecord(
                 routineId = "rt_${UUID.randomUUID().toString().take(8)}",
                 title = cleanTitle,
                 prompt = cleanPrompt,
-                cronOrSchedule = schedule.trim().ifEmpty { "daily@07:30" },
+                cronOrSchedule = cleanSchedule,
                 enabled = true,
                 requireWifi = requireWifi,
                 requireCharging = requireCharging,

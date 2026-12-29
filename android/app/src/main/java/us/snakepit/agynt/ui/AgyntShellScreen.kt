@@ -45,6 +45,7 @@ import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
@@ -88,6 +89,7 @@ fun AgyntShellScreen(
     permissionRules: List<PermissionRuleRecord>,
     pendingActionGuard: PendingActionGuard?,
     probeInProgress: Boolean,
+    probeProgress: SshProbeProgress,
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?,
     browsingHost: RemoteHostRecord?,
@@ -279,6 +281,7 @@ fun AgyntShellScreen(
                 pinnedProjects = pinnedProjects,
                 projectConversations = projectConversations,
                 probeInProgress = probeInProgress,
+                probeProgress = probeProgress,
                 lastProbeResult = lastProbeResult,
                 pendingTofuFingerprint = pendingTofuFingerprint,
                 browsingHost = browsingHost,

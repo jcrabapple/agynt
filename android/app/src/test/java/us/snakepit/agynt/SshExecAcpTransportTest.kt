@@ -400,4 +400,49 @@ class SshExecAcpTransportTest {
             sshd.stop(true)
         }
     }
+
+    @Test
+    fun verifyHostEmitsIncrementalPerLegProgressAndFormatsErrorsInPlainEnglish() = runBlocking {
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true)
+        val client = SshClientManager()
+        val snapshots = mutableListOf<us.snakepit.agynt.ssh.SshProbeProgress>()
+        try {
+            val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+            val probe = client.verifyHost(host, SshAuthConfig.TailscaleSsh) { progress ->
+                snapshots += progress
+            }
+            assertTrue("Expected probe to pass: $probe", probe.allOk)
+            assertTrue(
+                "Expected incremental snapshots showing leg1 RUNNING -> leg2 RUNNING -> leg3 RUNNING -> all PASSED, got $snapshots",
+                snapshots.any { it.leg1 == us.snakepit.agynt.ssh.ProbeLegState.RUNNING && it.leg2 == us.snakepit.agynt.ssh.ProbeLegState.PENDING } &&
+                    snapshots.any { it.leg1 == us.snakepit.agynt.ssh.ProbeLegState.PASSED && it.leg2 == us.snakepit.agynt.ssh.ProbeLegState.RUNNING } &&
+                    snapshots.any { it.leg2 == us.snakepit.agynt.ssh.ProbeLegState.PASSED && it.leg3 == us.snakepit.agynt.ssh.ProbeLegState.RUNNING } &&
+                    snapshots.last().leg3 == us.snakepit.agynt.ssh.ProbeLegState.PASSED,
+            )
+
+            val authHint = SshClientManager.formatSshError(
+                com.jcraft.jsch.JSchException("Auth fail"),
+                host,
+                SshAuthConfig.KeyAuth("pem"),
+            )
+            assertTrue(authHint.contains("authorized_keys"))
+            assertFalse(authHint.contains("`"))
+
+            val refusedHint = SshClientManager.formatSshError(
+                java.net.ConnectException("Connection refused"),
+                host,
+                SshAuthConfig.TailscaleSsh,
+            )
+            assertTrue("Got: $refusedHint", refusedHint.contains("Connection refused") && refusedHint.contains("SSH server"))
+
+            val dnsHint = SshClientManager.formatSshError(
+                java.net.UnknownHostException("bad.host"),
+                host,
+                SshAuthConfig.TailscaleSsh,
+            )
+            assertTrue("Got: $dnsHint", dnsHint.contains("Could not find"))
+        } finally {
+            sshd.stop(true)
+        }
+    }
 }

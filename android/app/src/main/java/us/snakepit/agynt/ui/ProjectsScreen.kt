@@ -3,6 +3,7 @@ package us.snakepit.agynt.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,17 +31,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
@@ -75,12 +81,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.ssh.ProbeLegState
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -107,6 +116,7 @@ fun ProjectsScreen(
     pinnedProjects: List<PinnedProjectRecord>,
     projectConversations: List<ConversationRecord>,
     probeInProgress: Boolean,
+    probeProgress: SshProbeProgress,
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?, // (sha256, keyType)
     browsingHost: RemoteHostRecord?,
@@ -136,6 +146,7 @@ fun ProjectsScreen(
 ) {
     val colors = AgyntTheme.colors
     var showAddHostSheet by remember { mutableStateOf(false) }
+    var editingHost by remember { mutableStateOf<RemoteHostRecord?>(null) }
     var showPinCloudSheet by remember { mutableStateOf(false) }
     var cloudLabelDraft by remember { mutableStateOf("") }
     var cloudProjectDraft by remember { mutableStateOf("") }
@@ -163,7 +174,7 @@ fun ProjectsScreen(
                         color = colors.inkPrimary,
                     )
                     Text(
-                        text = "Zero-gateway SSH coding workspaces",
+                        text = "Remote SSH and cloud coding workspaces",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkSecondary,
                     )
@@ -171,6 +182,7 @@ fun ProjectsScreen(
                 Button(
                     onClick = {
                         onClearProbeState()
+                        editingHost = null
                         showAddHostSheet = true
                     },
                     shape = AgyntShapes.pill,
@@ -227,7 +239,7 @@ fun ProjectsScreen(
                 )
                 if (hosts.isEmpty()) {
                     Text(
-                        text = "Connect any Linux or macOS host with `agy` and SSH (OpenSSH or Tailscale SSH). No custom gateway needed.",
+                        text = "Connect any Linux or macOS machine over SSH (OpenSSH or Tailscale SSH). No extra server setup needed.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkMuted,
                     )
@@ -237,6 +249,11 @@ fun ProjectsScreen(
                             host = host,
                             onBrowse = { onOpenFolderBrowser(host, host.defaultWorkspace) },
                             onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
+                            onEdit = {
+                                onClearProbeState()
+                                editingHost = host
+                                showAddHostSheet = true
+                            },
                             onReverify = { onReverifyHost(host) },
                             onDelete = { deleteHostTarget = host },
                         )
@@ -245,7 +262,7 @@ fun ProjectsScreen(
             }
         }
 
-        // Cloud Agents (--remote-agent)
+        // Cloud Agents
         item(key = "cloud_card") {
             Column(
                 modifier = Modifier
@@ -264,7 +281,7 @@ fun ProjectsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Cloud Agents", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
                         Text(
-                            "Run Google-hosted `--remote-agent` repos without an SSH host.",
+                            "Run Google-hosted cloud repositories without setting up an SSH host.",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -476,7 +493,9 @@ fun ProjectsScreen(
 
     if (showAddHostSheet) {
         AddRemoteHostSheet(
+            editingHost = editingHost,
             probeInProgress = probeInProgress,
+            probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->
@@ -485,15 +504,17 @@ fun ProjectsScreen(
             },
             onDismiss = {
                 showAddHostSheet = false
+                editingHost = null
                 onClearProbeState()
             },
         )
     }
 
-    // Close sheet automatically once all 3 verification legs succeed
+    // Close sheet automatically once all 3 verification steps succeed
     LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
         if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
             showAddHostSheet = false
+            editingHost = null
             pendingDraft = null
             onClearProbeState()
         }
@@ -588,6 +609,7 @@ private fun RemoteHostCard(
     host: RemoteHostRecord,
     onBrowse: () -> Unit,
     onNewChat: () -> Unit,
+    onEdit: () -> Unit,
     onReverify: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -630,7 +652,7 @@ private fun RemoteHostCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 host.agyVersion?.let {
-                    Text("agy $it", style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
+                    Text("Assistant $it", style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
                 }
             }
             Box {
@@ -638,6 +660,11 @@ private fun RemoteHostCard(
                     Icon(Icons.Rounded.MoreVert, contentDescription = "Host options", tint = colors.inkMuted)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = colors.stratumElevated) {
+                    DropdownMenuItem(
+                        text = { Text("Edit") },
+                        leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                        onClick = { menuOpen = false; onEdit() },
+                    )
                     DropdownMenuItem(
                         text = { Text("Re-verify") },
                         leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
@@ -677,7 +704,9 @@ private fun RemoteHostCard(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AddRemoteHostSheet(
+    editingHost: RemoteHostRecord?,
     probeInProgress: Boolean,
+    probeProgress: SshProbeProgress,
     lastProbeResult: SshProbeResult?,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSave: (HostDraftRequest) -> Unit,
@@ -685,15 +714,35 @@ private fun AddRemoteHostSheet(
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
-    var label by remember { mutableStateOf("") }
-    var hostname by remember { mutableStateOf("") }
-    var portStr by remember { mutableStateOf("22") }
-    var username by remember { mutableStateOf("") }
-    var defaultWorkspace by remember { mutableStateOf("~") }
-    var authType by remember { mutableStateOf(RemoteHostRecord.AUTH_ED25519_GENERATED) }
-    var generatedKp by remember { mutableStateOf<GeneratedSshKeypair?>(null) }
-    var importedPem by remember { mutableStateOf("") }
-    var importedPass by remember { mutableStateOf("") }
+    var label by remember(editingHost?.hostId) { mutableStateOf(editingHost?.label ?: "") }
+    var hostname by remember(editingHost?.hostId) { mutableStateOf(editingHost?.hostname ?: "") }
+    var portStr by remember(editingHost?.hostId) { mutableStateOf((editingHost?.port ?: 22).toString()) }
+    var username by remember(editingHost?.hostId) { mutableStateOf(editingHost?.username ?: "") }
+    var defaultWorkspace by remember(editingHost?.hostId) { mutableStateOf(editingHost?.defaultWorkspace ?: "~") }
+    var authType by remember(editingHost?.hostId) {
+        mutableStateOf(editingHost?.authType ?: RemoteHostRecord.AUTH_ED25519_GENERATED)
+    }
+    var generatedKp by remember(editingHost?.hostId) { mutableStateOf<GeneratedSshKeypair?>(null) }
+    var importedPem by remember(editingHost?.hostId) { mutableStateOf("") }
+    var importedPass by remember(editingHost?.hostId) { mutableStateOf("") }
+    var copiedKey by remember { mutableStateOf(false) }
+    var copiedCmd by remember { mutableStateOf(false) }
+    var showProbeDetails by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedKey) {
+        if (copiedKey) {
+            delay(2000L)
+            copiedKey = false
+        }
+    }
+    LaunchedEffect(copiedCmd) {
+        if (copiedCmd) {
+            delay(2000L)
+            copiedCmd = false
+        }
+    }
+
+    val hasReusableVaultKey = editingHost?.vaultKeyRef != null && authType == editingHost.authType
 
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -709,12 +758,17 @@ private fun AddRemoteHostSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Add Remote Host", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+            Text(
+                text = if (editingHost != null) "Edit Remote Host" else "Add Remote Host",
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.inkPrimary,
+            )
             OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Label (e.g. Workstation)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedTextField(value = hostname, onValueChange = { hostname = it }, label = { Text("Hostname or IP") }, singleLine = true, modifier = Modifier.weight(1f))
@@ -749,6 +803,13 @@ private fun AddRemoteHostSheet(
 
             when (authType) {
                 RemoteHostRecord.AUTH_ED25519_GENERATED -> {
+                    if (hasReusableVaultKey && generatedKp == null) {
+                        Text(
+                            text = "Using saved SSH key. Generate a new keypair only if you want to replace it.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkSecondary,
+                        )
+                    }
                     if (generatedKp == null) {
                         OutlinedButton(
                             onClick = { generatedKp = onGenerateEd25519Key() },
@@ -756,7 +817,7 @@ private fun AddRemoteHostSheet(
                         ) {
                             Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Generate Ed25519 Keypair")
+                            Text(if (hasReusableVaultKey) "Replace Ed25519 Keypair" else "Generate Ed25519 Keypair")
                         }
                     } else {
                         val kp = generatedKp!!
@@ -772,19 +833,58 @@ private fun AddRemoteHostSheet(
                             Text("Add this public key to ~/.ssh/authorized_keys on the host:", style = MaterialTheme.typography.labelSmall, color = colors.inkSecondary)
                             Text(kp.publicKeyOpenSsh, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(onClick = { copyToClipboard(context, "SSH public key", kp.publicKeyOpenSsh) }) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                TextButton(
+                                    onClick = {
+                                        copyToClipboard(context, "SSH public key", kp.publicKeyOpenSsh)
+                                        copiedKey = true
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (copiedKey) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                        contentDescription = null,
+                                        tint = if (copiedKey) colors.signalEmerald else colors.signalSky,
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Copy key")
+                                    Text(
+                                        text = if (copiedKey) "Copied!" else "Copy key",
+                                        color = if (copiedKey) colors.signalEmerald else colors.signalSky,
+                                    )
                                 }
-                                TextButton(onClick = { copyToClipboard(context, "authorized_keys command", oneLiner) }) {
-                                    Text("Copy setup cmd")
+                                TextButton(
+                                    onClick = {
+                                        copyToClipboard(context, "authorized_keys command", oneLiner)
+                                        copiedCmd = true
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    if (copiedCmd) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = colors.signalEmerald,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                    }
+                                    Text(
+                                        text = if (copiedCmd) "Copied!" else "Copy setup cmd",
+                                        color = if (copiedCmd) colors.signalEmerald else colors.signalSky,
+                                    )
                                 }
                             }
                         }
                     }
                 }
                 RemoteHostRecord.AUTH_IMPORTED_KEY -> {
+                    if (hasReusableVaultKey && importedPem.isBlank()) {
+                        Text(
+                            text = "Using saved SSH key. Leave blank to keep it, or paste a new key to replace it.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkSecondary,
+                        )
+                    }
                     OutlinedTextField(
                         value = importedPem,
                         onValueChange = { importedPem = it },
@@ -819,11 +919,50 @@ private fun AddRemoteHostSheet(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    ProbeLegRow("1. SSH handshake & host key", lastProbeResult?.leg1Ok == true, probeInProgress && lastProbeResult == null)
-                    ProbeLegRow("2. Locate agy & sign-in status", lastProbeResult?.leg2Ok == true, false)
-                    ProbeLegRow("3. ACP initialize handshake", lastProbeResult?.leg3Ok == true, false)
+                    ProbeLegRow("1. SSH connection & host verification", probeProgress.leg1)
+                    ProbeLegRow("2. Check remote assistant & sign-in", probeProgress.leg2)
+                    ProbeLegRow("3. Start session handshake", probeProgress.leg3)
                     if (!lastProbeResult?.errorMessage.isNullOrBlank()) {
                         Text(lastProbeResult.errorMessage, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                    }
+                    if (!lastProbeResult?.technicalDetails.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .clickable { showProbeDetails = !showProbeDetails }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Technical details",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                            Icon(
+                                imageVector = if (showProbeDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = colors.inkMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        AnimatedVisibility(visible = showProbeDetails) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumWell)
+                                    .padding(10.dp),
+                            ) {
+                                Text(
+                                    text = lastProbeResult.technicalDetails,
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkSecondary,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -832,8 +971,8 @@ private fun AddRemoteHostSheet(
                 hostname.isNotBlank() &&
                 username.isNotBlank() &&
                 when (authType) {
-                    RemoteHostRecord.AUTH_ED25519_GENERATED -> generatedKp != null
-                    RemoteHostRecord.AUTH_IMPORTED_KEY -> importedPem.isNotBlank()
+                    RemoteHostRecord.AUTH_ED25519_GENERATED -> generatedKp != null || hasReusableVaultKey
+                    RemoteHostRecord.AUTH_IMPORTED_KEY -> importedPem.isNotBlank() || hasReusableVaultKey
                     else -> true
                 }
 
@@ -842,7 +981,7 @@ private fun AddRemoteHostSheet(
                     val effectiveLabel = label.trim().ifEmpty { hostname.trim() }
                     onVerifyAndSave(
                         HostDraftRequest(
-                            hostId = null,
+                            hostId = editingHost?.hostId,
                             label = effectiveLabel,
                             hostname = hostname.trim(),
                             port = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 22,
@@ -865,7 +1004,7 @@ private fun AddRemoteHostSheet(
                     Spacer(Modifier.width(8.dp))
                     Text("Verifying...")
                 } else {
-                    Text("Verify & Save (3-Leg Check)")
+                    Text(if (editingHost != null) "Verify & Update" else "Verify & Save")
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -873,21 +1012,50 @@ private fun AddRemoteHostSheet(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ProbeLegRow(label: String, ok: Boolean, active: Boolean) {
+private fun ProbeLegRow(label: String, state: ProbeLegState) {
     val colors = AgyntTheme.colors
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Icon(
-            imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-            contentDescription = null,
-            tint = when {
-                ok -> colors.signalEmerald
-                active -> colors.signalSky
-                else -> colors.inkMuted
+        when (state) {
+            ProbeLegState.RUNNING -> {
+                LoadingIndicator(modifier = Modifier.size(16.dp), color = colors.signalSky)
+            }
+            ProbeLegState.PASSED -> {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Passed",
+                    tint = colors.signalEmerald,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            ProbeLegState.FAILED -> {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = "Failed",
+                    tint = colors.signalCrimson,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            ProbeLegState.PENDING -> {
+                Icon(
+                    imageVector = Icons.Rounded.RadioButtonUnchecked,
+                    contentDescription = "Pending",
+                    tint = colors.inkMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = when (state) {
+                ProbeLegState.PASSED -> colors.inkPrimary
+                ProbeLegState.RUNNING -> colors.signalSky
+                ProbeLegState.FAILED -> colors.signalCrimson
+                ProbeLegState.PENDING -> colors.inkSecondary
             },
-            modifier = Modifier.size(16.dp),
         )
-        Text(label, style = MaterialTheme.typography.labelSmall, color = if (ok) colors.inkPrimary else colors.inkSecondary)
     }
 }
 
