@@ -94,6 +94,7 @@ import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.IdleProcessReaper
+import us.snakepit.agynt.runtime.StorageMetrics
 import us.snakepit.agynt.runtime.SystemDoctor
 import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.security.StoredMcpSecret
@@ -200,6 +201,7 @@ class AgyntViewModel internal constructor(
     )
 
     val bootstrapState: StateFlow<BootstrapState> = runtimeManager.state
+    val storageMetrics: StateFlow<StorageMetrics?> = runtimeManager.storageMetrics
     val authState: StateFlow<AuthUiState> = authFlow.state
     val bootstrapLogs: StateFlow<List<String>> = runtimeManager.logLines
     val themePreset: StateFlow<AgyntThemePreset> = preferences.themePreset
@@ -288,6 +290,7 @@ class AgyntViewModel internal constructor(
     val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
 
     private var doctorJob: Job? = null
+    private var storageRefreshJob: Job? = null
 
     val mcpPort: Int
         get() = app.mcpServer.port
@@ -640,6 +643,7 @@ class AgyntViewModel internal constructor(
                 refreshBackupState()
             }
             viewModelScope.launch { runtimeManager.refreshReadyState() }
+            refreshStorageUsageIfNeeded(force = false)
         } else if (tab == AgyntTab.PROJECTS) {
             viewModelScope.launch(ioDispatcher) { refreshRemoteData() }
         }
@@ -3782,11 +3786,22 @@ class AgyntViewModel internal constructor(
         }
     }
 
+    fun refreshStorageUsageIfNeeded(force: Boolean = false) {
+        if (!force && storageRefreshJob?.isActive == true) return
+        if (force) {
+            storageRefreshJob?.cancel()
+        }
+        storageRefreshJob = viewModelScope.launch(ioDispatcher) {
+            runtimeManager.refreshStorageUsage(force = force)
+        }
+    }
+
     fun updateAgyCli() {
         viewModelScope.launch {
             _statusMessage.value = "Updating Antigravity CLI..."
             localController.disconnectPreservingView()
             val res = runtimeManager.updateAgyCli()
+            refreshStorageUsageIfNeeded(force = true)
             _statusMessage.value = if (res.exitCode == 0) "Antigravity CLI updated." else "Update exited ${res.exitCode}."
         }
     }
@@ -3794,6 +3809,7 @@ class AgyntViewModel internal constructor(
     fun pruneOldBackups() {
         viewModelScope.launch {
             val removed = runtimeManager.pruneOldBackups()
+            refreshStorageUsageIfNeeded(force = true)
             _statusMessage.value = "Pruned $removed old backup file(s)."
         }
     }
@@ -3837,6 +3853,7 @@ class AgyntViewModel internal constructor(
     fun compactConversations() {
         viewModelScope.launch {
             val res = runtimeManager.compactConversations()
+            refreshStorageUsageIfNeeded(force = true)
             _statusMessage.value = if (res.exitCode == 0) "Conversations compacted." else "Compaction exited ${res.exitCode}."
         }
     }

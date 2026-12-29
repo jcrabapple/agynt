@@ -331,6 +331,7 @@ private fun ChatConsoleRoute(
     val statusMessage by vm.statusMessage.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val storageMetrics by vm.storageMetrics.collectAsState()
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
@@ -345,6 +346,7 @@ private fun ChatConsoleRoute(
         }
     }
     val onOpenConversation: (String) -> Unit = remember(vm) { { id -> vm.openConversation(id) } }
+    val onRefreshStorage: () -> Unit = remember(vm) { { vm.refreshStorageUsageIfNeeded(force = false) } }
     val onExportChat: () -> Unit = remember(vm, activeConversationId) {
         { vm.requestExportConversation(activeConversationId) }
     }
@@ -369,6 +371,7 @@ private fun ChatConsoleRoute(
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
         doctorRunning = doctorRunning,
+        storageMetrics = storageMetrics,
         personas = personas,
         activePersonaSlug = activePersonaSlug,
         enabledToolGroups = enabledToolGroups,
@@ -426,6 +429,7 @@ private fun ChatConsoleRoute(
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onRunSystemDoctor = vm::runSystemDoctor,
+        onRefreshStorage = onRefreshStorage,
         onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
         onPruneBackups = vm::pruneOldBackups,
         onSignOut = vm::signOut,
@@ -641,6 +645,7 @@ private fun MindRoute(
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val storageMetrics by vm.storageMetrics.collectAsState()
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
     val stderrTail by stderrTailFlow.collectAsState(initial = vm.sessionState.value.stderrTail)
     val themePreset by vm.themePreset.collectAsState()
@@ -684,6 +689,7 @@ private fun MindRoute(
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
         doctorRunning = doctorRunning,
+        storageMetrics = storageMetrics,
         stderrTail = stderrTail,
         themePreset = themePreset,
         keepaliveEnabled = keepaliveEnabled,
