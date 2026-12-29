@@ -14,6 +14,9 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
+import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxStore
@@ -259,6 +262,35 @@ class AndroidPhoneToolBackend(
             ?: throw IllegalArgumentException("Unknown remote host_id: $hostId")
         return onDispatchRemoteTask(hostId, workspacePath, prompt, background)
     }
+
+    override fun screenReadTree(maxNodes: Int): String =
+        requireAccessibilityService().readScreenTree(maxNodes).formattedTree
+
+    override fun screenDescribeNode(nodeId: String): UiNodeSummary? =
+        AgyntAccessibilityService.instance?.describeNode(nodeId)
+
+    override fun screenTap(nodeId: String): String =
+        requireAccessibilityService().tapNode(nodeId)
+
+    override fun screenType(nodeId: String, text: String): String =
+        requireAccessibilityService().typeIntoNode(nodeId, text)
+
+    override fun screenScroll(direction: ScrollDirection): String =
+        requireAccessibilityService().scroll(direction)
+
+    override fun appLaunch(packageName: String): String {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+            ?: throw IllegalStateException("App '$packageName' is not installed or has no launch activity.")
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(launchIntent)
+        return "Launched $packageName."
+    }
+
+    private fun requireAccessibilityService(): AgyntAccessibilityService =
+        AgyntAccessibilityService.instance
+            ?: throw IllegalStateException(
+                "Agynt Accessibility Service is not enabled. Turn on Screen Automation (Tier 3) in Mind → Phone Tools (MCP) and enable Agynt in Android Accessibility Settings.",
+            )
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED

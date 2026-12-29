@@ -74,11 +74,14 @@ object AgyCliContract {
 
 object SecretRedactor {
     private val patterns = listOf(
+        Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----""") to "[REDACTED_PRIVATE_KEY]",
         Regex("""(?i)(Authorization:\s*Bearer\s+)[A-Za-z0-9._\-~+/]+=*""") to "$1[REDACTED]",
         Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-~+/]{16,}=*""") to "$1[REDACTED]",
         Regex("""AIza[0-9A-Za-z\-_]{20,}""") to "[REDACTED_API_KEY]",
         Regex("""ya29\.[0-9A-Za-z\-_]+""") to "[REDACTED_OAUTH_TOKEN]",
         Regex("""sk-[0-9A-Za-z\-_]{16,}""") to "[REDACTED_KEY]",
+        Regex("""gh[pousr]_[A-Za-z0-9]{20,}""") to "[REDACTED_GITHUB_TOKEN]",
+        Regex("""github_pat_[A-Za-z0-9_]{20,}""") to "[REDACTED_GITHUB_TOKEN]",
         Regex("""(?i)(refresh_token|access_token|client_secret|id_token)(["']?\s*[:=]\s*["']?)[^\s"',&}]+""") to "$1$2[REDACTED]",
         Regex("""([A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET)=)[^\s]+""") to "$1[REDACTED]",
     )

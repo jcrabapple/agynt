@@ -16,6 +16,7 @@ enum class PhoneToolGroup(
     CLIPBOARD("clipboard", "Clipboard", "Read clipboard (Tier 1) and write with approval (Tier 2)"),
     CALENDAR("calendar", "Calendar", "Read events (Tier 1) and create events with approval (Tier 2)"),
     ANDROID_INTENTS("intents", "Actions & Notifications", "Open links, draft emails/SMS, and post notifications with approval"),
+    ACCESSIBILITY("accessibility", "Screen Automation (Tier 3)", "Opt-in Accessibility Service to read UI, launch apps, and tap/type/scroll with approval guards"),
 }
 
 class AgyntPreferences(context: Context) {

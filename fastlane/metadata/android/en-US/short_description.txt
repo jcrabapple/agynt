@@ -1,0 +1,1 @@
+On-device Antigravity personal assistant with zero-gateway SSH Project Mode.

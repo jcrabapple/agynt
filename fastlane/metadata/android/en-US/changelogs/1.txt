@@ -1,0 +1,1 @@
+Initial 0.1.0 release featuring on-device Debian proot runtime, persistent Markdown memory, loopback Android MCP tools, zero-gateway SSH Project Mode, Voice Mode, Scheduled Routines, UnifiedPush/ntfy auto-configuration, Cloud --remote-agent, home-screen widgets, and opt-in Tier 3 Accessibility automation.

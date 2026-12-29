@@ -8,4 +8,5 @@
     <string name="widget_active_tasks_description">Recent local, SSH, and cloud conversations</string>
     <string name="widget_quota_gauge_label">Agynt Quota Gauge</string>
     <string name="widget_quota_gauge_description">Gemini and Claude/GPT quota limits from local agy</string>
+    <string name="accessibility_service_description">Optional screen automation for Agynt. Reads the active UI on demand only (masking passwords), and requires explicit one-time approval for sensitive taps, typing, and app launches. Off by default.</string>
 </resources>

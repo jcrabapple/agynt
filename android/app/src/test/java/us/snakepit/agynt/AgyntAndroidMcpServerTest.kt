@@ -25,6 +25,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.ActionGuardDecision
@@ -52,6 +54,13 @@ class AgyntAndroidMcpServerTest {
         override fun postNotification(title: String, body: String): String = "notified"
         override fun remoteHostsList(): String = "workstation"
         override fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String = "dispatched:$hostId:$workspacePath"
+        var nodes: Map<String, UiNodeSummary> = emptyMap()
+        override fun screenReadTree(maxNodes: Int): String { calls.add("screen_read_tree:$maxNodes"); return "window_package: com.example.app" }
+        override fun screenDescribeNode(nodeId: String): UiNodeSummary? = nodes[nodeId]
+        override fun screenTap(nodeId: String): String { calls.add("screen_tap:$nodeId"); return "tapped:$nodeId" }
+        override fun screenType(nodeId: String, text: String): String { calls.add("screen_type:$nodeId"); return "typed:$nodeId" }
+        override fun screenScroll(direction: ScrollDirection): String { calls.add("screen_scroll:${direction.name}"); return "scrolled:${direction.name}" }
+        override fun appLaunch(packageName: String): String { calls.add("app_launch:$packageName"); return "launched:$packageName" }
     }
 
     @Test
@@ -254,6 +263,79 @@ class AgyntAndroidMcpServerTest {
             rawArgsJson = "{}",
         )
         assertEquals(ActionGuardDecision.ALLOW_ALWAYS, allowed)
+    }
+
+    @Test
+    fun enforcesTier3OptInSensitivityAndPasswordMasking() = runBlocking {
+        val allowRules = mutableSetOf("screen_tap", "screen_type")
+        val backend = FakeBackend().apply {
+            nodes = mapOf(
+                "n1" to UiNodeSummary("n1", "android.widget.Button", "Next", "", "com.example.reader", true, false, false, false, "[0,0][100,100]"),
+                "n2" to UiNodeSummary("n2", "android.widget.Button", "Confirm Payment", "", "com.example.shop", true, false, false, false, "[0,100][100,200]"),
+                "n3" to UiNodeSummary("n3", "android.widget.EditText", "", "Password", "com.example.login", true, true, false, true, "[0,200][300,300]"),
+            )
+        }
+        val broker = ActionGuardBroker(
+            hasAllowRule = { it in allowRules },
+            saveAllowRule = { allowRules.add(it) },
+        )
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.ACCESSIBILITY) },
+            actionGuardBroker = broker,
+        )
+
+        // Read tree executes directly when opt-in group is enabled
+        val tree = registry.callTool("screen_read_tree", buildJsonObject { put("max_nodes", 40) })
+        assertFalse(tree.isError)
+        assertTrue("screen_read_tree:40" in backend.calls)
+
+        // Benign tap may reuse saved rule
+        val benignTap = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        assertFalse(benignTap.isError)
+        assertTrue("screen_tap:n1" in backend.calls)
+
+        // Sensitive payment tap ignores saved allow rule and marks pending guard sensitive
+        val paymentJob = async(Dispatchers.IO) {
+            registry.callTool("screen_tap", buildJsonObject { put("node_id", "n2") })
+        }
+        val payGuard = waitForPending(broker)
+        assertTrue(payGuard.isSensitive)
+        assertTrue(payGuard.summary.contains("Payment"))
+        broker.resolve(payGuard.requestId, ActionGuardDecision.ALLOW_ALWAYS)
+        assertFalse(paymentJob.await().isError)
+        assertTrue("screen_tap:n2" in backend.calls)
+
+        // Password field masks typed secret in summary and rawArgsJson and ignores saved rule
+        val pwJob = async(Dispatchers.IO) {
+            registry.callTool(
+                "screen_type",
+                buildJsonObject {
+                    put("node_id", "n3")
+                    put("text", "SuperSecret123!")
+                },
+            )
+        }
+        val pwGuard = waitForPending(broker)
+        assertTrue(pwGuard.isSensitive)
+        assertFalse(pwGuard.summary.contains("SuperSecret123!"))
+        assertFalse(pwGuard.rawArgsJson.contains("SuperSecret123!"))
+        assertTrue(pwGuard.summary.contains("[PASSWORD]"))
+        broker.resolve(pwGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(pwJob.await().isError)
+
+        // Invalid scroll direction & invalid package name are rejected before approval
+        val badScroll = registry.callTool("screen_scroll", buildJsonObject { put("direction", "diagonal") })
+        assertTrue(badScroll.isError)
+        val badPkg = registry.callTool("app_launch", buildJsonObject { put("package_name", "com.evil;rm -rf /") })
+        assertTrue(badPkg.isError)
+        val validScroll = async(Dispatchers.IO) {
+            registry.callTool("screen_scroll", buildJsonObject { put("direction", "down") })
+        }
+        val scrollGuard = waitForPending(broker)
+        broker.resolve(scrollGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(validScroll.await().isError)
+        assertTrue("screen_scroll:DOWN" in backend.calls)
     }
 
     private suspend fun waitForPending(broker: ActionGuardBroker): us.snakepit.agynt.mcp.PendingActionGuard {

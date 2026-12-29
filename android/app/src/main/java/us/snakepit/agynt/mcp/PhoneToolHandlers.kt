@@ -9,6 +9,10 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.accessibility.AndroidPackageNameValidator
+import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.SensitiveUiActionDetector
+import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.PhoneToolGroup
 import java.net.URI
 import java.time.Instant
@@ -47,6 +51,12 @@ interface PhoneToolBackend {
     fun postNotification(title: String, body: String): String
     fun remoteHostsList(): String
     fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String
+    fun screenReadTree(maxNodes: Int): String
+    fun screenDescribeNode(nodeId: String): UiNodeSummary?
+    fun screenTap(nodeId: String): String
+    fun screenType(nodeId: String, text: String): String
+    fun screenScroll(direction: ScrollDirection): String
+    fun appLaunch(packageName: String): String
 }
 
 class PhoneToolRegistry(
@@ -222,6 +232,57 @@ class PhoneToolRegistry(
                 required = listOf("host_id", "workspace_path", "prompt"),
             ),
         ),
+        // Tier 3: Optional Accessibility Automation (OFF by default)
+        PhoneToolDefinition(
+            name = "screen_read_tree",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = false,
+            description = "Read the active screen's accessible UI nodes on demand (passwords are redacted).",
+            inputSchema = objectSchema(
+                "max_nodes" to buildJsonObject { put("type", "integer"); put("description", "Maximum nodes to return (default 80, max 200)") },
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "screen_tap",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Tap a UI node from the most recent screen_read_tree snapshot (requires approval).",
+            inputSchema = objectSchema(
+                "node_id" to stringProp("Node ID such as n1 from screen_read_tree"),
+                required = listOf("node_id"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "screen_type",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Type text into an editable UI node from the most recent screen_read_tree snapshot (requires approval).",
+            inputSchema = objectSchema(
+                "node_id" to stringProp("Editable node ID such as n3 from screen_read_tree"),
+                "text" to stringProp("Text to enter"),
+                required = listOf("node_id", "text"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "screen_scroll",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Scroll the active screen up, down, left, or right (requires approval).",
+            inputSchema = objectSchema(
+                "direction" to stringProp("One of: up, down, left, right"),
+                required = listOf("direction"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "app_launch",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Launch an installed Android app by package name (requires approval).",
+            inputSchema = objectSchema(
+                "package_name" to stringProp("Android package name, e.g. com.android.calculator2"),
+                required = listOf("package_name"),
+            ),
+        ),
     )
 
     fun listEnabledToolsJson(): JsonArray {
@@ -339,6 +400,93 @@ class PhoneToolRegistry(
                     }
                     PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, prompt, background))
                 }
+                "screen_read_tree" -> {
+                    val maxNodes = (args["max_nodes"]?.jsonPrimitive?.intOrNull ?: 80).coerceIn(1, 200)
+                    PhoneToolResult(backend.screenReadTree(maxNodes))
+                }
+                "screen_tap" -> {
+                    val nodeId = args.reqString("node_id")
+                    val node = backend.screenDescribeNode(nodeId)
+                    val check = SensitiveUiActionDetector.inspect("screen_tap", node)
+                    val label = node?.let {
+                        buildString {
+                            append(it.className.substringAfterLast('.').ifBlank { "Node" })
+                            val shownText = if (it.password) "[PASSWORD]" else it.text.ifBlank { it.contentDescription }
+                            if (shownText.isNotBlank()) append(" \"${shownText.take(80)}\"")
+                            if (it.packageName.isNotBlank()) append(" in ${it.packageName}")
+                        }
+                    } ?: nodeId
+                    val summary = buildString {
+                        append("Tap $nodeId ($label)")
+                        if (check.isSensitive && !check.reason.isNullOrBlank()) {
+                            append("\nWarning: ${check.reason}")
+                        }
+                    }
+                    if (!approve("screen_tap", "Tap on screen", summary, args, allowSavedRule = !check.isSensitive)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.screenTap(nodeId))
+                }
+                "screen_type" -> {
+                    val nodeId = args.reqString("node_id")
+                    val text = args.reqString("text")
+                    val node = backend.screenDescribeNode(nodeId)
+                    val check = SensitiveUiActionDetector.inspect("screen_type", node, typedText = text)
+                    val displayedText = if (node?.password == true) "[PASSWORD]" else text.take(160)
+                    val safeRawArgs = if (node?.password == true) {
+                        buildJsonObject {
+                            put("node_id", nodeId)
+                            put("text", "[PASSWORD]")
+                        }.toString()
+                    } else {
+                        args.toString()
+                    }
+                    val summary = buildString {
+                        append("Enter text into $nodeId")
+                        if (node?.packageName?.isNotBlank() == true) append(" (${node.packageName})")
+                        append(":\n$displayedText")
+                        if (check.isSensitive && !check.reason.isNullOrBlank()) {
+                            append("\nWarning: ${check.reason}")
+                        }
+                    }
+                    if (!approve(
+                            toolName = "screen_type",
+                            headline = "Type into screen field",
+                            summary = summary,
+                            rawArgsJson = safeRawArgs,
+                            allowSavedRule = !check.isSensitive,
+                        )
+                    ) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.screenType(nodeId, text))
+                }
+                "screen_scroll" -> {
+                    val rawDir = args.reqString("direction")
+                    val dir = ScrollDirection.fromString(rawDir)
+                        ?: return PhoneToolResult("Invalid scroll direction '$rawDir'. Use up, down, left, or right.", isError = true)
+                    if (!approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.screenScroll(dir))
+                }
+                "app_launch" -> {
+                    val pkg = args.reqString("package_name").trim()
+                    if (!AndroidPackageNameValidator.isValid(pkg)) {
+                        return PhoneToolResult("Invalid Android package name: $pkg", isError = true)
+                    }
+                    val check = SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = pkg)
+                    val summary = buildString {
+                        append("Launch app: $pkg")
+                        if (check.isSensitive && !check.reason.isNullOrBlank()) {
+                            append("\nWarning: ${check.reason}")
+                        }
+                    }
+                    if (!approve("app_launch", "Launch Android app", summary, args, allowSavedRule = !check.isSensitive)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.appLaunch(pkg))
+                }
                 else -> PhoneToolResult("Unhandled tool: $name", isError = true)
             }
         } catch (t: Throwable) {
@@ -351,12 +499,28 @@ class PhoneToolRegistry(
         headline: String,
         summary: String,
         args: JsonObject,
+        allowSavedRule: Boolean = true,
+    ): Boolean = approve(
+        toolName = toolName,
+        headline = headline,
+        summary = summary,
+        rawArgsJson = args.toString(),
+        allowSavedRule = allowSavedRule,
+    )
+
+    private suspend fun approve(
+        toolName: String,
+        headline: String,
+        summary: String,
+        rawArgsJson: String,
+        allowSavedRule: Boolean = true,
     ): Boolean {
         val decision = actionGuardBroker.requestApproval(
             toolName = toolName,
             headline = headline,
             summary = summary,
-            rawArgsJson = args.toString(),
+            rawArgsJson = rawArgsJson,
+            allowSavedRule = allowSavedRule,
         )
         return decision != ActionGuardDecision.DENY
     }

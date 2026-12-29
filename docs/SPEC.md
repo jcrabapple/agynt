@@ -36,7 +36,7 @@
 | Self-Update Footprint | `agy update` leaves a `~360 MB` `agy.<id>.old` sibling backup file | Agynt MUST detect and prune stale `agy.*.old` files after verifying the new binary works. |
 | Remote Persistence | `agy server start` runs a shared local daemon; `agy -p --server --output-format stream-json --conversation <id>` attaches to it | Enables disconnect-safe remote coding jobs on hosts without any custom gateway. |
 | Cloud Workspaces | `agy --remote-agent [--project <name>]` launches Google-hosted cloud coding VMs | Gives users without a Linux box a built-in Project Mode backend. |
-| Dev Toolchain | `JAVA_HOME=/home/jason/.jdks/ms-21.0.9`, `ANDROID_HOME=/home/jason/Android/Sdk`, `compileSdk 37.2`, `targetSdk 36`, `minSdk 26`, Kotlin + Jetpack Compose + Material 3 Expressive (`1.5.0`) | Matches Gravity Well toolchain so proven Compose/ACP modules port smoothly. |
+| Dev Toolchain | JDK 21, Android SDK, `compileSdk 37.2`, `targetSdk 36`, `minSdk 26`, Kotlin + Jetpack Compose + Material 3 Expressive (`1.5.0`) | Matches Gravity Well toolchain so proven Compose/ACP modules port smoothly. |
 
 ---
 
@@ -315,7 +315,7 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 - **Storage & Memory Guardrails:** Display disk breakdown in Settings (`Debian rootfs`, `agy binary`, `Conversations & memory`, `Cache`) with 1-tap `Prune old agy backups` and `Compact conversations` (`agy conversations compact`).
 
 ### D15 — Strategic Reuse from Gravity Well
-Because Agynt shares the same Kotlin + Jetpack Compose + Material 3 Expressive toolchain as [Gravity Well](../gravity-well/android), the following battle-tested components should be adapted rather than rewritten from scratch:
+Because Agynt shares the same Kotlin + Jetpack Compose + Material 3 Expressive toolchain as [Gravity Well](https://github.com/jcrabapple/gravity-well), the following battle-tested components should be adapted rather than rewritten from scratch:
 - ACP JSON-RPC 2.0 frame parser, config option state (`model`, `thought_level`, `mode`), and dynamic permission/elicitation state machines.
 - Streaming Markdown renderer (code copy, inline code spans, collapsible thinking/tool cards, Unified/Word diff viewer for Project Mode).
 - Docked non-blocking `PermissionGateBar` and `ElicitationCard`.

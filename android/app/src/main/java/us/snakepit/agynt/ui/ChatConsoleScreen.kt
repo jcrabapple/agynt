@@ -566,7 +566,7 @@ fun ChatConsoleScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 40.dp, max = 140.dp),
+                        .heightIn(min = 48.dp, max = 140.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (draftText.isEmpty()) {
@@ -960,20 +960,21 @@ private fun ActionGuardGateCard(
 ) {
     val colors = AgyntTheme.colors
     var showRaw by remember(guard.requestId) { mutableStateOf(false) }
+    val accent = if (guard.isSensitive) colors.signalCrimson else colors.signalAmber
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.cardExpressive)
             .background(colors.stratumBase)
-            .border(1.dp, colors.signalAmber, AgyntShapes.cardExpressive)
+            .border(1.dp, accent, AgyntShapes.cardExpressive)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Phone action approval",
+            text = if (guard.isSensitive) "Sensitive action · one-time approval only" else "Phone action approval",
             style = MaterialTheme.typography.labelLarge,
-            color = colors.signalAmber,
+            color = accent,
         )
         Text(
             text = guard.headline,
@@ -1009,11 +1010,13 @@ private fun ActionGuardGateCard(
             ) {
                 Text("Deny", color = colors.signalCrimson)
             }
-            OutlinedButton(
-                onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("Always")
+            if (!guard.isSensitive) {
+                OutlinedButton(
+                    onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Always")
+                }
             }
             Button(
                 onClick = { onResolve(ActionGuardDecision.ALLOW_ONCE) },
@@ -1021,7 +1024,7 @@ private fun ActionGuardGateCard(
                     .weight(1f)
                     .heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.signalAmber,
+                    containerColor = accent,
                     contentColor = colors.inkInverse,
                 ),
             ) {

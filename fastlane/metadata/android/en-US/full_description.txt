@@ -1,0 +1,10 @@
+Agynt is a Hermes-inspired personal AI assistant for Android built on the official Google Antigravity CLI (agy).
+
+On first launch, Agynt downloads a minimal SHA-256-verified Debian arm64 rootfs into app-private proot storage and installs Google's unmodified official agy CLI at runtime—no proprietary binaries are bundled in the APK and no root access is required.
+
+Features:
+- On-device Assistant Mode with transparent Markdown memory (SOUL.md, USER.md, MEMORY.md, daily notes) and zip export/import.
+- Loopback-only Android MCP bridge (127.0.0.1 with per-launch 256-bit Bearer token) for battery/network status, notes, reminders, calendar, clipboard, share-sheet intake, and approval-gated intents.
+- Zero-gateway SSH Project Mode connecting directly to any Linux or macOS host running agy with Ed25519 keys in AndroidKeyStore, TOFU SHA-256 host key pinning, SFTP workspace browser, @file picker, diff viewer, and detached agy server runs.
+- Hands-free Voice Mode, Quick Settings tile, Scheduled Routines with [SILENT] suppression, optional ntfy.sh / UnifiedPush auto-configuration, Cloud --remote-agent support, and 3 home-screen widgets.
+- Strictly opt-in Tier 3 Accessibility automation (off by default) with password redaction and mandatory one-time approvals for sensitive actions.

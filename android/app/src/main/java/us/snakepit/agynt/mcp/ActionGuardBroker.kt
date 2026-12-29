@@ -20,6 +20,7 @@ data class PendingActionGuard(
     val headline: String,
     val summary: String,
     val rawArgsJson: String,
+    val isSensitive: Boolean = false,
 )
 
 /**
@@ -43,8 +44,9 @@ class ActionGuardBroker(
         headline: String,
         summary: String,
         rawArgsJson: String,
+        allowSavedRule: Boolean = true,
     ): ActionGuardDecision {
-        if (hasAllowRule(toolName)) {
+        if (allowSavedRule && hasAllowRule(toolName)) {
             return ActionGuardDecision.ALLOW_ALWAYS
         }
         if (!isInteractiveUiAvailable()) {
@@ -53,7 +55,7 @@ class ActionGuardBroker(
 
         // Serialize approval cards so two concurrent Tier 2 calls never overwrite each other.
         return mutex.withLock {
-            if (hasAllowRule(toolName)) {
+            if (allowSavedRule && hasAllowRule(toolName)) {
                 return@withLock ActionGuardDecision.ALLOW_ALWAYS
             }
             val requestId = "guard_${UUID.randomUUID().toString().take(8)}"
@@ -65,13 +67,18 @@ class ActionGuardBroker(
                 headline = headline,
                 summary = summary,
                 rawArgsJson = rawArgsJson,
+                isSensitive = !allowSavedRule,
             )
             try {
                 val decision = deferred.await()
-                if (decision == ActionGuardDecision.ALLOW_ALWAYS) {
+                if (decision == ActionGuardDecision.ALLOW_ALWAYS && allowSavedRule) {
                     saveAllowRule(toolName)
                 }
-                decision
+                if (!allowSavedRule && decision == ActionGuardDecision.ALLOW_ALWAYS) {
+                    ActionGuardDecision.ALLOW_ONCE
+                } else {
+                    decision
+                }
             } finally {
                 if (activeDeferred?.first == requestId) {
                     activeDeferred = null

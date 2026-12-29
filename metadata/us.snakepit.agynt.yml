@@ -1,0 +1,31 @@
+Categories:
+  - AI
+  - Development
+License: MIT
+SourceCode: https://github.com/jcrabapple/agynt
+IssueTracker: https://github.com/jcrabapple/agynt/issues
+AutoName: Agynt
+Summary: On-device Antigravity assistant with zero-gateway SSH Project Mode
+Description: |-
+  Agynt runs Google's official Antigravity CLI (agy) inside an app-private
+  Debian arm64 proot environment (downloaded on first launch after explicit user
+  consent; never bundled in the APK). Includes persistent Markdown memory, a
+  loopback-only Android MCP bridge with approval cards, zero-gateway SSH
+  Project Mode, Voice Mode, Scheduled Routines, UnifiedPush/ntfy alerts, home
+  widgets, and strictly opt-in Tier 3 Accessibility automation.
+
+RepoType: git
+Repo: https://github.com/jcrabapple/agynt.git
+
+Builds:
+  - versionName: 0.1.0
+    versionCode: 1
+    commit: v0.1.0
+    subdir: android/app
+    gradle:
+      - yes
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 0.1.0
+CurrentVersionCode: 1

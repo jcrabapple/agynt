@@ -1,70 +1,193 @@
 # Agynt
 
-A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone for zero-setup everyday assistance, with a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
+A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** Architecture & Design Specification (`Wave 0 — Spec Locked`)  
-> **Application ID:** `us.snakepit.agynt`  
-> **Sibling Project:** [Gravity Well](../gravity-well) (coding-console & self-hosted gateway for Antigravity)
-
----
-
-## Why Agynt?
-
-- **Zero server setup to start:** Like Buddy on F-Droid, Agynt bootstraps a minimal ARM64 Debian (`glibc`) `proot` environment inside the app and runs Google's official `agy` CLI installer on first launch. Sign in once via Google's official browser OAuth (`agy login --no-browser`) and start chatting immediately.
-- **Personal assistant first, coding second:** Everyday chat, persistent personal memory (`SOUL.md` / `USER.md` / `MEMORY.md`), voice mode, share-sheet intake, reminders, and opt-in phone-native MCP tools (calendar, clipboard, notifications, optional accessibility)—without cluttering the main screen with IDE chrome.
-- **Zero-gateway remote Project Mode:** When you need to work on a real codebase or run heavy desktop/server tools, flip into **Project Mode** (or ask your local assistant to hand off a task). Agynt opens an encrypted SSH `exec` channel directly to `agy acp --stdio` on your remote workstation or VPS—**no custom Python/Node gateway, no systemd daemon, and no reverse proxy required** beyond plain SSH or Tailscale SSH.
-- **Cloud fallback with no home server:** Users without a remote workstation can still run coding tasks via Antigravity's built-in `agy --remote-agent` cloud workspaces.
+> **Status:** `v0.1.0` — Waves 0–6 complete (61/61 JVM & Robolectric unit tests passing, R8 release build verified)  
+> **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
+> **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
 ---
 
-## Antigravity Terms of Service Posture
+## Why Agynt Exists
 
-Agynt is designed from day one to stay strictly within Section 6 of the **Google Antigravity Additional Terms of Service**:
+Mobile AI agent tools tend to split into two extremes:
 
-1. **Unmodified official runtime only:** Agynt runs the unmodified `agy` binary through officially supported interfaces (`agy acp --stdio`, `agy -p`, `agy login --no-browser`, `agy --remote-agent`).
-2. **No binary bundling / redistribution:** The `agy` binary is **never** bundled in the APK or git repo; it is downloaded at runtime on the user's device from Google's official installer (`https://antigravity.google/cli/install.sh`).
-3. **Zero credential extraction:** Agynt never reads, copies, parses, or proxies Antigravity OAuth tokens. All authentication stays inside `agy`'s own runtime.
-4. **No raw model proxying or multi-user pooling:** Antigravity remains the real agent harness (retaining its own runtime, tool loop, and single-user session identity).
+1. **Phone-only local assistants** (such as Buddy on F-Droid) run smoothly with no server setup, but stay trapped on the phone when you need to debug a real codebase or run heavy desktop/server tools.
+2. **Remote coding consoles** (such as [Gravity Well](https://github.com/jcrabapple/gravity-well)) give you full workstation power, but require deploying a custom gateway, systemd daemon, and reverse proxy before sending your first message.
+
+**Agynt bridges both worlds without adding a gateway:**
+
+- Install the APK, review the first-run setup screen, tap **Begin Setup**, sign in once via Google's official browser OAuth, and you immediately have a private on-device assistant backed by plain Markdown memory.
+- When a task belongs on a real repository or workstation, flip to the **Projects** tab—or simply ask your phone assistant to hand it off—and Agynt opens an encrypted SSH `exec` channel directly to `agy acp --stdio` on your machine. **No Python/Node bridge, no extra port, no custom daemon.**
+- If you don't run a Linux/macOS box, **Cloud Agents** (`agy --remote-agent`) work out of the box from the same Projects UI.
+
+| Dimension | Local-Only Assistants | Gateway Coding Consoles | **Agynt** |
+|---|---|---|---|
+| Primary Focus | Phone automation & chat | Remote coding & diffs | **Personal assistant first + remote Project Mode** |
+| Setup for Everyday Chat | None (local `proot`) | Custom gateway + proxy | **None** (Debian `arm64` `proot` + official `agy`) |
+| Setup for Remote Coding | Not supported | Custom gateway daemon | **Plain OpenSSH or Tailscale SSH + `agy`** |
+| Phone-Native Tools | Local MCP / Accessibility | Remote host tools only | **`agynt-android-mcp` (`127.0.0.1`) + opt-in Tier 3 A11y** |
 
 ---
 
-## High-Level Architecture
+## What Agynt Does
+
+### Assistant Mode (On-Device, Default)
+- **Private local runtime:** Bootstraps a minimal SHA-256-verified Debian Bookworm (`glibc`) rootfs into app-private `proot` storage and installs Google's unmodified `agy` CLI at runtime (no root, no Termux required).
+- **Transparent Markdown memory:** Reads and edits plain files in `/root/agynt/` (`SOUL.md`, `USER.md`, `MEMORY.md`, `daily/`, `notes/`) with an in-app search/editor and zip export/import—no opaque vector database.
+- **Voice Mode & Quick Capture:** Hands-free two-way STT + streaming TTS with tap-to-interrupt barge-in, **Ask Agynt** Quick Settings tile, Android **Share Sheet** intake (`ACTION_SEND` → Ask Agynt or Save to Notes), and 3 home-screen widgets (**Quick Ask**, **Active Tasks**, **Quota Gauge**).
+- **Proactive Scheduled Routines:** `AlarmManager`-driven local check-ins (e.g., *Morning Briefing*, *Evening Tidy*) via `agy --agent agynt --dangerously-skip-permissions --output-format json --print-timeout 150s -p=<prompt>` with explicit `[SILENT]` suppression, Wi-Fi/charging constraints, **Inbox** alerts, and 1-tap **Continue in Chat**.
+- **Auto-Configured Push Alerts (`ntfy` / UnifiedPush):** Detects installed `io.heckel.ntfy` (or any UnifiedPush distributor), auto-registers your endpoint/topic on launch, avoids duplicate SSE streams when UnifiedPush is active, and generates a copyable `curl` completion hook for remote jobs.
+- **Account Quota Gauge:** Reads real `agy usage --json` output (5-hour and weekly buckets) into the **Mind** tab and home-screen widget.
+
+### Project Mode (Zero-Gateway SSH & Cloud)
+- **Direct SSH onboarding:** 3-leg verification wizard (strict TOFU SHA-256 host key pinning → `agy --version` & `agy login --status` → `agy acp --stdio` `initialize`). Supports Agynt-generated Ed25519 keys, imported private keys, and Tailscale SSH.
+- **Coding-focused mobile UX:** SFTP remote folder browser, pinned workspaces, `@file` picker (`rg --files`), `Files Changed` Unified/Word diff viewer, model/effort/mode switcher, keepalive + auto-reconnect (`session/load`), and optional detached **`agy server`** execution.
+- **Conversational handoff:** Say *"Check git status in `agynt` on my workstation"* in Assistant Mode—Agynt asks for approval via an Action Guard card, launches a linked Project Mode session, and inserts a live handoff card right inside your chat.
+- **Cloud fallback:** Run Google-hosted coding tasks via `agy --remote-agent` directly from the Projects tab.
+
+### Loopback Android MCP (`agynt-android-mcp`)
+Every cold start launches an embedded HTTP/Streamable-HTTP MCP server bound strictly to `127.0.0.1:<ephemeral-port>` with a fresh 256-bit random Bearer token:
+
+| Tier | Capabilities | Consent Policy |
+|---|---|---|
+| **Tier 1 (Read & Local)** | `device_status`, `clipboard_read`, `notes_search`, `notes_append`, `reminders_list`, `reminders_create`, `calendar_list_events`, `share_inbox_list`, `remote_hosts_list` | Auto-allowed once tool group is enabled in **Mind → Phone Tools** |
+| **Tier 2 (State-Changing)** | `calendar_create_event`, `clipboard_write`, `intent_open_url`, `intent_compose_email`, `intent_compose_sms`, `notification_post`, `dispatch_remote_task` | Mandatory docked **Action Guard** card (optional revocable saved rule) |
+| **Tier 3 (Opt-In Accessibility)** | `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, `app_launch` | **OFF by default** behind a privacy disclosure dialog; masks passwords, flags messaging/payment/delete/settings/installer actions, and enforces **mandatory one-time approval** (no saved allow rule) |
+
+Unattended background routines automatically deny Tier 2/3 calls that lack a saved allow rule so they never hang waiting for an invisible approval card.
+
+---
+
+## How It Works
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         Agynt Android App                               │
-│                (Kotlin + Jetpack Compose + Material 3)                  │
-│                                                                         │
-│  ┌─────────────────────┐   ┌──────────────────────┐   ┌──────────────┐  │
-│  │  Assistant Mode UI  │   │   Project Mode UI    │   │ Voice / Share│  │
-│  │  Chat · Memory ·    │   │  Workspaces · Diffs  │   │  Sheet ·     │  │
-│  │  Approvals · Notes  │   │  Approvals · Files   │   │  Widgets     │  │
-│  └──────────┬──────────┘   └──────────┬───────────┘   └──────┬───────┘  │
-│             └─────────────────────────┼──────────────────────┘          │
-│                                       ▼                                 │
-│                        Unified AcpTransport Layer                       │
-│                     (ACP JSON-RPC 2.0 over stdio)                       │
-│          ┌────────────────────────────┼───────────────────────┐         │
-│          ▼                            ▼                       ▼         │
-│  ┌──────────────────┐       ┌──────────────────┐     ┌────────────────┐ │
-│  │ LocalProotAcp    │       │ SshExecAcp       │     │ CloudRemote    │ │
-│  │ Transport        │       │ Transport        │     │ AgentTransport │ │
-│  │                  │       │ (sshj / Ed25519) │     │ (--remote-agent│ │
-│  │ Debian arm64     │       └────────┬─────────┘     │  in local agy) │ │
-│  │ proot rootfs     │                │               └────────────────┘ │
-│  │ └─ agy acp       │                │ SSH exec (no custom gateway!)    │
-│  │    --stdio       │                ▼                                  │
-│  │        ▲         │       ┌────────────────────────────────────┐      │
-│  └────────┼─────────┘       │ Remote Linux / macOS Host          │      │
-│           │ MCP (127.0.0.1) │  └─ agy acp --stdio (or agy server)│      │
-│  ┌────────┴─────────┐       └────────────────────────────────────┘      │
-│  │ agynt-android-mcp│                                                   │
-│  │ Calendar·Notes·  │                                                   │
-│  │ Clipboard·Notify │                                                   │
-│  │ ·Handoff·(A11y)  │                                                   │
-│  └──────────────────┘                                                   │
-└─────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           Agynt Android App                                 │
+│                 (Kotlin · Jetpack Compose · Material 3 Expressive)          │
+│                                                                             │
+│  ┌──────────────────────┐   ┌───────────────────────┐   ┌────────────────┐  │
+│  │  Assistant Mode UI   │   │    Project Mode UI    │   │ Voice · Share  │  │
+│  │  Chats · Mind ·      │   │  Hosts · SFTP · Diffs │   │ Tile · Widgets │  │
+│  │  Memory · Routines   │   │  Cloud Agents         │   │ UnifiedPush    │  │
+│  └──────────┬───────────┘   └───────────┬───────────┘   └───────┬────────┘  │
+│             └───────────────────────────┼───────────────────────┘           │
+│                                         ▼                                   │
+│                 Unified AcpSessionController & AcpTransport                 │
+│                        (ACP JSON-RPC 2.0 over stdio)                        │
+│        ┌────────────────────────────────┼────────────────────────────┐      │
+│        ▼                                ▼                            ▼      │
+│  ┌───────────────────┐       ┌──────────────────────┐     ┌──────────────┐  │
+│  │ LocalProotAcp     │       │ SshExecAcpTransport  │     │ CloudRemote  │  │
+│  │ Transport         │       │ (JSch + BouncyCastle │     │ Agent        │  │
+│  │                   │       │  Ed25519 + TOFU pin) │     │ Transport    │  │
+│  │ Debian Bookworm   │       └──────────┬───────────┘     │ (--remote-   │  │
+│  │ arm64 proot       │                  │ SSH exec        │  agent)      │  │
+│  │ └─ agy acp --stdio│                  ▼                 └──────────────┘  │
+│  │         ▲         │       ┌──────────────────────────┐                   │
+│  └─────────┼─────────┘       │ Remote Linux / macOS     │                   │
+│            │ 127.0.0.1 MCP   │ └─ agy acp --stdio       │                   │
+│            │ (Bearer token)  │    (or agy server)       │                   │
+│  ┌─────────┴─────────┐       └──────────────────────────┘                   │
+│  │ agynt-android-mcp │                                                      │
+│  │ Tier 1/2 + opt-in │   Storage split:                                     │
+│  │ Tier 3 A11y       │   • SQLite WAL (agynt.db) — chats, rules, metadata   │
+│  └───────────────────┘   • AndroidKeyStore AES-GCM (vault.json) — keys/toks │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Why Debian (`glibc`) Instead of Alpine (`musl`)?
+The official `agy` binary is a `~360 MB` ELF dynamically linked against glibc (`>= 2.26`). Running a minimal Debian Bookworm rootfs under unprivileged `proot` satisfies linking natively with zero `gcompat`/musl DNS workarounds, while Android's UID/SELinux sandbox and `proot` filesystem boundaries contain it without root.
+
+### Lifecycle & Storage Hygiene
+- **Explicit first-run consent:** Nothing downloads or starts until the user reads the size/behavior explanation and taps **Begin Setup** (or **Resume Setup** on a partial install).
+- **Lazy process budget:** Local `proot` starts on demand, stays alive under `AgyntSessionService` during active turns/approvals, and sleeps automatically after an idle timeout (default `10m` when backgrounded).
+- **Backup pruning:** `agy update` leaves `~360 MB` `agy.<id>.old` backups; Agynt automatically prunes them after verifying `agy --version`.
+- **Network & backup policy:** `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, and `network_security_config.xml` restricts cleartext traffic strictly to `127.0.0.1` / `localhost`.
+
+### Google Antigravity Terms of Service Posture
+Agynt is built to stay strictly within Section 6 of the Google Antigravity Additional Terms of Service:
+1. Invokes only the **unmodified** official `agy` CLI (`agy acp --stdio`, `agy -p`, `agy login --no-browser`, `agy server`, `agy --remote-agent`, `agy usage --json`).
+2. **Never bundles `agy`** in the repository or APK (enforced by `scripts/verify_release_apk.sh`).
+3. **Never reads, copies, logs, or proxies** Google OAuth tokens.
+4. Remains a single-user harness—no raw model proxying or multi-user pooling.
+
+---
+
+## Contributor Quick Start
+
+### Prerequisites
+- **JDK 21** (`JAVA_HOME` pointing to your JDK 21 install)
+- **Android SDK** (`ANDROID_HOME` configured; `compileSdk 37.2`, `targetSdk 36`, `minSdk 26`)
+- **`adb`** and an `arm64-v8a` Android device (or `x86_64` emulator) for on-device smoke testing
+- Optional: `curl`, `ar`, `tar`, and `readelf` if re-running `scripts/fetch_proot_libs.sh`
+
+### Build, Test & Verify from a Clean Checkout
+
+```bash
+# 1. Run JVM + Robolectric unit tests and build debug & R8 release APKs
+./android/gradlew -p android testDebugUnitTest assembleDebug assembleRelease
+
+# 2. Verify APKs contain zero bundled agy binaries/secrets and pass manifest checks
+./scripts/verify_release_apk.sh android/app/build/outputs/apk/debug/app-debug.apk
+./scripts/verify_release_apk.sh android/app/build/outputs/apk/release/app-release.apk
+
+# 3. Install debug build on a connected device (preserves local data)
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Expected Verification Output
+- Gradle builds cleanly with **0 Kotlin compiler warnings** and `testDebugUnitTest` passing all 24 suites (`61/61` tests).
+- `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 Termux `proot` libs + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
+- R8-shrunk `app-release.apk` is `~4.9 MB` (debug APK is `~27 MB`).
+
+### Native `proot` Libraries & Release Signing
+- Pre-fetched Termux native libraries (`libproot.so`, `libproot-loader.so`, `libtalloc.so`, `libandroid-shmem.so` for `arm64-v8a` and `x86_64`) live in `android/app/src/main/jniLibs/` and can be reproduced anytime via `./scripts/fetch_proot_libs.sh`.
+- Release signing config is loaded **outside** the repository from `~/.config/agynt-signing/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). When absent, `assembleRelease` falls back to the local debug key for R8 build verification.
+
+---
+
+## Codebase Map
+
+All application code lives under `android/app/src/main/java/us/snakepit/agynt/`:
+
+| Package | Responsibility |
+|---|---|
+| `acp/` | Unified `AcpTransport` interface, `AcpSessionController` JSON-RPC 2.0 state machine, `LocalProotAcpTransport`, `CloudRemoteAgentTransport` (`stream-json` parser) |
+| `accessibility/` | Opt-in Tier 3 `AgyntAccessibilityService`, `AccessibilityTreeFormatter`, `SensitiveUiActionDetector`, `AndroidPackageNameValidator` |
+| `data/` | `AgyntDbHelper` (SQLite WAL schema), `ConversationStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `AgyntPreferences` |
+| `mcp/` | Loopback `AgyntAndroidMcpServer` (`127.0.0.1:0`, 256-bit Bearer token), `McpConfigRegistrar`, `ActionGuardBroker`, `PhoneToolRegistry`, `AndroidPhoneToolBackend` |
+| `memory/` | `AssistantWorkspaceManager` (`/root/agynt/` seeding, search, symlink-safe editing, zip export/import) |
+| `runtime/` | `ProotRuntimeManager`, `ProotCommandBuilder`, `TarXzExtractor`, `AgyAuthFlow`, `AgyCliContract`, `SecretRedactor`, `AgyQuotaParser`, `IdleProcessReaper` |
+| `security/` | `SshKeyVault` (`AndroidKeyStore` AES-GCM encrypted `vault.json`, Ed25519 keygen via BouncyCastle, OpenSSHv1 private key export) |
+| `service/` | `AgyntSessionService`, `RoutineRunnerService` / `RoutineScheduler` / `RoutineSchedule`, `ReminderScheduler`, `NtfyPushSubscriber`, `UnifiedPushManager` / `UnifiedPushReceiver`, `AskAgyntTileService`, `ShareIntentParser`, `AgyntNotifications` |
+| `ssh/` | `SshClientManager` (JSch + TOFU pinning + 3-leg onboarding probe + SFTP + git diff + detached `agy server`), `SshExecAcpTransport`, `SshModels` |
+| `theme/` | Material 3 Expressive design tokens (`Color.kt`, `Type.kt`, `Shape.kt`, `Theme.kt`; `dynamicColor = false`) |
+| `ui/` | `OnboardingScreen`, `AgyntShellScreen`, `ChatsHubScreen`, `ChatConsoleScreen`, `ProjectsScreen`, `MindScreen`, `MarkdownContent`, `DiffViewer`, `VoiceModePanel`, `ShareIntakeSheet`, `AgyntViewModel` |
+| `voice/` | Two-way STT + streaming TTS engine with voice commands and barge-in |
+| `widget/` | `QuickAskWidgetProvider`, `ActiveTasksWidgetProvider`, `QuotaGaugeWidgetProvider` |
+
+---
+
+## Contributing Guardrails
+
+PRs and issues are welcome! Please keep these invariants intact:
+1. **No proprietary binaries or credential scraping:** Never commit `agy`, rootfs tarballs, keystores, or code that reads/proxies OAuth tokens.
+2. **Design tokens & accessibility:** Zero literal `Color(0x...)` outside `theme/Color.kt`; keep `dynamicColor = false`, `>= 48.dp` touch targets, `contentDescription` on icon-only controls, and **0 compiler warnings**.
+3. **Secrets stay in `KeyStoreVault`:** SSH private keys, passphrases, and `ntfy` Bearer tokens must never touch SQLite, `SharedPreferences`, or logs (run diagnostic text through `SecretRedactor`).
+4. **Pure-JVM tests for core logic:** Extract parsers, validators, command builders, and schedule math so they run fast under `./android/gradlew -p android testDebugUnitTest` without instrumentation.
+5. **Security checks on new tools/flags:** Shell-quote remote arguments, validate URL schemes/package names/relative paths, and attach `agy` print-mode prompts directly as `-p=<prompt>`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause & Fix |
+|---|---|
+| `proot` exits unexpectedly during local bootstrap on some OEM kernels | Toggle the **Disable seccomp** switch on the onboarding screen (or diagnostics), then tap **Retry setup**. |
+| `agy -p` returns `"-p took '--agent' as its prompt"` | `agy 1.6.5` requires the prompt attached directly as `-p=<prompt>` with other flags placed before it (`RoutineCommandBuilder` and `CloudCommandBuilder` enforce this). |
+| SSH connection rejected with **host key mismatch** | TOFU pinning hard-blocks changed fingerprints to prevent MITM attacks. Confirm the remote host actually regenerated its SSH key before removing and re-adding the host. |
+| Reminders or routine alerts don't appear / fire late | On Android 13+/14+, check **Mind → Appearance & Behavior** to grant **Notifications** (`POST_NOTIFICATIONS`) and **Exact reminder timing** (`SCHEDULE_EXACT_ALARM`). |
 
 ---
 
@@ -72,21 +195,13 @@ Agynt is designed from day one to stay strictly within Section 6 of the **Google
 
 | Document | Purpose |
 |---|---|
-| [`docs/SPEC.md`](docs/SPEC.md) | Full architecture specification (`D1..D16`), `AcpTransport` contract, `proot` Debian runtime design, `agynt-android-mcp` tool schema, SSH Project Mode protocol, and SQLite WAL DDL. |
+| [`docs/SPEC.md`](docs/SPEC.md) | Full architecture specification (`D1..D16`), `AcpTransport` contract, `proot` Debian runtime design, `agynt-android-mcp` schema, SSH Project Mode protocol, and SQLite WAL DDL. |
 | [`DESIGN.md`](DESIGN.md) | Material 3 Expressive visual design system, Assistant vs. Project mode UX, onboarding flow, approval cards, and typography/color tokens. |
-| [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap (`Wave 0` through `Wave 6`), validation spikes, risk mitigations, and release readiness criteria. |
+| [`docs/PLAN.md`](docs/PLAN.md) | Phased delivery roadmap (`Wave 0` through `Wave 6`). |
+| [`fastlane/metadata/android/en-US/`](fastlane/metadata/android/en-US/) | F-Droid / store listing metadata. |
+| [`metadata/us.snakepit.agynt.yml`](metadata/us.snakepit.agynt.yml) | F-Droid build recipe draft. |
 
----
-
-## Planned Repository Structure
-
-```text
-agynt/
-├── README.md
-├── DESIGN.md
-├── docs/
-│   ├── SPEC.md        # Architecture specification & wire/tool contracts
-│   └── PLAN.md        # Phased delivery roadmap & verification gates
-└── android/           # Native Kotlin + Jetpack Compose app (us.snakepit.agynt)
-    └── (scaffolded in Wave 1)
-```
+### Upstream Credits
+- `proot`, `libtalloc`, and `libandroid-shmem` binaries in `jniLibs/` are fetched from official [Termux](https://termux.dev/) packages via [`scripts/fetch_proot_libs.sh`](scripts/fetch_proot_libs.sh).
+- Debian Bookworm rootfs archives are downloaded at runtime from [termux/proot-distro](https://github.com/termux/proot-distro) with pinned SHA-256 verification.
+- SSH support uses [`com.github.mwiede:jsch`](https://github.com/mwiede/jsch) and [BouncyCastle](https://www.bouncycastle.org/).

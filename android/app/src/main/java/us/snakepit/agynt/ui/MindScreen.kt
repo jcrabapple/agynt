@@ -79,10 +79,12 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -177,11 +179,17 @@ fun MindScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
     var exactAlarmsGranted by remember { mutableStateOf(ReminderScheduler.canScheduleExactAlarms(context)) }
+    val accessibilityConnected by AgyntAccessibilityService.isConnected.collectAsState()
+    var accessibilityEnabledInSettings by remember {
+        mutableStateOf(AgyntAccessibilityService.isEnabledInSettings(context))
+    }
+    var showAccessibilityExplainer by remember { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
                 exactAlarmsGranted = ReminderScheduler.canScheduleExactAlarms(context)
+                accessibilityEnabledInSettings = AgyntAccessibilityService.isEnabledInSettings(context)
                 onRefreshPushDistributor()
             }
         }
@@ -1106,18 +1114,59 @@ fun MindScreen(
                         Switch(
                             checked = checked,
                             onCheckedChange = { wantEnable ->
-                                if (group == PhoneToolGroup.CALENDAR && wantEnable) {
-                                    calendarPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.READ_CALENDAR,
-                                            Manifest.permission.WRITE_CALENDAR,
-                                        ),
-                                    )
-                                } else {
-                                    onToggleToolGroup(group, wantEnable)
+                                when {
+                                    group == PhoneToolGroup.CALENDAR && wantEnable -> {
+                                        calendarPermLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.READ_CALENDAR,
+                                                Manifest.permission.WRITE_CALENDAR,
+                                            ),
+                                        )
+                                    }
+                                    group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
+                                        showAccessibilityExplainer = true
+                                    }
+                                    else -> {
+                                        onToggleToolGroup(group, wantEnable)
+                                    }
                                 }
                             },
                         )
+                    }
+                    if (group == PhoneToolGroup.ACCESSIBILITY && checked) {
+                        val a11yReady = accessibilityConnected || accessibilityEnabledInSettings
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(if (a11yReady) colors.signalEmeraldDim else colors.signalAmberDim)
+                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (accessibilityConnected) {
+                                    "Accessibility Service connected"
+                                } else if (accessibilityEnabledInSettings) {
+                                    "Accessibility Service enabled — waiting for system bind"
+                                } else {
+                                    "Enable Agynt in Android Accessibility Settings"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (a11yReady) colors.signalEmerald else colors.signalAmber,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            )
+                            TextButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Open Settings", color = if (a11yReady) colors.signalEmerald else colors.signalAmber)
+                            }
+                        }
                     }
                 }
 
@@ -1369,6 +1418,45 @@ fun MindScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showAccessibilityExplainer) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityExplainer = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Enable Screen Automation?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Optional Tier 3 tools let your on-device Agynt read the active screen layout and tap, type, scroll, or launch apps.\n\n" +
+                        "Privacy guarantees:\n" +
+                        "• Read strictly on demand when you ask (no background scraping)\n" +
+                        "• Password and PIN fields are automatically redacted\n" +
+                        "• Messaging, payment, delete, and system settings actions always require explicit one-time approval\n" +
+                        "• Off by default and revocable here or in Android Settings anytime",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAccessibilityExplainer = false
+                        onToggleToolGroup(PhoneToolGroup.ACCESSIBILITY, true)
+                        if (!AgyntAccessibilityService.isEnabledInSettings(context)) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }
+                        }
+                    },
+                ) {
+                    Text("Enable", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccessibilityExplainer = false }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     if (showNewNoteDialog) {
