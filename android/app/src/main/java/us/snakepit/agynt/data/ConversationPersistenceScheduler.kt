@@ -233,7 +233,7 @@ class ConversationPersistenceScheduler(
 
             if (snapshotToWrite == null && wakeSignal != null) {
                 withTimeoutOrNull(waitMs) {
-                    wakeSignal!!.await()
+                    wakeSignal.await()
                 }
                 continue
             }
