@@ -7,7 +7,6 @@ import android.webkit.MimeTypeMap
 import kotlinx.serialization.Serializable
 import us.snakepit.agynt.runtime.AgyCliContract
 import java.io.File
-import java.io.IOException
 import java.nio.file.Files
 import java.util.Locale
 
@@ -406,7 +405,7 @@ class ShareAttachmentIngestor(
             val dotIdx = base.lastIndexOf('.')
             val rawStem = if (dotIdx > 0 && dotIdx < base.lastIndex) base.substring(0, dotIdx) else base
             val rawExt = if (dotIdx > 0 && dotIdx < base.lastIndex) {
-                base.substring(dotIdx + 1).filter { it.isLetterOrDigit() }.lowercase(Locale.ROOT)
+                base.substring(dotIdx + 1).filter { it.isLetterOrDigit() }.lowercase(Locale.ROOT).take(12)
             } else {
                 ""
             }

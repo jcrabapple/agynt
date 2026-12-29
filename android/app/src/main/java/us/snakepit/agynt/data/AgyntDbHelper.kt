@@ -218,10 +218,19 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
     }
 
     private fun upgradeToV3(db: SQLiteDatabase) {
-        if (!hasColumn(db, "share_inbox", "attachments_json")) {
+        if (tableExists(db, "share_inbox") && !hasColumn(db, "share_inbox", "attachments_json")) {
             db.execSQL(
                 "ALTER TABLE share_inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
             )
+        }
+    }
+
+    internal fun tableExists(db: SQLiteDatabase, table: String): Boolean {
+        db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            arrayOf(table),
+        ).use { cursor ->
+            return cursor.moveToFirst()
         }
     }
 
@@ -229,7 +238,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
             val nameIndex = cursor.getColumnIndex("name")
             while (cursor.moveToNext()) {
-                if (nameIndex >= 0 && cursor.getString(nameIndex) == column) {
+                if (nameIndex >= 0 && cursor.getString(nameIndex).equals(column, ignoreCase = true)) {
                     return true
                 }
             }

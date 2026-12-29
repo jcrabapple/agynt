@@ -206,18 +206,27 @@ class AssistantWorkspaceManager(
         val root = workspaceDir.canonicalFile
         var count = 0
         ZipOutputStream(outputStream.buffered()).use { zos ->
-            root.walkTopDown().forEach { file ->
-                if (file == root || Files.isSymbolicLink(file.toPath())) return@forEach
-                val rel = root.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                if (rel == "shared" || rel.startsWith("shared/")) return@forEach
-                if (file.isFile) {
-                    val entry = ZipEntry(rel)
-                    zos.putNextEntry(entry)
-                    file.inputStream().use { it.copyTo(zos) }
-                    zos.closeEntry()
-                    count++
+            root.walkTopDown()
+                .onEnter { dir ->
+                    dir == root || (
+                        !Files.isSymbolicLink(dir.toPath()) &&
+                            !(dir.parentFile == root && (dir.name == "shared" || dir.name == "incoming"))
+                        )
                 }
-            }
+                .forEach { file ->
+                    if (file == root || Files.isSymbolicLink(file.toPath())) return@forEach
+                    val rel = root.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                    if (rel == "shared" || rel.startsWith("shared/") || rel == "incoming" || rel.startsWith("incoming/")) {
+                        return@forEach
+                    }
+                    if (file.isFile) {
+                        val entry = ZipEntry(rel)
+                        zos.putNextEntry(entry)
+                        file.inputStream().use { it.copyTo(zos) }
+                        zos.closeEntry()
+                        count++
+                    }
+                }
         }
         return count
     }

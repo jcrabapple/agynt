@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -89,7 +90,7 @@ fun ShareIntakeSheet(
 
     val formattedText = remember(payload) { payload.formattedText() }
     val hasSaveableContent = formattedText.isNotBlank() || payload.attachments.isNotEmpty()
-    val hasAskableContent = hasSaveableContent || instruction.isNotBlank()
+    val hasAskableContent = hasSaveableContent
 
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -132,22 +133,26 @@ fun ShareIntakeSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (payload.attachments.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        payload.attachments.forEach { attachment ->
-                            ShareAttachmentCard(
-                                attachment = attachment,
-                                workspaceDir = workspaceDir,
-                                modifier = if (payload.attachments.size == 1) {
-                                    Modifier.fillMaxWidth()
-                                } else {
-                                    Modifier.widthIn(min = 164.dp, max = 220.dp)
-                                },
-                            )
+                    if (payload.attachments.size == 1) {
+                        ShareAttachmentCard(
+                            attachment = payload.attachments.first(),
+                            workspaceDir = workspaceDir,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            payload.attachments.forEach { attachment ->
+                                ShareAttachmentCard(
+                                    attachment = attachment,
+                                    workspaceDir = workspaceDir,
+                                    modifier = Modifier.widthIn(min = 164.dp, max = 220.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -418,28 +423,32 @@ private fun QuickPromptChipRow(
     ) {
         prompts.forEach { chip ->
             val selected = chip.label == selectedLabel
-            Surface(
-                shape = AgyntShapes.pill,
-                color = if (selected) colors.signalSkyDim else colors.stratumWell,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (selected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
-                ),
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 36.dp)
-                    .clip(AgyntShapes.pill)
+                    .heightIn(min = 48.dp)
                     .clickable(role = Role.Button) { onSelect(chip) },
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+                Surface(
+                    shape = AgyntShapes.pill,
+                    color = if (selected) colors.signalSkyDim else colors.stratumWell,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (selected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
+                    ),
+                    modifier = Modifier.heightIn(min = 36.dp),
                 ) {
-                    Text(
-                        text = chip.label,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (selected) colors.signalSky else colors.inkSecondary,
-                        maxLines = 1,
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = chip.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) colors.signalSky else colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -492,7 +501,7 @@ private fun DestinationSegment(
             .clip(AgyntShapes.pill)
             .background(bg)
             .border(1.dp, borderColor, AgyntShapes.pill)
-            .clickable(role = Role.RadioButton, onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {

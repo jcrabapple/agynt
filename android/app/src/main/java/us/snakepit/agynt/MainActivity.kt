@@ -31,7 +31,7 @@ import us.snakepit.agynt.ui.AgyntShellRoute
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.OnboardingRoute
-import us.snakepit.agynt.ui.ShareIntakeSheet
+import us.snakepit.agynt.ui.ShareIntakeRoute
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 
 class MainActivity : ComponentActivity() {
@@ -151,16 +151,7 @@ class MainActivity : ComponentActivity() {
                     )
 
                     pendingShare?.let { share ->
-                        val hasActiveLocalChat = activeConversationId != null &&
-                            activeConversationMode == us.snakepit.agynt.data.ConversationRecord.MODE_ASSISTANT_LOCAL
-                        ShareIntakeSheet(
-                            payload = share,
-                            workspaceDir = vm.workspaceDir,
-                            hasActiveLocalChat = hasActiveLocalChat,
-                            onAskAgynt = vm::askAgyntAboutShare,
-                            onSaveToNotes = vm::saveShareToNotes,
-                            onDismiss = vm::dismissPendingShare,
-                        )
+                        ShareIntakeRoute(share = share, vm = vm)
                     }
                 } else {
                     OnboardingRoute(
@@ -180,7 +171,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        val share = ShareIntentParser.extract(intent)
+        val share = ShareIntentParser.extract(intent, ownAuthority = "$packageName.fileprovider")
         if (share != null) {
             vm.handleIncomingShare(share)
             return

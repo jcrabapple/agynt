@@ -65,6 +65,25 @@ enum class AgyntTab(val label: String) {
 }
 
 @Composable
+fun ShareIntakeRoute(
+    share: us.snakepit.agynt.service.PendingSharePayload,
+    vm: AgyntViewModel,
+) {
+    val activeConversationId by vm.activeConversationId.collectAsState()
+    val activeConversationMode by vm.activeConversationMode.collectAsState()
+    val hasActiveLocalChat = activeConversationId != null &&
+        activeConversationMode == ConversationRecord.MODE_ASSISTANT_LOCAL
+    ShareIntakeSheet(
+        payload = share,
+        workspaceDir = vm.workspaceDir,
+        hasActiveLocalChat = hasActiveLocalChat,
+        onAskAgynt = vm::askAgyntAboutShare,
+        onSaveToNotes = vm::saveShareToNotes,
+        onDismiss = vm::dismissPendingShare,
+    )
+}
+
+@Composable
 fun OnboardingRoute(
     bootstrapState: BootstrapState,
     vm: AgyntViewModel,
