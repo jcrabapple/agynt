@@ -3,9 +3,11 @@ package us.snakepit.agynt.widget
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +20,10 @@ import us.snakepit.agynt.R
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
+import us.snakepit.agynt.runtime.ProcessResult
 import us.snakepit.agynt.runtime.QuotaTier
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object AgyntWidgets {
     const val ACTION_REFRESH_QUOTA = "us.snakepit.agynt.widget.ACTION_REFRESH_QUOTA"
@@ -160,7 +165,7 @@ object AgyntWidgets {
         }
         views.setTextColor(R.id.qg_gemini_5h_pct, context.getColor(colorRes))
 
-        val refreshIntent = Intent(context, QuotaGaugeWidgetProvider::class.java).apply {
+        val refreshIntent = Intent(context, QuotaRefreshReceiver::class.java).apply {
             action = ACTION_REFRESH_QUOTA
         }
         val refreshPi = PendingIntent.getBroadcast(
@@ -234,26 +239,91 @@ class QuotaGaugeWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         AgyntWidgets.renderQuotaGauge(context.applicationContext)
     }
+}
 
+class QuotaRefreshReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
         if (intent.action != AgyntWidgets.ACTION_REFRESH_QUOTA) return
-        val app = context.applicationContext as? AgyntApp ?: return
+        val appCtx = context.applicationContext ?: context
+        val manager = AppWidgetManager.getInstance(appCtx) ?: return
+        val ids = manager.getAppWidgetIds(ComponentName(appCtx, QuotaGaugeWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+
+        if (!tryAcquireRefreshSlot()) return
+
         val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                val res = app.runtimeManager.runProotOneShot(
+        try {
+            scope.launch {
+                try {
+                    val res = quotaRunner(appCtx)
+                    if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
+                        (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
+                            res.stdout,
+                            ConversationStore.nowIso(),
+                        )
+                    }
+                    AgyntWidgets.renderQuotaGauge(appCtx)
+                } catch (_: Throwable) {
+                    // Keep widget refresh failures non-fatal; finally releases the in-flight lock.
+                } finally {
+                    refreshInFlight.set(false)
+                    pending?.finish()
+                }
+            }
+        } catch (t: Throwable) {
+            refreshInFlight.set(false)
+            pending?.finish()
+            throw t
+        }
+    }
+
+    companion object {
+        internal const val COOLDOWN_MS = 15_000L
+
+        private val refreshInFlight = AtomicBoolean(false)
+        private val lastRefreshStartedAtMs = AtomicLong(Long.MIN_VALUE)
+
+        @Volatile
+        internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+        @Volatile
+        internal var quotaRunner: (Context) -> ProcessResult? = { ctx ->
+            val app = ctx.applicationContext as? AgyntApp
+            app?.runtimeManager?.runProotOneShot(
+                command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
+                guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                timeoutMs = 25_000L,
+            )
+        }
+
+        @Volatile
+        internal var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private fun tryAcquireRefreshSlot(): Boolean {
+            if (!refreshInFlight.compareAndSet(false, true)) return false
+            val now = clockMs()
+            val last = lastRefreshStartedAtMs.get()
+            if (last != Long.MIN_VALUE && now - last < COOLDOWN_MS) {
+                refreshInFlight.set(false)
+                return false
+            }
+            lastRefreshStartedAtMs.set(now)
+            return true
+        }
+
+        internal fun resetForTesting() {
+            refreshInFlight.set(false)
+            lastRefreshStartedAtMs.set(Long.MIN_VALUE)
+            clockMs = { SystemClock.elapsedRealtime() }
+            quotaRunner = { ctx ->
+                val app = ctx.applicationContext as? AgyntApp
+                app?.runtimeManager?.runProotOneShot(
                     command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
                     guestCwd = AgyCliContract.GUEST_WORKSPACE,
                     timeoutMs = 25_000L,
                 )
-                if (res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
-                    app.preferences.saveQuotaSnapshot(res.stdout, ConversationStore.nowIso())
-                }
-                AgyntWidgets.renderQuotaGauge(app)
-            } finally {
-                pending.finish()
             }
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
     }
 }
