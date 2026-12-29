@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -297,7 +298,7 @@ fun RoutineEditorSheet(
                             selected = title == "Morning Briefing",
                             onClick = {
                                 title = "Morning Briefing"
-                                prompt = "Summarize today's calendar events, reminders, and notes in /root/agynt/. Reply concisely."
+                                prompt = "Summarize today's calendar events, reminders, and recent notes concisely."
                                 frequency = ScheduleFrequencyTab.DAILY
                                 selectedHour = 7
                                 selectedMinute = 30
@@ -310,7 +311,7 @@ fun RoutineEditorSheet(
                             selected = title == "Evening Tidy",
                             onClick = {
                                 title = "Evening Tidy"
-                                prompt = "Review today's notes and suggest durable updates for MEMORY.md."
+                                prompt = "Review unfinished tasks from today and suggest a calm plan for tomorrow."
                                 frequency = ScheduleFrequencyTab.DAILY
                                 selectedHour = 21
                                 selectedMinute = 0
@@ -658,6 +659,7 @@ fun RoutineEditorSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.stratumBase)
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
             ) {
                 Button(
@@ -811,6 +813,7 @@ fun RoutineHistorySheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

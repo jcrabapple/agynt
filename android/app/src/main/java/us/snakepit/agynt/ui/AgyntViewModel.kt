@@ -110,6 +110,8 @@ import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshExecAcpTransport
+import us.snakepit.agynt.ssh.ProbeLegState
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.voice.AndroidVoiceEngine
@@ -410,6 +412,8 @@ class AgyntViewModel internal constructor(
     // Host onboarding / TOFU state
     private val _probeInProgress = MutableStateFlow(false)
     val probeInProgress: StateFlow<Boolean> = _probeInProgress.asStateFlow()
+    private val _probeProgress = MutableStateFlow(SshProbeProgress())
+    val probeProgress: StateFlow<SshProbeProgress> = _probeProgress.asStateFlow()
     private val _lastProbeResult = MutableStateFlow<SshProbeResult?>(null)
     val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
     private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
@@ -714,12 +718,14 @@ class AgyntViewModel internal constructor(
 
     fun clearProbeState() {
         _lastProbeResult.value = null
+        _probeProgress.value = SshProbeProgress()
         _pendingTofuFingerprint.value = null
         _probeInProgress.value = false
     }
 
     fun dismissTofu() {
         _pendingTofuFingerprint.value = null
+        _probeProgress.value = SshProbeProgress()
         _probeInProgress.value = false
     }
 
@@ -731,24 +737,36 @@ class AgyntViewModel internal constructor(
     fun verifyAndSaveHost(draft: HostDraftRequest) {
         viewModelScope.launch {
             _probeInProgress.value = true
+            _probeProgress.value = SshProbeProgress()
             _lastProbeResult.value = null
-            val auth = resolveDraftAuth(draft)
+            val existingHost = draft.hostId?.let { id ->
+                withContext(Dispatchers.IO) { remoteHostStore.getHost(id) }
+            }
+            val auth = resolveDraftAuth(draft, existingHost)
             if (auth == null) {
                 _probeInProgress.value = false
+                _probeProgress.value = SshProbeProgress(leg1 = ProbeLegState.FAILED)
                 _lastProbeResult.value = SshProbeResult(false, errorLeg = 1, errorMessage = "Missing SSH key credentials.")
                 return@launch
             }
+            val endpointUnchanged = existingHost != null &&
+                existingHost.hostname == draft.hostname &&
+                existingHost.port == draft.port
             val tempHost = RemoteHostRecord(
-                hostId = draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
+                hostId = existingHost?.hostId ?: draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
                 label = draft.label,
                 hostname = draft.hostname,
                 port = draft.port,
                 username = draft.username,
                 authType = draft.authType,
+                vaultKeyRef = existingHost?.vaultKeyRef,
+                hostKeySha256 = if (endpointUnchanged) existingHost.hostKeySha256 else null,
                 defaultWorkspace = draft.defaultWorkspace,
-                createdAt = ConversationStore.nowIso(),
+                createdAt = existingHost?.createdAt ?: ConversationStore.nowIso(),
             )
-            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint)
+            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint) { progress ->
+                _probeProgress.value = progress
+            }
             _lastProbeResult.value = result
             _probeInProgress.value = false
 
@@ -762,15 +780,22 @@ class AgyntViewModel internal constructor(
                     var keyRef: String? = null
                     when (auth) {
                         is SshAuthConfig.KeyAuth -> {
-                            keyRef = "ssh_${tempHost.hostId}"
-                            sshKeyVault.storeKey(
-                                keyRef = keyRef,
-                                privateKeyPem = auth.privateKeyPem,
-                                passphrase = auth.passphrase,
-                                publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
-                            )
+                            val providedNewKey = draft.generatedKeypair != null || !draft.importedPrivateKeyPem.isNullOrBlank()
+                            if (providedNewKey || existingHost?.vaultKeyRef == null) {
+                                keyRef = "ssh_${tempHost.hostId}"
+                                sshKeyVault.storeKey(
+                                    keyRef = keyRef,
+                                    privateKeyPem = auth.privateKeyPem,
+                                    passphrase = auth.passphrase,
+                                    publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
+                                )
+                            } else {
+                                keyRef = existingHost.vaultKeyRef
+                            }
                         }
-                        SshAuthConfig.TailscaleSsh -> Unit
+                        SshAuthConfig.TailscaleSsh -> {
+                            existingHost?.vaultKeyRef?.let { sshKeyVault.deleteKey(it) }
+                        }
                     }
                     remoteHostStore.upsertHost(
                         tempHost.copy(
@@ -783,7 +808,7 @@ class AgyntViewModel internal constructor(
                     )
                     refreshRemoteData()
                 }
-                _statusMessage.value = "Verified & saved ${tempHost.label} (agy ${result.agyVersion})."
+                _statusMessage.value = "Verified & saved ${tempHost.label}."
             }
         }
     }
@@ -806,9 +831,9 @@ class AgyntViewModel internal constructor(
                     )
                     refreshRemoteData()
                 }
-                _statusMessage.value = "${host.label} ready (agy ${res.agyVersion})."
+                _statusMessage.value = "${host.label} ready."
             } else {
-                _statusMessage.value = res.errorMessage ?: "Verification failed on leg ${res.errorLeg}."
+                _statusMessage.value = res.errorMessage ?: "Verification failed on step ${res.errorLeg}."
             }
         }
     }
@@ -3836,11 +3861,19 @@ class AgyntViewModel internal constructor(
 
     fun markNotificationsPrompted() = preferences.markNotificationsPrompted()
 
-    private suspend fun resolveDraftAuth(draft: HostDraftRequest): SshAuthConfig? = withContext(Dispatchers.IO) {
+    private suspend fun resolveDraftAuth(
+        draft: HostDraftRequest,
+        existingHost: RemoteHostRecord? = null,
+    ): SshAuthConfig? = withContext(Dispatchers.IO) {
+        val matchingHost = existingHost?.takeIf { it.authType == draft.authType }
         when (draft.authType) {
             RemoteHostRecord.AUTH_TAILSCALE_SSH -> SshAuthConfig.TailscaleSsh
-            RemoteHostRecord.AUTH_ED25519_GENERATED -> draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
-            RemoteHostRecord.AUTH_IMPORTED_KEY -> draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
+            RemoteHostRecord.AUTH_ED25519_GENERATED ->
+                draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
+                    ?: matchingHost?.let { loadAuthForHost(it) }
+            RemoteHostRecord.AUTH_IMPORTED_KEY ->
+                draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
+                    ?: matchingHost?.let { loadAuthForHost(it) }
             else -> null
         }
     }

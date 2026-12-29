@@ -1,6 +1,7 @@
 package us.snakepit.agynt.ui
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -82,6 +84,7 @@ import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -101,6 +104,7 @@ fun OnboardingScreen(
     remoteHostCount: Int,
     statusMessage: String?,
     probeInProgress: Boolean,
+    probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?,
     onToggleDisableSeccomp: (Boolean) -> Unit,
@@ -128,6 +132,7 @@ fun OnboardingScreen(
             remoteHostCount = remoteHostCount,
             statusMessage = statusMessage,
             probeInProgress = probeInProgress,
+            probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             pendingTofuFingerprint = pendingTofuFingerprint,
             onToggleToolGroup = onToggleToolGroup,
@@ -248,23 +253,23 @@ fun OnboardingScreen(
                 )
                 SetupInfoRow(
                     icon = Icons.Rounded.Terminal,
-                    title = "Private Linux environment (~35 MB)",
-                    description = "Sets up a lightweight Debian arm64 runtime inside private app storage using proot. No root, ADB, or desktop server needed.",
+                    title = "Private on-device environment (~35 MB)",
+                    description = "Sets up a self-contained assistant workspace in private app storage. No root access or desktop server needed.",
                 )
                 SetupInfoRow(
                     icon = Icons.Rounded.CloudDownload,
-                    title = "Official Antigravity CLI (~360 MB)",
-                    description = "Downloads Google's unmodified agy binary directly from antigravity.google at setup time (never bundled or altered by Agynt).",
+                    title = "Official Google Antigravity engine (~360 MB)",
+                    description = "Downloads Google's official assistant engine directly from antigravity.google during setup.",
                 )
                 SetupInfoRow(
                     icon = Icons.Rounded.Lock,
-                    title = "Google Sign-In owned by agy",
-                    description = "You'll sign in through Google's official browser flow (agy login --no-browser). Agynt never reads, copies, or stores your OAuth tokens.",
+                    title = "Private Google Sign-In",
+                    description = "You'll sign in directly through Google in your browser. Agynt never sees, copies, or stores your sign-in credentials.",
                 )
                 SetupInfoRow(
                     icon = Icons.Rounded.FolderOpen,
                     title = "Storage & Wi-Fi (~700–800 MB total)",
-                    description = "Seeds a transparent Markdown workspace (SOUL.md, USER.md, MEMORY.md) on-device. First-time setup downloads ~400 MB over Wi-Fi in 1–2 minutes.",
+                    description = "Creates your editable personal memory and notes on this device. First-time setup downloads ~400 MB over Wi-Fi in 1–2 minutes.",
                 )
             }
 
@@ -310,11 +315,11 @@ fun OnboardingScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 LegRow(
-                    title = "Preparing Debian arm64 environment",
+                    title = "Preparing on-device environment",
                     subtitle = when (bootstrapState) {
-                        is BootstrapState.DownloadingRootfs -> "Downloading ${bootstrapState.distroName} (${(bootstrapState.progress * 100).toInt()}%)"
-                        is BootstrapState.ExtractingRootfs -> "Extracting rootfs (${(bootstrapState.progress * 100).toInt()}%)"
-                        else -> if (rootfsDone) "Verified and ready" else "Runs unprivileged via proot"
+                        is BootstrapState.DownloadingRootfs -> "Downloading environment (${(bootstrapState.progress * 100).toInt()}%)"
+                        is BootstrapState.ExtractingRootfs -> "Unpacking environment (${(bootstrapState.progress * 100).toInt()}%)"
+                        else -> if (rootfsDone) "Verified and ready" else "Stored privately on your phone"
                     },
                     done = rootfsDone,
                     active = bootstrapState is BootstrapState.DownloadingRootfs || bootstrapState is BootstrapState.ExtractingRootfs,
@@ -325,17 +330,17 @@ fun OnboardingScreen(
                     },
                 )
                 LegRow(
-                    title = "Downloading official Antigravity CLI",
+                    title = "Downloading Antigravity engine",
                     subtitle = when (bootstrapState) {
-                        is BootstrapState.InstallingAgy -> bootstrapState.logTail.lineSequence().lastOrNull().orEmpty().ifBlank { "Installing agy..." }
-                        else -> if (agyDone) "Installed from Google (not bundled)" else "Downloaded directly from antigravity.google"
+                        is BootstrapState.InstallingAgy -> "Installing Antigravity..."
+                        else -> if (agyDone) "Installed from Google" else "Downloaded directly from antigravity.google"
                     },
                     done = agyDone,
                     active = bootstrapState is BootstrapState.InstallingAgy,
                 )
                 LegRow(
                     title = "Setting up personal workspace & memory",
-                    subtitle = if (workspaceDone) "SOUL.md, USER.md, MEMORY.md ready" else "Transparent Markdown home in /root/agynt",
+                    subtitle = if (workspaceDone) "Personal memory and notes ready" else "Editable notes stored privately on your phone",
                     done = workspaceDone,
                     active = bootstrapState is BootstrapState.SeedingWorkspace,
                 )
@@ -345,7 +350,7 @@ fun OnboardingScreen(
                         is AuthUiState.AwaitingCode -> "Complete sign-in in browser and paste the code below"
                         is AuthUiState.Submitting -> "Verifying authorization code..."
                         is AuthUiState.Authenticated -> "Signed in"
-                        else -> if (bootstrapState is BootstrapState.AwaitingSignIn) "Official agy login --no-browser" else "Pending runtime setup"
+                        else -> if (bootstrapState is BootstrapState.AwaitingSignIn) "Sign in through your browser" else "Waiting for setup to finish"
                     },
                     done = authState is AuthUiState.Authenticated,
                     active = bootstrapState is BootstrapState.AwaitingSignIn,
@@ -414,7 +419,7 @@ fun OnboardingScreen(
                     color = colors.inkPrimary,
                 )
                 Text(
-                    text = "Agynt runs `agy login --no-browser` directly inside your on-device runtime and never reads or stores OAuth tokens.",
+                    text = "Sign in directly through Google in your browser. Your credentials stay private on your device.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                 )
@@ -450,7 +455,7 @@ fun OnboardingScreen(
 
                     is AuthUiState.Starting -> {
                         Text(
-                            text = "Requesting sign-in URL from agy...",
+                            text = "Opening Google sign-in...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
@@ -476,6 +481,32 @@ fun OnboardingScreen(
                             label = { Text("Authorization code") },
                             placeholder = { Text("Paste the code shown by Google") },
                             singleLine = true,
+                            trailingIcon = {
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        val clipText = cm?.primaryClip
+                                            ?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)
+                                            ?.coerceToText(context)
+                                            ?.toString()
+                                            ?.trim()
+                                        if (!clipText.isNullOrEmpty()) {
+                                            authCode = clipText
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentPaste,
+                                        contentDescription = null,
+                                        tint = colors.signalSky,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Paste", color = colors.signalSky)
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = colors.signalSky,
@@ -512,7 +543,7 @@ fun OnboardingScreen(
 
                     is AuthUiState.Submitting -> {
                         Text(
-                            text = "Submitting code to agy...",
+                            text = "Verifying your sign-in code...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
@@ -520,7 +551,7 @@ fun OnboardingScreen(
 
                     is AuthUiState.Authenticated -> {
                         Text(
-                            text = "Signed in! Starting local ACP session...",
+                            text = "Signed in! Starting your assistant...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.signalEmerald,
                         )
@@ -634,6 +665,7 @@ private fun MakeItYoursStep(
     remoteHostCount: Int,
     statusMessage: String?,
     probeInProgress: Boolean,
+    probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
@@ -995,6 +1027,7 @@ private fun MakeItYoursStep(
     if (showAddHostSheet) {
         AddRemoteHostSheet(
             probeInProgress = probeInProgress,
+            probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->

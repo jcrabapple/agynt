@@ -112,6 +112,7 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
+import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.security.StoredMcpSecret
@@ -274,6 +275,13 @@ fun MindScreen(
     ) {
         notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
     }
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AgyntNotifications.hasNotificationPermission(context)
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val scope = rememberCoroutineScope()
     var openMemoryJob by remember { mutableStateOf<Job?>(null) }
     var openSkillJob by remember { mutableStateOf<Job?>(null) }
@@ -351,7 +359,7 @@ fun MindScreen(
                     color = colors.inkPrimary,
                 )
                 Text(
-                    text = "Memory, preferences, and on-device runtime",
+                    text = "Memory, routines, and assistant settings",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                 )
@@ -893,7 +901,7 @@ fun MindScreen(
                         Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
                         val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
                         Text(
-                            text = if (quotaRefreshing) "Refreshing from local agy..." else age?.let { "Synced $it" } ?: "Tap refresh to read agy usage",
+                            text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -1052,7 +1060,7 @@ fun MindScreen(
                 }
                 if (routines.isEmpty()) {
                     Text(
-                        text = "Schedule recurring check-ins like a Morning Briefing. Replies starting with [SILENT] skip notifications.",
+                        text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkMuted,
                     )
@@ -1111,8 +1119,13 @@ fun MindScreen(
                                         AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
                                     }
                                 }
+                                val statusPrefix = when (rt.lastStatus) {
+                                    "error" -> "Failed"
+                                    "silent" -> "Quiet run"
+                                    else -> "Last run"
+                                }
                                 Text(
-                                    text = "${rt.lastStatus ?: "last"}: $displayedSummary",
+                                    text = "$statusPrefix: $displayedSummary",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (rt.lastStatus == "error") colors.signalCrimson else colors.inkSecondary,
                                     maxLines = 3,
@@ -1209,7 +1222,7 @@ fun MindScreen(
                             Text(
                                 text = when {
                                     activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
-                                    ntfyConnected -> "Connected (SSE stream)"
+                                    ntfyConnected -> "Connected (live updates)"
                                     ntfyEnabled -> "Connecting..."
                                     else -> "Disabled (optional)"
                                 },
@@ -1287,7 +1300,10 @@ fun MindScreen(
                                 )
                             }
                             Button(
-                                onClick = onAutoConfigureNtfy,
+                                onClick = {
+                                    requestNotificationsIfNeeded()
+                                    onAutoConfigureNtfy()
+                                },
                                 shape = AgyntShapes.pill,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             ) {
@@ -1318,7 +1334,7 @@ fun MindScreen(
                     OutlinedTextField(
                         value = ntfyTokenDraft,
                         onValueChange = { ntfyTokenDraft = it },
-                        label = { Text(if (hasNtfyToken) "Bearer token (saved in KeyStore — blank keeps)" else "Bearer token (optional)") },
+                        label = { Text(if (hasNtfyToken) "Bearer token (saved securely — blank keeps)" else "Bearer token (optional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1328,6 +1344,7 @@ fun MindScreen(
                     ) {
                         Button(
                             onClick = {
+                                if (ntfyEnabledDraft) requestNotificationsIfNeeded()
                                 onSaveNtfyConfig(
                                     ntfyEnabledDraft,
                                     ntfyServerDraft,
@@ -1418,7 +1435,7 @@ fun MindScreen(
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "Shows an ongoing notification while a turn runs to protect proot from being killed.",
+                            text = "Shows an ongoing notification while a task runs so Android keeps it active.",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -1524,7 +1541,7 @@ fun MindScreen(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Idle runtime auto-sleep",
+                        text = "Idle assistant auto-sleep",
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.inkPrimary,
                     )
@@ -1549,7 +1566,7 @@ fun MindScreen(
                     ) {
                         Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Sleep Runtime Now")
+                        Text("Put Assistant to Sleep")
                     }
                 }
             }
@@ -1572,13 +1589,13 @@ fun MindScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Phone Tools (MCP)",
+                            text = "Phone Tools",
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = if (mcpPort > 0) "Loopback active · 127.0.0.1:$mcpPort" else "Loopback server stopped",
-                            style = AgyntTextStyles.monoMicro,
+                            text = if (mcpPort > 0) "On-device tools ready" else "On-device tools paused",
+                            style = MaterialTheme.typography.labelSmall,
                             color = if (mcpPort > 0) colors.signalEmerald else colors.inkMuted,
                         )
                     }
@@ -1681,12 +1698,17 @@ fun MindScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = rule.toolName,
-                                        style = AgyntTextStyles.monoMicro,
+                                        text = PhoneToolRegistry.displayNameForTool(rule.toolName),
+                                        style = MaterialTheme.typography.labelLarge,
                                         color = colors.inkPrimary,
                                     )
+                                    val scopeLabel = if (rule.scope.isBlank() || rule.scope == "*") {
+                                        "Always allowed"
+                                    } else {
+                                        "Always allowed · ${rule.scope}"
+                                    }
                                     Text(
-                                        text = "Always allowed · ${rule.scope}",
+                                        text = scopeLabel,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.inkMuted,
                                     )
@@ -1735,7 +1757,7 @@ fun MindScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Runtime & Storage",
+                    text = "Assistant & Storage",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
                 )
@@ -1747,10 +1769,10 @@ fun MindScreen(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    StorageRow("agy version", bootstrapState.agyVersion)
-                    StorageRow("Debian rootfs", formatMb(storage.rootfsBytes))
-                    StorageRow("agy binary", formatMb(storage.agyBinaryBytes))
-                    StorageRow("Old agy backups", formatMb(storage.oldBackupsBytes))
+                    StorageRow("Assistant version", bootstrapState.agyVersion)
+                    StorageRow("System files", formatMb(storage.rootfsBytes))
+                    StorageRow("Assistant engine", formatMb(storage.agyBinaryBytes))
+                    StorageRow("Old backups", formatMb(storage.oldBackupsBytes))
                     StorageRow("Home & memory", formatMb(storage.homeBytes))
                     StorageRow("Cache", formatMb(storage.cacheBytes))
                     StorageRow("Total", formatMb(storage.totalBytes))
@@ -1768,7 +1790,7 @@ fun MindScreen(
                     ) {
                         Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Update agy")
+                        Text("Check for Updates")
                     }
                     OutlinedButton(
                         onClick = onPruneBackups,
@@ -2243,7 +2265,7 @@ fun MindScreen(
             title = { Text("Enable Screen Automation?", color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Optional Tier 3 tools let your on-device Agynt read the active screen layout and tap, type, scroll, or launch apps.\n\n" +
+                    "Optional screen tools let Agynt read what's on your screen and tap, type, scroll, or open apps.\n\n" +
                         "Privacy guarantees:\n" +
                         "• Read strictly on demand when you ask (no background scraping)\n" +
                         "• Password and PIN fields are automatically redacted\n" +
@@ -2329,6 +2351,7 @@ fun MindScreen(
                 historyRoutine = rt
             },
             onSave = { draft ->
+                requestNotificationsIfNeeded()
                 onSaveRoutine(draft)
                 showRoutineEditorSheet = false
             },
@@ -2432,10 +2455,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { showUpdateConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Update Antigravity CLI?", color = colors.inkPrimary) },
+            title = { Text("Update Assistant?", color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Runs `agy update` inside the on-device Debian runtime, verifies the new binary, and prunes old backup files.",
+                    "Downloads and installs the latest on-device assistant update, verifies it, and clears old backups.",
                     color = colors.inkSecondary,
                 )
             },

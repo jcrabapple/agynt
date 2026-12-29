@@ -227,10 +227,8 @@ object RoutineSchedule {
         schedule: String,
         nowMs: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneId.systemDefault(),
-    ): Long {
-        return computeNextTriggerMsOrNull(schedule, nowMs, zoneId)
-            ?: throw IllegalArgumentException(validate(schedule) ?: "Invalid routine schedule: $schedule")
-    }
+    ): Long = computeNextTriggerMsOrNull(schedule, nowMs, zoneId)
+        ?: throw IllegalArgumentException(validate(schedule) ?: "Invalid routine schedule: $schedule")
 
     fun formatScheduleLabel(schedule: String): String {
         val spec = parseOrNull(schedule) ?: return schedule.trim().ifEmpty { "Invalid schedule" }

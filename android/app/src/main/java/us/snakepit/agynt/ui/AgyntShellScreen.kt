@@ -62,6 +62,7 @@ import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
@@ -112,6 +113,7 @@ fun OnboardingRoute(
         val remoteHosts by vm.remoteHosts.collectAsState()
         val statusMessage by vm.statusMessage.collectAsState()
         val probeInProgress by vm.probeInProgress.collectAsState()
+        val probeProgress by vm.probeProgress.collectAsState()
         val lastProbeResult by vm.lastProbeResult.collectAsState()
         val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
 
@@ -127,6 +129,7 @@ fun OnboardingRoute(
             remoteHostCount = remoteHosts.size,
             statusMessage = statusMessage,
             probeInProgress = probeInProgress,
+            probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             pendingTofuFingerprint = pendingTofuFingerprint,
             onToggleDisableSeccomp = vm::setDisableSeccomp,
@@ -252,7 +255,6 @@ private fun AgyntTabsRoute(
     ) {
         when (currentTab) {
             AgyntTab.CHAT -> ChatsHubRoute(
-                agyVersion = bootstrapState.agyVersion,
                 vm = vm,
                 onStartVoiceMode = onStartVoiceMode,
                 onVoiceRecoveryAction = onVoiceRecoveryAction,
@@ -505,7 +507,6 @@ private fun ChatComposerRoute(
 
 @Composable
 private fun ChatsHubRoute(
-    agyVersion: String,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
@@ -536,7 +537,6 @@ private fun ChatsHubRoute(
     }
 
     ChatsHubScreen(
-        agyVersion = agyVersion,
         runtimeAwake = runtimeAwake,
         conversations = conversations,
         personas = personas,
@@ -573,6 +573,7 @@ private fun ProjectsRoute(
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val projectConversations by vm.projectConversations.collectAsState()
     val probeInProgress by vm.probeInProgress.collectAsState()
+    val probeProgress by vm.probeProgress.collectAsState()
     val lastProbeResult by vm.lastProbeResult.collectAsState()
     val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
     val browsingHost by vm.browsingHost.collectAsState()
@@ -594,6 +595,7 @@ private fun ProjectsRoute(
         pinnedProjects = pinnedProjects,
         projectConversations = projectConversations,
         probeInProgress = probeInProgress,
+        probeProgress = probeProgress,
         lastProbeResult = lastProbeResult,
         pendingTofuFingerprint = pendingTofuFingerprint,
         browsingHost = browsingHost,

@@ -571,6 +571,74 @@ class AgyntAndroidMcpServerTest {
         }
     }
 
+    @Test
+    fun formatsActionGuardsAndSavedAllowRuleNamesInPlainLanguage() = runBlocking {
+        val backend = FakeBackend().apply {
+            nodes = mapOf(
+                "n_confirm" to UiNodeSummary("n_confirm", "android.widget.Button", "Confirm Payment", "", "com.example.shop", true, false, false, false, "[0,0][100,100]"),
+            )
+        }
+        val broker = ActionGuardBroker(hasAllowRule = { false }, saveAllowRule = {})
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { PhoneToolGroup.entries.toSet() },
+            actionGuardBroker = broker,
+            zoneIdProvider = { java.time.ZoneId.of("America/New_York") },
+        )
+
+        // Calendar event formats UTC ISO timestamp in local timezone (America/New_York EDT = UTC-4 -> 3:30 PM)
+        val startIso = "2026-05-14T19:30:00Z"
+        val calJob = async(Dispatchers.IO) {
+            registry.callTool(
+                "calendar_create_event",
+                buildJsonObject {
+                    put("title", "Design Sync")
+                    put("start_iso", startIso)
+                },
+            )
+        }
+        val calGuard = waitForPending(broker)
+        assertTrue("Expected local time in summary: ${calGuard.summary}", calGuard.summary.contains("3:30 PM"))
+        assertFalse("Should not expose raw ISO UTC string: ${calGuard.summary}", calGuard.summary.contains(startIso))
+        broker.resolve(calGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(calJob.await().isError)
+
+        // Remote dispatch uses plain mode label without ACP or agy server jargon
+        val dispatchJob = async(Dispatchers.IO) {
+            registry.callTool(
+                "dispatch_remote_task",
+                buildJsonObject {
+                    put("host_id", "devbox")
+                    put("workspace_path", "~/repo")
+                    put("prompt", "Run tests")
+                    put("background", false)
+                },
+            )
+        }
+        val dispatchGuard = waitForPending(broker)
+        assertTrue(dispatchGuard.summary.contains("Live interactive"))
+        assertFalse(dispatchGuard.summary.contains("ACP"))
+        assertFalse(dispatchGuard.summary.contains("agy server"))
+        broker.resolve(dispatchGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(dispatchJob.await().isError)
+
+        // Screen tap hides raw node ID and package name
+        val tapJob = async(Dispatchers.IO) {
+            registry.callTool("screen_tap", buildJsonObject { put("node_id", "n_confirm") })
+        }
+        val tapGuard = waitForPending(broker)
+        assertTrue(tapGuard.summary.contains("Confirm Payment"))
+        assertFalse(tapGuard.summary.contains("n_confirm"))
+        assertFalse(tapGuard.summary.contains("com.example.shop"))
+        broker.resolve(tapGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(tapJob.await().isError)
+
+        // Human-readable display names for Saved Allow Rules
+        assertEquals("Create calendar event", PhoneToolRegistry.displayNameForTool("calendar_create_event"))
+        assertEquals("Tap on screen", PhoneToolRegistry.displayNameForTool("screen_tap"))
+        assertEquals("Start remote project task", PhoneToolRegistry.displayNameForTool("dispatch_remote_task"))
+    }
+
     private fun newTestServer(
         scope: CoroutineScope,
         maxConcurrentConnections: Int = AgyntAndroidMcpServer.MAX_CONCURRENT_CONNECTIONS,

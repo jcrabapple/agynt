@@ -142,10 +142,13 @@ class SshClientManager {
         host: RemoteHostRecord,
         auth: SshAuthConfig,
         acceptUnknownFingerprint: String? = null,
+        onProgress: ((SshProbeProgress) -> Unit)? = null,
     ): SshProbeResult = withContext(Dispatchers.IO) {
+        onProgress?.invoke(SshProbeProgress(leg1 = ProbeLegState.RUNNING))
         val (session, fp) = try {
             openSession(host, auth, acceptUnknownFingerprint)
         } catch (unverified: HostKeyUnverifiedException) {
+            onProgress?.invoke(SshProbeProgress(leg1 = ProbeLegState.FAILED))
             return@withContext SshProbeResult(
                 leg1Ok = false,
                 hostKeySha256 = unverified.fingerprintSha256,
@@ -154,23 +157,35 @@ class SshClientManager {
                 errorMessage = unverified.message,
             )
         } catch (mismatch: HostKeyMismatchException) {
+            onProgress?.invoke(SshProbeProgress(leg1 = ProbeLegState.FAILED))
             return@withContext SshProbeResult(
                 leg1Ok = false,
                 hostKeySha256 = mismatch.actualSha256,
                 hostKeyType = mismatch.keyType,
                 errorLeg = 1,
-                errorMessage = mismatch.message,
+                errorMessage = "The host's SSH key changed since it was last saved. Verify the machine wasn't replaced or tampered with before trusting the new key.",
+                technicalDetails = mismatch.message,
             )
         } catch (t: Throwable) {
+            onProgress?.invoke(SshProbeProgress(leg1 = ProbeLegState.FAILED))
+            val raw = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
             return@withContext SshProbeResult(
                 leg1Ok = false,
                 errorLeg = 1,
-                errorMessage = SecretRedactor.redact(t.message ?: t::class.java.simpleName),
+                errorMessage = formatSshError(t, host, auth),
+                technicalDetails = raw,
             )
         }
 
         try {
             // Leg 2: Probe agy path, version, and sign-in status
+            onProgress?.invoke(
+                SshProbeProgress(
+                    leg1 = ProbeLegState.PASSED,
+                    leg2 = ProbeLegState.RUNNING,
+                    leg3 = ProbeLegState.PENDING,
+                ),
+            )
             val probeCmd = buildString {
                 append(REMOTE_PATH_EXPORT)
                 append("AGY=$(command -v agy || echo \"\$HOME/.local/bin/agy\"); ")
@@ -181,21 +196,38 @@ class SshClientManager {
             }
             val leg2 = execOnSession(session, probeCmd, timeoutMs = 15_000L)
             if (leg2.exitCode == 12 || leg2.stdout.contains("MISSING")) {
+                onProgress?.invoke(
+                    SshProbeProgress(
+                        leg1 = ProbeLegState.PASSED,
+                        leg2 = ProbeLegState.FAILED,
+                        leg3 = ProbeLegState.PENDING,
+                    ),
+                )
                 return@withContext SshProbeResult(
                     leg1Ok = true,
                     leg2Ok = false,
                     hostKeySha256 = fp,
                     errorLeg = 2,
-                    errorMessage = "Could not find executable `agy` on remote host PATH or ~/.local/bin/agy.",
+                    errorMessage = "Antigravity CLI was not found on this host. Install it on the remote machine and try again.",
+                    technicalDetails = "Executable not found on PATH or ~/.local/bin/agy.",
                 )
             }
             if (leg2.exitCode != 0) {
+                onProgress?.invoke(
+                    SshProbeProgress(
+                        leg1 = ProbeLegState.PASSED,
+                        leg2 = ProbeLegState.FAILED,
+                        leg3 = ProbeLegState.PENDING,
+                    ),
+                )
+                val stderr = SecretRedactor.redact(leg2.stderr.ifBlank { "Exit code ${leg2.exitCode}" })
                 return@withContext SshProbeResult(
                     leg1Ok = true,
                     leg2Ok = false,
                     hostKeySha256 = fp,
                     errorLeg = 2,
-                    errorMessage = SecretRedactor.redact(leg2.stderr.ifBlank { "agy probe failed (exit ${leg2.exitCode})" }),
+                    errorMessage = "Connected over SSH, but the remote engine check failed. Confirm Antigravity is installed and runnable for ${host.username}.",
+                    technicalDetails = stderr,
                 )
             }
 
@@ -210,16 +242,31 @@ class SshClientManager {
                 }
             }
             if (agyVer.isBlank()) {
+                onProgress?.invoke(
+                    SshProbeProgress(
+                        leg1 = ProbeLegState.PASSED,
+                        leg2 = ProbeLegState.FAILED,
+                        leg3 = ProbeLegState.PENDING,
+                    ),
+                )
                 return@withContext SshProbeResult(
                     leg1Ok = true,
                     leg2Ok = false,
                     hostKeySha256 = fp,
                     detectedAgyBin = agyBin,
                     errorLeg = 2,
-                    errorMessage = "Found agy at $agyBin, but `agy --version` returned no output.",
+                    errorMessage = "Found Antigravity on this host, but it did not report a version. Try reinstalling or updating it on the remote machine.",
+                    technicalDetails = "Path: $agyBin",
                 )
             }
             if (!signedIn) {
+                onProgress?.invoke(
+                    SshProbeProgress(
+                        leg1 = ProbeLegState.PASSED,
+                        leg2 = ProbeLegState.FAILED,
+                        leg3 = ProbeLegState.PENDING,
+                    ),
+                )
                 return@withContext SshProbeResult(
                     leg1Ok = true,
                     leg2Ok = false,
@@ -228,24 +275,48 @@ class SshClientManager {
                     agyVersion = agyVer,
                     agySignedIn = false,
                     errorLeg = 2,
-                    errorMessage = "Found agy $agyVer, but host is not signed in. Run `agy login` on the host first.",
+                    errorMessage = "Antigravity ($agyVer) is installed, but this host is not signed in. Sign in on the remote machine first, then try again.",
                 )
             }
 
             // Leg 3: ACP initialize handshake
+            onProgress?.invoke(
+                SshProbeProgress(
+                    leg1 = ProbeLegState.PASSED,
+                    leg2 = ProbeLegState.PASSED,
+                    leg3 = ProbeLegState.RUNNING,
+                ),
+            )
             val acpVersion = runAcpInitializeProbe(session, agyBin)
-                ?: return@withContext SshProbeResult(
-                    leg1Ok = true,
-                    leg2Ok = true,
-                    leg3Ok = false,
-                    hostKeySha256 = fp,
-                    detectedAgyBin = agyBin,
-                    agyVersion = agyVer,
-                    agySignedIn = true,
-                    errorLeg = 3,
-                    errorMessage = "`agy acp --stdio` did not respond to ACP initialize.",
-                )
+                ?: run {
+                    onProgress?.invoke(
+                        SshProbeProgress(
+                            leg1 = ProbeLegState.PASSED,
+                            leg2 = ProbeLegState.PASSED,
+                            leg3 = ProbeLegState.FAILED,
+                        ),
+                    )
+                    return@withContext SshProbeResult(
+                        leg1Ok = true,
+                        leg2Ok = true,
+                        leg3Ok = false,
+                        hostKeySha256 = fp,
+                        detectedAgyBin = agyBin,
+                        agyVersion = agyVer,
+                        agySignedIn = true,
+                        errorLeg = 3,
+                        errorMessage = "Could not start a live session on this host. Make sure Antigravity is up to date on the remote machine.",
+                        technicalDetails = "Remote live session initialize handshake timed out or returned no response.",
+                    )
+                }
 
+            onProgress?.invoke(
+                SshProbeProgress(
+                    leg1 = ProbeLegState.PASSED,
+                    leg2 = ProbeLegState.PASSED,
+                    leg3 = ProbeLegState.PASSED,
+                ),
+            )
             SshProbeResult(
                 leg1Ok = true,
                 leg2Ok = true,
@@ -523,6 +594,48 @@ class SshClientManager {
     companion object {
         const val REMOTE_PATH_EXPORT =
             "export PATH=\"\$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH\"; "
+
+        fun formatSshError(t: Throwable, host: RemoteHostRecord, auth: SshAuthConfig): String {
+            val combined = buildString {
+                var cur: Throwable? = t
+                while (cur != null) {
+                    append(cur::class.java.simpleName)
+                    append(": ")
+                    append(cur.message.orEmpty())
+                    append('\n')
+                    cur = cur.cause
+                }
+            }.lowercase()
+
+            return when {
+                "auth fail" in combined || "userauth fail" in combined || "auth cancel" in combined -> {
+                    if (auth is SshAuthConfig.TailscaleSsh) {
+                        "Tailscale SSH authentication failed for ${host.username}@${host.hostname}. Confirm Tailscale is connected on both devices and Tailscale SSH is enabled on the host."
+                    } else {
+                        "Authentication failed for ${host.username}@${host.hostname}. Make sure your public key is added to ~/.ssh/authorized_keys on the host and your username is correct."
+                    }
+                }
+                "invalid privatekey" in combined || "passphrase" in combined || "decrypt" in combined -> {
+                    "Could not unlock the SSH private key. Check that the key format is valid and the passphrase is correct."
+                }
+                "unknownhostexception" in combined || "name or service not known" in combined || "nodename nor servname" in combined -> {
+                    "Could not find \"${host.hostname}\". Check the hostname or IP address and your Wi-Fi or VPN connection."
+                }
+                "connection refused" in combined || "econnrefused" in combined -> {
+                    "Connection refused on ${host.hostname}:${host.port}. Make sure the SSH server is running and port ${host.port} is open."
+                }
+                "timed out" in combined || "timeout" in combined || "sockettimeoutexception" in combined -> {
+                    "Connection to ${host.hostname}:${host.port} timed out. Make sure the host is awake, reachable on your network, and not blocked by a firewall."
+                }
+                "network is unreachable" in combined || "no route to host" in combined || "enetunreach" in combined || "ehostunreach" in combined -> {
+                    "Could not reach ${host.hostname}. Check your Wi-Fi, mobile data, or VPN connection."
+                }
+                else -> {
+                    val redacted = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
+                    "Could not connect to ${host.hostname}:${host.port}. $redacted"
+                }
+            }
+        }
     }
 }
 

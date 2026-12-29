@@ -71,7 +71,6 @@ import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
 @Composable
 fun ChatsHubScreen(
-    agyVersion: String,
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
     personas: List<PersonaRecord> = emptyList(),
@@ -140,9 +139,9 @@ fun ChatsHubScreen(
                     )
                     Text(
                         text = if (runtimeAwake) {
-                            "On Device · agy $agyVersion · Running"
+                            "On Device · Active"
                         } else {
-                            "On Device · agy $agyVersion · Sleeping"
+                            "On Device · Ready"
                         },
                         style = AgyntTextStyles.monoMicro,
                         color = colors.inkSecondary,

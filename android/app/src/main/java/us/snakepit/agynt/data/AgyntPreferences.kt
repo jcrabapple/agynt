@@ -14,11 +14,11 @@ enum class PhoneToolGroup(
     val label: String,
     val description: String,
 ) {
-    DEVICE_AND_NOTES("device_notes", "Device, Notes & Reminders", "Battery/network status, memory search, notes, reminders, and share inbox"),
-    CLIPBOARD("clipboard", "Clipboard", "Read clipboard (Tier 1) and write with approval (Tier 2)"),
-    CALENDAR("calendar", "Calendar", "Read events (Tier 1) and create events with approval (Tier 2)"),
-    ANDROID_INTENTS("intents", "Actions & Notifications", "Open links, draft emails/SMS, and post notifications with approval"),
-    ACCESSIBILITY("accessibility", "Screen Automation (Tier 3)", "Opt-in Accessibility Service to read UI, launch apps, and tap/type/scroll with approval guards"),
+    DEVICE_AND_NOTES("device_notes", "Device, Notes & Reminders", "Battery and network status, memory search, notes, reminders, and shared items"),
+    CLIPBOARD("clipboard", "Clipboard", "Read clipboard and copy text with your approval"),
+    CALENDAR("calendar", "Calendar", "Read upcoming events and create new events with your approval"),
+    ANDROID_INTENTS("intents", "Actions & Notifications", "Open links, draft emails or texts, and post notifications with your approval"),
+    ACCESSIBILITY("accessibility", "Screen Automation", "Optional Accessibility Service to read the screen, open apps, and tap, type, or scroll with your approval"),
 }
 
 class AgyntPreferences internal constructor(

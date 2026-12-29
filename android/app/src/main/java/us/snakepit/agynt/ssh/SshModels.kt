@@ -31,6 +31,19 @@ class HostKeyMismatchException(
     val keyType: String,
 ) : SecurityException("SSH host key MISMATCH ($keyType): expected $expectedSha256, got $actualSha256")
 
+enum class ProbeLegState {
+    PENDING,
+    RUNNING,
+    PASSED,
+    FAILED,
+}
+
+data class SshProbeProgress(
+    val leg1: ProbeLegState = ProbeLegState.PENDING,
+    val leg2: ProbeLegState = ProbeLegState.PENDING,
+    val leg3: ProbeLegState = ProbeLegState.PENDING,
+)
+
 data class SshProbeResult(
     val leg1Ok: Boolean,
     val leg2Ok: Boolean = false,
@@ -43,6 +56,7 @@ data class SshProbeResult(
     val acpServerVersion: String? = null,
     val errorLeg: Int? = null,
     val errorMessage: String? = null,
+    val technicalDetails: String? = null,
 ) {
     val allOk: Boolean
         get() = leg1Ok && leg2Ok && leg3Ok
