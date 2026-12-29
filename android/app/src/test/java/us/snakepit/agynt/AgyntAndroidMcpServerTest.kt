@@ -33,6 +33,10 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
 import us.snakepit.agynt.mcp.PhoneToolBackend
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.net.Socket
 
 class AgyntAndroidMcpServerTest {
 
@@ -336,6 +340,274 @@ class AgyntAndroidMcpServerTest {
         broker.resolve(scrollGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
         assertFalse(validScroll.await().isError)
         assertTrue("screen_scroll:DOWN" in backend.calls)
+    }
+
+    @Test
+    fun rejectsExcessiveHeaderCountAndHeaderBytesWith431() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = newTestServer(scope)
+        server.start()
+        try {
+            // Reproducer: 1,500 distinct headers (~182 KiB) without Authorization
+            val reproducer = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                for (i in 0 until 1500) {
+                    append("X-Test-Header-").append(i).append(": ").append("A".repeat(100)).append("\r\n")
+                }
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected 431 for 1500 headers",
+                sendRawHttpRequest(server.port, reproducer).startsWith("HTTP/1.1 431 Request Header Fields Too Large"),
+            )
+
+            // Header count just over MAX_HEADER_COUNT (65 headers)
+            val tooManyHeaders = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                for (i in 0..AgyntAndroidMcpServer.MAX_HEADER_COUNT) {
+                    append("X-H-").append(i).append(": v\r\n")
+                }
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected 431 for ${AgyntAndroidMcpServer.MAX_HEADER_COUNT + 1} headers",
+                sendRawHttpRequest(server.port, tooManyHeaders).startsWith("HTTP/1.1 431 Request Header Fields Too Large"),
+            )
+
+            // Cumulative header bytes over MAX_HEADER_BYTES across a few headers
+            val tooManyHeaderBytes = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                for (i in 0 until 4) {
+                    append("X-Big-").append(i).append(": ").append("B".repeat(9 * 1024)).append("\r\n")
+                }
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected 431 for >32 KiB cumulative headers",
+                sendRawHttpRequest(server.port, tooManyHeaderBytes).startsWith("HTTP/1.1 431 Request Header Fields Too Large"),
+            )
+
+            // Single header line over MAX_HEADER_BYTES
+            val singleGiantHeader = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("X-Giant: ").append("C".repeat(40 * 1024)).append("\r\n")
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected 431 for single >32 KiB header",
+                sendRawHttpRequest(server.port, singleGiantHeader).startsWith("HTTP/1.1 431 Request Header Fields Too Large"),
+            )
+
+            // Valid authenticated request with mixed-case headers still succeeds
+            val pingBody = """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+            val validReq = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("aUtHoRiZaTiOn: Bearer ${server.bearerToken}\r\n")
+                append("cOnTeNt-LeNgTh: ${pingBody.toByteArray(Charsets.UTF_8).size}\r\n")
+                append("\r\n")
+                append(pingBody)
+            }
+            assertTrue(
+                "Expected 200 for valid mixed-case headers",
+                sendRawHttpRequest(server.port, validReq).startsWith("HTTP/1.1 200 OK"),
+            )
+        } finally {
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun rejectsUnauthenticatedAndNotFoundRequestsBeforeReadingBody() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = newTestServer(scope)
+        server.start()
+        try {
+            // Unauthenticated POST advertising 10 MiB body without sending any body bytes:
+            // must immediately return 401 without waiting for or allocating the body.
+            val unauthHugeBody = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("Content-Length: ${10 * 1024 * 1024}\r\n")
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected immediate 401 before reading oversized body",
+                sendRawHttpRequest(server.port, unauthHugeBody).startsWith("HTTP/1.1 401 Unauthorized"),
+            )
+
+            // Wrong path advertising 10 MiB body without sending body bytes:
+            // must immediately return 404 before reading body or checking auth.
+            val wrongPathHugeBody = buildString {
+                append("POST /wrong HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("Content-Length: ${10 * 1024 * 1024}\r\n")
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected immediate 404 before reading oversized body",
+                sendRawHttpRequest(server.port, wrongPathHugeBody).startsWith("HTTP/1.1 404 Not Found"),
+            )
+
+            // Authenticated POST advertising 10 MiB body still gets 413 Payload Too Large.
+            val authHugeBody = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("Authorization: Bearer ${server.bearerToken}\r\n")
+                append("Content-Length: ${10 * 1024 * 1024}\r\n")
+                append("\r\n")
+            }
+            assertTrue(
+                "Expected 413 for authenticated oversized body",
+                sendRawHttpRequest(server.port, authHugeBody).startsWith("HTTP/1.1 413 Payload Too Large"),
+            )
+        } finally {
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun capsConcurrentConnectionsAndReleasesPermits() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = newTestServer(scope)
+        server.start()
+        val heldSockets = mutableListOf<Socket>()
+        try {
+            repeat(AgyntAndroidMcpServer.MAX_CONCURRENT_CONNECTIONS) {
+                val s = Socket("127.0.0.1", server.port)
+                s.getOutputStream().write("POST /mcp".toByteArray(Charsets.ISO_8859_1))
+                s.getOutputStream().flush()
+                heldSockets.add(s)
+            }
+
+            // Wait until all MAX_CONCURRENT_CONNECTIONS permits are occupied and the next connection gets 503.
+            var saw503 = false
+            repeat(50) {
+                val resp = sendRawHttpRequest(
+                    server.port,
+                    "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\n\r\n",
+                )
+                if (resp.startsWith("HTTP/1.1 503 Service Unavailable")) {
+                    saw503 = true
+                    return@repeat
+                }
+                delay(20)
+            }
+            assertTrue("Expected 503 Service Unavailable when concurrency limit is saturated", saw503)
+
+            // Release all held connections and verify permits are returned cleanly.
+            heldSockets.forEach { runCatching { it.close() } }
+            heldSockets.clear()
+
+            val pingBody = """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+            val validReq = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("Authorization: Bearer ${server.bearerToken}\r\n")
+                append("Content-Length: ${pingBody.toByteArray(Charsets.UTF_8).size}\r\n")
+                append("\r\n")
+                append(pingBody)
+            }
+            var recovered = false
+            repeat(50) {
+                val resp = sendRawHttpRequest(server.port, validReq)
+                if (resp.startsWith("HTTP/1.1 200 OK")) {
+                    recovered = true
+                    return@repeat
+                }
+                delay(20)
+            }
+            assertTrue("Expected server to recover with 200 OK after permits are released", recovered)
+        } finally {
+            heldSockets.forEach { runCatching { it.close() } }
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun timesOutSlowPreAuthConnectionsAndReleasesPermit() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = newTestServer(
+            scope = scope,
+            maxConcurrentConnections = 1,
+            preAuthReadTimeoutMs = 200,
+        )
+        server.start()
+        try {
+            // Open an idle connection that never sends a request head; server must time out and close it.
+            Socket("127.0.0.1", server.port).use { idle ->
+                idle.soTimeout = 3_000
+                val firstByte = idle.getInputStream().read()
+                assertEquals(-1, firstByte)
+            }
+
+            // Permit must be released so the next authenticated request succeeds.
+            val pingBody = """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+            val validReq = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${server.port}\r\n")
+                append("Authorization: Bearer ${server.bearerToken}\r\n")
+                append("Content-Length: ${pingBody.toByteArray(Charsets.UTF_8).size}\r\n")
+                append("\r\n")
+                append(pingBody)
+            }
+            var recovered = false
+            repeat(50) {
+                val resp = sendRawHttpRequest(server.port, validReq)
+                if (resp.startsWith("HTTP/1.1 200 OK")) {
+                    recovered = true
+                    return@repeat
+                }
+                delay(20)
+            }
+            assertTrue("Expected 200 OK after slow pre-auth connection timed out", recovered)
+        } finally {
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    private fun newTestServer(
+        scope: CoroutineScope,
+        maxConcurrentConnections: Int = AgyntAndroidMcpServer.MAX_CONCURRENT_CONNECTIONS,
+        preAuthReadTimeoutMs: Int = AgyntAndroidMcpServer.PRE_AUTH_READ_TIMEOUT_MS,
+    ): AgyntAndroidMcpServer {
+        val backend = FakeBackend()
+        val broker = ActionGuardBroker(
+            hasAllowRule = { false },
+            saveAllowRule = {},
+        )
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.DEVICE_AND_NOTES) },
+            actionGuardBroker = broker,
+        )
+        return AgyntAndroidMcpServer(
+            toolRegistry = registry,
+            serverVersion = "0.1.0",
+            scope = scope,
+            maxConcurrentConnections = maxConcurrentConnections,
+            preAuthReadTimeoutMs = preAuthReadTimeoutMs,
+        )
+    }
+
+    private fun sendRawHttpRequest(port: Int, rawRequest: String): String {
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 3_000
+            try {
+                val out = socket.getOutputStream()
+                out.write(rawRequest.toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+            } catch (_: IOException) {
+                // Server may close the socket early after sending 431/503.
+            }
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.ISO_8859_1))
+            return reader.readLine().orEmpty()
+        }
     }
 
     private suspend fun waitForPending(broker: ActionGuardBroker): us.snakepit.agynt.mcp.PendingActionGuard {
