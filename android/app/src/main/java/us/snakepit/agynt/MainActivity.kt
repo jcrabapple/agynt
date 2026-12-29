@@ -18,6 +18,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import android.content.pm.PackageManager
@@ -123,6 +124,12 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 if (granted) {
                     vm.startVoiceMode()
+                } else {
+                    val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO,
+                    )
+                    vm.onAudioPermissionDenied(permanentlyDenied = !showRationale)
                 }
             }
             val startVoiceWithPermission: () -> Unit = {
@@ -273,6 +280,7 @@ class MainActivity : ComponentActivity() {
                         onSetShowVoicePicker = vm::setShowVoicePicker,
                         onSelectVoice = vm::selectVoice,
                         onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
+                        onRetryVoiceListening = vm::retryVoiceListening,
                         onVoiceRecoveryAction = { action ->
                             vm.dismissVoiceRecoveryBanner()
                             if (action == VoiceRecoveryAction.OPEN_SETTINGS) {

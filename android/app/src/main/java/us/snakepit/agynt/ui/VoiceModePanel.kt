@@ -54,6 +54,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.theme.AgyntShapes
@@ -127,6 +131,7 @@ fun VoiceModeCallPanel(
     onOpenVoicePicker: () -> Unit,
     onToggleMinimized: () -> Unit,
     onInterruptSpeaking: () -> Unit,
+    onRetryListening: () -> Unit = {},
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -251,74 +256,103 @@ fun VoiceModeCallPanel(
             }
         }
 
+        if (voiceState.minimized) {
+            if (voiceState.phase == VoiceModePhase.SPEAKING) {
+                HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+                VoiceInterruptButton(
+                    onClick = onInterruptSpeaking,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            } else if (voiceState.isRetryPaused) {
+                HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+                VoiceInlineRetryRow(
+                    errorMessage = voiceState.errorMessage ?: "Voice recognition paused.",
+                    onRetry = onRetryListening,
+                )
+            }
+        }
+
         if (!voiceState.minimized) {
             HorizontalDivider(thickness = 1.dp, color = colors.hairline)
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(
-                        enabled = voiceState.phase == VoiceModePhase.SPEAKING,
-                        onClick = onInterruptSpeaking,
-                    )
                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.height(26.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
-                    val energy = when (voiceState.phase) {
-                        VoiceModePhase.SPEAKING -> idleWave
-                        VoiceModePhase.LISTENING -> if (voiceState.micMuted) 0.15f else maxOf(0.25f, smoothRms)
-                        VoiceModePhase.PROCESSING -> idleWave * 0.6f
-                        else -> 0.2f
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.height(26.dp),
+                    ) {
+                        val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
+                        val energy = when (voiceState.phase) {
+                            VoiceModePhase.SPEAKING -> idleWave
+                            VoiceModePhase.LISTENING -> if (voiceState.micMuted) 0.15f else maxOf(0.25f, smoothRms)
+                            VoiceModePhase.PROCESSING -> idleWave * 0.6f
+                            else -> 0.2f
+                        }
+                        multipliers.forEach { mult ->
+                            val barDp = (6f + 18f * energy * mult).dp
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(barDp)
+                                    .clip(AgyntShapes.pill)
+                                    .background(speakerAccent),
+                            )
+                        }
                     }
-                    multipliers.forEach { mult ->
-                        val barDp = (6f + 18f * energy * mult).dp
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .height(barDp)
-                                .clip(AgyntShapes.pill)
-                                .background(speakerAccent),
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        val primaryLine = when {
+                            voiceState.errorMessage != null -> voiceState.errorMessage
+                            voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
+                            voiceState.phase == VoiceModePhase.SPEAKING && voiceState.lastSpokenReply.isNotBlank() ->
+                                voiceState.lastSpokenReply
+                            else -> voiceState.statusHint
+                        }
+                        Text(
+                            text = primaryLine,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        if (voiceState.phase != VoiceModePhase.SPEAKING && !voiceState.isRetryPaused) {
+                            val hintSub = when {
+                                voiceState.errorMessage != null -> voiceState.statusHint
+                                voiceState.phase == VoiceModePhase.PROCESSING &&
+                                    voiceState.statusHint.contains("approval", ignoreCase = true) ->
+                                    "Say \"allow\", \"deny\", or \"stop\""
+                                voiceState.phase == VoiceModePhase.PROCESSING ->
+                                    "Say \"stop\" to cancel · \"bye\" to end"
+                                else -> "Say \"bye\" to end voice chat"
+                            }
+                            Text(
+                                text = hintSub,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    val primaryLine = when {
-                        voiceState.errorMessage != null -> voiceState.errorMessage
-                        voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
-                        voiceState.phase == VoiceModePhase.SPEAKING && voiceState.lastSpokenReply.isNotBlank() ->
-                            voiceState.lastSpokenReply
-                        else -> voiceState.statusHint
-                    }
-                    Text(
-                        text = primaryLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val hintSub = when (voiceState.phase) {
-                        VoiceModePhase.SPEAKING -> "Tap here to interrupt and speak"
-                        VoiceModePhase.PROCESSING -> "Say \"stop\" to cancel · \"bye\" to end"
-                        else -> "Say \"bye\" to end voice chat"
-                    }
-                    Text(
-                        text = hintSub,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.inkMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (voiceState.phase == VoiceModePhase.SPEAKING) {
+                    VoiceInterruptButton(onClick = onInterruptSpeaking)
+                } else if (voiceState.isRetryPaused) {
+                    VoiceInlineRetryButton(onClick = onRetryListening)
                 }
             }
 
@@ -347,9 +381,14 @@ fun VoiceModeCallPanel(
                     onClick = onToggleAgentMuted,
                 )
 
+                val speedLabel = String.format(Locale.US, "%.2gx", voiceState.speed)
                 Box(
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "Speech speed $speedLabel. Tap to change."
+                            role = Role.Button
+                        }
                         .clickable(onClick = onCycleSpeed),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -358,11 +397,12 @@ fun VoiceModeCallPanel(
                             .height(34.dp)
                             .clip(AgyntShapes.pill)
                             .background(colors.stratumRaised)
-                            .padding(horizontal = 10.dp),
+                            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
+                            .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = String.format(Locale.US, "%.2gx", voiceState.speed),
+                            text = speedLabel,
                             style = AgyntTextStyles.monoMicro,
                             color = colors.signalSky,
                         )
@@ -377,6 +417,93 @@ fun VoiceModeCallPanel(
                     onClick = onOpenVoicePicker,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun VoiceInterruptButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.pill)
+            .background(colors.signalSkyDim)
+            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "Tap to interrupt",
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.signalSky,
+        )
+    }
+}
+
+@Composable
+private fun VoiceInlineRetryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.pill)
+            .background(colors.signalCrimsonDim)
+            .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.pill)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "Retry",
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.signalCrimson,
+        )
+    }
+}
+
+@Composable
+private fun VoiceInlineRetryRow(
+    errorMessage: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = errorMessage,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.signalCrimson,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onRetry,
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text("Retry", color = colors.signalCrimson)
         }
     }
 }
@@ -513,5 +640,5 @@ fun VoicePickerSheet(
 internal fun formatVoiceElapsed(totalSeconds: Long): String {
     val mins = totalSeconds / 60L
     val secs = totalSeconds % 60L
-    return String.format(Locale.US, "%d:%02d", mins, secs)
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
 }

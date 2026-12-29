@@ -186,6 +186,7 @@ fun ChatConsoleScreen(
     onSetShowVoicePicker: (Boolean) -> Unit,
     onSelectVoice: (String) -> Unit,
     onInterruptVoiceSpeaking: () -> Unit,
+    onRetryVoiceListening: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -534,12 +535,14 @@ fun ChatConsoleScreen(
                 )
             }
 
-            voiceRecoveryBanner?.let { banner ->
-                VoiceRecoveryBanner(
-                    banner = banner,
-                    onAction = { onVoiceRecoveryAction(banner.action) },
-                    onDismiss = onDismissVoiceRecoveryBanner,
-                )
+            if (!voiceState.isActive) {
+                voiceRecoveryBanner?.let { banner ->
+                    VoiceRecoveryBanner(
+                        banner = banner,
+                        onAction = { onVoiceRecoveryAction(banner.action) },
+                        onDismiss = onDismissVoiceRecoveryBanner,
+                    )
+                }
             }
             if (voiceState.isActive) {
                 VoiceModeCallPanel(
@@ -550,6 +553,7 @@ fun ChatConsoleScreen(
                     onOpenVoicePicker = { onSetShowVoicePicker(true) },
                     onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
                     onInterruptSpeaking = onInterruptVoiceSpeaking,
+                    onRetryListening = onRetryVoiceListening,
                     onEndCall = onStopVoiceMode,
                 )
             }
