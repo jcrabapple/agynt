@@ -676,7 +676,7 @@ private fun RemoteHostCard(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AddRemoteHostSheet(
+internal fun AddRemoteHostSheet(
     probeInProgress: Boolean,
     lastProbeResult: SshProbeResult?,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,

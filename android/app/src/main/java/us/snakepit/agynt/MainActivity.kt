@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
             val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
             val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
             val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+            val hasCompletedPersonalization by vm.hasCompletedPersonalization.collectAsState()
+            val backupSoulRestoreCount by vm.backupSoulRestoreCount.collectAsState()
             val permissionRules by vm.permissionRules.collectAsState()
             val pendingActionGuard by vm.pendingActionGuard.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
@@ -137,9 +139,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(bootstrapState is BootstrapState.Ready) {
+            val isAppReady = bootstrapState is BootstrapState.Ready && hasCompletedPersonalization
+
+            LaunchedEffect(isAppReady) {
                 if (
-                    bootstrapState is BootstrapState.Ready &&
+                    isAppReady &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     !AgyntNotifications.hasNotificationPermission(this@MainActivity) &&
                     !vm.hasPromptedNotifications
@@ -149,8 +153,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(bootstrapState is BootstrapState.Ready, pendingLaunchAction, pendingOpenConversationId) {
-                if (bootstrapState !is BootstrapState.Ready) return@LaunchedEffect
+            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId) {
+                if (!isAppReady) return@LaunchedEffect
                 val convId = pendingOpenConversationId
                 if (!convId.isNullOrBlank()) {
                     pendingOpenConversationId = null
@@ -177,7 +181,7 @@ class MainActivity : ComponentActivity() {
             }
 
             AgyntTheme(preset = themePreset) {
-                if (bootstrapState is BootstrapState.Ready) {
+                if (isAppReady) {
                     AgyntShellScreen(
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         currentTab = currentTab,
@@ -342,12 +346,28 @@ class MainActivity : ComponentActivity() {
                         authState = authState,
                         bootstrapLogs = bootstrapLogs,
                         disableSeccomp = disableSeccomp,
+                        enabledToolGroups = enabledToolGroups,
+                        backupSoulRestoreCount = backupSoulRestoreCount,
+                        remoteHostCount = remoteHosts.size,
+                        statusMessage = statusMessage,
+                        probeInProgress = probeInProgress,
+                        lastProbeResult = lastProbeResult,
+                        pendingTofuFingerprint = pendingTofuFingerprint,
                         onToggleDisableSeccomp = vm::setDisableSeccomp,
                         onBeginSetup = vm::startBootstrap,
                         onRetryBootstrap = vm::startBootstrap,
                         onStartSignIn = vm::startSignIn,
                         onSubmitAuthCode = vm::submitAuthCode,
                         onCancelSignIn = vm::cancelSignIn,
+                        onToggleToolGroup = vm::setToolGroupEnabled,
+                        onImportMemoryZip = vm::importMemoryZip,
+                        onGenerateEd25519Key = vm::generateEd25519Keypair,
+                        onVerifyAndSaveHost = vm::verifyAndSaveHost,
+                        onConfirmTofuAndSave = vm::confirmTofuAndSave,
+                        onDismissTofu = vm::dismissTofu,
+                        onClearProbeState = vm::clearProbeState,
+                        onApplyPersonalization = vm::applyPersonalization,
+                        onCompletePersonalization = vm::completePersonalization,
                     )
                 }
             }

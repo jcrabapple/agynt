@@ -1,6 +1,7 @@
 package us.snakepit.agynt.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,8 +20,12 @@ enum class PhoneToolGroup(
     ACCESSIBILITY("accessibility", "Screen Automation (Tier 3)", "Opt-in Accessibility Service to read UI, launch apps, and tap/type/scroll with approval guards"),
 }
 
-class AgyntPreferences(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class AgyntPreferences internal constructor(
+    private val prefs: SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
 
     private val _themePreset = MutableStateFlow(readThemePreset())
     val themePreset: StateFlow<AgyntThemePreset> = _themePreset.asStateFlow()
@@ -68,6 +73,11 @@ class AgyntPreferences(context: Context) {
 
     private val _voiceId = MutableStateFlow(prefs.getString(KEY_VOICE_ID, null))
     val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
+
+    private val _hasCompletedPersonalization = MutableStateFlow(
+        prefs.getBoolean(KEY_PERSONALIZATION_COMPLETED, false),
+    )
+    val hasCompletedPersonalization: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
 
     fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
@@ -195,6 +205,11 @@ class AgyntPreferences(context: Context) {
         hasPromptedNotifications = true
     }
 
+    fun setPersonalizationCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_PERSONALIZATION_COMPLETED, completed).apply()
+        _hasCompletedPersonalization.value = completed
+    }
+
     private fun readEnabledToolGroups(): Set<PhoneToolGroup> {
         val raw = prefs.getStringSet(KEY_TOOL_GROUPS, null) ?: return DEFAULT_TOOL_GROUPS
         return raw.mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }.toSet()
@@ -213,6 +228,7 @@ class AgyntPreferences(context: Context) {
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"
         private const val KEY_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
+        private const val KEY_PERSONALIZATION_COMPLETED = "has_completed_personalization"
         private const val KEY_NTFY_ENABLED = "ntfy_enabled"
         private const val KEY_NTFY_SERVER_URL = "ntfy_server_url"
         private const val KEY_NTFY_TOPIC = "ntfy_topic"

@@ -424,6 +424,10 @@ fun ChatConsoleScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkMuted,
                         )
+                        if (!isProjectMode && !isCloudMode) {
+                            Spacer(Modifier.height(16.dp))
+                            StarterPromptChips(onSelectPrompt = onSendPrompt)
+                        }
                     }
                 }
             }

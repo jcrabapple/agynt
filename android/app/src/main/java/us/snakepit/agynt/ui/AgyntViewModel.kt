@@ -36,8 +36,11 @@ import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.memory.AssistantTone
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -124,6 +127,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
+    val hasCompletedPersonalization: StateFlow<Boolean> = preferences.hasCompletedPersonalization
+    private val _backupSoulRestoreCount = MutableStateFlow(0)
+    val backupSoulRestoreCount: StateFlow<Int> = _backupSoulRestoreCount.asStateFlow()
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
     val ntfyTopic: StateFlow<String> = preferences.ntfyTopic
@@ -1652,11 +1658,41 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun importMemoryZip(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val count = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZip(it) }
+                val result = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZipDetailed(it) }
                     ?: throw IllegalStateException("Could not open selected zip file.")
                 _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Imported $count memory file(s)."
+                if (result.includesSoul) {
+                    _backupSoulRestoreCount.value += 1
+                }
+                _statusMessage.value = "Imported ${result.fileCount} memory file(s)."
             }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
+        }
+    }
+
+    fun completePersonalization() {
+        preferences.setPersonalizationCompleted(true)
+        _backupSoulRestoreCount.value = 0
+        _statusMessage.value = null
+    }
+
+    fun applyPersonalization(
+        assistantName: String,
+        tone: AssistantTone,
+        preserveRestoredSoul: Boolean = false,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!preserveRestoredSoul) {
+                runCatching {
+                    val soulMarkdown = AssistantWorkspaceManager.buildSoulMarkdown(assistantName, tone)
+                    workspaceManager.writeFile("SOUL.md", soulMarkdown)
+                    _memoryFiles.value = workspaceManager.listFiles()
+                }.onFailure {
+                    _statusMessage.value = it.message ?: "Could not save SOUL.md."
+                }
+            }
+            preferences.setPersonalizationCompleted(true)
+            _backupSoulRestoreCount.value = 0
+            _statusMessage.value = null
         }
     }
 
@@ -2064,6 +2100,19 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshAllData() {
         _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+        if (!preferences.hasCompletedPersonalization.value) {
+            val hasConversations = conversationStore.listConversations().isNotEmpty()
+            val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
+            if (
+                PersonalizationRules.shouldAutoCompleteForReturningUser(
+                    alreadyCompleted = false,
+                    hasSavedConversations = hasConversations,
+                    hasModifiedSoul = hasModifiedSoul,
+                )
+            ) {
+                preferences.setPersonalizationCompleted(true)
+            }
+        }
         refreshRemoteData()
         refreshRoutineData()
         refreshMemoryFiles()
