@@ -1,5 +1,6 @@
 package us.snakepit.agynt.memory
 
+import org.apache.commons.compress.archivers.zip.ZipFile
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -38,6 +39,8 @@ class AssistantWorkspaceManager(
         workspaceDir.mkdirs()
         File(workspaceDir, "daily").mkdirs()
         File(workspaceDir, "notes").mkdirs()
+        val skillsDir = File(workspaceDir, SKILLS_DIR)
+        skillsDir.mkdirs()
 
         val soul = File(workspaceDir, "SOUL.md")
         if (!soul.exists()) {
@@ -50,6 +53,12 @@ class AssistantWorkspaceManager(
         val memory = File(workspaceDir, "MEMORY.md")
         if (!memory.exists()) {
             memory.writeText(DEFAULT_MEMORY)
+        }
+        val starterSkillDir = File(skillsDir, STARTER_SKILL_SLUG)
+        val starterSkillFile = File(starterSkillDir, SKILL_FILENAME)
+        if (!starterSkillFile.exists()) {
+            starterSkillDir.mkdirs()
+            starterSkillFile.writeText(DEFAULT_SKILL_CREATOR)
         }
 
         val resolvedAgentFile = resolveAgentFileForHost(agentFile) ?: return
@@ -267,6 +276,282 @@ class AssistantWorkspaceManager(
         return extracted
     }
 
+    // ── Portable SKILL.md Manager ────────────────────────────────────────────
+
+    fun listSkills(): List<SkillEntry> {
+        seedIfMissing()
+        val skillsRoot = File(workspaceDir.canonicalFile, SKILLS_DIR)
+        if (!skillsRoot.isDirectory || Files.isSymbolicLink(skillsRoot.toPath())) return emptyList()
+        return skillsRoot.listFiles { f ->
+            f.isDirectory && !Files.isSymbolicLink(f.toPath()) && isValidSlug(f.name)
+        }
+            .orEmpty()
+            .mapNotNull { dir ->
+                val skillFile = File(dir, SKILL_FILENAME)
+                if (!skillFile.isFile || Files.isSymbolicLink(skillFile.toPath())) return@mapNotNull null
+                if (skillFile.length() > MAX_FILE_BYTES) return@mapNotNull null
+                val raw = runCatching { skillFile.readText(Charsets.UTF_8) }.getOrNull() ?: return@mapNotNull null
+                val meta = SkillFrontmatterParser.parseLenient(raw, dir.name)
+                SkillEntry(
+                    slug = dir.name,
+                    name = meta.name,
+                    description = meta.description,
+                    enabled = meta.enabled,
+                    relativePath = "$SKILLS_DIR/${dir.name}/$SKILL_FILENAME",
+                    sizeBytes = skillFile.length(),
+                    lastModifiedMs = skillFile.lastModified(),
+                )
+            }
+            .sortedWith(compareByDescending<SkillEntry> { it.enabled }.thenBy { it.slug.lowercase(Locale.US) })
+    }
+
+    fun readSkill(slug: String): String {
+        val safeSlug = validateSkillSlug(slug)
+        return readFile("$SKILLS_DIR/$safeSlug/$SKILL_FILENAME")
+    }
+
+    fun createSkill(name: String, description: String, instructions: String = ""): SkillEntry {
+        seedIfMissing()
+        val cleanName = name.trim().ifEmpty { throw IllegalArgumentException("Skill name is required.") }
+        val cleanDesc = description.trim().ifEmpty { throw IllegalArgumentException("Skill description is required.") }
+        val baseSlug = SkillFrontmatterParser.toSlug(cleanName)
+        val skillsRoot = File(workspaceDir.canonicalFile, SKILLS_DIR)
+        skillsRoot.mkdirs()
+
+        var slug = baseSlug
+        var suffix = 2
+        while (File(skillsRoot, slug).exists()) {
+            slug = "$baseSlug-$suffix"
+            suffix++
+        }
+        val markdown = SkillFrontmatterParser.buildTemplate(
+            name = cleanName,
+            description = cleanDesc,
+            instructions = instructions,
+        )
+        return saveSkill(slug, markdown)
+    }
+
+    fun saveSkill(slug: String, markdown: String): SkillEntry {
+        seedIfMissing()
+        val safeSlug = validateSkillSlug(slug)
+        val relPath = "$SKILLS_DIR/$safeSlug/$SKILL_FILENAME"
+        writeFile(relPath, markdown)
+        val file = resolveSafeFile(relPath)
+        val meta = SkillFrontmatterParser.parseLenient(markdown, safeSlug)
+        return SkillEntry(
+            slug = safeSlug,
+            name = meta.name,
+            description = meta.description,
+            enabled = meta.enabled,
+            relativePath = relPath,
+            sizeBytes = file.length(),
+            lastModifiedMs = file.lastModified(),
+        )
+    }
+
+    fun setSkillEnabled(slug: String, enabled: Boolean): SkillEntry {
+        val safeSlug = validateSkillSlug(slug)
+        val current = readSkill(safeSlug)
+        val updated = SkillFrontmatterParser.setEnabled(current, enabled)
+        return saveSkill(safeSlug, updated)
+    }
+
+    fun deleteSkill(slug: String): Boolean {
+        val safeSlug = validateSkillSlug(slug)
+        val targetDir = resolveSafeFile("$SKILLS_DIR/$safeSlug")
+        if (!targetDir.exists()) return false
+        if (!targetDir.isDirectory) {
+            return targetDir.delete()
+        }
+        // Refuse if any descendant is a symlink
+        targetDir.walkTopDown().forEach { node ->
+            if (Files.isSymbolicLink(node.toPath())) {
+                throw SecurityException("Refusing to traverse symlink in skill bundle: $safeSlug")
+            }
+        }
+        return targetDir.deleteRecursively()
+    }
+
+    fun importSkillMarkdown(markdown: String, fallbackName: String? = null): SkillEntry {
+        seedIfMissing()
+        val bytes = markdown.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_FILE_BYTES) {
+            throw IOException("SKILL.md exceeds 2 MiB size limit.")
+        }
+        val meta = SkillFrontmatterParser.parseStrict(markdown)
+        val slug = SkillFrontmatterParser.toSlug(meta.name.ifBlank { fallbackName ?: "skill" })
+        return saveSkill(slug, markdown)
+    }
+
+    fun importSkillZip(inputStream: InputStream): List<SkillEntry> {
+        seedIfMissing()
+        val stagingRoot = Files.createTempDirectory("agynt-skill-imp-").toFile()
+        val archiveFile = File.createTempFile("agynt-skill-zip-", ".zip", stagingRoot.parentFile)
+        try {
+            val buffer = ByteArray(16 * 1024)
+            var compressedBytes = 0L
+            archiveFile.outputStream().use { out ->
+                while (true) {
+                    val n = inputStream.read(buffer)
+                    if (n <= 0) break
+                    compressedBytes += n
+                    if (compressedBytes > MAX_ZIP_TOTAL_BYTES) {
+                        throw IOException("Skill ZIP archive exceeds 20 MiB safety size limit.")
+                    }
+                    out.write(buffer, 0, n)
+                }
+            }
+
+            val stagingCanonical = stagingRoot.canonicalFile.toPath().normalize()
+            var totalBytes = 0L
+
+            ZipFile.builder().setFile(archiveFile).get().use { zipFile ->
+                val entries = zipFile.entries
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val rawName = entry.name.replace('\\', '/')
+                    if (isIgnoredZipMetadata(rawName)) {
+                        continue
+                    }
+                    if (entry.isUnixSymlink) {
+                        throw SecurityException("Symlink entry rejected in skill archive: $rawName")
+                    }
+                    val normalized = normalizeRelativePath(rawName.trimEnd('/'))
+                    val destPath = stagingCanonical.resolve(normalized).normalize()
+                    if (!destPath.startsWith(stagingCanonical)) {
+                        throw SecurityException("Path traversal rejected in skill archive: $rawName")
+                    }
+                    val destFile = destPath.toFile()
+                    if (entry.isDirectory) {
+                        destFile.mkdirs()
+                        continue
+                    }
+                    destFile.parentFile?.mkdirs()
+                    var fileBytes = 0L
+                    zipFile.getInputStream(entry).use { zis ->
+                        destFile.outputStream().use { out ->
+                            while (true) {
+                                val n = zis.read(buffer)
+                                if (n <= 0) break
+                                totalBytes += n
+                                fileBytes += n
+                                if (totalBytes > MAX_ZIP_TOTAL_BYTES || fileBytes > MAX_FILE_BYTES) {
+                                    throw IOException("Skill ZIP archive exceeds safety size limits (2 MiB/file, 20 MiB total).")
+                                }
+                                out.write(buffer, 0, n)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Locate all SKILL.md bundles inside stagingRoot
+            val skillFiles = stagingRoot.walkTopDown()
+                .filter { it.isFile && it.name == SKILL_FILENAME }
+                .toList()
+            if (skillFiles.isEmpty()) {
+                throw IllegalArgumentException("ZIP archive does not contain a SKILL.md file.")
+            }
+
+            // Validate every bundle before writing anything into /root/agynt/skills/
+            data class ValidatedBundle(
+                val slug: String,
+                val sourceDir: File,
+                val markdown: String,
+                val meta: SkillFrontmatter,
+            )
+
+            val bundles = skillFiles.map { skillFile ->
+                if (skillFile.length() > MAX_FILE_BYTES) {
+                    throw IOException("SKILL.md exceeds 2 MiB size limit.")
+                }
+                val markdown = skillFile.readText(Charsets.UTF_8)
+                val meta = SkillFrontmatterParser.parseStrict(markdown)
+                val bundleDir = skillFile.parentFile ?: stagingRoot
+                val fallbackSlug = if (bundleDir == stagingRoot) meta.name else bundleDir.name
+                val slug = SkillFrontmatterParser.toSlug(meta.name.ifBlank { fallbackSlug })
+                ValidatedBundle(
+                    slug = slug,
+                    sourceDir = bundleDir,
+                    markdown = markdown,
+                    meta = meta,
+                )
+            }
+
+            val imported = mutableListOf<SkillEntry>()
+            for (bundle in bundles) {
+                val targetDir = resolveSafeFile("$SKILLS_DIR/${bundle.slug}")
+                targetDir.mkdirs()
+                val bundleRootPath = bundle.sourceDir.canonicalFile.toPath().normalize()
+                bundle.sourceDir.walkTopDown().forEach { src ->
+                    if (src == bundle.sourceDir) return@forEach
+                    if (Files.isSymbolicLink(src.toPath())) {
+                        throw SecurityException("Symlink rejected in skill bundle: ${bundle.slug}")
+                    }
+                    val rel = bundleRootPath.relativize(src.toPath()).toString().replace('\\', '/')
+                    if (rel.isEmpty() || isIgnoredZipMetadata(rel)) return@forEach
+                    val dest = resolveSafeFile("$SKILLS_DIR/${bundle.slug}/$rel")
+                    if (src.isDirectory) {
+                        dest.mkdirs()
+                    } else if (src.isFile) {
+                        dest.parentFile?.mkdirs()
+                        val temp = File.createTempFile(".agynt_sk_", ".tmp", dest.parentFile)
+                        try {
+                            src.copyTo(temp, overwrite = true)
+                            if (!temp.renameTo(dest)) {
+                                temp.copyTo(dest, overwrite = true)
+                                temp.delete()
+                            }
+                        } catch (t: Throwable) {
+                            temp.delete()
+                            throw t
+                        }
+                    }
+                }
+                val installedSkillFile = resolveSafeFile("$SKILLS_DIR/${bundle.slug}/$SKILL_FILENAME")
+                imported.add(
+                    SkillEntry(
+                        slug = bundle.slug,
+                        name = bundle.meta.name,
+                        description = bundle.meta.description,
+                        enabled = bundle.meta.enabled,
+                        relativePath = "$SKILLS_DIR/${bundle.slug}/$SKILL_FILENAME",
+                        sizeBytes = installedSkillFile.length(),
+                        lastModifiedMs = installedSkillFile.lastModified(),
+                    ),
+                )
+            }
+            return imported
+        } finally {
+            archiveFile.delete()
+            stagingRoot.deleteRecursively()
+        }
+    }
+
+    private fun isIgnoredZipMetadata(rawName: String): Boolean {
+        val cleaned = rawName.trimStart('/')
+        return cleaned.isEmpty() ||
+            cleaned.startsWith("__MACOSX/") ||
+            cleaned == "__MACOSX" ||
+            cleaned.substringAfterLast('/') == ".DS_Store"
+    }
+
+    private fun isValidSlug(slug: String): Boolean =
+        slug.isNotEmpty() &&
+            slug.length <= 64 &&
+            slug != "." &&
+            slug != ".." &&
+            slug.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+
+    private fun validateSkillSlug(slug: String): String {
+        val clean = slug.trim()
+        if (!isValidSlug(clean)) {
+            throw SecurityException("Invalid skill slug: $slug")
+        }
+        return clean
+    }
+
     private fun listSubdirMarkdown(dir: File, category: String): List<MemoryFileEntry> {
         if (!dir.isDirectory) return emptyList()
         return dir.listFiles { f -> f.isFile && !Files.isSymbolicLink(f.toPath()) && f.name.endsWith(".md") }
@@ -317,9 +602,32 @@ class AssistantWorkspaceManager(
 
     companion object {
         val CORE_FILES = listOf("SOUL.md", "USER.md", "MEMORY.md")
+        const val SKILLS_DIR = "skills"
+        const val SKILL_FILENAME = "SKILL.md"
+        const val STARTER_SKILL_SLUG = "skill-creator"
         const val MAX_FILE_BYTES = 2 * 1024 * 1024
         const val MAX_ZIP_TOTAL_BYTES = 20L * 1024 * 1024
         private const val MAX_SEARCH_HITS = 80
+
+        private val DEFAULT_SKILL_CREATOR = """
+            ---
+            name: skill-creator
+            description: Draft and validate a new SKILL.md bundle
+            enabled: true
+            ---
+
+            # Skill Creator
+
+            ## When to use
+            Use this skill when the user wants to turn a repeatable workflow, checklist, or persona instruction into a reusable portable `SKILL.md` bundle in `/root/agynt/skills/<slug>/SKILL.md`.
+
+            ## Instructions
+            1. Clarify the workflow goal, trigger conditions, and desired output format in 1-2 short questions if anything is ambiguous.
+            2. Propose a concise lowercase slug (e.g. `meeting-notes`, `daily-briefing`).
+            3. Draft a valid `SKILL.md` with YAML frontmatter containing `name`, `description`, and `enabled: true`, followed by focused, mobile-friendly instructions.
+            4. Keep instructions compact so progressive disclosure stays fast and readable.
+            5. Offer to save the bundle to `/root/agynt/skills/<slug>/SKILL.md` or let the user copy/import it in the Mind tab.
+        """.trimIndent() + "\n"
 
         private val DEFAULT_SOUL = """
             # Agynt Persona
@@ -342,6 +650,7 @@ class AssistantWorkspaceManager(
 
             You are Agynt, a personal AI assistant running directly on the user's Android phone.
             At the start of conversations involving personal context, read `/root/agynt/SOUL.md`, `/root/agynt/USER.md`, and `/root/agynt/MEMORY.md` if relevant.
+            Portable personal skills live in `/root/agynt/skills/<slug>/SKILL.md`. Use progressive disclosure: inspect skill frontmatter (`name`, `description`, `enabled`) first, and load a full `SKILL.md` body only when the user explicitly invokes it or it is directly required for the task. Ignore skills with `enabled: false` unless explicitly requested.
             You also have access to the `agynt-android` MCP tools (when enabled by the user) for phone status, notes, reminders, share inbox, clipboard, calendar, opening links, drafting email/SMS, and posting notifications.
             You can also inspect configured remote workstations via `remote_hosts_list` and hand off coding tasks to Project Mode via `dispatch_remote_task` (requires user approval).
             If the user explicitly opts into Screen Automation (Tier 3), you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, and `app_launch`; sensitive controls always require explicit one-time approval.

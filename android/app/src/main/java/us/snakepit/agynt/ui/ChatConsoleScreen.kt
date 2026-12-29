@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -75,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,6 +93,7 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
@@ -141,7 +145,7 @@ fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
     return out
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
@@ -154,6 +158,8 @@ fun ChatConsoleScreen(
     isReconnecting: Boolean,
     runtimeAwake: Boolean,
     draftText: String,
+    skills: List<SkillEntry>,
+    stackedSkills: List<SkillEntry>,
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
@@ -166,6 +172,8 @@ fun ChatConsoleScreen(
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
+    onAddStackedSkill: (SkillEntry) -> Unit,
+    onRemoveStackedSkill: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onNewChat: () -> Unit,
     onOpenConversation: (String) -> Unit,
@@ -199,7 +207,22 @@ fun ChatConsoleScreen(
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
     var fileFilter by remember { mutableStateOf("") }
+    var manualSlashPickerOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    val isAssistantLocalMode = !isProjectMode && !isCloudMode
+    val slashQuery = remember(draftText) { SlashPromptBuilder.extractSlashQuery(draftText) }
+    val showSlashPicker = slashQuery != null || manualSlashPickerOpen
+    val slashPickerItems = remember(skills, sessionState.availableCommands, slashQuery, isAssistantLocalMode) {
+        SlashPromptBuilder.filterItems(
+            skills = skills,
+            commands = sessionState.availableCommands,
+            query = slashQuery.orEmpty(),
+            includeLocalSkills = isAssistantLocalMode,
+        )
+    }
+    val activeStackedSkills = if (isAssistantLocalMode) stackedSkills else emptyList()
+    val canSendPrompt = draftText.isNotBlank() || activeStackedSkills.isNotEmpty()
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
 
@@ -401,7 +424,8 @@ fun ChatConsoleScreen(
             state = listState,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .alpha(if (showSlashPicker) 0.45f else 1f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -553,25 +577,109 @@ fun ChatConsoleScreen(
                     onEndCall = onStopVoiceMode,
                 )
             }
+            AnimatedVisibility(visible = showSlashPicker) {
+                DockedSlashPickerPanel(
+                    items = slashPickerItems,
+                    stackedCount = activeStackedSkills.size,
+                    maxStacked = SlashPromptBuilder.MAX_STACKED_SKILLS,
+                    showManage = isAssistantLocalMode,
+                    onManageClick = {
+                        manualSlashPickerOpen = false
+                        onOpenMind()
+                    },
+                    onSelectItem = { item ->
+                        when (item) {
+                            is SlashPickerItem.Skill -> {
+                                onAddStackedSkill(item.entry)
+                                if (slashQuery != null) {
+                                    onDraftChange("")
+                                }
+                                manualSlashPickerOpen = false
+                            }
+                            is SlashPickerItem.Command -> {
+                                onDraftChange("${item.slashLabel} ")
+                                manualSlashPickerOpen = false
+                            }
+                        }
+                    },
+                )
+            }
+
+            if (activeStackedSkills.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    activeStackedSkills.forEach { skill ->
+                        Row(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(colors.signalSkyDim)
+                                .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
+                                .clickable { onRemoveStackedSkill(skill.slug) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "/${skill.slug}",
+                                style = AgyntTextStyles.monoCode,
+                                color = colors.signalSky,
+                            )
+                            Text(
+                                text = "×",
+                                style = AgyntTextStyles.monoCode,
+                                color = colors.signalSky,
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.dock)
                     .background(colors.stratumBase)
                     .border(1.dp, colors.hairline, AgyntShapes.dock)
-                    .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                IconButton(
+                    onClick = {
+                        if (slashQuery != null) {
+                            onDraftChange("")
+                            manualSlashPickerOpen = false
+                        } else {
+                            manualSlashPickerOpen = !manualSlashPickerOpen
+                        }
+                    },
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(if (showSlashPicker) colors.signalSkyDim else colors.stratumRaised),
+                ) {
+                    Text(
+                        text = "/",
+                        style = AgyntTextStyles.monoCode,
+                        color = if (showSlashPicker) colors.signalSky else colors.inkSecondary,
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp, max = 140.dp),
+                        .heightIn(min = 48.dp, max = 140.dp)
+                        .padding(start = 4.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (draftText.isEmpty()) {
                         Text(
-                            text = "Message Agynt...",
+                            text = if (activeStackedSkills.isNotEmpty()) "Add a prompt..." else "Message Agynt...",
                             style = AgyntTextStyles.bodyProse,
                             color = colors.inkMuted,
                         )
@@ -619,20 +727,21 @@ fun ChatConsoleScreen(
                     IconButton(
                         onClick = {
                             val text = draftText.trim()
-                            if (text.isNotEmpty()) {
+                            if (text.isNotEmpty() || activeStackedSkills.isNotEmpty()) {
+                                manualSlashPickerOpen = false
                                 onSendPrompt(text)
                             }
                         },
-                        enabled = draftText.isNotBlank(),
+                        enabled = canSendPrompt,
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (draftText.isNotBlank()) colors.signalSky else colors.stratumRaised),
+                            .background(if (canSendPrompt) colors.signalSky else colors.stratumRaised),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ArrowUpward,
                             contentDescription = "Send",
-                            tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
+                            tint = if (canSendPrompt) colors.inkInverse else colors.inkMuted,
                         )
                     }
                 }
@@ -1305,6 +1414,129 @@ private fun ChatDiagnosticsSheet(
             )
         }
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun DockedSlashPickerPanel(
+    items: List<SlashPickerItem>,
+    stackedCount: Int,
+    maxStacked: Int,
+    showManage: Boolean,
+    onManageClick: () -> Unit,
+    onSelectItem: (SlashPickerItem) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Skills & Commands",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (showManage) {
+                    Text(
+                        text = "$stackedCount / $maxStacked stacked",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                    )
+                    Text(
+                        text = "Manage",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.signalSky,
+                        modifier = Modifier
+                            .clip(AgyntShapes.pill)
+                            .clickable(onClick = onManageClick)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        if (items.isEmpty()) {
+            Text(
+                text = "No matching skills or commands.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .clickable { onSelectItem(item) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = item.slashLabel,
+                                style = AgyntTextStyles.monoCode,
+                                color = if (item is SlashPickerItem.Skill) colors.signalSky else colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(colors.stratumElevated)
+                                .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = item.badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

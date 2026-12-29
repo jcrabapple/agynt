@@ -66,6 +66,9 @@ class MainActivity : ComponentActivity() {
             val runtimeAwake by vm.runtimeAwake.collectAsState()
             val memoryFiles by vm.memoryFiles.collectAsState()
             val memorySearchResults by vm.memorySearchResults.collectAsState()
+            val skills by vm.skills.collectAsState()
+            val stackedSkills by vm.stackedSkills.collectAsState()
+            val skillImporting by vm.skillImporting.collectAsState()
             val statusMessage by vm.statusMessage.collectAsState()
             val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
             val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
@@ -196,6 +199,9 @@ class MainActivity : ComponentActivity() {
                         isReconnecting = isReconnecting,
                         memoryFiles = memoryFiles,
                         memorySearchResults = memorySearchResults,
+                        skills = skills,
+                        stackedSkills = stackedSkills,
+                        skillImporting = skillImporting,
                         statusMessage = statusMessage,
                         bootstrapLogs = bootstrapLogs,
                         themePreset = themePreset,
@@ -315,6 +321,16 @@ class MainActivity : ComponentActivity() {
                         onDeleteMemoryFile = vm::deleteMemoryFile,
                         onExportMemoryZip = vm::exportMemoryZip,
                         onImportMemoryZip = vm::importMemoryZip,
+                        onReadSkill = vm::readSkill,
+                        onCreateSkill = vm::createSkill,
+                        onSaveSkill = vm::saveSkill,
+                        onToggleSkillEnabled = vm::setSkillEnabled,
+                        onDeleteSkill = vm::deleteSkill,
+                        onImportSkillMarkdown = vm::importSkillMarkdown,
+                        onImportSkillFile = vm::importSkillFile,
+                        onImportSkillFromGitHub = vm::importSkillFromGitHub,
+                        onAddStackedSkill = vm::addStackedSkill,
+                        onRemoveStackedSkill = vm::removeStackedSkill,
                         onSelectTheme = vm::setThemePreset,
                         onToggleKeepalive = vm::setKeepaliveEnabled,
                         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,

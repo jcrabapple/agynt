@@ -36,8 +36,15 @@ import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.memory.SkillGitHubImporter
+import android.provider.OpenableColumns
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -78,6 +85,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val sshClient = app.sshClientManager
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
+    private val skillGitHubImporter = SkillGitHubImporter()
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
@@ -226,6 +234,15 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _memorySearchResults = MutableStateFlow<List<MemorySearchHit>>(emptyList())
     val memorySearchResults: StateFlow<List<MemorySearchHit>> = _memorySearchResults.asStateFlow()
+
+    private val _skills = MutableStateFlow<List<SkillEntry>>(emptyList())
+    val skills: StateFlow<List<SkillEntry>> = _skills.asStateFlow()
+
+    private val _stackedSkills = MutableStateFlow<List<SkillEntry>>(emptyList())
+    val stackedSkills: StateFlow<List<SkillEntry>> = _stackedSkills.asStateFlow()
+
+    private val _skillImporting = MutableStateFlow(false)
+    val skillImporting: StateFlow<Boolean> = _skillImporting.asStateFlow()
 
     private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
     val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
@@ -418,6 +435,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = tab
         if (tab == AgyntTab.MIND) {
             refreshMemoryFiles()
+            refreshSkills()
             refreshPermissionRules()
             refreshPushDistributor()
             viewModelScope.launch(Dispatchers.IO) { refreshRoutineData() }
@@ -748,6 +766,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
+        _stackedSkills.value = emptyList()
         lastPersistedSignature = ""
         localController.restoreCachedView(null, "New Chat", emptyList())
         _sessionState.value = localController.state.value
@@ -1084,11 +1103,13 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 _activeConversationMode.value = record.mode
                 _activeWorkspacePath.value = record.workspacePath
                 _activeDraft.value = draft
+                _stackedSkills.value = emptyList()
                 lastPersistedSignature = ""
                 _activeHostId.value = null
                 _activeHostLabel.value = null
                 localController.restoreCachedView(record.acpSessionId, record.title, messages)
                 _sessionState.value = localController.state.value
+                refreshSkills()
             }
         }
     }
@@ -1112,14 +1133,35 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { conversationStore.saveDraft(activeId, text) }
     }
 
+    fun addStackedSkill(skill: SkillEntry) {
+        if (!skill.enabled) return
+        val current = _stackedSkills.value
+        if (current.any { it.slug == skill.slug }) return
+        if (current.size >= SlashPromptBuilder.MAX_STACKED_SKILLS) {
+            _statusMessage.value = "You can stack up to ${SlashPromptBuilder.MAX_STACKED_SKILLS} skills per message."
+            return
+        }
+        _stackedSkills.value = SlashPromptBuilder.addStackedSkill(current, skill)
+    }
+
+    fun removeStackedSkill(slug: String) {
+        _stackedSkills.value = SlashPromptBuilder.removeStackedSkill(_stackedSkills.value, slug)
+    }
+
     fun sendPrompt(text: String) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val isLocalMode = _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+        val selectedSkills = if (isLocalMode) _stackedSkills.value else emptyList()
+        if (trimmed.isEmpty() && selectedSkills.isEmpty()) return
         val activeId = _activeConversationId.value ?: run {
-            startNewConversation(trimmed)
+            startNewConversation(SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills))
+            _stackedSkills.value = emptyList()
             return
         }
         _activeDraft.value = ""
+        if (isLocalMode && selectedSkills.isNotEmpty()) {
+            _stackedSkills.value = emptyList()
+        }
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
             sendRemotePrompt(activeId, trimmed)
@@ -1130,6 +1172,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val finalPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { conversationStore.clearDraft(activeId) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
@@ -1145,7 +1188,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                localController.sendPrompt(trimmed)
+                localController.sendPrompt(finalPrompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to start local agy session."
             }
@@ -1655,9 +1698,172 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
                 val count = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZip(it) }
                     ?: throw IllegalStateException("Could not open selected zip file.")
                 _memoryFiles.value = workspaceManager.listFiles()
+                syncSkillsList()
                 _statusMessage.value = "Imported $count memory file(s)."
             }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
         }
+    }
+
+    // ── Portable SKILL.md Manager ────────────────────────────────────────────
+
+    fun refreshSkills() {
+        viewModelScope.launch(Dispatchers.IO) {
+            syncSkillsList()
+        }
+    }
+
+    private fun syncSkillsList() {
+        val list = runCatching { workspaceManager.listSkills() }.getOrDefault(emptyList())
+        _skills.value = list
+        val enabledBySlug = list.filter { it.enabled }.associateBy { it.slug }
+        _stackedSkills.value = _stackedSkills.value.mapNotNull { enabledBySlug[it.slug] }
+    }
+
+    fun readSkill(slug: String): String =
+        runCatching { workspaceManager.readSkill(slug) }.getOrDefault("")
+
+    fun createSkill(name: String, description: String, instructions: String = "") {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val created = workspaceManager.createSkill(name, description, instructions)
+                syncSkillsList()
+                _statusMessage.value = "Created skill /${created.slug}"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not create skill." }
+        }
+    }
+
+    fun saveSkill(slug: String, markdown: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val saved = workspaceManager.saveSkill(slug, markdown)
+                syncSkillsList()
+                _statusMessage.value = "Saved skill /${saved.slug}"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not save skill." }
+        }
+    }
+
+    fun setSkillEnabled(slug: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                workspaceManager.setSkillEnabled(slug, enabled)
+                syncSkillsList()
+            }.onFailure { _statusMessage.value = it.message ?: "Could not update skill." }
+        }
+    }
+
+    fun deleteSkill(slug: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                workspaceManager.deleteSkill(slug)
+                syncSkillsList()
+                _statusMessage.value = "Deleted skill /$slug"
+            }.onFailure { _statusMessage.value = it.message ?: "Could not delete skill." }
+        }
+    }
+
+    fun importSkillMarkdown(markdown: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _skillImporting.value = true
+            try {
+                val imported = workspaceManager.importSkillMarkdown(markdown)
+                syncSkillsList()
+                _statusMessage.value = "Imported skill /${imported.slug}"
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Skill import failed."
+            } finally {
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    fun importSkillFile(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _skillImporting.value = true
+            try {
+                val displayName = queryUriDisplayName(uri)
+                val bytes = app.contentResolver.openInputStream(uri)?.use { input ->
+                    readCappedBytes(input, AssistantWorkspaceManager.MAX_ZIP_TOTAL_BYTES)
+                } ?: throw IllegalStateException("Could not open selected skill file.")
+
+                val isZip = displayName?.endsWith(".zip", ignoreCase = true) == true ||
+                    SkillGitHubImporter.isZipMagic(bytes)
+                if (isZip) {
+                    val imported = workspaceManager.importSkillZip(ByteArrayInputStream(bytes))
+                    syncSkillsList()
+                    _statusMessage.value = if (imported.size == 1) {
+                        "Imported skill /${imported.first().slug}"
+                    } else {
+                        "Imported ${imported.size} skills"
+                    }
+                } else {
+                    if (bytes.size > AssistantWorkspaceManager.MAX_FILE_BYTES) {
+                        throw IOException("SKILL.md exceeds 2 MiB size limit.")
+                    }
+                    val fallbackName = displayName?.removeSuffix(".md")?.removeSuffix(".markdown")
+                    val imported = workspaceManager.importSkillMarkdown(
+                        markdown = bytes.toString(Charsets.UTF_8),
+                        fallbackName = fallbackName,
+                    )
+                    syncSkillsList()
+                    _statusMessage.value = "Imported skill /${imported.slug}"
+                }
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Skill file import failed."
+            } finally {
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    fun importSkillFromGitHub(url: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _skillImporting.value = true
+            try {
+                val downloaded = skillGitHubImporter.download(url)
+                if (downloaded.isZip) {
+                    val imported = workspaceManager.importSkillZip(ByteArrayInputStream(downloaded.bytes))
+                    syncSkillsList()
+                    _statusMessage.value = if (imported.size == 1) {
+                        "Imported skill /${imported.first().slug} from GitHub"
+                    } else {
+                        "Imported ${imported.size} skills from GitHub"
+                    }
+                } else {
+                    val imported = workspaceManager.importSkillMarkdown(
+                        markdown = downloaded.bytes.toString(Charsets.UTF_8),
+                        fallbackName = downloaded.suggestedName,
+                    )
+                    syncSkillsList()
+                    _statusMessage.value = "Imported skill /${imported.slug} from GitHub"
+                }
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "GitHub skill import failed."
+            } finally {
+                _skillImporting.value = false
+            }
+        }
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? = runCatching {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun readCappedBytes(input: java.io.InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IOException("Selected file exceeds safety size limit (${maxBytes / (1024 * 1024)} MiB).")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
@@ -2067,6 +2273,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         refreshRemoteData()
         refreshRoutineData()
         refreshMemoryFiles()
+        refreshSkills()
         refreshPermissionRules()
         refreshPushDistributor()
         _hasNtfyToken.value = runCatching {

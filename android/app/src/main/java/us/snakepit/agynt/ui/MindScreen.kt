@@ -32,6 +32,7 @@ import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
@@ -71,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.Manifest
 import android.content.Intent
@@ -90,6 +92,7 @@ import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.memory.MemoryFileEntry
+import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
@@ -118,6 +121,8 @@ fun MindScreen(
     runtimeAwake: Boolean,
     memoryFiles: List<MemoryFileEntry>,
     memorySearchResults: List<MemorySearchHit>,
+    skills: List<SkillEntry>,
+    skillImporting: Boolean,
     statusMessage: String?,
     bootstrapLogs: List<String>,
     stderrTail: List<String>,
@@ -148,6 +153,14 @@ fun MindScreen(
     onDeleteMemoryFile: (String) -> Unit,
     onExportMemoryZip: (Uri) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
+    onReadSkill: (String) -> String,
+    onCreateSkill: (String, String, String) -> Unit,
+    onSaveSkill: (String, String) -> Unit,
+    onToggleSkillEnabled: (String, Boolean) -> Unit,
+    onDeleteSkill: (String) -> Unit,
+    onImportSkillMarkdown: (String) -> Unit,
+    onImportSkillFile: (Uri) -> Unit,
+    onImportSkillFromGitHub: (String) -> Unit,
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
@@ -202,8 +215,19 @@ fun MindScreen(
         notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
     }
     var searchQuery by remember { mutableStateOf("") }
+    var skillSearchQuery by remember { mutableStateOf("") }
     var editingEntry by remember { mutableStateOf<MemoryFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
+    var editingSkill by remember { mutableStateOf<SkillEntry?>(null) }
+    var skillEditorText by remember { mutableStateOf("") }
+    var showNewSkillDialog by remember { mutableStateOf(false) }
+    var newSkillName by remember { mutableStateOf("") }
+    var newSkillDescription by remember { mutableStateOf("") }
+    var newSkillInstructions by remember { mutableStateOf("") }
+    var showImportSkillSheet by remember { mutableStateOf(false) }
+    var importSkillSource by remember { mutableStateOf("markdown") } // markdown | file | github
+    var importSkillMarkdownDraft by remember { mutableStateOf("") }
+    var importSkillGitHubUrl by remember { mutableStateOf("") }
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var newNoteTitle by remember { mutableStateOf("") }
     var newNoteBody by remember { mutableStateOf("") }
@@ -229,6 +253,14 @@ fun MindScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) onImportMemoryZip(uri)
+    }
+    val skillFileImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onImportSkillFile(uri)
+            showImportSkillSheet = false
+        }
     }
     val calendarPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -280,6 +312,167 @@ fun MindScreen(
                     )
                     TextButton(onClick = onClearStatusMessage) {
                         Text("OK", color = colors.signalSky)
+                    }
+                }
+            }
+        }
+
+        // Skills section
+        item(key = "skills_card") {
+            val filteredSkills = remember(skills, skillSearchQuery) {
+                val q = skillSearchQuery.trim()
+                if (q.isEmpty()) {
+                    skills
+                } else {
+                    skills.filter { s ->
+                        s.slug.contains(q, ignoreCase = true) ||
+                            s.name.contains(q, ignoreCase = true) ||
+                            s.description.contains(q, ignoreCase = true)
+                    }
+                }
+            }
+            val enabledCount = skills.count { it.enabled }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Skills",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "$enabledCount enabled · ${skills.size} total · type / in chat",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(
+                            onClick = {
+                                importSkillMarkdownDraft = ""
+                                importSkillGitHubUrl = ""
+                                showImportSkillSheet = true
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Import")
+                        }
+                        TextButton(
+                            onClick = {
+                                newSkillName = ""
+                                newSkillDescription = ""
+                                newSkillInstructions = ""
+                                showNewSkillDialog = true
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("New")
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = skillSearchQuery,
+                    onValueChange = { skillSearchQuery = it },
+                    placeholder = { Text("Search skills...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (filteredSkills.isEmpty()) {
+                    Text(
+                        text = if (skillSearchQuery.isBlank()) {
+                            "No skills yet. Tap New or Import to add a portable SKILL.md bundle."
+                        } else {
+                            "No skills match \"$skillSearchQuery\"."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filteredSkills.forEach { skill ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .clickable {
+                                        skillEditorText = onReadSkill(skill.slug)
+                                        editingSkill = skill
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "/${skill.slug}",
+                                            style = AgyntTextStyles.monoCode,
+                                            color = if (skill.enabled) colors.signalSky else colors.inkMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!skill.name.equals(skill.slug, ignoreCase = true)) {
+                                            Text(
+                                                text = skill.name,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = skill.description,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (skill.enabled) colors.inkSecondary else colors.inkMuted,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Switch(
+                                    checked = skill.enabled,
+                                    onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1344,6 +1537,287 @@ fun MindScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    editingSkill?.let { skill ->
+        val skillSheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(
+            onDismissRequest = { editingSkill = null },
+            sheetState = skillSheetState,
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "/${skill.slug}",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = colors.inkPrimary,
+                        )
+                        Text(
+                            text = "SKILL.md · ${formatBytes(skill.sizeBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            onDeleteSkill(skill.slug)
+                            editingSkill = null
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Delete", color = colors.signalCrimson)
+                    }
+                }
+                OutlinedTextField(
+                    value = skillEditorText,
+                    onValueChange = { skillEditorText = it },
+                    textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
+                    minLines = 12,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        onSaveSkill(skill.slug, skillEditorText)
+                        editingSkill = null
+                    },
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text("Save Skill")
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    if (showNewSkillDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewSkillDialog = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("New Skill", color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Creates a portable SKILL.md bundle with guided YAML frontmatter.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    OutlinedTextField(
+                        value = newSkillName,
+                        onValueChange = { newSkillName = it },
+                        label = { Text("Skill name (e.g. meeting-notes)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newSkillDescription,
+                        onValueChange = { newSkillDescription = it },
+                        label = { Text("Short description") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newSkillInstructions,
+                        onValueChange = { newSkillInstructions = it },
+                        label = { Text("Instructions (optional)") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onCreateSkill(newSkillName, newSkillDescription, newSkillInstructions)
+                        showNewSkillDialog = false
+                    },
+                    enabled = newSkillName.isNotBlank() && newSkillDescription.isNotBlank(),
+                ) {
+                    Text("Create", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewSkillDialog = false }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showImportSkillSheet) {
+        val importSheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(
+            onDismissRequest = { showImportSkillSheet = false },
+            sheetState = importSheetState,
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Import Skill",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                )
+                Text(
+                    text = "Add a portable SKILL.md bundle from Markdown, a local file, or an HTTPS GitHub URL.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = importSkillSource == "markdown",
+                        onClick = { importSkillSource = "markdown" },
+                        label = { Text("Paste MD") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    FilterChip(
+                        selected = importSkillSource == "file",
+                        onClick = { importSkillSource = "file" },
+                        label = { Text("Local File") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    FilterChip(
+                        selected = importSkillSource == "github",
+                        onClick = { importSkillSource = "github" },
+                        label = { Text("GitHub URL") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+
+                when (importSkillSource) {
+                    "markdown" -> {
+                        OutlinedTextField(
+                            value = importSkillMarkdownDraft,
+                            onValueChange = { importSkillMarkdownDraft = it },
+                            label = { Text("SKILL.md Markdown") },
+                            placeholder = { Text("---\nname: meeting-notes\ndescription: Structured agenda and action items\n---\n") },
+                            textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
+                            minLines = 8,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = {
+                                onImportSkillMarkdown(importSkillMarkdownDraft)
+                                showImportSkillSheet = false
+                            },
+                            enabled = !skillImporting && importSkillMarkdownDraft.isNotBlank(),
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text(if (skillImporting) "Importing..." else "Import Markdown")
+                        }
+                    }
+                    "file" -> {
+                        Text(
+                            text = "Choose a local SKILL.md file or a .zip bundle. Path traversal, symlinks, and oversized files (>2 MiB/file or >20 MiB archive) are rejected.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkSecondary,
+                        )
+                        Button(
+                            onClick = {
+                                skillFileImportLauncher.launch(
+                                    arrayOf(
+                                        "text/markdown",
+                                        "text/plain",
+                                        "application/zip",
+                                        "application/octet-stream",
+                                        "*/*",
+                                    ),
+                                )
+                            },
+                            enabled = !skillImporting,
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (skillImporting) "Importing..." else "Choose .md or .zip file")
+                        }
+                    }
+                    "github" -> {
+                        OutlinedTextField(
+                            value = importSkillGitHubUrl,
+                            onValueChange = { importSkillGitHubUrl = it },
+                            label = { Text("HTTPS GitHub URL") },
+                            placeholder = { Text("https://github.com/owner/repo/blob/main/skills/my-skill/SKILL.md") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Supports HTTPS github.com file/folder links and raw.githubusercontent.com URLs.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                        Button(
+                            onClick = {
+                                onImportSkillFromGitHub(importSkillGitHubUrl)
+                                showImportSkillSheet = false
+                            },
+                            enabled = !skillImporting && importSkillGitHubUrl.isNotBlank(),
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text(if (skillImporting) "Importing..." else "Import from GitHub")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }
