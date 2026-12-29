@@ -326,7 +326,6 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
         @Volatile
         internal var scopeOverride: CoroutineScope? = null
 
-        @Volatile
         internal var scope: CoroutineScope
             get() = scopeOverride ?: defaultScope
             set(value) {
