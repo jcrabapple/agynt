@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.PermissionRuleStore
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
@@ -19,11 +20,13 @@ import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
 import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
+import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AppForegroundTracker
 import us.snakepit.agynt.service.NtfyPushSubscriber
@@ -50,7 +53,11 @@ class AgyntApp : Application() {
         private set
     lateinit var shareInboxStore: ShareInboxStore
         private set
+    lateinit var mcpServerStore: McpServerStore
+        private set
     lateinit var sshKeyVault: SshKeyVault
+        private set
+    lateinit var mcpSecretVault: McpSecretVault
         private set
     lateinit var sshClientManager: SshClientManager
         private set
@@ -118,7 +125,9 @@ class AgyntApp : Application() {
         remoteHostStore = RemoteHostStore(dbHelper)
         routineStore = RoutineStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
+        mcpServerStore = McpServerStore(dbHelper)
         sshKeyVault = SshKeyVault(File(filesDir, "vault.json"))
+        mcpSecretVault = McpSecretVault(File(filesDir, McpSecretVault.DEFAULT_VAULT_FILENAME))
         sshClientManager = SshClientManager()
         workspaceManager = runtimeManager.workspaceManager
         preferences = AgyntPreferences(this)
@@ -170,19 +179,40 @@ class AgyntApp : Application() {
         }
     }
 
-    fun syncMcpConfig() {
+    fun syncMcpConfig(removedNames: Set<String> = emptySet()) {
         synchronized(mcpConfigLock) {
             onMcpConfigSync?.invoke(Thread.currentThread())
             if (!mcpServer.isRunning) {
                 runCatching { mcpServer.start() }
             }
-            if (!mcpServer.isRunning) return
             val cfgFile = File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
             runCatching {
-                McpConfigRegistrar.registerLoopbackServer(
+                val allServers = mcpServerStore.listServers()
+                val managedConfigs = allServers.map { record ->
+                    val secret = if (record.enabled && !record.vaultKeyRef.isNullOrBlank()) {
+                        runCatching { mcpSecretVault.loadSecret(record.vaultKeyRef) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    ManagedMcpServerConfig(
+                        name = record.name,
+                        transport = record.transport,
+                        enabled = record.enabled,
+                        endpointUrl = record.endpointUrl,
+                        command = record.command,
+                        args = record.args,
+                        bearerToken = secret?.bearerToken,
+                        headers = secret?.headers.orEmpty(),
+                        env = secret?.env.orEmpty(),
+                    )
+                }
+                val knownNames = allServers.map { it.name }.toSet() + removedNames
+                McpConfigRegistrar.syncManagedServers(
                     configFile = cfgFile,
-                    serverUrl = mcpServer.serverUrl,
-                    bearerToken = mcpServer.bearerToken,
+                    loopbackServerUrl = if (mcpServer.isRunning) mcpServer.serverUrl else null,
+                    loopbackBearerToken = if (mcpServer.isRunning) mcpServer.bearerToken else null,
+                    managedServers = managedConfigs,
+                    knownManagedNames = knownNames,
                 )
             }
         }

@@ -1,16 +1,35 @@
 package us.snakepit.agynt.mcp
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.data.McpTransport
 import java.io.File
 
 /**
- * Atomically registers Agynt's loopback Streamable-HTTP MCP server inside
- * `filesDir/home/.gemini/config/mcp_config.json` using `agy 1.6.5`'s exact
- * `serverUrl` + `headers` schema while preserving any unrelated user entries.
+ * Resolved runtime representation of a managed external MCP server ready to be
+ * serialized into `mcp_config.json`.
+ */
+data class ManagedMcpServerConfig(
+    val name: String,
+    val transport: McpTransport,
+    val enabled: Boolean,
+    val endpointUrl: String? = null,
+    val command: String? = null,
+    val args: List<String> = emptyList(),
+    val bearerToken: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val env: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Atomically registers Agynt's loopback Streamable-HTTP MCP server and any enabled
+ * managed external MCP servers inside `filesDir/home/.gemini/config/mcp_config.json`
+ * while preserving any unrelated unmanaged user entries.
  */
 object McpConfigRegistrar {
     const val SERVER_NAME = "agynt-android"
@@ -20,16 +39,43 @@ object McpConfigRegistrar {
         ignoreUnknownKeys = true
     }
 
+    fun isReservedServerName(name: String): Boolean =
+        name.trim().equals(SERVER_NAME, ignoreCase = true)
+
     fun registerLoopbackServer(
         configFile: File,
         serverUrl: String,
         bearerToken: String,
     ) {
+        syncManagedServers(
+            configFile = configFile,
+            loopbackServerUrl = serverUrl,
+            loopbackBearerToken = bearerToken,
+            managedServers = emptyList(),
+            knownManagedNames = emptySet(),
+        )
+    }
+
+    /**
+     * Atomically merges:
+     * 1. Any existing unmanaged `mcpServers` entries in [configFile]
+     * 2. All enabled [managedServers] (with decrypted headers/tokens/env), excluding any disabled
+     *    or removed names in [knownManagedNames]
+     * 3. The reserved `agynt-android` loopback entry when [loopbackServerUrl] and
+     *    [loopbackBearerToken] are provided (never overwritten by user entries).
+     */
+    fun syncManagedServers(
+        configFile: File,
+        loopbackServerUrl: String?,
+        loopbackBearerToken: String?,
+        managedServers: List<ManagedMcpServerConfig>,
+        knownManagedNames: Set<String> = emptySet(),
+    ) {
         val parent = configFile.parentFile ?: throw IllegalArgumentException("Invalid mcp_config path")
         parent.mkdirs()
 
-        val rootMap = mutableMapOf<String, kotlinx.serialization.json.JsonElement>()
-        val existingServers = mutableMapOf<String, kotlinx.serialization.json.JsonElement>()
+        val rootMap = mutableMapOf<String, JsonElement>()
+        val existingServers = mutableMapOf<String, JsonElement>()
 
         if (configFile.isFile) {
             val raw = runCatching { configFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
@@ -45,15 +91,46 @@ object McpConfigRegistrar {
             }
         }
 
-        existingServers[SERVER_NAME] = buildJsonObject {
-            put("serverUrl", serverUrl)
-            put(
-                "headers",
-                buildJsonObject {
-                    put("Authorization", "Bearer $bearerToken")
-                },
-            )
+        // Remove previously managed entries (including disabled, renamed, or deleted ones)
+        // without touching unmanaged entries or the reserved loopback entry.
+        val managedNamesLower = buildSet {
+            knownManagedNames.forEach { n ->
+                val trimmed = n.trim()
+                if (trimmed.isNotEmpty() && !isReservedServerName(trimmed)) add(trimmed.lowercase())
+            }
+            managedServers.forEach { srv ->
+                val trimmed = srv.name.trim()
+                if (trimmed.isNotEmpty() && !isReservedServerName(trimmed)) add(trimmed.lowercase())
+            }
         }
+        if (managedNamesLower.isNotEmpty()) {
+            val keysToRemove = existingServers.keys.filter { key ->
+                !isReservedServerName(key) && key.trim().lowercase() in managedNamesLower
+            }
+            keysToRemove.forEach { existingServers.remove(it) }
+        }
+
+        // Insert enabled managed servers
+        for (server in managedServers) {
+            val cleanName = server.name.trim()
+            if (!server.enabled || cleanName.isEmpty() || isReservedServerName(cleanName)) continue
+            val entry = buildManagedEntry(server) ?: continue
+            existingServers[cleanName] = entry
+        }
+
+        // Always write authoritative loopback entry when running
+        if (!loopbackServerUrl.isNullOrBlank() && !loopbackBearerToken.isNullOrBlank()) {
+            existingServers[SERVER_NAME] = buildJsonObject {
+                put("serverUrl", loopbackServerUrl)
+                put(
+                    "headers",
+                    buildJsonObject {
+                        put("Authorization", "Bearer $loopbackBearerToken")
+                    },
+                )
+            }
+        }
+
         rootMap["mcpServers"] = JsonObject(existingServers)
 
         val encoded = json.encodeToString(JsonObject.serializer(), JsonObject(rootMap)) + "\n"
@@ -68,5 +145,86 @@ object McpConfigRegistrar {
             temp.delete()
             throw t
         }
+    }
+
+    private fun buildManagedEntry(server: ManagedMcpServerConfig): JsonObject? = when (server.transport) {
+        McpTransport.STREAMABLE_HTTP -> {
+            val url = server.endpointUrl?.trim().orEmpty()
+            if (url.isEmpty()) return null
+            val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
+            buildJsonObject {
+                put("serverUrl", url)
+                if (mergedHeaders.isNotEmpty()) {
+                    put(
+                        "headers",
+                        buildJsonObject {
+                            mergedHeaders.forEach { (k, v) -> put(k, v) }
+                        },
+                    )
+                }
+            }
+        }
+        McpTransport.SSE -> {
+            val url = server.endpointUrl?.trim().orEmpty()
+            if (url.isEmpty()) return null
+            val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
+            buildJsonObject {
+                put("serverUrl", url)
+                put("url", url)
+                put("transport", "sse")
+                if (mergedHeaders.isNotEmpty()) {
+                    put(
+                        "headers",
+                        buildJsonObject {
+                            mergedHeaders.forEach { (k, v) -> put(k, v) }
+                        },
+                    )
+                }
+            }
+        }
+        McpTransport.STDIO -> {
+            val cmd = server.command?.trim().orEmpty()
+            if (cmd.isEmpty()) return null
+            buildJsonObject {
+                put("command", cmd)
+                put(
+                    "args",
+                    buildJsonArray {
+                        server.args.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    },
+                )
+                if (server.env.isNotEmpty()) {
+                    put(
+                        "env",
+                        buildJsonObject {
+                            server.env.forEach { (k, v) ->
+                                val key = k.trim()
+                                if (key.isNotEmpty()) put(key, v)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    internal fun resolveHttpHeaders(
+        bearerToken: String?,
+        customHeaders: Map<String, String>,
+    ): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        customHeaders.forEach { (k, v) ->
+            val key = k.trim()
+            if (key.isNotEmpty()) out[key] = v
+        }
+        val token = bearerToken?.trim().orEmpty()
+        if (token.isNotEmpty() && out.keys.none { it.equals("Authorization", ignoreCase = true) }) {
+            out["Authorization"] = if (token.startsWith("Bearer ", ignoreCase = true)) {
+                token
+            } else {
+                "Bearer $token"
+            }
+        }
+        return out
     }
 }

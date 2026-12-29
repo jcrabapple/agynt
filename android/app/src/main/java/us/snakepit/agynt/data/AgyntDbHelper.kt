@@ -230,8 +230,34 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
             )
         }
         createV3RoutineRunsTable(db)
+        createV3McpServersTable(db)
         createV3SearchIndex(db)
         backfillSearchIndex(db)
+    }
+
+    internal fun createV3McpServersTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                server_id            TEXT PRIMARY KEY,
+                name                 TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                transport            TEXT NOT NULL,
+                endpoint_url         TEXT,
+                command              TEXT,
+                args_json            TEXT NOT NULL DEFAULT '[]',
+                header_keys_json     TEXT NOT NULL DEFAULT '[]',
+                env_keys_json        TEXT NOT NULL DEFAULT '[]',
+                vault_key_ref        TEXT,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                last_test_status     TEXT,
+                last_test_message    TEXT,
+                tool_count           INTEGER,
+                last_tested_at       TEXT,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     internal fun createV3RoutineRunsTable(db: SQLiteDatabase) {

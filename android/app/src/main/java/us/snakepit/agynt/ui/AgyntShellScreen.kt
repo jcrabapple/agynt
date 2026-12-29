@@ -40,12 +40,15 @@ import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.data.ExportOptions
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.McpTestResult
+import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -54,6 +57,7 @@ import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
@@ -629,6 +633,10 @@ private fun MindRoute(
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val permissionRules by vm.permissionRules.collectAsState()
+    val mcpServers by vm.mcpServers.collectAsState()
+    val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
+    val mcpTestInProgress by vm.mcpTestInProgress.collectAsState()
+    val mcpTestResult by vm.mcpTestResult.collectAsState()
     val routines by vm.routines.collectAsState()
     val routineRunCounts by vm.routineRunCounts.collectAsState()
     val activeRoutineRuns by vm.activeRoutineRuns.collectAsState()
@@ -665,6 +673,10 @@ private fun MindRoute(
         mcpPort = vm.mcpPort,
         enabledToolGroups = enabledToolGroups,
         permissionRules = permissionRules,
+        mcpServers = mcpServers,
+        mcpConfigDirty = mcpConfigDirty,
+        mcpTestInProgress = mcpTestInProgress,
+        mcpTestResult = mcpTestResult,
         routines = routines,
         routineRunCounts = routineRunCounts,
         activeRoutineRuns = activeRoutineRuns,
@@ -702,6 +714,14 @@ private fun MindRoute(
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
         onToggleToolGroup = vm::setToolGroupEnabled,
         onRevokePermissionRule = vm::revokePermissionRule,
+        onLoadMcpServerSecret = vm::loadMcpServerSecret,
+        onSaveMcpServer = vm::saveMcpServer,
+        onToggleMcpServerEnabled = vm::toggleMcpServerEnabled,
+        onDeleteMcpServer = vm::deleteMcpServer,
+        onTestMcpServerConnection = vm::testMcpServerConnection,
+        onClearMcpTestResult = vm::clearMcpTestResult,
+        onImportMcpServers = vm::importMcpServers,
+        onReloadRuntimeForMcp = vm::reloadRuntimeForMcp,
         onSaveRoutine = vm::saveRoutine,
         onLoadRoutineRuns = vm::loadRoutineRuns,
         onClearRoutineRunsHistory = vm::clearRoutineRunsHistory,
