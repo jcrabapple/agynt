@@ -415,4 +415,106 @@ class AcpSessionControllerTest {
         assertEquals("completed", (items[1] as TimelineItem.HandoffCard).status)
         assertEquals("starting", (items[2] as TimelineItem.HandoffCard).status)
     }
+
+    @Test
+    fun sendPromptDoesNotInvokeOnDispatchedWhenTransportSendThrowsSynchronously() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.RemoteSsh("h1", "/repo"),
+            scope = controllerScope,
+        )
+
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-sync") })
+                    },
+                )
+                "session/prompt" -> throw java.io.IOException("Pipe closed")
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/repo")
+
+        var dispatched = false
+        var caught: Throwable? = null
+        try {
+            controller.sendPrompt("Keep my draft safe") { dispatched = true }
+        } catch (t: Throwable) {
+            caught = t
+        }
+
+        assertNotNull(caught)
+        assertEquals(false, dispatched)
+        assertTrue(controller.state.value.items.none { it is TimelineItem.UserMessage })
+    }
+
+    @Test
+    fun midTurnDisconnectAppendsPlainLanguageNoticeWithRecoveryMetadata() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.RemoteSsh("h1", "/repo"),
+            scope = controllerScope,
+        )
+
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-mid") })
+                    },
+                )
+                "session/prompt" -> {
+                    // Simulate mid-turn disconnect after request frame was sent
+                    controllerScope.launch {
+                        transport.disconnect(graceful = false)
+                    }
+                }
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/repo")
+
+        var dispatched = false
+        controller.sendPrompt("Patch refreshToken") { dispatched = true }
+
+        assertTrue(dispatched)
+        val notice = controller.state.value.items.lastOrNull() as? TimelineItem.SystemNotice
+        assertNotNull(notice)
+        assertTrue(notice!!.isError)
+        assertEquals("Connection lost mid-reply.", notice.message)
+        assertEquals("reconnect", notice.recoveryAction)
+        assertEquals("Patch refreshToken", notice.failedPrompt)
+    }
 }

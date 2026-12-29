@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonElement
+import us.snakepit.agynt.acp.ChatRecoveryAction
+import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ChatModeFilter
@@ -245,6 +247,8 @@ private fun ChatConsoleRoute(
     val remoteDiffError by vm.remoteDiffError.collectAsState()
     val remoteFiles by vm.remoteFiles.collectAsState()
     val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
+    val remoteFilesError by vm.remoteFilesError.collectAsState()
+    val chatRecoveryState by vm.chatRecoveryState.collectAsState()
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
@@ -287,6 +291,10 @@ private fun ChatConsoleRoute(
         remoteDiffError = remoteDiffError,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
+        remoteFilesError = remoteFilesError,
+        chatRecoveryState = chatRecoveryState,
+        onChatRecoveryAction = vm::handleChatRecoveryAction,
+        onDismissChatRecovery = vm::dismissChatRecovery,
         voiceState = voiceState,
         voiceRecoveryBanner = voiceRecoveryBanner,
         conversationId = activeConversationId,

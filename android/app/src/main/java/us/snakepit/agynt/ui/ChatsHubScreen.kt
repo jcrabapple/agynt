@@ -293,32 +293,25 @@ fun ChatsHubScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp)
+                    .padding(bottom = 12.dp)
                     .clip(AgyntShapes.compactRow)
                     .background(colors.signalSkyDim)
-                    .border(1.dp, colors.signalSky, AgyntShapes.compactRow)
-                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.compactRow)
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = statusMessage,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.signalSky,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkPrimary,
                     modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                IconButton(
+                TextButton(
                     onClick = onClearStatusMessage,
-                    modifier = Modifier.size(48.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Dismiss status",
-                        tint = colors.signalSky,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Text("Dismiss", color = colors.signalSky)
                 }
             }
         }
