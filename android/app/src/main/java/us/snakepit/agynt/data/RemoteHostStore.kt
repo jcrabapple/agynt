@@ -154,6 +154,22 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
+    fun listProjectsGroupedByHost(): Map<String, List<PinnedProjectRecord>> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val grouped = linkedMapOf<String, MutableList<PinnedProjectRecord>>()
+        db.rawQuery(
+            "SELECT * FROM pinned_projects WHERE host_id IS NOT NULL ORDER BY last_used_at DESC",
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val record = c.toPinnedProjectRecord()
+                val hostId = record.hostId ?: continue
+                grouped.getOrPut(hostId) { mutableListOf() }.add(record)
+            }
+        }
+        grouped
+    }
+
     fun touchProject(projectId: String, nowIso: String = ConversationStore.nowIso()) = synchronized(lock) {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("last_used_at", nowIso) }

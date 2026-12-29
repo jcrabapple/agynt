@@ -228,8 +228,9 @@ class AndroidPhoneToolBackend(
     override fun remoteHostsList(): String {
         val hosts = remoteHostStore.listHosts()
         if (hosts.isEmpty()) return "No remote SSH hosts configured yet. The user can add one in the Projects tab."
+        val projectsByHost = remoteHostStore.listProjectsGroupedByHost()
         return hosts.joinToString("\n\n") { h ->
-            val projects = remoteHostStore.listProjects(h.hostId)
+            val projects = projectsByHost[h.hostId].orEmpty()
             buildString {
                 appendLine("host_id: ${h.hostId}")
                 appendLine("label: ${h.label}")

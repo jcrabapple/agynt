@@ -165,4 +165,70 @@ class AgyntViewModelConcurrencyTest {
             store.clear()
         }
     }
+
+    @Test
+    fun renamePinAndDeleteConversationSkipVaultAndMemoryWalkAndRefreshWidgetsOnce() {
+        val initDone = CountDownLatch(1)
+        AgyntWidgets.onRefreshAll = { initDone.countDown() }
+        val (vm, store) = newViewModel()
+        try {
+            assertTrue("Expected initial refreshAllData to finish", initDone.await(5, TimeUnit.SECONDS))
+
+            app.conversationStore.upsertConversation(
+                us.snakepit.agynt.data.ConversationRecord(
+                    conversationId = "conv_focused_1",
+                    mode = us.snakepit.agynt.data.ConversationRecord.MODE_PROJECT_SSH,
+                    workspacePath = "~/repo",
+                    title = "Initial Title",
+                    updatedAt = "2026-12-29T05:00:00Z",
+                    createdAt = "2026-12-29T05:00:00Z",
+                ),
+            )
+
+            val vaultCalls = AtomicInteger(0)
+            val fileReadCalls = AtomicInteger(0)
+            val widgetCalls = AtomicInteger(0)
+            var actionLatch = CountDownLatch(1)
+
+            app.sshKeyVault.onVaultAccess = { vaultCalls.incrementAndGet() }
+            app.workspaceManager.onFileRead = { fileReadCalls.incrementAndGet() }
+            AgyntWidgets.onRefreshAll = {
+                widgetCalls.incrementAndGet()
+                actionLatch.countDown()
+            }
+
+            // 1. Rename
+            vm.renameConversation("conv_focused_1", "Renamed Chat")
+            assertTrue("Expected rename widget refresh", actionLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(100)
+            assertEquals("Renamed Chat", vm.conversations.value.first { it.conversationId == "conv_focused_1" }.title)
+            assertEquals("Renamed Chat", vm.projectConversations.value.first { it.conversationId == "conv_focused_1" }.title)
+            assertEquals(1, widgetCalls.get())
+            assertEquals(0, vaultCalls.get())
+            assertEquals(0, fileReadCalls.get())
+
+            // 2. Pin
+            actionLatch = CountDownLatch(1)
+            vm.togglePinConversation("conv_focused_1", true)
+            assertTrue("Expected pin widget refresh", actionLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(100)
+            assertTrue(vm.conversations.value.first { it.conversationId == "conv_focused_1" }.isPinned)
+            assertEquals(2, widgetCalls.get())
+            assertEquals(0, vaultCalls.get())
+            assertEquals(0, fileReadCalls.get())
+
+            // 3. Delete
+            actionLatch = CountDownLatch(1)
+            vm.deleteConversation("conv_focused_1")
+            assertTrue("Expected delete widget refresh", actionLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(100)
+            assertTrue(vm.conversations.value.none { it.conversationId == "conv_focused_1" })
+            assertTrue(vm.projectConversations.value.none { it.conversationId == "conv_focused_1" })
+            assertEquals(3, widgetCalls.get())
+            assertEquals(0, vaultCalls.get())
+            assertEquals(0, fileReadCalls.get())
+        } finally {
+            store.clear()
+        }
+    }
 }

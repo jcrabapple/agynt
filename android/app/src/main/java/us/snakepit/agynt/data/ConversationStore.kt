@@ -21,6 +21,27 @@ data class ComposerDraft(
     val attachments: List<ComposerAttachment> = emptyList(),
 )
 
+data class ConversationWidgetRow(
+    val conversationId: String,
+    val mode: String,
+    val title: String,
+    val preview: String,
+    val status: String,
+    val updatedAt: String,
+)
+
+data class ConversationWidgetSummary(
+    val awaitingApprovalCount: Int = 0,
+    val runningCount: Int = 0,
+    val topRows: List<ConversationWidgetRow> = emptyList(),
+) {
+    val activeCount: Int get() = awaitingApprovalCount + runningCount
+
+    companion object {
+        val EMPTY = ConversationWidgetSummary()
+    }
+}
+
 /**
  * Thread-safe SQLite repository for conversations, timeline messages, full-text search, and composer drafts.
  */
@@ -153,6 +174,68 @@ class ConversationStore(
             }
         }
         out
+    }
+
+    fun getWidgetSummary(maxRows: Int = 3): ConversationWidgetSummary = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        var awaitingApprovalCount = 0
+        var runningCount = 0
+        db.rawQuery(
+            """
+            SELECT status, COUNT(*)
+            FROM conversations
+            WHERE status IN ('awaiting_approval', 'streaming', 'connecting')
+            GROUP BY status
+            """.trimIndent(),
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val status = c.getString(0)
+                val count = c.getInt(1)
+                when (status) {
+                    "awaiting_approval" -> awaitingApprovalCount += count
+                    "streaming", "connecting" -> runningCount += count
+                }
+            }
+        }
+
+        val limit = maxRows.coerceAtLeast(0)
+        val topRows = if (limit == 0) {
+            emptyList()
+        } else {
+            val rows = ArrayList<ConversationWidgetRow>(limit)
+            db.rawQuery(
+                """
+                SELECT conversation_id, mode, title, preview, status, updated_at
+                FROM conversations
+                ORDER BY
+                    CASE WHEN status IN ('awaiting_approval', 'streaming', 'connecting') THEN 1 ELSE 0 END DESC,
+                    updated_at DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(limit.toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    rows.add(
+                        ConversationWidgetRow(
+                            conversationId = c.getString(0),
+                            mode = c.getString(1),
+                            title = c.getString(2),
+                            preview = c.getString(3),
+                            status = c.getString(4),
+                            updatedAt = c.getString(5),
+                        ),
+                    )
+                }
+            }
+            rows
+        }
+
+        ConversationWidgetSummary(
+            awaitingApprovalCount = awaitingApprovalCount,
+            runningCount = runningCount,
+            topRows = topRows,
+        )
     }
 
     fun updateTitle(conversationId: String, title: String) = synchronized(lock) {

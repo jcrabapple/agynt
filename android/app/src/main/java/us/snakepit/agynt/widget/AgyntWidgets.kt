@@ -16,8 +16,8 @@ import kotlinx.coroutines.SupervisorJob
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.R
-import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.ConversationWidgetSummary
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.ProcessResult
@@ -40,15 +40,25 @@ object AgyntWidgets {
     internal var onRefreshAll: ((Thread) -> Unit)? = null
 
     internal data class WidgetDataSnapshot(
-        val conversations: List<ConversationRecord>,
+        val summary: ConversationWidgetSummary,
         val unreadInboxCount: Int,
     )
 
-    private fun loadSnapshot(context: Context): WidgetDataSnapshot {
+    private fun loadSnapshot(
+        context: Context,
+        includeUnread: Boolean = true,
+    ): WidgetDataSnapshot {
         val app = context.applicationContext as? AgyntApp
-        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
-        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
-        return WidgetDataSnapshot(conversations = convos, unreadInboxCount = unread)
+        val summary = app?.let {
+            runCatching { it.conversationStore.getWidgetSummary() }
+                .getOrDefault(ConversationWidgetSummary.EMPTY)
+        } ?: ConversationWidgetSummary.EMPTY
+        val unread = if (includeUnread) {
+            app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        } else {
+            0
+        }
+        return WidgetDataSnapshot(summary = summary, unreadInboxCount = unread)
     }
 
     fun refreshAll(context: Context) {
@@ -57,13 +67,19 @@ object AgyntWidgets {
         val manager = AppWidgetManager.getInstance(appCtx)
         val quickAskIds = manager?.getAppWidgetIds(ComponentName(appCtx, QuickAskWidgetProvider::class.java)) ?: IntArray(0)
         val activeTasksIds = manager?.getAppWidgetIds(ComponentName(appCtx, ActiveTasksWidgetProvider::class.java)) ?: IntArray(0)
-        val snapshot = if (quickAskIds.isNotEmpty() || activeTasksIds.isNotEmpty()) {
-            loadSnapshot(appCtx)
+        val hasQuickAsk = quickAskIds.isNotEmpty()
+        val hasActiveTasks = activeTasksIds.isNotEmpty()
+        val snapshot = if (hasQuickAsk || hasActiveTasks) {
+            loadSnapshot(appCtx, includeUnread = hasQuickAsk)
         } else {
             null
         }
-        runCatching { renderQuickAsk(appCtx, snapshot) }
-        runCatching { renderActiveTasks(appCtx, snapshot) }
+        if (hasQuickAsk) {
+            runCatching { renderQuickAsk(appCtx, snapshot) }
+        }
+        if (hasActiveTasks) {
+            runCatching { renderActiveTasks(appCtx, snapshot) }
+        }
         runCatching { renderQuotaGauge(appCtx) }
     }
 
@@ -72,18 +88,18 @@ object AgyntWidgets {
         val ids = manager.getAppWidgetIds(ComponentName(context, QuickAskWidgetProvider::class.java))
         if (ids.isEmpty()) return
 
-        val data = snapshot ?: loadSnapshot(context)
-        val convos = data.conversations
+        val data = snapshot ?: loadSnapshot(context, includeUnread = true)
+        val summary = data.summary
         val unread = data.unreadInboxCount
-        val state = AgyntWidgetModels.buildQuickAskState(unread, convos)
+        val state = AgyntWidgetModels.buildQuickAskState(unread, summary)
 
         val views = RemoteViews(context.packageName, R.layout.widget_quick_ask)
         views.setTextViewText(R.id.qa_subtitle, state.subtitle)
         views.setImageViewResource(
             R.id.qa_status_dot,
-            if (convos.any { it.status == "awaiting_approval" }) {
+            if (summary.awaitingApprovalCount > 0) {
                 R.drawable.widget_dot_amber
-            } else if (convos.any { it.status == "streaming" || it.status == "connecting" }) {
+            } else if (summary.runningCount > 0) {
                 R.drawable.widget_dot_emerald
             } else {
                 R.drawable.widget_dot_sky
@@ -121,10 +137,8 @@ object AgyntWidgets {
         val ids = manager.getAppWidgetIds(ComponentName(context, ActiveTasksWidgetProvider::class.java))
         if (ids.isEmpty()) return
 
-        val data = snapshot ?: loadSnapshot(context)
-        val convos = data.conversations
-        val unread = data.unreadInboxCount
-        val state = AgyntWidgetModels.buildActiveTasksState(convos, unread)
+        val data = snapshot ?: loadSnapshot(context, includeUnread = false)
+        val state = AgyntWidgetModels.buildActiveTasksState(data.summary, data.unreadInboxCount)
 
         val views = RemoteViews(context.packageName, R.layout.widget_active_tasks)
         views.setTextViewText(R.id.at_summary, state.summaryLine)

@@ -588,4 +588,211 @@ class ConversationStoreTest {
             helper.close()
         }
     }
+
+    @Test
+    fun getWidgetSummaryReturnsExactCountsAndTopRowsOrderedActiveFirstThenUpdatedDesc() {
+        val (helper, store) = newStore()
+        try {
+            val emptySummary = store.getWidgetSummary(3)
+            assertEquals(0, emptySummary.awaitingApprovalCount)
+            assertEquals(0, emptySummary.runningCount)
+            assertEquals(0, emptySummary.activeCount)
+            assertTrue(emptySummary.topRows.isEmpty())
+
+            val records = listOf(
+                ConversationRecord(
+                    conversationId = "idle_newest",
+                    mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    workspacePath = "/root/agynt",
+                    title = "Idle Newest",
+                    preview = "Done",
+                    status = "idle",
+                    isPinned = true,
+                    updatedAt = "2026-12-29T12:00:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+                ConversationRecord(
+                    conversationId = "stream_1",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    workspacePath = "~/repo",
+                    title = "SSH Stream",
+                    preview = "Running tests",
+                    status = "streaming",
+                    updatedAt = "2026-12-29T10:30:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+                ConversationRecord(
+                    conversationId = "connect_1",
+                    mode = ConversationRecord.MODE_PROJECT_CLOUD,
+                    workspacePath = "cloud-app",
+                    title = "Cloud Connect",
+                    preview = "Connecting",
+                    status = "connecting",
+                    updatedAt = "2026-12-29T11:00:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+                ConversationRecord(
+                    conversationId = "approval_1",
+                    mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    workspacePath = "/root/agynt",
+                    title = "Needs Approval",
+                    preview = "Approve rm",
+                    status = "awaiting_approval",
+                    updatedAt = "2026-12-29T09:00:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+                ConversationRecord(
+                    conversationId = "approval_2",
+                    mode = ConversationRecord.MODE_PROJECT_SSH,
+                    workspacePath = "~/ops",
+                    title = "Deploy Approval",
+                    preview = "Approve deploy",
+                    status = "awaiting_approval",
+                    updatedAt = "2026-12-29T10:45:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+                ConversationRecord(
+                    conversationId = "error_1",
+                    mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    workspacePath = "/root/agynt",
+                    title = "Failed Run",
+                    preview = "Boom",
+                    status = "error",
+                    updatedAt = "2026-12-29T11:30:00Z",
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+            )
+            records.forEach { store.upsertConversation(it) }
+
+            val summary = store.getWidgetSummary(3)
+            assertEquals(2, summary.awaitingApprovalCount)
+            assertEquals(2, summary.runningCount)
+            assertEquals(4, summary.activeCount)
+            assertEquals(
+                listOf("connect_1", "approval_2", "stream_1"),
+                summary.topRows.map { it.conversationId },
+            )
+
+            val all = store.listConversations()
+            assertEquals(
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(unreadInboxCount = 4, conversations = all),
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(unreadInboxCount = 4, summary = summary),
+            )
+            assertEquals(
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(conversations = all, unreadInboxCount = 4),
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(summary = summary, unreadInboxCount = 4),
+            )
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun benchmark500ConversationsWidgetSummaryVsFullTableLoad() {
+        val (helper, store) = newStore()
+        try {
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                for (i in 1..500) {
+                    val status = when (i) {
+                        495 -> "awaiting_approval"
+                        496, 497 -> "streaming"
+                        498 -> "connecting"
+                        499 -> "error"
+                        else -> "idle"
+                    }
+                    val mode = when (i % 3) {
+                        0 -> ConversationRecord.MODE_PROJECT_SSH
+                        1 -> ConversationRecord.MODE_PROJECT_CLOUD
+                        else -> ConversationRecord.MODE_ASSISTANT_LOCAL
+                    }
+                    val ts = String.format("2026-12-29T%02d:%02d:%02dZ", (i / 3600) % 24, (i / 60) % 60, i % 60)
+                    db.execSQL(
+                        """
+                        INSERT INTO conversations (
+                            conversation_id, mode, host_id, project_id, acp_session_id,
+                            workspace_path, title, preview, status, model_id, thought_level,
+                            agent_id, parent_conversation_id, is_pinned, updated_at, created_at
+                        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, 'gemini-2.5-pro', 'medium', 'agy', NULL, ?, ?, ?)
+                        """.trimIndent(),
+                        arrayOf<Any>(
+                            "conv_$i",
+                            mode,
+                            "sess_$i",
+                            "/root/agynt/project_$i",
+                            "Conversation #$i",
+                            "Preview snippet for conversation #$i with extra body text to simulate realistic rows",
+                            status,
+                            if (i % 20 == 0) 1 else 0,
+                            ts,
+                            ts,
+                        ),
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+
+            // Verify exact widget state parity on 500-row dataset
+            val allConvos = store.listConversations()
+            val summary = store.getWidgetSummary(3)
+            assertEquals(500, allConvos.size)
+            assertEquals(3, summary.topRows.size)
+            assertEquals(
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(unreadInboxCount = 5, conversations = allConvos),
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(unreadInboxCount = 5, summary = summary),
+            )
+            assertEquals(
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(conversations = allConvos, unreadInboxCount = 5),
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(summary = summary, unreadInboxCount = 5),
+            )
+
+            // Warmup
+            repeat(5) {
+                val c = store.listConversations()
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(5, c)
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(c, 5)
+                val s = store.getWidgetSummary(3)
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(5, s)
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(s, 5)
+            }
+
+            val runs = 25
+            val baselineDurationsNs = LongArray(runs)
+            val optimizedDurationsNs = LongArray(runs)
+
+            for (r in 0 until runs) {
+                val t0 = System.nanoTime()
+                // Baseline simulated 2 full scans per refreshAll (QuickAsk + ActiveTasks)
+                val c1 = store.listConversations()
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(5, c1)
+                val c2 = store.listConversations()
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(c2, 5)
+                baselineDurationsNs[r] = System.nanoTime() - t0
+
+                val t1 = System.nanoTime()
+                val s = store.getWidgetSummary(3)
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildQuickAskState(5, s)
+                us.snakepit.agynt.widget.AgyntWidgetModels.buildActiveTasksState(s, 5)
+                optimizedDurationsNs[r] = System.nanoTime() - t1
+            }
+
+            baselineDurationsNs.sort()
+            optimizedDurationsNs.sort()
+            val baselineMedianUs = baselineDurationsNs[runs / 2] / 1_000L
+            val optimizedMedianUs = optimizedDurationsNs[runs / 2] / 1_000L
+            println(
+                "BENCHMARK_WIDGET_500_CONVOS: baseline_median_us=$baselineMedianUs (2 full table scans / 1000 rows materialized) " +
+                    "optimized_median_us=$optimizedMedianUs (1 grouped count + 1 LIMIT 3 projection)",
+            )
+            assertTrue(
+                "Expected getWidgetSummary(3) median (${optimizedMedianUs}us) < baseline 2x full scan (${baselineMedianUs}us)",
+                optimizedMedianUs < baselineMedianUs,
+            )
+        } finally {
+            helper.close()
+        }
+    }
 }
