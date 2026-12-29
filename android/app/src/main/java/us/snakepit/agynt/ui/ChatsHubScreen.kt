@@ -51,7 +51,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -67,6 +69,7 @@ fun ChatsHubScreen(
     agyVersion: String,
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
+    personas: List<PersonaRecord>,
     unreadInboxCount: Int,
     onNewChat: () -> Unit,
     onStartVoiceMode: () -> Unit,
@@ -253,8 +256,12 @@ fun ChatsHubScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(conversations, key = { it.conversationId }) { convo ->
+                    val resolvedSlug = convo.agentId?.takeIf { it.isNotBlank() } ?: BuiltinPersonas.SLUG_AGYNT
+                    val badgePersona = personas.firstOrNull { it.slug == resolvedSlug }
+                        ?: personas.firstOrNull { it.isDefaultAgynt }
                     ConversationRowCard(
                         conversation = convo,
+                        persona = badgePersona,
                         onClick = { onOpenConversation(convo.conversationId) },
                         onTogglePin = { onTogglePin(convo.conversationId, !convo.isPinned) },
                         onRename = {
@@ -334,6 +341,7 @@ fun ChatsHubScreen(
 @Composable
 private fun ConversationRowCard(
     conversation: ConversationRecord,
+    persona: PersonaRecord?,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
@@ -374,7 +382,11 @@ private fun ConversationRowCard(
                     color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (persona != null) {
+                    PersonaBadgePill(persona = persona)
+                }
             }
             if (conversation.preview.isNotBlank()) {
                 Text(

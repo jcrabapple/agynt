@@ -5,6 +5,9 @@ import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PermissionRuleStore
+import us.snakepit.agynt.data.PersonaStore
+import us.snakepit.agynt.data.PersonaToolScope
+import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
@@ -34,6 +37,8 @@ class AgyntApp : Application() {
     lateinit var conversationStore: ConversationStore
         private set
     lateinit var permissionRuleStore: PermissionRuleStore
+        private set
+    lateinit var personaStore: PersonaStore
         private set
     lateinit var reminderStore: ReminderStore
         private set
@@ -77,6 +82,9 @@ class AgyntApp : Application() {
     @Volatile
     var isInteractiveChatActive: Boolean = false
 
+    @Volatile
+    var activePersonaToolGroups: Set<PhoneToolGroup>? = null
+
     override fun onCreate() {
         super.onCreate()
         foregroundTracker = AppForegroundTracker()
@@ -87,6 +95,9 @@ class AgyntApp : Application() {
         dbHelper = AgyntDbHelper(this)
         conversationStore = ConversationStore(dbHelper)
         permissionRuleStore = PermissionRuleStore(dbHelper)
+        personaStore = PersonaStore(dbHelper)
+        val seededPersonas = runCatching { personaStore.seedBuiltinsIfMissing() }.getOrDefault(emptyList())
+        activePersonaToolGroups = seededPersonas.firstOrNull { it.isDefaultAgynt }?.enabledToolGroups
         reminderStore = ReminderStore(dbHelper)
         remoteHostStore = RemoteHostStore(dbHelper)
         routineStore = RoutineStore(dbHelper)
@@ -128,7 +139,12 @@ class AgyntApp : Application() {
         )
         phoneToolRegistry = PhoneToolRegistry(
             backend = backend,
-            enabledGroupsProvider = { preferences.enabledToolGroups.value },
+            enabledGroupsProvider = {
+                PersonaToolScope.effectiveToolGroups(
+                    globalEnabled = preferences.enabledToolGroups.value,
+                    personaEnabled = activePersonaToolGroups,
+                )
+            },
             actionGuardBroker = actionGuardBroker,
         )
         mcpServer = AgyntAndroidMcpServer(
@@ -137,8 +153,19 @@ class AgyntApp : Application() {
         )
         runCatching { mcpServer.start() }
 
-        runtimeManager.onWorkspaceSeeded = { syncMcpConfig() }
+        runtimeManager.onWorkspaceSeeded = {
+            syncPersonasToWorkspace()
+            syncMcpConfig()
+        }
+        syncPersonasToWorkspace()
         syncMcpConfig()
+    }
+
+    fun syncPersonasToWorkspace() {
+        runCatching {
+            val all = personaStore.seedBuiltinsIfMissing()
+            workspaceManager.syncAllPersonas(all)
+        }
     }
 
     fun syncMcpConfig() {

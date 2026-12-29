@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
@@ -88,6 +89,8 @@ import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
+import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.runtime.BootstrapState
@@ -153,6 +156,9 @@ fun ChatConsoleScreen(
     projectAttachMode: RemoteAttachMode,
     isReconnecting: Boolean,
     runtimeAwake: Boolean,
+    personas: List<PersonaRecord>,
+    activePersonaSlug: String,
+    enabledToolGroups: Set<PhoneToolGroup>,
     draftText: String,
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
@@ -191,10 +197,14 @@ fun ChatConsoleScreen(
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
+    onSwitchPersona: (String) -> Unit,
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit,
 ) {
     val colors = AgyntTheme.colors
     var showMenu by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showPersonaSheet by remember { mutableStateOf(false) }
+    var showCreatePersonaDialog by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
@@ -242,9 +252,15 @@ fun ChatConsoleScreen(
                 )
             }
 
+            val activePersona = remember(personas, activePersonaSlug) {
+                personas.firstOrNull { it.slug == activePersonaSlug }
+                    ?: personas.firstOrNull { it.isDefaultAgynt }
+            }
+
             Column(
                 modifier = Modifier.weight(1f),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = sessionState.title,
@@ -253,45 +269,79 @@ fun ChatConsoleScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val dotColor = when {
-                        isCloudMode && sessionState.transportState is TransportState.Connected -> colors.signalViolet
-                        isCloudMode -> colors.signalSky
-                        isProjectMode && isReconnecting -> colors.signalAmber
-                        isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
-                        isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
-                        isProjectMode && sessionState.transportState is TransportState.Error -> colors.signalCrimson
-                        isProjectMode -> colors.inkMuted
-                        runtimeAwake -> colors.signalEmerald
-                        else -> colors.signalAmber
-                    }
-                    val subtitleText = when {
-                        isCloudMode -> "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"}"
-                        isProjectMode -> {
-                            val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
-                            val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
-                            val statusTag = if (isReconnecting) " · reconnecting" else ""
-                            "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
-                        }
-                        runtimeAwake -> "On Device · agy ${bootstrapState.agyVersion}"
-                        else -> "Sleeping · sends wake"
-                    }
-                    Box(
+                if (!isProjectMode && !isCloudMode) {
+                    val pillAlpha = if (isStreaming) 0.55f else 1f
+                    Row(
                         modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
-                    )
-                    Text(
-                        text = subtitleText,
-                        style = AgyntTextStyles.monoMicro,
-                        color = colors.inkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                            .clip(AgyntShapes.pill)
+                            .background(colors.signalSkyDim.copy(alpha = 0.7f))
+                            .border(
+                                width = 1.dp,
+                                color = colors.signalSky.copy(alpha = if (isStreaming) 0.2f else 0.4f),
+                                shape = AgyntShapes.pill,
+                            )
+                            .clickable(enabled = !isStreaming) { showPersonaSheet = true }
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
+                        )
+                        Text(
+                            text = activePersona?.displayName ?: "Agynt",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalSky.copy(alpha = pillAlpha),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Switch persona",
+                            tint = colors.signalSky.copy(alpha = pillAlpha),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val dotColor = when {
+                            isCloudMode && sessionState.transportState is TransportState.Connected -> colors.signalViolet
+                            isCloudMode -> colors.signalSky
+                            isProjectMode && isReconnecting -> colors.signalAmber
+                            isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
+                            isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
+                            isProjectMode && sessionState.transportState is TransportState.Error -> colors.signalCrimson
+                            else -> colors.inkMuted
+                        }
+                        val subtitleText = when {
+                            isCloudMode -> "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"}"
+                            else -> {
+                                val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
+                                val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
+                                val statusTag = if (isReconnecting) " · reconnecting" else ""
+                                "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                        Text(
+                            text = subtitleText,
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
@@ -755,6 +805,46 @@ fun ChatConsoleScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+
+    if (showPersonaSheet && !isProjectMode && !isCloudMode) {
+        SwitchPersonaBottomSheet(
+            personas = personas,
+            activePersonaSlug = activePersonaSlug,
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { showPersonaSheet = false },
+            onSelectPersona = { selected ->
+                if (selected.slug != activePersonaSlug) {
+                    onSwitchPersona(selected.slug)
+                }
+            },
+            onManageInMind = onOpenMind,
+            onCreateCustomPersona = { showCreatePersonaDialog = true },
+        )
+    }
+
+    if (showCreatePersonaDialog) {
+        PersonaEditorDialog(
+            editingPersona = null,
+            initialInstructions = "",
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { showCreatePersonaDialog = false },
+            onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions ->
+                onSavePersona(
+                    null,
+                    displayName,
+                    slugInput,
+                    description,
+                    iconKey,
+                    defaultModelId,
+                    defaultThoughtLevel,
+                    groups,
+                    instructions,
+                    true,
+                )
+                showCreatePersonaDialog = false
+            },
+        )
     }
 }
 

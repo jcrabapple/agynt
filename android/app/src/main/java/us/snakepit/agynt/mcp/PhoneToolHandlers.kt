@@ -304,7 +304,10 @@ class PhoneToolRegistry(
         val def = definitions.firstOrNull { it.name == name }
             ?: return PhoneToolResult("Unknown tool: $name", isError = true)
         if (def.group !in enabledGroupsProvider()) {
-            return PhoneToolResult("Tool group '${def.group.label}' is disabled in Agynt Mind settings.", isError = true)
+            return PhoneToolResult(
+                "Tool group '${def.group.label}' is disabled for the active persona or in Agynt Mind settings.",
+                isError = true,
+            )
         }
 
         return try {

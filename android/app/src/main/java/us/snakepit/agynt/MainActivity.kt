@@ -66,6 +66,8 @@ class MainActivity : ComponentActivity() {
             val runtimeAwake by vm.runtimeAwake.collectAsState()
             val memoryFiles by vm.memoryFiles.collectAsState()
             val memorySearchResults by vm.memorySearchResults.collectAsState()
+            val personas by vm.personas.collectAsState()
+            val activePersonaSlug by vm.activePersonaSlug.collectAsState()
             val statusMessage by vm.statusMessage.collectAsState()
             val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
             val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
@@ -196,6 +198,8 @@ class MainActivity : ComponentActivity() {
                         isReconnecting = isReconnecting,
                         memoryFiles = memoryFiles,
                         memorySearchResults = memorySearchResults,
+                        personas = personas,
+                        activePersonaSlug = activePersonaSlug,
                         statusMessage = statusMessage,
                         bootstrapLogs = bootstrapLogs,
                         themePreset = themePreset,
@@ -313,6 +317,15 @@ class MainActivity : ComponentActivity() {
                         onSaveMemoryFile = vm::saveMemoryFile,
                         onCreateNote = vm::createNote,
                         onDeleteMemoryFile = vm::deleteMemoryFile,
+                        onSwitchPersona = vm::switchPersona,
+                        onReadPersonaInstructions = vm::readPersonaInstructions,
+                        onSavePersona = vm::savePersona,
+                        onDuplicatePersona = vm::duplicatePersona,
+                        onDeletePersona = vm::deletePersona,
+                        onStartChatWithPersona = { slug ->
+                            vm.selectTab(AgyntTab.CHAT)
+                            vm.startNewConversation(personaSlug = slug)
+                        },
                         onExportMemoryZip = vm::exportMemoryZip,
                         onImportMemoryZip = vm::importMemoryZip,
                         onSelectTheme = vm::setThemePreset,

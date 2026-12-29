@@ -28,9 +28,11 @@ import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -78,6 +80,8 @@ fun AgyntShellScreen(
     isReconnecting: Boolean,
     memoryFiles: List<MemoryFileEntry>,
     memorySearchResults: List<MemorySearchHit>,
+    personas: List<PersonaRecord> = emptyList(),
+    activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     statusMessage: String?,
     bootstrapLogs: List<String>,
     themePreset: AgyntThemePreset,
@@ -181,6 +185,12 @@ fun AgyntShellScreen(
     onSaveMemoryFile: (String, String) -> Unit,
     onCreateNote: (String, String) -> Unit,
     onDeleteMemoryFile: (String) -> Unit,
+    onSwitchPersona: (String) -> Unit = {},
+    onReadPersonaInstructions: (String) -> String = { "" },
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onDuplicatePersona: (String) -> Unit = {},
+    onDeletePersona: (String) -> Unit = {},
+    onStartChatWithPersona: (String) -> Unit = {},
     onExportMemoryZip: (Uri) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
     onSelectTheme: (AgyntThemePreset) -> Unit,
@@ -208,6 +218,9 @@ fun AgyntShellScreen(
             projectAttachMode = activeAttachMode,
             isReconnecting = isReconnecting,
             runtimeAwake = runtimeAwake,
+            personas = personas,
+            activePersonaSlug = activePersonaSlug,
+            enabledToolGroups = enabledToolGroups,
             draftText = activeDraft,
             bootstrapLogs = bootstrapLogs,
             pendingActionGuard = pendingActionGuard,
@@ -223,6 +236,8 @@ fun AgyntShellScreen(
             onSendPrompt = onSendPrompt,
             onCancelTurn = onCancelTurn,
             onNewChat = onNewChat,
+            onSwitchPersona = onSwitchPersona,
+            onSavePersona = onSavePersona,
             onOpenConversation = onOpenConversation,
             onReconnectRemote = onReconnectRemote,
             onToggleAttachMode = onToggleAttachMode,
@@ -263,6 +278,7 @@ fun AgyntShellScreen(
                 agyVersion = bootstrapState.agyVersion,
                 runtimeAwake = runtimeAwake,
                 conversations = conversations,
+                personas = personas,
                 unreadInboxCount = unreadInboxCount,
                 onNewChat = onNewChat,
                 onStartVoiceMode = onStartVoiceMode,
@@ -311,6 +327,8 @@ fun AgyntShellScreen(
                 runtimeAwake = runtimeAwake,
                 memoryFiles = memoryFiles,
                 memorySearchResults = memorySearchResults,
+                personas = personas,
+                activePersonaSlug = activePersonaSlug,
                 statusMessage = statusMessage,
                 bootstrapLogs = bootstrapLogs,
                 stderrTail = sessionState.stderrTail,
@@ -339,6 +357,11 @@ fun AgyntShellScreen(
                 onSaveMemoryFile = onSaveMemoryFile,
                 onCreateNote = onCreateNote,
                 onDeleteMemoryFile = onDeleteMemoryFile,
+                onReadPersonaInstructions = onReadPersonaInstructions,
+                onSavePersona = onSavePersona,
+                onDuplicatePersona = onDuplicatePersona,
+                onDeletePersona = onDeletePersona,
+                onStartChatWithPersona = onStartChatWithPersona,
                 onExportMemoryZip = onExportMemoryZip,
                 onImportMemoryZip = onImportMemoryZip,
                 onSelectTheme = onSelectTheme,
