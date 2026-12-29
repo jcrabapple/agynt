@@ -29,6 +29,13 @@ import java.util.concurrent.atomic.AtomicLong
 object AgyntWidgets {
     const val ACTION_REFRESH_QUOTA = "us.snakepit.agynt.widget.ACTION_REFRESH_QUOTA"
 
+    private val updateLock = Any()
+
+    internal val defaultWidgetScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    internal var widgetScopeOverride: CoroutineScope? = null
+
     @Volatile
     internal var onRefreshAll: ((Thread) -> Unit)? = null
 
@@ -104,7 +111,9 @@ object AgyntWidgets {
             R.id.qa_inbox_btn,
             activityPendingIntent(context, 9103, MainActivity.LAUNCH_ACTION_INBOX),
         )
-        manager.updateAppWidget(ids, views)
+        synchronized(updateLock) {
+            manager.updateAppWidget(ids, views)
+        }
     }
 
     internal fun renderActiveTasks(context: Context, snapshot: WidgetDataSnapshot? = null) {
@@ -159,7 +168,9 @@ object AgyntWidgets {
                 )
             }
         }
-        manager.updateAppWidget(ids, views)
+        synchronized(updateLock) {
+            manager.updateAppWidget(ids, views)
+        }
     }
 
     internal fun renderQuotaGauge(context: Context) {
@@ -204,7 +215,9 @@ object AgyntWidgets {
             R.id.qg_open_root,
             activityPendingIntent(context, 9302, null),
         )
-        manager.updateAppWidget(ids, views)
+        synchronized(updateLock) {
+            manager.updateAppWidget(ids, views)
+        }
     }
 
     private fun activityPendingIntent(
@@ -253,7 +266,7 @@ private fun AppWidgetProvider.launchWidgetAsync(
     block: suspend (Context) -> Unit,
 ) {
     val appCtx = context.applicationContext ?: context
-    val scope = (appCtx as? AgyntApp)?.appScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val scope = AgyntWidgets.widgetScopeOverride ?: (appCtx as? AgyntApp)?.appScope ?: AgyntWidgets.defaultWidgetScope
     goAsyncOn(scope) {
         block(appCtx)
     }

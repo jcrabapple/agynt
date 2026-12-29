@@ -6,6 +6,13 @@ import android.content.ComponentName
 import android.content.Intent
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,15 +37,24 @@ import java.util.concurrent.atomic.AtomicLong
 class QuotaRefreshReceiverTest {
 
     private lateinit var app: Application
+    private lateinit var testScope: CoroutineScope
 
     @Before
     fun setUp() {
         QuotaRefreshReceiver.resetForTesting()
+        testScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        QuotaRefreshReceiver.scopeOverride = testScope
+        AgyntWidgets.widgetScopeOverride = testScope
         app = ApplicationProvider.getApplicationContext()
     }
 
     @After
     fun tearDown() {
+        runBlocking {
+            testScope.coroutineContext[Job]?.children?.toList()?.joinAll()
+        }
+        testScope.cancel()
+        AgyntWidgets.widgetScopeOverride = null
         QuotaRefreshReceiver.resetForTesting()
     }
 

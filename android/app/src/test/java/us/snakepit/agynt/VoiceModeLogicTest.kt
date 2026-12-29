@@ -201,6 +201,9 @@ class VoiceModeLogicTest {
                 lastSpokenMessageId = "m1",
             ),
         )
+    }
+
+    @Test
     fun mergesDictationTextCleanly() {
         assertEquals("check my calendar", VoiceSpeechFormatter.mergeDictationText("", "check my calendar"))
         assertEquals("Draft: check my calendar", VoiceSpeechFormatter.mergeDictationText("Draft:", "check my calendar"))

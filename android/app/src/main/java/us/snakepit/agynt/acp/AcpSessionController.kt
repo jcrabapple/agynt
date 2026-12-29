@@ -1,5 +1,6 @@
 package us.snakepit.agynt.acp
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -326,8 +327,12 @@ class AcpSessionController(
         appendItem(TimelineItem.UserMessage(userItemId, trimmed, attachments))
         _state.update { it.copy(status = "streaming", errorMessage = null) }
 
-        val structuredBlocks = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val structuredBlocks = if (attachments.isEmpty()) {
             buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
+        } else {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
+            }
         }
 
         var dispatched = false

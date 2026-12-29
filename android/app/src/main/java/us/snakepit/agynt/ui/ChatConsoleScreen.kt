@@ -2511,9 +2511,10 @@ private fun UserBubbleAttachmentBadge(attachment: ComposerAttachment) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (thumb != null) {
+        val thumbBitmap = thumb
+        if (thumbBitmap != null) {
             Image(
-                bitmap = thumb,
+                bitmap = thumbBitmap,
                 contentDescription = attachment.displayName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -2606,9 +2607,10 @@ private fun StagedAttachmentChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (thumb != null) {
+        val thumbBitmap = thumb
+        if (thumbBitmap != null) {
             Image(
-                bitmap = thumb,
+                bitmap = thumbBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -3252,12 +3254,7 @@ private fun ChatStatusBanner(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = ChatFindEngine.buildHighlightedText(
-                text = message,
-                terms = highlightTerms,
-                highlightInk = colors.signalSky,
-                highlightBg = colors.signalSkyDim,
-            ),
+            text = message,
             style = MaterialTheme.typography.bodyMedium,
             color = colors.inkPrimary,
             modifier = Modifier.weight(1f),
