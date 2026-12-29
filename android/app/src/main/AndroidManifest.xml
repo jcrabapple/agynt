@@ -175,12 +175,16 @@
             android:label="@string/widget_quota_gauge_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="us.snakepit.agynt.widget.ACTION_REFRESH_QUOTA" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_quota_gauge_info" />
         </receiver>
+
+        <receiver
+            android:name=".widget.QuotaRefreshReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
     </application>
 </manifest>
