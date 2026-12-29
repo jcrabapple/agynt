@@ -28,7 +28,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -69,6 +71,11 @@ fun AgyntShellScreen(
     activeWorkspacePath: String?,
     activeAttachMode: RemoteAttachMode,
     conversations: List<ConversationRecord>,
+    chatModeFilter: ChatModeFilter,
+    chatSearchQuery: String,
+    chatSearchResults: List<ConversationSearchHit>,
+    pendingScrollToMessageSeq: Int?,
+    pendingInitialFindQuery: String?,
     projectConversations: List<ConversationRecord>,
     remoteHosts: List<RemoteHostRecord>,
     pinnedProjects: List<PinnedProjectRecord>,
@@ -119,7 +126,12 @@ fun AgyntShellScreen(
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
+    onSelectChatModeFilter: (ChatModeFilter) -> Unit,
+    onChatSearchQueryChange: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
+    onOpenSearchResult: (ConversationSearchHit) -> Unit,
+    onConsumePendingScrollTarget: () -> Unit,
+    onRequestExportConversation: (String) -> Unit,
     onBackToHub: () -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
     onRenameConversation: (String, String) -> Unit,
@@ -218,6 +230,10 @@ fun AgyntShellScreen(
             remoteFilesLoading = remoteFilesLoading,
             voiceState = voiceState,
             voiceRecoveryBanner = voiceRecoveryBanner,
+            pendingScrollToMessageSeq = pendingScrollToMessageSeq,
+            pendingInitialFindQuery = pendingInitialFindQuery,
+            onConsumePendingScrollTarget = onConsumePendingScrollTarget,
+            onExportChat = { onRequestExportConversation(activeConversationId) },
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
             onSendPrompt = onSendPrompt,
@@ -263,16 +279,25 @@ fun AgyntShellScreen(
                 agyVersion = bootstrapState.agyVersion,
                 runtimeAwake = runtimeAwake,
                 conversations = conversations,
+                modeFilter = chatModeFilter,
+                searchQuery = chatSearchQuery,
+                searchResults = chatSearchResults,
                 unreadInboxCount = unreadInboxCount,
+                statusMessage = statusMessage,
                 onNewChat = onNewChat,
                 onStartVoiceMode = onStartVoiceMode,
                 onOpenInbox = { onSelectTab(AgyntTab.MIND) },
                 onMarkAllInboxRead = onMarkAllInboxRead,
                 onStartWithPrompt = onStartWithPrompt,
+                onSelectModeFilter = onSelectChatModeFilter,
+                onSearchQueryChange = onChatSearchQueryChange,
                 onOpenConversation = onOpenConversation,
+                onOpenSearchResult = onOpenSearchResult,
                 onTogglePin = onTogglePin,
                 onRenameConversation = onRenameConversation,
+                onExportConversation = onRequestExportConversation,
                 onDeleteConversation = onDeleteConversation,
+                onClearStatusMessage = onClearStatusMessage,
             )
             AgyntTab.PROJECTS -> ProjectsScreen(
                 hosts = remoteHosts,

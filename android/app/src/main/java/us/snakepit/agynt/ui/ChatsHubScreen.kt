@@ -3,6 +3,7 @@ package us.snakepit.agynt.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,22 +14,26 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,9 +54,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationSearchHit
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -67,21 +76,35 @@ fun ChatsHubScreen(
     agyVersion: String,
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
+    modeFilter: ChatModeFilter,
+    searchQuery: String,
+    searchResults: List<ConversationSearchHit>,
     unreadInboxCount: Int,
+    statusMessage: String?,
     onNewChat: () -> Unit,
     onStartVoiceMode: () -> Unit,
     onOpenInbox: () -> Unit,
     onMarkAllInboxRead: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
+    onSelectModeFilter: (ChatModeFilter) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
+    onOpenSearchResult: (ConversationSearchHit) -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
     onRenameConversation: (String, String) -> Unit,
+    onExportConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
+    onClearStatusMessage: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     var renameTarget by remember { mutableStateOf<ConversationRecord?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ConversationRecord?>(null) }
+
+    val isSearching = searchQuery.isNotBlank()
+    val filteredConversations = remember(conversations, modeFilter) {
+        conversations.filter { modeFilter.matchesMode(it.mode) }
+    }
 
     Column(
         modifier = Modifier
@@ -93,7 +116,7 @@ fun ChatsHubScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 14.dp, bottom = 14.dp),
+                .padding(top = 14.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -161,7 +184,141 @@ fun ChatsHubScreen(
             }
         }
 
-        if (unreadInboxCount > 0) {
+        // Full-width pill search bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clip(AgyntShapes.pill)
+                .background(colors.stratumBase)
+                .border(
+                    width = 1.dp,
+                    color = if (isSearching) colors.signalSky else colors.hairline,
+                    shape = AgyntShapes.pill,
+                )
+                .padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = if (isSearching) colors.signalSky else colors.inkSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (searchQuery.isEmpty()) {
+                    Text(
+                        text = "Search chats...",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = colors.inkMuted,
+                    )
+                }
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.inkPrimary),
+                    cursorBrush = SolidColor(colors.signalSky),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (isSearching) {
+                IconButton(
+                    onClick = { onSearchQueryChange("") },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear search",
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        // Mode filter chips (All / Assistant / Projects)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ChatModeFilter.entries.forEach { filter ->
+                val selected = modeFilter == filter
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(
+                            role = Role.Tab,
+                            onClick = { onSelectModeFilter(filter) },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(if (selected) colors.signalSkyDim else colors.stratumBase)
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) colors.signalSky else colors.hairline,
+                                shape = AgyntShapes.pill,
+                            )
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = filter.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) colors.signalSky else colors.inkSecondary,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.signalSkyDim)
+                    .border(1.dp, colors.signalSky, AgyntShapes.compactRow)
+                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.signalSky,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(
+                    onClick = onClearStatusMessage,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss status",
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+
+        if (unreadInboxCount > 0 && !isSearching) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -194,7 +351,61 @@ fun ChatsHubScreen(
             }
         }
 
-        if (conversations.isEmpty()) {
+        if (isSearching) {
+            if (searchResults.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 28.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = "No matching chats",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Try another keyword or switch the mode filter.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    TextButton(
+                        onClick = { onSearchQueryChange("") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Clear search", color = colors.signalSky)
+                    }
+                    Spacer(Modifier.height(80.dp))
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 108.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(searchResults, key = { it.conversation.conversationId }) { hit ->
+                        ConversationRowCard(
+                            conversation = hit.conversation,
+                            searchHit = hit,
+                            onClick = { onOpenSearchResult(hit) },
+                            onTogglePin = { onTogglePin(hit.conversation.conversationId, !hit.conversation.isPinned) },
+                            onRename = {
+                                renameTarget = hit.conversation
+                                renameText = hit.conversation.title
+                            },
+                            onExport = { onExportConversation(hit.conversation.conversationId) },
+                            onDelete = { deleteTarget = hit.conversation },
+                        )
+                    }
+                }
+            }
+        } else if (filteredConversations.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -203,41 +414,55 @@ fun ChatsHubScreen(
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    text = "How can I help?",
-                    style = MaterialTheme.typography.displaySmall,
-                    color = colors.inkPrimary,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Private on-device chats backed by your Markdown memory.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkMuted,
-                )
-                Spacer(Modifier.height(24.dp))
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    starterPrompts.forEach { prompt ->
-                        Surface(
-                            onClick = { onStartWithPrompt(prompt) },
-                            shape = AgyntShapes.cardRow,
-                            color = colors.stratumBase,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .border(1.dp, colors.hairline, AgyntShapes.cardRow),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.CenterStart,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                if (modeFilter == ChatModeFilter.PROJECTS) {
+                    Text(
+                        text = "No project chats yet",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Start a remote SSH or Cloud session from the Projects tab.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    Text(
+                        text = "How can I help?",
+                        style = MaterialTheme.typography.displaySmall,
+                        color = colors.inkPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Private on-device chats backed by your Markdown memory.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                    Spacer(Modifier.height(24.dp))
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        starterPrompts.forEach { prompt ->
+                            Surface(
+                                onClick = { onStartWithPrompt(prompt) },
+                                shape = AgyntShapes.cardRow,
+                                color = colors.stratumBase,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .border(1.dp, colors.hairline, AgyntShapes.cardRow),
                             ) {
-                                Text(
-                                    text = prompt,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.inkPrimary,
-                                )
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                ) {
+                                    Text(
+                                        text = prompt,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkPrimary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -252,15 +477,17 @@ fun ChatsHubScreen(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 108.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(conversations, key = { it.conversationId }) { convo ->
+                items(filteredConversations, key = { it.conversationId }) { convo ->
                     ConversationRowCard(
                         conversation = convo,
+                        searchHit = null,
                         onClick = { onOpenConversation(convo.conversationId) },
                         onTogglePin = { onTogglePin(convo.conversationId, !convo.isPinned) },
                         onRename = {
                             renameTarget = convo
                             renameText = convo.title
                         },
+                        onExport = { onExportConversation(convo.conversationId) },
                         onDelete = { deleteTarget = convo },
                     )
                 }
@@ -334,27 +561,38 @@ fun ChatsHubScreen(
 @Composable
 private fun ConversationRowCard(
     conversation: ConversationRecord,
+    searchHit: ConversationSearchHit?,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
+    onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     var menuExpanded by remember { mutableStateOf(false) }
+
+    val isProject = conversation.mode == ConversationRecord.MODE_PROJECT_SSH ||
+        conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
+    val modeBadgeLabel = when (conversation.mode) {
+        ConversationRecord.MODE_PROJECT_SSH -> "Project"
+        ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud"
+        else -> "Assistant"
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.cardRow)
             .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
             .clickable(onClick = onClick)
             .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -365,18 +603,79 @@ private fun ConversationRowCard(
                         imageVector = Icons.Rounded.PushPin,
                         contentDescription = "Pinned",
                         tint = colors.signalAmber,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(15.dp),
+                    )
+                } else if (isProject) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                                    colors.signalViolet
+                                } else {
+                                    colors.signalEmerald
+                                },
+                            ),
                     )
                 }
                 Text(
-                    text = conversation.title,
+                    text = if (searchHit != null) {
+                        ChatFindEngine.buildHighlightedText(
+                            text = conversation.title,
+                            terms = searchHit.matchedTerms,
+                            highlightInk = colors.signalSky,
+                            highlightBg = colors.signalSkyDim,
+                        )
+                    } else {
+                        androidx.compose.ui.text.AnnotatedString(conversation.title)
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (conversation.preview.isNotBlank()) {
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(AgyntShapes.iconBox)
+                        .background(colors.stratumRaised)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = modeBadgeLabel,
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                    )
+                }
+                if (searchHit != null) {
+                    Text(
+                        text = if (searchHit.matchCount == 1) "1 match" else "${searchHit.matchCount} matches",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkMuted,
+                    )
+                }
+            }
+
+            if (searchHit != null && searchHit.snippet.isNotBlank()) {
+                Text(
+                    text = ChatFindEngine.buildHighlightedText(
+                        text = searchHit.snippet,
+                        terms = searchHit.matchedTerms,
+                        highlightInk = colors.signalSky,
+                        highlightBg = colors.signalSkyDim,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (conversation.preview.isNotBlank()) {
                 Text(
                     text = AgyntMarkdownParser.toPlainPreview(conversation.preview, 160),
                     style = MaterialTheme.typography.bodyMedium,
@@ -417,6 +716,14 @@ private fun ConversationRowCard(
                     onClick = {
                         menuExpanded = false
                         onRename()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Export") },
+                    leadingIcon = { Icon(Icons.Rounded.IosShare, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onExport()
                     },
                 )
                 DropdownMenuItem(

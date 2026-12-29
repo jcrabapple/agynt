@@ -172,6 +172,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
 
         createV2Tables(db)
+        createV3SearchIndex(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -203,14 +204,85 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    internal fun createV3SearchIndex(db: SQLiteDatabase, forceFts4: Boolean = false) {
+        if (!forceFts4) {
+            val fts5Created = runCatching {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+                        conversation_id UNINDEXED,
+                        message_seq UNINDEXED,
+                        role UNINDEXED,
+                        title,
+                        body,
+                        tokenize = 'unicode61'
+                    )
+                    """.trimIndent(),
+                )
+            }.isSuccess
+            if (fts5Created) return
+        }
+
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts4(
+                conversation_id,
+                message_seq,
+                role,
+                title,
+                body,
+                notindexed=conversation_id,
+                notindexed=message_seq,
+                notindexed=role,
+                tokenize=unicode61
+            )
+            """.trimIndent(),
+        )
+    }
+
+    internal fun backfillSearchIndex(db: SQLiteDatabase) {
+        db.execSQL("DELETE FROM search_index")
+        db.execSQL(
+            """
+            INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+            SELECT conversation_id, 0, 'title', title, preview
+            FROM conversations
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+            SELECT conversation_id, seq, role, '', content_markdown
+            FROM messages
+            WHERE content_markdown != ''
+            """.trimIndent(),
+        )
+    }
+
+    fun isUsingFts5(db: SQLiteDatabase): Boolean =
+        db.rawQuery(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'search_index' LIMIT 1",
+            null,
+        ).use { c ->
+            if (c.moveToFirst()) {
+                c.getString(0)?.contains("fts5", ignoreCase = true) == true
+            } else {
+                false
+            }
+        }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
+        }
+        if (oldVersion < 3) {
+            createV3SearchIndex(db)
+            backfillSearchIndex(db)
         }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 3
     }
 }

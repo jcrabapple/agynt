@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -37,13 +37,18 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -69,6 +74,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +82,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -163,6 +171,10 @@ fun ChatConsoleScreen(
     remoteFilesLoading: Boolean,
     voiceState: VoiceModeUiState,
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
+    pendingScrollToMessageSeq: Int? = null,
+    pendingInitialFindQuery: String? = null,
+    onConsumePendingScrollTarget: () -> Unit = {},
+    onExportChat: () -> Unit = {},
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -199,12 +211,87 @@ fun ChatConsoleScreen(
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
     var fileFilter by remember { mutableStateOf("") }
+    var showFindBar by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var activeMatchOrdinal by remember { mutableIntStateOf(0) }
+    var jumpedEntryIndex by remember { mutableStateOf<Int?>(null) }
+    val findFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
+    val matchingEntryIndices = remember(displayEntries, findQuery, showFindBar) {
+        if (!showFindBar || findQuery.isBlank()) {
+            emptyList()
+        } else {
+            ChatFindEngine.findMatchingEntryIndices(displayEntries, findQuery)
+        }
+    }
+    val matchingEntrySet = remember(matchingEntryIndices) { matchingEntryIndices.toSet() }
+    val activeMatchEntryIndex = remember(matchingEntryIndices, activeMatchOrdinal, jumpedEntryIndex, showFindBar) {
+        when {
+            showFindBar && matchingEntryIndices.isNotEmpty() -> {
+                matchingEntryIndices[activeMatchOrdinal.coerceIn(0, matchingEntryIndices.lastIndex)]
+            }
+            jumpedEntryIndex != null -> jumpedEntryIndex
+            else -> null
+        }
+    }
+    val activeHighlightTerms = remember(findQuery, showFindBar) {
+        if (showFindBar && findQuery.isNotBlank()) listOf(findQuery.trim()) else emptyList()
+    }
+
+    LaunchedEffect(findQuery, matchingEntryIndices.size) {
+        if (matchingEntryIndices.isEmpty()) {
+            activeMatchOrdinal = 0
+        } else if (activeMatchOrdinal !in matchingEntryIndices.indices) {
+            activeMatchOrdinal = 0
+        }
+    }
+
+    LaunchedEffect(showFindBar) {
+        if (showFindBar) {
+            runCatching { findFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(pendingScrollToMessageSeq, pendingInitialFindQuery, displayEntries.size) {
+        val targetSeq = pendingScrollToMessageSeq
+        val initialQuery = pendingInitialFindQuery
+        if (targetSeq != null && displayEntries.isNotEmpty()) {
+            val targetIdx = ChatFindEngine.findEntryIndexForMessageSeq(
+                items = sessionState.items,
+                entries = displayEntries,
+                messageSeq = targetSeq,
+            )
+            if (!initialQuery.isNullOrBlank()) {
+                findQuery = initialQuery
+                showFindBar = true
+                val matches = ChatFindEngine.findMatchingEntryIndices(displayEntries, initialQuery)
+                val ordinal = targetIdx?.let { matches.indexOf(it) }?.takeIf { it >= 0 } ?: 0
+                activeMatchOrdinal = ordinal
+            }
+            if (targetIdx != null) {
+                jumpedEntryIndex = targetIdx
+                listState.animateScrollToItem(targetIdx)
+            }
+            onConsumePendingScrollTarget()
+        } else if (targetSeq == null && !initialQuery.isNullOrBlank() && displayEntries.isNotEmpty()) {
+            findQuery = initialQuery
+            showFindBar = true
+            activeMatchOrdinal = 0
+            onConsumePendingScrollTarget()
+        }
+    }
+
+    LaunchedEffect(activeMatchEntryIndex) {
+        val idx = activeMatchEntryIndex
+        if (idx != null && idx in displayEntries.indices) {
+            listState.animateScrollToItem(idx)
+        }
+    }
 
     LaunchedEffect(displayEntries.size) {
-        if (displayEntries.isNotEmpty()) {
+        if (displayEntries.isNotEmpty() && !showFindBar && pendingScrollToMessageSeq == null && jumpedEntryIndex == null) {
             listState.animateScrollToItem(displayEntries.lastIndex)
         }
     }
@@ -316,6 +403,22 @@ fun ChatConsoleScreen(
                     containerColor = colors.stratumRaised,
                 ) {
                     DropdownMenuItem(
+                        text = { Text("Find in chat") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            showFindBar = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Export chat") },
+                        leadingIcon = { Icon(Icons.Rounded.IosShare, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            onExportChat()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("Model & Effort") },
                         leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                         onClick = {
@@ -396,6 +499,116 @@ fun ChatConsoleScreen(
             }
         }
 
+        // Collapsible inline Find in chat bar (hidden until requested from overflow menu)
+        AnimatedVisibility(visible = showFindBar) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 8.dp)
+                    .heightIn(min = 52.dp)
+                    .clip(AgyntShapes.pill)
+                    .background(colors.stratumBase)
+                    .border(1.dp, colors.signalSky, AgyntShapes.pill)
+                    .padding(start = 14.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = colors.signalSky,
+                    modifier = Modifier.size(18.dp),
+                )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (findQuery.isEmpty()) {
+                        Text(
+                            text = "Find in chat...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    BasicTextField(
+                        value = findQuery,
+                        onValueChange = {
+                            findQuery = it
+                            jumpedEntryIndex = null
+                            activeMatchOrdinal = 0
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.inkPrimary),
+                        cursorBrush = SolidColor(colors.signalSky),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(findFocusRequester),
+                    )
+                }
+                if (findQuery.isNotBlank()) {
+                    val countLabel = if (matchingEntryIndices.isEmpty()) {
+                        "0 / 0"
+                    } else {
+                        "${activeMatchOrdinal.coerceIn(0, matchingEntryIndices.lastIndex) + 1} / ${matchingEntryIndices.size}"
+                    }
+                    Text(
+                        text = countLabel,
+                        style = AgyntTextStyles.monoMicro,
+                        color = if (matchingEntryIndices.isEmpty()) colors.inkMuted else colors.signalSky,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        activeMatchOrdinal = ChatFindEngine.stepMatchIndex(
+                            currentIndex = activeMatchOrdinal,
+                            totalMatches = matchingEntryIndices.size,
+                            forward = false,
+                        )
+                    },
+                    enabled = matchingEntryIndices.isNotEmpty(),
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "Previous match",
+                        tint = if (matchingEntryIndices.isNotEmpty()) colors.inkPrimary else colors.inkMuted,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        activeMatchOrdinal = ChatFindEngine.stepMatchIndex(
+                            currentIndex = activeMatchOrdinal,
+                            totalMatches = matchingEntryIndices.size,
+                            forward = true,
+                        )
+                    },
+                    enabled = matchingEntryIndices.isNotEmpty(),
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Next match",
+                        tint = if (matchingEntryIndices.isNotEmpty()) colors.inkPrimary else colors.inkMuted,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        showFindBar = false
+                        findQuery = ""
+                        jumpedEntryIndex = null
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close find bar",
+                        tint = colors.inkSecondary,
+                    )
+                }
+            }
+        }
+
         // Chat timeline
         LazyColumn(
             state = listState,
@@ -428,40 +641,26 @@ fun ChatConsoleScreen(
                 }
             }
 
-            items(displayEntries, key = { it.key }) { entry ->
-                when (entry) {
-                    is ChatDisplayEntry.ToolGroup -> ChatExpandableChip(
-                        icon = {
-                            Icon(
-                                Icons.Rounded.Build,
-                                contentDescription = null,
-                                tint = colors.signalSky,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = "Checked ${entry.tools.size} files",
-                        body = entry.tools.joinToString("\n\n") { tool ->
-                            val detail = tool.detail.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-                            "• ${tool.title}$detail"
-                        },
-                        mono = true,
-                    )
-                    is ChatDisplayEntry.Single -> when (val item = entry.item) {
-                        is TimelineItem.UserMessage -> ChatUserBubble(item.text)
-                        is TimelineItem.AssistantMessage -> MarkdownContent(item.text)
-                        is TimelineItem.ThoughtBlock -> ChatExpandableChip(
-                            icon = {
-                                Icon(
-                                    Icons.Rounded.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = colors.signalViolet,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            label = "Thought",
-                            body = item.text,
-                        )
-                        is TimelineItem.ToolCallBlock -> ChatExpandableChip(
+            itemsIndexed(displayEntries, key = { _, entry -> entry.key }) { entryIndex, entry ->
+                val isActiveMatch = activeMatchEntryIndex == entryIndex
+                val isSecondaryMatch = !isActiveMatch && matchingEntrySet.contains(entryIndex)
+                val highlightModifier = when {
+                    isActiveMatch -> Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalSkyDim.copy(alpha = 0.45f))
+                        .border(1.dp, colors.signalSky, AgyntShapes.compactRow)
+                        .padding(6.dp)
+                    isSecondaryMatch -> Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .border(1.dp, colors.hairlineStrong, AgyntShapes.compactRow)
+                        .padding(4.dp)
+                    else -> Modifier.fillMaxWidth()
+                }
+                Box(modifier = highlightModifier) {
+                    when (entry) {
+                        is ChatDisplayEntry.ToolGroup -> ChatExpandableChip(
                             icon = {
                                 Icon(
                                     Icons.Rounded.Build,
@@ -470,15 +669,53 @@ fun ChatConsoleScreen(
                                     modifier = Modifier.size(16.dp),
                                 )
                             },
-                            label = "${item.title} · ${item.status}",
-                            body = item.detail.ifBlank { "kind: ${item.kind}" },
+                            label = "Checked ${entry.tools.size} files",
+                            body = entry.tools.joinToString("\n\n") { tool ->
+                                val detail = tool.detail.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                                "• ${tool.title}$detail"
+                            },
                             mono = true,
+                            highlightTerms = activeHighlightTerms,
+                            forceExpanded = isActiveMatch,
                         )
-                        is TimelineItem.SystemNotice -> ChatNoticeBanner(item.message, item.isError)
-                        is TimelineItem.HandoffCard -> HandoffLinkCard(
-                            card = item,
-                            onOpen = { onOpenConversation(item.targetConversationId) },
-                        )
+                        is ChatDisplayEntry.Single -> when (val item = entry.item) {
+                            is TimelineItem.UserMessage -> ChatUserBubble(item.text, activeHighlightTerms)
+                            is TimelineItem.AssistantMessage -> MarkdownContent(item.text)
+                            is TimelineItem.ThoughtBlock -> ChatExpandableChip(
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = colors.signalViolet,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = "Thought",
+                                body = item.text,
+                                highlightTerms = activeHighlightTerms,
+                                forceExpanded = isActiveMatch,
+                            )
+                            is TimelineItem.ToolCallBlock -> ChatExpandableChip(
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.Build,
+                                        contentDescription = null,
+                                        tint = colors.signalSky,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = "${item.title} · ${item.status}",
+                                body = item.detail.ifBlank { "kind: ${item.kind}" },
+                                mono = true,
+                                highlightTerms = activeHighlightTerms,
+                                forceExpanded = isActiveMatch,
+                            )
+                            is TimelineItem.SystemNotice -> ChatNoticeBanner(item.message, item.isError, activeHighlightTerms)
+                            is TimelineItem.HandoffCard -> HandoffLinkCard(
+                                card = item,
+                                onOpen = { onOpenConversation(item.targetConversationId) },
+                            )
+                        }
                     }
                 }
             }
@@ -855,7 +1092,10 @@ private fun ModelOptionsSheet(
 }
 
 @Composable
-private fun ChatUserBubble(text: String) {
+private fun ChatUserBubble(
+    text: String,
+    highlightTerms: List<String> = emptyList(),
+) {
     val colors = AgyntTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -869,7 +1109,12 @@ private fun ChatUserBubble(text: String) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Text(
-                text = text,
+                text = ChatFindEngine.buildHighlightedText(
+                    text = text,
+                    terms = highlightTerms,
+                    highlightInk = colors.signalSky,
+                    highlightBg = colors.signalSkyDim,
+                ),
                 style = AgyntTextStyles.bodyProse,
                 color = colors.inkPrimary,
             )
@@ -883,9 +1128,14 @@ private fun ChatExpandableChip(
     label: String,
     body: String,
     mono: Boolean = false,
+    highlightTerms: List<String> = emptyList(),
+    forceExpanded: Boolean = false,
 ) {
     val colors = AgyntTheme.colors
     var expanded by remember { mutableStateOf(false) }
+    LaunchedEffect(forceExpanded) {
+        if (forceExpanded) expanded = true
+    }
 
     Column(
         modifier = Modifier
@@ -926,7 +1176,12 @@ private fun ChatExpandableChip(
                     .padding(12.dp),
             ) {
                 Text(
-                    text = body,
+                    text = ChatFindEngine.buildHighlightedText(
+                        text = body,
+                        terms = highlightTerms,
+                        highlightInk = colors.signalSky,
+                        highlightBg = colors.signalSkyDim,
+                    ),
                     style = if (mono) AgyntTextStyles.monoCode else MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                 )
@@ -936,7 +1191,11 @@ private fun ChatExpandableChip(
 }
 
 @Composable
-private fun ChatNoticeBanner(message: String, isError: Boolean) {
+private fun ChatNoticeBanner(
+    message: String,
+    isError: Boolean,
+    highlightTerms: List<String> = emptyList(),
+) {
     val colors = AgyntTheme.colors
     Box(
         modifier = Modifier
@@ -946,7 +1205,12 @@ private fun ChatNoticeBanner(message: String, isError: Boolean) {
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         Text(
-            text = message,
+            text = ChatFindEngine.buildHighlightedText(
+                text = message,
+                terms = highlightTerms,
+                highlightInk = colors.signalSky,
+                highlightBg = colors.signalSkyDim,
+            ),
             style = MaterialTheme.typography.bodyMedium,
             color = if (isError) colors.signalCrimson else colors.inkSecondary,
         )

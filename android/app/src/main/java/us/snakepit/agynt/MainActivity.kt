@@ -19,10 +19,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.net.Uri
+import us.snakepit.agynt.data.ConversationExporter
+import us.snakepit.agynt.data.ExportFormat
+import us.snakepit.agynt.data.ExportOptions
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ShareIntentParser
@@ -30,6 +34,7 @@ import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntShellScreen
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
+import us.snakepit.agynt.ui.ExportChatBottomSheet
 import us.snakepit.agynt.ui.OnboardingScreen
 import us.snakepit.agynt.ui.ShareIntakeSheet
 import us.snakepit.agynt.voice.VoiceRecoveryAction
@@ -38,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
+    private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -53,6 +59,12 @@ class MainActivity : ComponentActivity() {
             val themePreset by vm.themePreset.collectAsState()
             val currentTab by vm.currentTab.collectAsState()
             val conversations by vm.conversations.collectAsState()
+            val chatModeFilter by vm.chatModeFilter.collectAsState()
+            val chatSearchQuery by vm.chatSearchQuery.collectAsState()
+            val chatSearchResults by vm.chatSearchResults.collectAsState()
+            val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
+            val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
+            val exportTargetConversation by vm.exportTargetConversation.collectAsState()
             val projectConversations by vm.projectConversations.collectAsState()
             val remoteHosts by vm.remoteHosts.collectAsState()
             val pinnedProjects by vm.pinnedProjects.collectAsState()
@@ -125,6 +137,24 @@ class MainActivity : ComponentActivity() {
                     vm.startVoiceMode()
                 }
             }
+            val saveMarkdownExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument(ExportFormat.MARKDOWN.mimeType),
+            ) { uri ->
+                val pending = pendingSaveExport
+                pendingSaveExport = null
+                if (uri != null && pending != null) {
+                    vm.exportConversationToUri(pending.first, pending.second, uri)
+                }
+            }
+            val saveJsonExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument(ExportFormat.JSON.mimeType),
+            ) { uri ->
+                val pending = pendingSaveExport
+                pendingSaveExport = null
+                if (uri != null && pending != null) {
+                    vm.exportConversationToUri(pending.first, pending.second, uri)
+                }
+            }
             val startVoiceWithPermission: () -> Unit = {
                 val granted = ContextCompat.checkSelfPermission(
                     this@MainActivity,
@@ -187,6 +217,11 @@ class MainActivity : ComponentActivity() {
                         activeWorkspacePath = activeWorkspacePath,
                         activeAttachMode = activeAttachMode,
                         conversations = conversations,
+                        chatModeFilter = chatModeFilter,
+                        chatSearchQuery = chatSearchQuery,
+                        chatSearchResults = chatSearchResults,
+                        pendingScrollToMessageSeq = pendingScrollToMessageSeq,
+                        pendingInitialFindQuery = pendingInitialFindQuery,
                         projectConversations = projectConversations,
                         remoteHosts = remoteHosts,
                         pinnedProjects = pinnedProjects,
@@ -237,7 +272,18 @@ class MainActivity : ComponentActivity() {
                         onSelectTab = vm::selectTab,
                         onNewChat = { vm.startNewConversation() },
                         onStartWithPrompt = { prompt -> vm.startNewConversation(prompt) },
-                        onOpenConversation = vm::openConversation,
+                        onSelectChatModeFilter = vm::setChatModeFilter,
+                        onChatSearchQueryChange = vm::setChatSearchQuery,
+                        onOpenConversation = { id -> vm.openConversation(id) },
+                        onOpenSearchResult = { hit ->
+                            vm.openConversation(
+                                conversationId = hit.conversation.conversationId,
+                                targetMessageSeq = hit.matchedMessageSeq,
+                                initialFindQuery = chatSearchQuery,
+                            )
+                        },
+                        onConsumePendingScrollTarget = vm::consumePendingScrollTarget,
+                        onRequestExportConversation = vm::requestExportConversation,
                         onBackToHub = vm::backToHub,
                         onTogglePin = vm::togglePinConversation,
                         onRenameConversation = vm::renameConversation,
@@ -334,6 +380,38 @@ class MainActivity : ComponentActivity() {
                             onAskAgynt = vm::askAgyntAboutShare,
                             onSaveToNotes = vm::saveShareToNotes,
                             onDismiss = vm::dismissPendingShare,
+                        )
+                    }
+
+                    exportTargetConversation?.let { convo ->
+                        ExportChatBottomSheet(
+                            conversationTitle = convo.title,
+                            onDismiss = vm::dismissExportSheet,
+                            onSaveToDevice = { options ->
+                                vm.dismissExportSheet()
+                                pendingSaveExport = convo.conversationId to options
+                                val suggested = ConversationExporter.suggestFilename(convo.title, options.format)
+                                when (options.format) {
+                                    ExportFormat.MARKDOWN -> saveMarkdownExportLauncher.launch(suggested)
+                                    ExportFormat.JSON -> saveJsonExportLauncher.launch(suggested)
+                                }
+                            },
+                            onShareFile = { options ->
+                                vm.prepareConversationShareFile(convo.conversationId, options) { file, format ->
+                                    val uri = FileProvider.getUriForFile(
+                                        this@MainActivity,
+                                        "$packageName.fileprovider",
+                                        file,
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = format.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, convo.title)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    startActivity(Intent.createChooser(shareIntent, "Share chat"))
+                                }
+                            },
                         )
                     }
                 } else {

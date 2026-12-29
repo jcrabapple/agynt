@@ -34,3 +34,31 @@ data class MessageRecord(
     val metadataJson: String = "{}",
     val createdAt: String,
 )
+
+enum class ChatModeFilter(val label: String) {
+    ALL("All"),
+    ASSISTANT("Assistant"),
+    PROJECTS("Projects"),
+    ;
+
+    fun matchesMode(mode: String): Boolean = when (this) {
+        ALL -> true
+        ASSISTANT -> mode == ConversationRecord.MODE_ASSISTANT_LOCAL
+        PROJECTS -> mode == ConversationRecord.MODE_PROJECT_SSH || mode == ConversationRecord.MODE_PROJECT_CLOUD
+    }
+
+    fun allowedModes(): Set<String>? = when (this) {
+        ALL -> null
+        ASSISTANT -> setOf(ConversationRecord.MODE_ASSISTANT_LOCAL)
+        PROJECTS -> setOf(ConversationRecord.MODE_PROJECT_SSH, ConversationRecord.MODE_PROJECT_CLOUD)
+    }
+}
+
+data class ConversationSearchHit(
+    val conversation: ConversationRecord,
+    val matchCount: Int,
+    val matchedMessageSeq: Int?,
+    val snippet: String,
+    val matchedTerms: List<String>,
+)
+
