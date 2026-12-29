@@ -599,7 +599,10 @@ private fun MindRoute(
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val permissionRules by vm.permissionRules.collectAsState()
     val routines by vm.routines.collectAsState()
+    val routineRunCounts by vm.routineRunCounts.collectAsState()
+    val activeRoutineRuns by vm.activeRoutineRuns.collectAsState()
     val runningRoutineIds by vm.runningRoutineIds.collectAsState()
+    val pinnedProjects by vm.pinnedProjects.collectAsState()
     val inboxItems by vm.inboxItems.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val quotaSnapshot by vm.quotaSnapshot.collectAsState()
@@ -628,7 +631,10 @@ private fun MindRoute(
         enabledToolGroups = enabledToolGroups,
         permissionRules = permissionRules,
         routines = routines,
+        routineRunCounts = routineRunCounts,
+        activeRoutineRuns = activeRoutineRuns,
         runningRoutineIds = runningRoutineIds,
+        pinnedProjects = pinnedProjects,
         inboxItems = inboxItems,
         unreadInboxCount = unreadInboxCount,
         quotaSnapshot = quotaSnapshot,
@@ -654,9 +660,17 @@ private fun MindRoute(
         onToggleToolGroup = vm::setToolGroupEnabled,
         onRevokePermissionRule = vm::revokePermissionRule,
         onSaveRoutine = vm::saveRoutine,
+        onLoadRoutineRuns = vm::loadRoutineRuns,
+        onClearRoutineRunsHistory = vm::clearRoutineRunsHistory,
         onToggleRoutineEnabled = vm::toggleRoutineEnabled,
         onDeleteRoutine = vm::deleteRoutine,
         onRunRoutineNow = vm::runRoutineNow,
+        onOpenConversation = remember(vm) {
+            { convId: String ->
+                vm.selectTab(AgyntTab.CHAT)
+                vm.openConversation(convId)
+            }
+        },
         onOpenInboxItem = vm::openInboxItem,
         onMarkInboxRead = vm::markInboxRead,
         onMarkAllInboxRead = vm::markAllInboxRead,

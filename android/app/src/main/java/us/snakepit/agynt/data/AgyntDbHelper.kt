@@ -161,6 +161,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 enabled              INTEGER NOT NULL DEFAULT 1,
                 require_wifi         INTEGER NOT NULL DEFAULT 0,
                 require_charging     INTEGER NOT NULL DEFAULT 0,
+                silent_unless_notable INTEGER NOT NULL DEFAULT 0,
                 last_run_at          TEXT,
                 last_status          TEXT,
                 last_summary         TEXT,
@@ -223,8 +224,36 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 "ALTER TABLE share_inbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
             )
         }
+        if (tableExists(db, "routines") && !hasColumn(db, "routines", "silent_unless_notable")) {
+            db.execSQL(
+                "ALTER TABLE routines ADD COLUMN silent_unless_notable INTEGER NOT NULL DEFAULT 0",
+            )
+        }
+        createV3RoutineRunsTable(db)
         createV3SearchIndex(db)
         backfillSearchIndex(db)
+    }
+
+    internal fun createV3RoutineRunsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS routine_runs (
+                run_id               TEXT PRIMARY KEY,
+                routine_id           TEXT NOT NULL,
+                run_at               TEXT NOT NULL,
+                status               TEXT NOT NULL,
+                summary              TEXT NOT NULL DEFAULT '',
+                conversation_id      TEXT,
+                FOREIGN KEY (routine_id) REFERENCES routines(routine_id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_at
+                ON routine_runs(routine_id, run_at DESC)
+            """.trimIndent(),
+        )
     }
 
     internal fun tableExists(db: SQLiteDatabase, table: String): Boolean {
@@ -239,6 +268,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
     private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
         db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
             val nameIndex = cursor.getColumnIndex("name")
+            if (nameIndex < 0) return false
             while (cursor.moveToNext()) {
                 if (nameIndex >= 0 && cursor.getString(nameIndex).equals(column, ignoreCase = true)) {
                     return true

@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,8 +41,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -88,10 +92,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
@@ -114,7 +121,7 @@ import us.snakepit.agynt.theme.AgyntThemePreset
 
 private val idleOptions = listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never")
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MindScreen(
     bootstrapState: BootstrapState.Ready,
@@ -131,7 +138,10 @@ fun MindScreen(
     enabledToolGroups: Set<PhoneToolGroup>,
     permissionRules: List<PermissionRuleRecord>,
     routines: List<RoutineRecord>,
+    routineRunCounts: Map<String, Int>,
+    activeRoutineRuns: List<RoutineRunRecord>,
     runningRoutineIds: Set<String>,
+    pinnedProjects: List<PinnedProjectRecord>,
     inboxItems: List<InboxItemRecord>,
     unreadInboxCount: Int,
     quotaSnapshot: AgyQuotaSnapshot?,
@@ -156,10 +166,13 @@ fun MindScreen(
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onRevokePermissionRule: (String) -> Unit,
-    onSaveRoutine: (String, String, String, Boolean, Boolean) -> Unit,
+    onSaveRoutine: (RoutineDraft) -> Unit,
+    onLoadRoutineRuns: (String) -> Unit,
+    onClearRoutineRunsHistory: () -> Unit = {},
     onToggleRoutineEnabled: (String, Boolean) -> Unit,
     onDeleteRoutine: (String) -> Unit,
     onRunRoutineNow: (String) -> Unit,
+    onOpenConversation: (String) -> Unit,
     onOpenInboxItem: (InboxItemRecord) -> Unit,
     onMarkInboxRead: (String) -> Unit,
     onMarkAllInboxRead: () -> Unit,
@@ -220,12 +233,10 @@ fun MindScreen(
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var newNoteTitle by remember { mutableStateOf("") }
     var newNoteBody by remember { mutableStateOf("") }
-    var showAddRoutineSheet by remember { mutableStateOf(false) }
-    var routineTitle by remember { mutableStateOf("") }
-    var routinePrompt by remember { mutableStateOf("") }
-    var routineSchedule by remember { mutableStateOf("daily@07:30") }
-    var routineWifi by remember { mutableStateOf(false) }
-    var routineCharging by remember { mutableStateOf(false) }
+    var showRoutineEditorSheet by remember { mutableStateOf(false) }
+    var editingRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
+    var historyRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
+    var showAllInbox by remember { mutableStateOf(false) }
     var ntfyEnabledDraft by remember(ntfyEnabled) { mutableStateOf(ntfyEnabled) }
     var ntfyServerDraft by remember(ntfyServerUrl) { mutableStateOf(ntfyServerUrl) }
     var ntfyTopicDraft by remember(ntfyTopic) { mutableStateOf(ntfyTopic) }
@@ -533,7 +544,8 @@ fun MindScreen(
                         color = colors.inkMuted,
                     )
                 } else {
-                    inboxItems.take(8).forEach { item ->
+                    val displayedInbox = if (showAllInbox) inboxItems else inboxItems.take(8)
+                    displayedInbox.forEach { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -573,6 +585,26 @@ fun MindScreen(
                             }
                         }
                     }
+                    if (inboxItems.size > 8) {
+                        TextButton(
+                            onClick = { showAllInbox = !showAllInbox },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (showAllInbox) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = colors.signalSky,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (showAllInbox) "Show fewer" else "Show all (${inboxItems.size})",
+                                color = colors.signalSky,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -598,12 +630,8 @@ fun MindScreen(
                     }
                     TextButton(
                         onClick = {
-                            routineTitle = ""
-                            routinePrompt = ""
-                            routineSchedule = "daily@07:30"
-                            routineWifi = false
-                            routineCharging = false
-                            showAddRoutineSheet = true
+                            editingRoutine = null
+                            showRoutineEditorSheet = true
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
@@ -619,8 +647,16 @@ fun MindScreen(
                         color = colors.inkMuted,
                     )
                 } else {
+                    val projectsById = remember(pinnedProjects) { pinnedProjects.associateBy { it.projectId } }
                     routines.forEach { rt ->
                         val isRunning = rt.routineId in runningRoutineIds
+                        val runCount = routineRunCounts[rt.routineId] ?: 0
+                        val targetLabel = if (rt.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                            val proj = rt.projectId?.let { projectsById[it] }
+                            if (proj != null) " · SSH: ${proj.label}" else " · SSH (missing)"
+                        } else {
+                            ""
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -638,8 +674,10 @@ fun MindScreen(
                                     Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
                                     Text(
                                         text = RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule) +
+                                            targetLabel +
                                             (if (rt.requireWifi) " · Wi-Fi" else "") +
-                                            (if (rt.requireCharging) " · Charging" else ""),
+                                            (if (rt.requireCharging) " · Charging" else "") +
+                                            (if (rt.silentUnlessNotable) " · News only" else ""),
                                         style = AgyntTextStyles.monoMicro,
                                         color = colors.signalEmerald,
                                     )
@@ -670,7 +708,10 @@ fun MindScreen(
                                     maxLines = 3,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 OutlinedButton(
                                     onClick = { onRunRoutineNow(rt.routineId) },
                                     enabled = !isRunning,
@@ -679,6 +720,31 @@ fun MindScreen(
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text(if (isRunning) "Running..." else "Run now")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        editingRoutine = rt
+                                        showRoutineEditorSheet = true
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = colors.signalSky, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Edit", color = colors.signalSky)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        onLoadRoutineRuns(rt.routineId)
+                                        historyRoutine = rt
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.History, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (runCount > 0) "History ($runCount)" else "History",
+                                        color = colors.inkPrimary,
+                                    )
                                 }
                                 TextButton(
                                     onClick = { onDeleteRoutine(rt.routineId) },
@@ -1517,97 +1583,38 @@ fun MindScreen(
         )
     }
 
-    if (showAddRoutineSheet) {
-        val routineSheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    if (showRoutineEditorSheet) {
+        RoutineEditorSheet(
+            editingRoutine = editingRoutine,
+            runCount = editingRoutine?.let { routineRunCounts[it.routineId] ?: 0 } ?: 0,
+            pinnedProjects = pinnedProjects,
+            onDismiss = { showRoutineEditorSheet = false },
+            onOpenHistory = { rt ->
+                showRoutineEditorSheet = false
+                onLoadRoutineRuns(rt.routineId)
+                historyRoutine = rt
+            },
+            onSave = { draft ->
+                onSaveRoutine(draft)
+                showRoutineEditorSheet = false
+            },
         )
-        ModalBottomSheet(
-            onDismissRequest = { showAddRoutineSheet = false },
-            sheetState = routineSheetState,
-            containerColor = colors.stratumBase,
-            shape = AgyntShapes.sheetTop,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("New Scheduled Routine", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = routineTitle == "Morning Briefing",
-                        onClick = {
-                            routineTitle = "Morning Briefing"
-                            routinePrompt = "Summarize today's calendar events, reminders, and notes in /root/agynt/. Reply concisely."
-                            routineSchedule = "daily@07:30"
-                        },
-                        label = { Text("Morning Briefing") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                    FilterChip(
-                        selected = routineTitle == "Evening Tidy",
-                        onClick = {
-                            routineTitle = "Evening Tidy"
-                            routinePrompt = "Review today's notes and suggest durable updates for MEMORY.md. Reply [SILENT] if nothing needs attention."
-                            routineSchedule = "daily@21:00"
-                        },
-                        label = { Text("Evening Tidy") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                }
-                OutlinedTextField(
-                    value = routineTitle,
-                    onValueChange = { routineTitle = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = routinePrompt,
-                    onValueChange = { routinePrompt = it },
-                    label = { Text("Prompt") },
-                    minLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = routineSchedule,
-                    onValueChange = { routineSchedule = it },
-                    label = { Text("Schedule (daily@HH:mm, weekdays@HH:mm, every:6h)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = routineWifi,
-                        onClick = { routineWifi = !routineWifi },
-                        label = { Text("Require Wi-Fi") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                    FilterChip(
-                        selected = routineCharging,
-                        onClick = { routineCharging = !routineCharging },
-                        label = { Text("Require charging") },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                }
-                Button(
-                    onClick = {
-                        onSaveRoutine(routineTitle, routinePrompt, routineSchedule, routineWifi, routineCharging)
-                        showAddRoutineSheet = false
-                    },
-                    enabled = routineTitle.isNotBlank() && routinePrompt.isNotBlank(),
-                    shape = AgyntShapes.pill,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) {
-                    Text("Save Routine")
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
+    }
+
+    historyRoutine?.let { rt ->
+        RoutineHistorySheet(
+            routine = rt,
+            runs = activeRoutineRuns.filter { it.routineId == rt.routineId },
+            onDismiss = {
+                historyRoutine = null
+                onClearRoutineRunsHistory()
+            },
+            onOpenConversation = { convId ->
+                historyRoutine = null
+                onClearRoutineRunsHistory()
+                onOpenConversation(convId)
+            },
+        )
     }
 
     if (showUpdateConfirm) {

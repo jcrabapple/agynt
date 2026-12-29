@@ -58,6 +58,7 @@ data class SshExecResult(
     val exitCode: Int,
     val stdout: String,
     val stderr: String,
+    val timedOut: Boolean = false,
 )
 
 object SshShellEscaper {

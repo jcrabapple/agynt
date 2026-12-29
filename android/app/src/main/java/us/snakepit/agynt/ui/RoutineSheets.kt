@@ -1,0 +1,943 @@
+package us.snakepit.agynt.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.RoutineRunRecord
+import us.snakepit.agynt.service.RoutineSchedule
+import us.snakepit.agynt.service.RoutineScheduleSpec
+import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.theme.AgyntTextStyles
+import us.snakepit.agynt.theme.AgyntTheme
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class RoutineDraft(
+    val routineId: String? = null,
+    val title: String,
+    val prompt: String,
+    val schedule: String,
+    val targetMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
+    val projectId: String? = null,
+    val requireWifi: Boolean = false,
+    val requireCharging: Boolean = false,
+    val silentUnlessNotable: Boolean = false,
+)
+
+private enum class ScheduleFrequencyTab(val label: String) {
+    DAILY("Daily"),
+    WEEKDAYS("Weekdays"),
+    CUSTOM_DAYS("Custom days"),
+    EVERY_N_HOURS("Every N hrs"),
+}
+
+private val weekdayShortLetters: List<Pair<DayOfWeek, String>> = listOf(
+    DayOfWeek.MONDAY to "M",
+    DayOfWeek.TUESDAY to "T",
+    DayOfWeek.WEDNESDAY to "W",
+    DayOfWeek.THURSDAY to "T",
+    DayOfWeek.FRIDAY to "F",
+    DayOfWeek.SATURDAY to "S",
+    DayOfWeek.SUNDAY to "S",
+)
+
+private val runTimestampFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.US)
+
+private fun formatRunTimestamp(iso: String): String {
+    return runCatching {
+        Instant.parse(iso).atZone(ZoneId.systemDefault()).format(runTimestampFormatter)
+    }.getOrElse { iso.take(16).replace('T', ' ') }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RoutineEditorSheet(
+    editingRoutine: RoutineRecord?,
+    runCount: Int,
+    pinnedProjects: List<PinnedProjectRecord>,
+    onDismiss: () -> Unit,
+    onOpenHistory: (RoutineRecord) -> Unit,
+    onSave: (RoutineDraft) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val sshProjects = remember(pinnedProjects) {
+        pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH }
+    }
+    val initialSpec = remember(editingRoutine) {
+        editingRoutine?.cronOrSchedule?.let { RoutineSchedule.parseOrNull(it) }
+            ?: RoutineScheduleSpec.Daily(7, 30)
+    }
+
+    var title by remember(editingRoutine) { mutableStateOf(editingRoutine?.title.orEmpty()) }
+    var prompt by remember(editingRoutine) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
+    var frequency by remember(editingRoutine) {
+        mutableStateOf(
+            when (initialSpec) {
+                is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
+                is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
+                is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS
+                is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS
+            },
+        )
+    }
+    var selectedHour by remember(editingRoutine) {
+        mutableIntStateOf(
+            when (initialSpec) {
+                is RoutineScheduleSpec.Daily -> initialSpec.hour
+                is RoutineScheduleSpec.Weekdays -> initialSpec.hour
+                is RoutineScheduleSpec.CustomDays -> initialSpec.hour
+                is RoutineScheduleSpec.EveryHours -> 8
+            },
+        )
+    }
+    var selectedMinute by remember(editingRoutine) {
+        mutableIntStateOf(
+            when (initialSpec) {
+                is RoutineScheduleSpec.Daily -> initialSpec.minute
+                is RoutineScheduleSpec.Weekdays -> initialSpec.minute
+                is RoutineScheduleSpec.CustomDays -> initialSpec.minute
+                is RoutineScheduleSpec.EveryHours -> 30
+            },
+        )
+    }
+    var selectedDays by remember(editingRoutine) {
+        mutableStateOf(
+            when (initialSpec) {
+                is RoutineScheduleSpec.CustomDays -> initialSpec.days
+                else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
+            },
+        )
+    }
+    var intervalHours by remember(editingRoutine) {
+        mutableIntStateOf(
+            when (initialSpec) {
+                is RoutineScheduleSpec.EveryHours -> initialSpec.hours
+                else -> 6
+            },
+        )
+    }
+    var targetMode by remember(editingRoutine) {
+        mutableStateOf(editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL)
+    }
+    var selectedProjectId by remember(editingRoutine) {
+        mutableStateOf(editingRoutine?.projectId)
+    }
+    var requireWifi by remember(editingRoutine) {
+        mutableStateOf(editingRoutine?.requireWifi ?: false)
+    }
+    var requireCharging by remember(editingRoutine) {
+        mutableStateOf(editingRoutine?.requireCharging ?: false)
+    }
+    var silentUnlessNotable by remember(editingRoutine) {
+        mutableStateOf(editingRoutine?.silentUnlessNotable ?: false)
+    }
+    var showTimePicker by remember { mutableStateOf(false) }
+
+    val builtSchedule: String? = remember(frequency, selectedHour, selectedMinute, selectedDays, intervalHours) {
+        when (frequency) {
+            ScheduleFrequencyTab.DAILY ->
+                RoutineSchedule.toScheduleString(RoutineScheduleSpec.Daily(selectedHour, selectedMinute))
+            ScheduleFrequencyTab.WEEKDAYS ->
+                RoutineSchedule.toScheduleString(RoutineScheduleSpec.Weekdays(selectedHour, selectedMinute))
+            ScheduleFrequencyTab.CUSTOM_DAYS ->
+                if (selectedDays.isEmpty()) null
+                else RoutineSchedule.toScheduleString(
+                    RoutineScheduleSpec.CustomDays(selectedDays, selectedHour, selectedMinute),
+                )
+            ScheduleFrequencyTab.EVERY_N_HOURS ->
+                RoutineSchedule.toScheduleString(RoutineScheduleSpec.EveryHours(intervalHours))
+        }
+    }
+    val scheduleValidationError = remember(builtSchedule) {
+        if (builtSchedule == null) "Select at least one day of the week."
+        else RoutineSchedule.validate(builtSchedule)
+    }
+    val nextRunPreview = remember(builtSchedule) {
+        builtSchedule?.let { RoutineSchedule.formatNextRunPreview(it) }
+    }
+    val targetProjectMissing = targetMode == ConversationRecord.MODE_PROJECT_SSH &&
+        sshProjects.none { it.projectId == selectedProjectId }
+    val canSave = title.isNotBlank() &&
+        prompt.isNotBlank() &&
+        builtSchedule != null &&
+        scheduleValidationError == null &&
+        !targetProjectMissing
+
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding(),
+        ) {
+            // Header row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (editingRoutine != null) "Edit Routine" else "New Routine",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                )
+                if (editingRoutine != null) {
+                    TextButton(
+                        onClick = { onOpenHistory(editingRoutine) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (runCount == 1) "History · 1 run" else "History · $runCount runs",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+            }
+
+            // Scrollable form body
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                // Quick templates for new routines
+                if (editingRoutine == null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = title == "Morning Briefing",
+                            onClick = {
+                                title = "Morning Briefing"
+                                prompt = "Summarize today's calendar events, reminders, and notes in /root/agynt/. Reply concisely."
+                                frequency = ScheduleFrequencyTab.DAILY
+                                selectedHour = 7
+                                selectedMinute = 30
+                                silentUnlessNotable = false
+                            },
+                            label = { Text("Morning Briefing") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        FilterChip(
+                            selected = title == "Evening Tidy",
+                            onClick = {
+                                title = "Evening Tidy"
+                                prompt = "Review today's notes and suggest durable updates for MEMORY.md."
+                                frequency = ScheduleFrequencyTab.DAILY
+                                selectedHour = 21
+                                selectedMinute = 0
+                                silentUnlessNotable = true
+                            },
+                            label = { Text("Evening Tidy") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+
+                // Title
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    shape = AgyntShapes.compactRow,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Prompt
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    label = { Text("Prompt") },
+                    minLines = 3,
+                    shape = AgyntShapes.compactRow,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Schedule section
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Schedule",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    // 4-option segmented pill selector
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.pill)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.pill)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ScheduleFrequencyTab.entries.forEach { tab ->
+                            val selected = frequency == tab
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.pill)
+                                    .background(if (selected) colors.signalSky else colors.stratumRaised)
+                                    .clickable(role = Role.Tab) { frequency = tab }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) colors.inkInverse else colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    // 7 circular weekday chips for Custom days
+                    AnimatedVisibility(visible = frequency == ScheduleFrequencyTab.CUSTOM_DAYS) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            weekdayShortLetters.forEach { (day, letter) ->
+                                val isSelected = day in selectedDays
+                                val dayLabel = day.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .padding(2.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSelected) colors.signalEmeraldDim else colors.stratumRaised)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (isSelected) colors.signalEmerald else colors.hairline,
+                                            shape = CircleShape,
+                                        )
+                                        .semantics { contentDescription = dayLabel }
+                                        .toggleable(
+                                            value = isSelected,
+                                            role = Role.Checkbox,
+                                            onValueChange = { checked ->
+                                                selectedDays = if (checked) selectedDays + day else selectedDays - day
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = letter,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (isSelected) colors.signalEmerald else colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Time selector OR interval stepper + live Next run preview
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        if (frequency == ScheduleFrequencyTab.EVERY_N_HOURS) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(
+                                    onClick = { intervalHours = (intervalHours - 1).coerceAtLeast(1) },
+                                    enabled = intervalHours > 1,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Remove,
+                                        contentDescription = "Decrease hours",
+                                        tint = colors.inkPrimary,
+                                    )
+                                }
+                                Text(
+                                    text = if (intervalHours == 1) "1 hr" else "$intervalHours hrs",
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.inkPrimary,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                )
+                                IconButton(
+                                    onClick = { intervalHours = (intervalHours + 1).coerceAtMost(24) },
+                                    enabled = intervalHours < 24,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = "Increase hours",
+                                        tint = colors.inkPrimary,
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                    .clickable { showTimePicker = true }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = "Pick run time",
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute),
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.inkPrimary,
+                                )
+                            }
+                        }
+
+                        if (nextRunPreview != null) {
+                            Text(
+                                text = nextRunPreview,
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.signalEmerald,
+                            )
+                        } else if (scheduleValidationError != null) {
+                            Text(
+                                text = scheduleValidationError,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.signalCrimson,
+                            )
+                        }
+                    }
+                }
+
+                // Run target section
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Run target",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    val targetEntries = remember(sshProjects) {
+                        buildList<PinnedProjectRecord?> {
+                            add(null) // Local Assistant
+                            addAll(sshProjects)
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        targetEntries.chunked(2).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                rowItems.forEach { project ->
+                                    val isLocal = project == null
+                                    val isSelected = if (isLocal) {
+                                        targetMode == ConversationRecord.MODE_ASSISTANT_LOCAL
+                                    } else {
+                                        targetMode == ConversationRecord.MODE_PROJECT_SSH &&
+                                            selectedProjectId == project.projectId
+                                    }
+                                    RoutineTargetCard(
+                                        title = if (isLocal) "Local Assistant" else "Remote SSH · ${project.label}",
+                                        subtitle = if (isLocal) "On-device" else project.workspacePath,
+                                        isLocal = isLocal,
+                                        selected = isSelected,
+                                        onClick = {
+                                            if (isLocal) {
+                                                targetMode = ConversationRecord.MODE_ASSISTANT_LOCAL
+                                                selectedProjectId = null
+                                            } else {
+                                                targetMode = ConversationRecord.MODE_PROJECT_SSH
+                                                selectedProjectId = project.projectId
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (rowItems.size == 1) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                    if (targetMode == ConversationRecord.MODE_PROJECT_SSH && !targetProjectMissing) {
+                        Text(
+                            text = "Runs non-interactively over SSH; remote tool approvals are auto-accepted.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    if (targetProjectMissing) {
+                        Text(
+                            text = "Previously selected SSH project is no longer pinned. Pick a target above.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    } else if (sshProjects.isEmpty()) {
+                        Text(
+                            text = "Pin a remote SSH repository in the Projects tab to run routines remotely.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
+
+                // Delivery & constraints section
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Delivery & constraints",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = requireWifi,
+                            onClick = { requireWifi = !requireWifi },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Wifi,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            label = { Text("Require Wi-Fi") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        FilterChip(
+                            selected = requireCharging,
+                            onClick = { requireCharging = !requireCharging },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.BatteryChargingFull,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            label = { Text("Require charging") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .clickable { silentUnlessNotable = !silentUnlessNotable }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Only notify on news",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "Skip alerts when nothing notable changed",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = silentUnlessNotable,
+                            onCheckedChange = { silentUnlessNotable = it },
+                        )
+                    }
+                }
+            }
+
+            // Sticky bottom primary CTA
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.stratumBase)
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+            ) {
+                Button(
+                    onClick = {
+                        val finalSchedule = builtSchedule ?: return@Button
+                        onSave(
+                            RoutineDraft(
+                                routineId = editingRoutine?.routineId,
+                                title = title.trim(),
+                                prompt = prompt.trim(),
+                                schedule = finalSchedule,
+                                targetMode = targetMode,
+                                projectId = if (targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                                    selectedProjectId
+                                } else {
+                                    null
+                                },
+                                requireWifi = requireWifi,
+                                requireCharging = requireCharging,
+                                silentUnlessNotable = silentUnlessNotable,
+                            ),
+                        )
+                    },
+                    enabled = canSave,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("Save Routine")
+                }
+            }
+        }
+    }
+
+    if (showTimePicker) {
+        val timePickerState = rememberTimePickerState(
+            initialHour = selectedHour,
+            initialMinute = selectedMinute,
+            is24Hour = true,
+        )
+        AlertDialog(
+            onDismissRequest = { showTimePicker = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Select run time", color = colors.inkPrimary) },
+            text = { TimePicker(state = timePickerState) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        selectedHour = timePickerState.hour
+                        selectedMinute = timePickerState.minute
+                        showTimePicker = false
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("OK", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showTimePicker = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RoutineTargetCard(
+    title: String,
+    subtitle: String,
+    isLocal: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = modifier
+            .heightIn(min = 68.dp)
+            .clip(AgyntShapes.compactRow)
+            .background(if (selected) colors.signalSkyDim else colors.stratumRaised)
+            .border(
+                width = 1.dp,
+                color = if (selected) colors.signalSky else colors.hairline,
+                shape = AgyntShapes.compactRow,
+            )
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (isLocal) Icons.Rounded.Smartphone else Icons.Rounded.Terminal,
+                contentDescription = null,
+                tint = if (selected) colors.signalSky else colors.inkSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) colors.signalSky else colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = subtitle,
+            style = if (isLocal) MaterialTheme.typography.labelSmall else AgyntTextStyles.monoMicro,
+            color = colors.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 22.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RoutineHistorySheet(
+    routine: RoutineRecord,
+    runs: List<RoutineRunRecord>,
+    onDismiss: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var expandedRunIds by remember(routine.routineId) { mutableStateOf(setOf<String>()) }
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = routine.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Run History · ${runs.size} of 50 max",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = colors.hairline)
+
+            if (runs.isEmpty()) {
+                Text(
+                    text = "No runs recorded yet. Tap Run now on the routine card to execute it.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkMuted,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    runs.forEach { run ->
+                        val isExpanded = run.runId in expandedRunIds
+                        val (badgeBg, badgeFg, statusLabel) = when (run.status) {
+                            "ok" -> Triple(colors.signalEmeraldDim, colors.signalEmerald, "ok")
+                            "silent" -> Triple(colors.signalSkyDim, colors.signalSky, "silent")
+                            "skipped_constraints" -> Triple(colors.signalAmberDim, colors.signalAmber, "skipped_constraints")
+                            else -> Triple(colors.signalCrimsonDim, colors.signalCrimson, "error")
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                .clickable {
+                                    expandedRunIds = if (isExpanded) {
+                                        expandedRunIds - run.runId
+                                    } else {
+                                        expandedRunIds + run.runId
+                                    }
+                                }
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(AgyntShapes.pill)
+                                            .background(badgeBg)
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = statusLabel,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = badgeFg,
+                                        )
+                                    }
+                                    Text(
+                                        text = formatRunTimestamp(run.runAt),
+                                        style = AgyntTextStyles.monoMicro,
+                                        color = colors.inkMuted,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (isExpanded) "Collapse summary" else "Expand summary",
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(
+                                text = run.summary.ifBlank { "No summary recorded." },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (run.status == "error") colors.signalCrimson else colors.inkSecondary,
+                                maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!run.conversationId.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { onOpenConversation(run.conversationId) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        contentDescription = null,
+                                        tint = colors.signalSky,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Open conversation", color = colors.signalSky)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}

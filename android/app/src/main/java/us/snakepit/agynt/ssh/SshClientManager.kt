@@ -513,6 +513,7 @@ class SshClientManager {
                 exitCode = if (ch.isClosed) ch.exitStatus else -1,
                 stdout = outBuf.toString(StandardCharsets.UTF_8.name()),
                 stderr = stderrBuf.toString(StandardCharsets.UTF_8.name()),
+                timedOut = !ch.isClosed,
             )
         } finally {
             runCatching { channel?.disconnect() }
