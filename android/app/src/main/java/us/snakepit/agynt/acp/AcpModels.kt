@@ -1,7 +1,20 @@
 package us.snakepit.agynt.acp
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import us.snakepit.agynt.ssh.RemoteAttachMode
+
+@Serializable
+data class ComposerAttachment(
+    val id: String,
+    val displayName: String,
+    val storedName: String,
+    val guestPath: String,
+    val localPath: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val isImage: Boolean,
+)
 
 sealed interface ExecutionTarget {
     data class LocalAssistant(val workspacePath: String) : ExecutionTarget
@@ -81,6 +94,7 @@ sealed interface TimelineItem {
     data class UserMessage(
         override val id: String,
         val text: String,
+        val attachments: List<ComposerAttachment> = emptyList(),
     ) : TimelineItem
 
     data class AssistantMessage(

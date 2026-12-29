@@ -1,11 +1,23 @@
 package us.snakepit.agynt.ui
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +30,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,6 +43,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -52,18 +67,24 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.ForkRight
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
@@ -96,7 +117,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -105,18 +128,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PendingQuestion
@@ -124,6 +155,7 @@ import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
+import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.runtime.BootstrapState
@@ -134,6 +166,8 @@ import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import java.io.File
+import java.util.Locale
 
 sealed interface ChatDisplayEntry {
     val key: String
@@ -177,6 +211,30 @@ fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
     return out
 }
 
+fun filterSlashCommands(
+    draftText: String,
+    availableCommands: List<AvailableCommand>,
+): List<AvailableCommand> {
+    if (!draftText.startsWith("/") || draftText.contains('\n') || draftText.contains(' ')) {
+        return emptyList()
+    }
+    val query = draftText.removePrefix("/").trim().lowercase(Locale.US)
+    if (query.isEmpty()) return availableCommands
+    val prefixMatches = availableCommands.filter {
+        it.name.removePrefix("/").lowercase(Locale.US).startsWith(query)
+    }
+    val otherMatches = availableCommands.filter { cmd ->
+        cmd !in prefixMatches && (
+            cmd.name.lowercase(Locale.US).contains(query) ||
+                cmd.description.lowercase(Locale.US).contains(query)
+            )
+    }
+    return prefixMatches + otherMatches
+}
+
+fun applySlashCommand(command: AvailableCommand): String =
+    "/${command.name.removePrefix("/")} "
+
 @OptIn(
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class,
@@ -194,7 +252,8 @@ fun ChatConsoleScreen(
     isReconnecting: Boolean,
     runtimeAwake: Boolean,
     draftText: String,
-    statusMessage: String?,
+    stagedAttachments: List<ComposerAttachment> = emptyList(),
+    composerNotice: String? = null,
     bootstrapLogs: List<String>,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
@@ -213,6 +272,10 @@ fun ChatConsoleScreen(
     onExportChat: () -> Unit = {},
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
+    onStageAttachmentUris: (List<Uri>) -> Unit = {},
+    onRemoveStagedAttachment: (String) -> Unit = {},
+    onClearComposerNotice: () -> Unit = {},
+    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
     onSendPrompt: (String) -> Unit,
     onEditAndResend: (String, String) -> Unit,
     onRegenerateMessage: (String) -> Unit,
@@ -232,13 +295,14 @@ fun ChatConsoleScreen(
     onFetchRemoteFiles: (String) -> Unit,
     onChatRecoveryAction: (ChatRecoveryAction) -> Unit,
     onDismissChatRecovery: () -> Unit,
-    onClearStatusMessage: () -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onStartVoiceMode: () -> Unit,
     onStopVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit = {},
+    onStopDictation: () -> Unit = {},
     onToggleVoiceMicMuted: () -> Unit,
     onToggleVoiceAgentMuted: () -> Unit,
     onCycleVoiceSpeed: () -> Unit,
@@ -270,6 +334,10 @@ fun ChatConsoleScreen(
         remoteDiffError = remoteDiffError,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
+        remoteFilesError = remoteFilesError,
+        chatRecoveryState = chatRecoveryState,
+        onChatRecoveryAction = onChatRecoveryAction,
+        onDismissChatRecovery = onDismissChatRecovery,
         voiceState = voiceState,
         voiceRecoveryBanner = voiceRecoveryBanner,
         pendingScrollToMessageSeq = pendingScrollToMessageSeq,
@@ -319,17 +387,30 @@ fun ChatConsoleScreen(
         onReadAloudMessage = onReadAloudMessage,
         onStopReadAloud = onStopReadAloud,
         onClearStatusMessage = onClearStatusMessage,
-        composer = { isStreaming, voiceActive, isEditing, onSubmitDraft ->
+        composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerBar(
                 draftText = draftText,
+                stagedAttachments = stagedAttachments,
+                composerNotice = composerNotice,
+                availableCommands = sessionState.availableCommands,
+                isProjectMode = isProjectMode,
+                isCloudMode = isCloudMode,
                 isStreaming = isStreaming,
                 voiceActive = voiceActive,
+                isDictating = voiceState.isDictating,
                 isEditing = isEditing,
                 onDraftChange = onDraftChange,
                 onSendPrompt = onSubmitDraft,
                 onCancelTurn = onCancelTurn,
                 onStartVoiceMode = onStartVoiceMode,
                 onStopVoiceMode = onStopVoiceMode,
+                onStartDictation = onStartDictation,
+                onStopDictation = onStopDictation,
+                onStageAttachmentUris = onStageAttachmentUris,
+                onRemoveStagedAttachment = onRemoveStagedAttachment,
+                onClearComposerNotice = onClearComposerNotice,
+                onCreateQuickNote = onCreateQuickNote,
+                onOpenRemoteFilePicker = onOpenRemoteFilePicker,
             )
         },
     )
@@ -358,6 +439,10 @@ internal fun ChatConsoleScreenContent(
     remoteDiffError: String?,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
+    remoteFilesError: String? = null,
+    chatRecoveryState: ChatRecoveryState? = null,
+    onChatRecoveryAction: (ChatRecoveryAction) -> Unit = {},
+    onDismissChatRecovery: () -> Unit = {},
     voiceState: VoiceModeUiState,
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     conversationId: String = "",
@@ -408,6 +493,7 @@ internal fun ChatConsoleScreenContent(
         isStreaming: Boolean,
         voiceActive: Boolean,
         isEditing: Boolean,
+        onOpenRemoteFilePicker: () -> Unit,
         onSubmitDraft: (String) -> Unit,
     ) -> Unit,
 ) {
@@ -933,6 +1019,7 @@ internal fun ChatConsoleScreenContent(
                         is ChatDisplayEntry.Single -> when (val item = entry.item) {
                             is TimelineItem.UserMessage -> ChatUserBubble(
                                 text = item.text,
+                                attachments = item.attachments,
                                 highlightTerms = activeHighlightTerms,
                                 onLongPress = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1136,11 +1223,20 @@ internal fun ChatConsoleScreenContent(
                     onDismiss = { quotedMessage = null },
                 )
             }
-            composer(isStreaming, voiceState.isActive, editingMessage != null) { rawText ->
+            composer(
+                isStreaming,
+                voiceState.isActive,
+                editingMessage != null,
+                {
+                    fileFilter = ""
+                    showFilePickerSheet = true
+                    onFetchRemoteFiles("")
+                },
+            ) { rawText ->
                 val text = rawText.trim()
-                if (text.isEmpty()) return@composer
                 val editing = editingMessage
                 if (editing != null) {
+                    if (text.isEmpty()) return@composer
                     val plan = MessageActionsHelper.computeEditRewind(
                         sessionState.items,
                         editing.id,
@@ -1897,112 +1993,357 @@ private fun InlineEditBanner(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatComposerBar(
     draftText: String,
+    stagedAttachments: List<ComposerAttachment> = emptyList(),
+    composerNotice: String? = null,
+    availableCommands: List<AvailableCommand> = emptyList(),
+    isProjectMode: Boolean = false,
+    isCloudMode: Boolean = false,
     isStreaming: Boolean,
     voiceActive: Boolean,
+    isDictating: Boolean = false,
     isEditing: Boolean = false,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onStartVoiceMode: () -> Unit,
     onStopVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit = {},
+    onStopDictation: () -> Unit = {},
+    onStageAttachmentUris: (List<Uri>) -> Unit = {},
+    onRemoveStagedAttachment: (String) -> Unit = {},
+    onClearComposerNotice: () -> Unit = {},
+    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
+    onOpenRemoteFilePicker: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.dock)
-            .background(colors.stratumBase)
-            .border(
-                1.dp,
-                if (isEditing) colors.signalAmber else colors.hairline,
-                AgyntShapes.dock,
+    val context = LocalContext.current
+    var showComposerSheet by remember { mutableStateOf(false) }
+    var showQuickNoteDialog by remember { mutableStateOf(false) }
+    var quickNoteTitle by remember { mutableStateOf("") }
+    var quickNoteBody by remember { mutableStateOf("") }
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var localComposerNotice by remember { mutableStateOf<String?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) onStageAttachmentUris(uris)
+    }
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) onStageAttachmentUris(uris)
+    }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { success ->
+        val capturedPath = pendingCameraPath
+        pendingCameraPath = null
+        if (capturedPath != null) {
+            val file = File(capturedPath)
+            if (success && file.isFile) {
+                runCatching {
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        file,
+                    )
+                }.onSuccess { uri ->
+                    onStageAttachmentUris(listOf(uri))
+                }.onFailure { err ->
+                    runCatching { file.delete() }
+                    localComposerNotice = err.message ?: "Could not access captured photo."
+                }
+            } else {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    val launchCameraCapture: () -> Unit = {
+        try {
+            val cameraDir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val photoFile = File(cameraDir, "capture_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile,
             )
-            .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            pendingCameraPath = photoFile.absolutePath
+            cameraLauncher.launch(uri)
+        } catch (_: ActivityNotFoundException) {
+            pendingCameraPath?.let { runCatching { File(it).delete() } }
+            pendingCameraPath = null
+            localComposerNotice = "No camera app is available on this device."
+        } catch (err: Throwable) {
+            pendingCameraPath?.let { runCatching { File(it).delete() } }
+            pendingCameraPath = null
+            localComposerNotice = err.message ?: "Could not launch camera."
+        }
+    }
+
+    val slashSuggestions = remember(draftText, availableCommands, isEditing) {
+        if (isEditing) emptyList() else filterSlashCommands(draftText, availableCommands)
+    }
+    val visibleAttachments = if (isEditing) emptyList() else stagedAttachments
+    val canSend = if (isEditing) {
+        draftText.isNotBlank()
+    } else {
+        draftText.isNotBlank() || visibleAttachments.isNotEmpty()
+    }
+    val displayedNotice = composerNotice ?: localComposerNotice
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp, max = 140.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            if (draftText.isEmpty()) {
-                Text(
-                    text = if (isEditing) "Edit message..." else "Message Agynt...",
-                    style = AgyntTextStyles.bodyProse,
-                    color = colors.inkMuted,
-                )
-            }
-            BasicTextField(
-                value = draftText,
-                onValueChange = onDraftChange,
-                textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
-                cursorBrush = SolidColor(colors.signalSky),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        IconButton(
-            onClick = {
-                if (voiceActive) onStopVoiceMode() else onStartVoiceMode()
-            },
-            modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .background(if (voiceActive) colors.signalVioletDim else colors.stratumRaised),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Mic,
-                contentDescription = if (voiceActive) "Stop Voice Mode" else "Start Voice Mode",
-                tint = if (voiceActive) colors.signalViolet else colors.inkSecondary,
-            )
-        }
-
-        if (isStreaming) {
-            IconButton(
-                onClick = onCancelTurn,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(colors.signalCrimsonDim),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Stop,
-                    contentDescription = "Stop",
-                    tint = colors.signalCrimson,
-                )
-            }
-        } else {
-            IconButton(
-                onClick = {
-                    val text = draftText.trim()
-                    if (text.isNotEmpty()) {
-                        onSendPrompt(text)
-                    }
+        displayedNotice?.let { notice ->
+            ComposerNoticeBanner(
+                message = notice,
+                onDismiss = {
+                    localComposerNotice = null
+                    onClearComposerNotice()
                 },
-                enabled = draftText.isNotBlank(),
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            draftText.isBlank() -> colors.stratumRaised
+            )
+        }
+
+        if (slashSuggestions.isNotEmpty()) {
+            SlashCommandAutocompleteCard(
+                commands = slashSuggestions,
+                onSelect = { cmd -> onDraftChange(applySlashCommand(cmd)) },
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(AgyntShapes.dock)
+                .background(colors.stratumBase)
+                .border(
+                    1.dp,
+                    if (isEditing) colors.signalAmber else colors.hairline,
+                    AgyntShapes.dock,
+                )
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (visibleAttachments.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(visibleAttachments, key = { it.id }) { attachment ->
+                        StagedAttachmentChip(
+                            attachment = attachment,
+                            onRemove = { onRemoveStagedAttachment(attachment.id) },
+                        )
+                    }
+                }
+            }
+
+            if (isDictating) {
+                InlineDictationIndicator()
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                ComposerCircleButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "Attachments and actions",
+                    tint = if (!isEditing && !isCloudMode) colors.signalSky else colors.inkMuted,
+                    containerColor = if (!isEditing && !isCloudMode) colors.signalSkyDim else colors.stratumRaised,
+                    borderColor = if (!isEditing && !isCloudMode) colors.signalSky.copy(alpha = 0.45f) else null,
+                    enabled = !isEditing,
+                    onClick = { showComposerSheet = true },
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp, max = 140.dp)
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (draftText.isEmpty()) {
+                        Text(
+                            text = when {
+                                isEditing -> "Edit message..."
+                                isDictating -> "Listening..."
+                                else -> "Message Agynt..."
+                            },
+                            style = AgyntTextStyles.bodyProse,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = draftText,
+                        onValueChange = onDraftChange,
+                        textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
+                        cursorBrush = SolidColor(colors.signalSky),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                ComposerCircleButton(
+                    icon = Icons.Rounded.Mic,
+                    contentDescription = if (isDictating) "Stop dictation" else "Dictate",
+                    tint = if (isDictating) colors.signalCrimson else colors.inkSecondary,
+                    containerColor = if (isDictating) colors.signalCrimsonDim else Color.Transparent,
+                    onClick = {
+                        if (isDictating) onStopDictation() else onStartDictation()
+                    },
+                )
+
+                if (draftText.isBlank() && !isEditing) {
+                    ComposerCircleButton(
+                        icon = Icons.Rounded.GraphicEq,
+                        contentDescription = if (voiceActive) "Stop Voice Mode" else "Start Voice Mode",
+                        tint = colors.signalViolet,
+                        containerColor = if (voiceActive) colors.signalVioletDim else Color.Transparent,
+                        onClick = {
+                            if (voiceActive) onStopVoiceMode() else onStartVoiceMode()
+                        },
+                    )
+                }
+
+                if (isStreaming) {
+                    ComposerCircleButton(
+                        icon = Icons.Rounded.Stop,
+                        contentDescription = "Stop",
+                        tint = colors.signalCrimson,
+                        containerColor = colors.signalCrimsonDim,
+                        onClick = onCancelTurn,
+                    )
+                } else {
+                    ComposerCircleButton(
+                        icon = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
+                        contentDescription = if (isEditing) "Save and resend" else "Send",
+                        tint = if (canSend) colors.inkInverse else colors.inkMuted,
+                        containerColor = when {
+                            !canSend -> colors.stratumRaised
                             isEditing -> colors.signalAmber
                             else -> colors.signalSky
                         },
-                    ),
-            ) {
-                Icon(
-                    imageVector = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
-                    contentDescription = if (isEditing) "Save and resend" else "Send",
-                    tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
-                )
+                        enabled = canSend,
+                        onClick = {
+                            if (canSend) {
+                                onSendPrompt(draftText.trim())
+                            }
+                        },
+                    )
+                }
             }
         }
+    }
+
+    if (showComposerSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showComposerSheet = false },
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            ComposerActionsSheet(
+                isProjectMode = isProjectMode,
+                availableCommands = availableCommands,
+                onCamera = {
+                    showComposerSheet = false
+                    launchCameraCapture()
+                },
+                onPhotos = {
+                    showComposerSheet = false
+                    try {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    } catch (_: ActivityNotFoundException) {
+                        localComposerNotice = "No photo picker is available on this device."
+                    }
+                },
+                onFiles = {
+                    showComposerSheet = false
+                    try {
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        localComposerNotice = "No file picker is available on this device."
+                    }
+                },
+                onQuickNote = {
+                    showComposerSheet = false
+                    quickNoteTitle = ""
+                    quickNoteBody = ""
+                    showQuickNoteDialog = true
+                },
+                onSlashCommands = {
+                    showComposerSheet = false
+                    if (!draftText.startsWith("/")) {
+                        onDraftChange("/")
+                    }
+                },
+                onProjectAtFile = {
+                    showComposerSheet = false
+                    onOpenRemoteFilePicker()
+                },
+            )
+        }
+    }
+
+    if (showQuickNoteDialog) {
+        AlertDialog(
+            onDismissRequest = { showQuickNoteDialog = false },
+            containerColor = colors.stratumBase,
+            title = { Text("Quick Note", color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = quickNoteTitle,
+                        onValueChange = { quickNoteTitle = it },
+                        label = { Text("Title") },
+                        placeholder = { Text("Meeting notes, idea...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = quickNoteBody,
+                        onValueChange = { quickNoteBody = it },
+                        label = { Text("Note") },
+                        placeholder = { Text("Write a note saved to /root/agynt/notes/...") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onCreateQuickNote(quickNoteTitle, quickNoteBody)
+                        showQuickNoteDialog = false
+                    },
+                    enabled = quickNoteBody.isNotBlank(),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Save note")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showQuickNoteDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -2106,6 +2447,7 @@ private fun ModelOptionsSheet(
 @Composable
 private fun ChatUserBubble(
     text: String,
+    attachments: List<ComposerAttachment> = emptyList(),
     highlightTerms: List<String> = emptyList(),
     onLongPress: () -> Unit = {},
 ) {
@@ -2114,7 +2456,7 @@ private fun ChatUserBubble(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .widthIn(max = 300.dp)
                 .clip(AgyntShapes.userBubble)
@@ -2125,20 +2467,478 @@ private fun ChatUserBubble(
                     onLongClick = onLongPress,
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (attachments.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    attachments.forEach { att ->
+                        UserBubbleAttachmentBadge(att)
+                    }
+                }
+            }
+            if (text.isNotBlank()) {
+                Text(
+                    text = ChatFindEngine.buildHighlightedText(
+                        text = text,
+                        terms = highlightTerms,
+                        highlightInk = colors.signalSky,
+                        highlightBg = colors.signalSkyDim,
+                    ),
+                    style = AgyntTextStyles.bodyProse,
+                    color = colors.inkPrimary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserBubbleAttachmentBadge(attachment: ComposerAttachment) {
+    val colors = AgyntTheme.colors
+    val thumb by produceState<ImageBitmap?>(initialValue = null, attachment.localPath, attachment.isImage) {
+        value = if (attachment.isImage) {
+            withContext(Dispatchers.IO) { decodeSmallThumbnail(attachment.localPath, 96) }
+        } else {
+            null
+        }
+    }
+    Row(
+        modifier = Modifier
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (thumb != null) {
+            Image(
+                bitmap = thumb,
+                contentDescription = attachment.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(AgyntShapes.iconBox),
+            )
+        } else {
+            Icon(
+                imageVector = if (attachment.isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                contentDescription = null,
+                tint = colors.signalSky,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f, fill = false)) {
             Text(
-                text = ChatFindEngine.buildHighlightedText(
-                    text = text,
-                    terms = highlightTerms,
-                    highlightInk = colors.signalSky,
-                    highlightBg = colors.signalSkyDim,
-                ),
-                style = AgyntTextStyles.bodyProse,
+                text = attachment.displayName,
+                style = AgyntTextStyles.monoMicro,
                 color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = AttachmentStagingManager.formatFileSize(attachment.sizeBytes),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkMuted,
+                maxLines = 1,
             )
         }
     }
 }
+
+@Composable
+private fun ComposerCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    containerColor: Color,
+    borderColor: Color? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        val innerMod = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(containerColor)
+            .let { mod ->
+                if (borderColor != null) mod.border(1.dp, borderColor, CircleShape) else mod
+            }
+        Box(
+            modifier = innerMod,
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StagedAttachmentChip(
+    attachment: ComposerAttachment,
+    onRemove: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val thumb by produceState<ImageBitmap?>(initialValue = null, attachment.localPath, attachment.isImage) {
+        value = if (attachment.isImage) {
+            withContext(Dispatchers.IO) { decodeSmallThumbnail(attachment.localPath, 72) }
+        } else {
+            null
+        }
+    }
+    Row(
+        modifier = Modifier
+            .clip(AgyntShapes.pill)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .padding(start = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (thumb != null) {
+            Image(
+                bitmap = thumb,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape),
+            )
+        } else {
+            Icon(
+                imageVector = if (attachment.isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                contentDescription = null,
+                tint = colors.signalSky,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        val label = if (attachment.isImage) {
+            attachment.displayName
+        } else {
+            "${attachment.displayName} · ${AttachmentStagingManager.formatFileSize(attachment.sizeBytes)}"
+        }
+        Text(
+            text = label,
+            style = AgyntTextStyles.monoMicro,
+            color = colors.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 160.dp),
+        )
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onRemove),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Remove ${attachment.displayName}",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineDictationIndicator() {
+    val colors = AgyntTheme.colors
+    val pulse = rememberInfiniteTransition(label = "dictation_pulse")
+    val alpha by pulse.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
+        label = "dictation_alpha",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .alpha(alpha)
+                .clip(CircleShape)
+                .background(colors.signalCrimson),
+        )
+        Text(
+            text = "Dictating into draft · tap mic to stop",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkSecondary,
+        )
+    }
+}
+
+@Composable
+private fun ComposerNoticeBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val isInfo = message.startsWith("Saved note")
+    val accent = if (isInfo) colors.signalEmerald else colors.signalCrimson
+    val bg = if (isInfo) colors.signalEmeraldDim else colors.signalCrimsonDim
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(bg)
+            .border(1.dp, accent.copy(alpha = 0.45f), AgyntShapes.compactRow)
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = if (isInfo) Icons.Rounded.EditNote else Icons.Rounded.ErrorOutline,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = message,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss notice",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SlashCommandAutocompleteCard(
+    commands: List<AvailableCommand>,
+    onSelect: (AvailableCommand) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardRow)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
+            .padding(vertical = 4.dp)
+            .heightIn(max = 220.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        commands.forEach { cmd ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clickable { onSelect(cmd) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Terminal,
+                    contentDescription = null,
+                    tint = colors.signalViolet,
+                    modifier = Modifier.size(16.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "/${cmd.name.removePrefix("/")}",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalSky,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (cmd.description.isNotBlank()) {
+                        Text(
+                            text = cmd.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComposerActionsSheet(
+    isProjectMode: Boolean,
+    availableCommands: List<AvailableCommand>,
+    onCamera: () -> Unit,
+    onPhotos: () -> Unit,
+    onFiles: () -> Unit,
+    onQuickNote: () -> Unit,
+    onSlashCommands: () -> Unit,
+    onProjectAtFile: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val slashPreview = remember(availableCommands) {
+        if (availableCommands.isEmpty()) {
+            "Type / to browse"
+        } else {
+            availableCommands.take(2).joinToString(", ") { "/${it.name.removePrefix("/")}" }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ComposerActionTile(
+                icon = Icons.Rounded.PhotoCamera,
+                label = "Camera",
+                tint = colors.signalSky,
+                onClick = onCamera,
+                modifier = Modifier.weight(1f),
+            )
+            ComposerActionTile(
+                icon = Icons.Rounded.Image,
+                label = "Photos",
+                tint = colors.signalSky,
+                onClick = onPhotos,
+                modifier = Modifier.weight(1f),
+            )
+            ComposerActionTile(
+                icon = Icons.Rounded.FolderOpen,
+                label = "Files",
+                tint = colors.signalSky,
+                onClick = onFiles,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ComposerActionTile(
+                icon = Icons.Rounded.EditNote,
+                label = "Quick Note",
+                tint = colors.signalEmerald,
+                onClick = onQuickNote,
+                modifier = Modifier.weight(1f),
+            )
+            ComposerActionTile(
+                icon = Icons.Rounded.Terminal,
+                label = "Slash commands",
+                subtitle = slashPreview,
+                tint = colors.signalViolet,
+                onClick = onSlashCommands,
+                modifier = Modifier.weight(if (isProjectMode) 1f else 2f),
+            )
+            if (isProjectMode) {
+                ComposerActionTile(
+                    icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                    label = "@file",
+                    tint = colors.signalSky,
+                    onClick = onProjectAtFile,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun ComposerActionTile(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = modifier
+            .defaultMinSize(minHeight = 84.dp)
+            .clip(AgyntShapes.cardRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.Start,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun decodeSmallThumbnail(localPath: String, maxPx: Int) = runCatching {
+    val file = File(localPath)
+    if (!file.isFile) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (bounds.outWidth / sample > maxPx * 2 || bounds.outHeight / sample > maxPx * 2) {
+        sample *= 2
+    }
+    BitmapFactory.decodeFile(
+        file.absolutePath,
+        BitmapFactory.Options().apply { inSampleSize = sample },
+    )?.asImageBitmap()
+}.getOrNull()
 
 @Composable
 private fun ChatExpandableChip(

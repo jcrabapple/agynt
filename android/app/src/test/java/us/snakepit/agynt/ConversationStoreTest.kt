@@ -15,6 +15,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.ConversationPersistSnapshot
@@ -477,6 +478,12 @@ class ConversationStoreTest {
             assertEquals("Only turn completion should trigger widget refresh (0 mid-stream)", 1, widgetRefreshes)
             assertEquals("Only turn completion should trigger sidebar list refresh (0 mid-stream)", 1, listRefreshes)
             assertEquals(finalItems, store.loadMessages("c_after"))
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
     fun roundTripsSystemNoticeRecoveryMetadataWithoutSchemaMigration() {
         val (helper, store) = newStore()
         try {
@@ -510,6 +517,73 @@ class ConversationStoreTest {
             assertEquals("reconnect", notice.recoveryAction)
             assertEquals("Patch refreshToken", notice.failedPrompt)
             assertEquals("Remote agy acp disconnected (exit 255)", notice.technicalDetail)
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun persistsComposerDraftAttachmentsAndUserMessageAttachmentBadges() {
+        val (helper, store) = newStore()
+        try {
+            val conv = ConversationRecord(
+                conversationId = "c_att",
+                workspacePath = "/root/agynt",
+                title = "Attachments",
+                updatedAt = "2026-12-29T03:00:00Z",
+                createdAt = "2026-12-29T03:00:00Z",
+            )
+            store.upsertConversation(conv)
+
+            val draftPhoto = ComposerAttachment(
+                id = "att_1",
+                displayName = "receipt.jpg",
+                storedName = "11111111_receipt.jpg",
+                guestPath = "/root/agynt/incoming/11111111_receipt.jpg",
+                localPath = "/data/user/0/us.snakepit.agynt/files/workspace/incoming/11111111_receipt.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 4096L,
+                isImage = true,
+            )
+            val sentPdf = ComposerAttachment(
+                id = "att_2",
+                displayName = "invoice.pdf",
+                storedName = "22222222_invoice.pdf",
+                guestPath = "/root/agynt/incoming/22222222_invoice.pdf",
+                localPath = "/data/user/0/us.snakepit.agynt/files/workspace/incoming/22222222_invoice.pdf",
+                mimeType = "application/pdf",
+                sizeBytes = 8192L,
+                isImage = false,
+            )
+
+            // Attachment-only draft (blank text) must still persist
+            store.saveDraft("c_att", "", listOf(draftPhoto))
+            val loadedDraft = store.loadComposerDraft("c_att")
+            assertEquals("", loadedDraft.text)
+            assertEquals(listOf(draftPhoto), loadedDraft.attachments)
+
+            // UserMessage with attachments must round-trip through metadata_json
+            store.replaceMessages(
+                "c_att",
+                listOf(
+                    TimelineItem.UserMessage("u1", "Review this invoice", listOf(sentPdf)),
+                    TimelineItem.AssistantMessage("a1", "Reviewed."),
+                ),
+            )
+            val loadedMessages = store.loadMessages("c_att")
+            val userMsg = loadedMessages[0] as TimelineItem.UserMessage
+            assertEquals("Review this invoice", userMsg.text)
+            assertEquals(listOf(sentPdf), userMsg.attachments)
+
+            // Referenced attachment paths include both draft and sent message attachments
+            val referenced = store.listReferencedAttachmentPaths()
+            assertTrue(draftPhoto.localPath in referenced)
+            assertTrue(sentPdf.localPath in referenced)
+
+            // Deleting the conversation cascades and clears referenced paths
+            store.deleteConversation("c_att")
+            assertTrue(store.listReferencedAttachmentPaths().isEmpty())
+            assertTrue(store.loadComposerDraft("c_att").attachments.isEmpty())
         } finally {
             helper.close()
         }

@@ -39,12 +39,14 @@ import us.snakepit.agynt.ui.ExportChatRoute
 import us.snakepit.agynt.ui.OnboardingRoute
 import us.snakepit.agynt.ui.ShareIntakeRoute
 import us.snakepit.agynt.voice.VoiceRecoveryAction
+import us.snakepit.agynt.voice.VoiceRecoveryMode
 
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
     private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
+    private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -74,14 +76,20 @@ class MainActivity : ComponentActivity() {
             val audioPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
             ) { granted ->
+                val targetMode = pendingAudioMode ?: VoiceRecoveryMode.VOICE
+                pendingAudioMode = null
                 if (granted) {
-                    vm.startVoiceMode()
+                    if (targetMode == VoiceRecoveryMode.DICTATE) {
+                        vm.startDictation()
+                    } else {
+                        vm.startVoiceMode()
+                    }
                 } else {
                     val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
                         this@MainActivity,
                         Manifest.permission.RECORD_AUDIO,
                     )
-                    vm.onAudioPermissionDenied(permanentlyDenied = !showRationale)
+                    vm.onAudioPermissionDenied(permanentlyDenied = !showRationale, mode = targetMode)
                 }
             }
             val saveMarkdownExportLauncher = rememberLauncherForActivityResult(
@@ -111,12 +119,28 @@ class MainActivity : ComponentActivity() {
                     if (granted) {
                         vm.startVoiceMode()
                     } else {
+                        pendingAudioMode = VoiceRecoveryMode.VOICE
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
             }
-            val onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit = remember(startVoiceWithPermission, vm) {
+            val startDictationWithPermission: () -> Unit = remember(audioPermissionLauncher, vm) {
+                {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        vm.startDictation()
+                    } else {
+                        pendingAudioMode = VoiceRecoveryMode.DICTATE
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            }
+            val onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit = remember(startVoiceWithPermission, startDictationWithPermission, vm) {
                 { action ->
+                    val mode = vm.voiceRecoveryBanner.value?.mode ?: VoiceRecoveryMode.VOICE
                     vm.dismissVoiceRecoveryBanner()
                     if (action == VoiceRecoveryAction.OPEN_SETTINGS) {
                         runCatching {
@@ -127,6 +151,8 @@ class MainActivity : ComponentActivity() {
                                 ),
                             )
                         }
+                    } else if (mode == VoiceRecoveryMode.DICTATE) {
+                        startDictationWithPermission()
                     } else {
                         startVoiceWithPermission()
                     }
@@ -178,6 +204,7 @@ class MainActivity : ComponentActivity() {
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         vm = vm,
                         onStartVoiceMode = startVoiceWithPermission,
+                        onStartDictation = startDictationWithPermission,
                         onVoiceRecoveryAction = onVoiceRecoveryAction,
                     )
 

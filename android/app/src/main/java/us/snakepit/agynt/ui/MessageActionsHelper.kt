@@ -1,11 +1,13 @@
 package us.snakepit.agynt.ui
 
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.TimelineItem
 
 data class RewindPlan(
     val retainedItems: List<TimelineItem>,
     val promptToSend: String,
     val truncatedMessageCount: Int,
+    val attachments: List<ComposerAttachment> = emptyList(),
 ) {
     val truncatesLaterTurns: Boolean
         get() = truncatedMessageCount > 0
@@ -44,7 +46,12 @@ object MessageActionsHelper {
         val cleanPrompt = nextUserPrompt.trim()
         val turns = retainedItems.mapNotNull { item ->
             when (item) {
-                is TimelineItem.UserMessage -> "User: ${item.text.trim().take(MAX_TURN_CHARS)}"
+                is TimelineItem.UserMessage -> {
+                    val attHint = if (item.attachments.isNotEmpty()) {
+                        " [Attached: ${item.attachments.joinToString(", ") { it.displayName }}]"
+                    } else ""
+                    "User: ${item.text.trim().take(MAX_TURN_CHARS)}$attHint"
+                }
                 is TimelineItem.AssistantMessage -> "Assistant: ${item.text.trim().take(MAX_TURN_CHARS)}"
                 else -> null
             }
@@ -72,6 +79,7 @@ object MessageActionsHelper {
     ): RewindPlan? {
         val idx = items.indexOfFirst { it.id == targetMessageId && it is TimelineItem.UserMessage }
         if (idx < 0) return null
+        val targetMsg = items[idx] as TimelineItem.UserMessage
         val retained = items.subList(0, idx).toList()
         val trailingTurns = items.subList(idx + 1, items.size).count {
             it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
@@ -80,6 +88,7 @@ object MessageActionsHelper {
             retainedItems = retained,
             promptToSend = editedText.trim(),
             truncatedMessageCount = trailingTurns,
+            attachments = targetMsg.attachments,
         )
     }
 
@@ -110,6 +119,7 @@ object MessageActionsHelper {
             retainedItems = retained,
             promptToSend = userMsg.text,
             truncatedMessageCount = trailingTurns,
+            attachments = userMsg.attachments,
         )
     }
 

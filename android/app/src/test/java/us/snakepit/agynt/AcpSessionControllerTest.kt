@@ -19,6 +19,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
+import us.snakepit.agynt.acp.ComposerAttachment
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -516,5 +518,191 @@ class AcpSessionControllerTest {
         assertEquals("Connection lost mid-reply.", notice.message)
         assertEquals("reconnect", notice.recoveryAction)
         assertEquals("Patch refreshToken", notice.failedPrompt)
+    }
+
+    @Test
+    fun sendPromptEmitsStructuredMultimodalBlocksAndRecordsAttachments() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        var capturedPromptFrame: JsonObject? = null
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-mm") })
+                    },
+                )
+                "session/prompt" -> {
+                    capturedPromptFrame = frame
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id!!)
+                            put("result", buildJsonObject { put("stopReason", "end_turn") })
+                        },
+                    )
+                }
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/root/agynt")
+
+        val imageAtt = ComposerAttachment(
+            id = "att_img",
+            displayName = "board.jpg",
+            storedName = "aaaa1111_board.jpg",
+            guestPath = "/root/agynt/incoming/aaaa1111_board.jpg",
+            localPath = "/tmp/aaaa1111_board.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 1024L,
+            isImage = true,
+        )
+        val pdfAtt = ComposerAttachment(
+            id = "att_pdf",
+            displayName = "spec.pdf",
+            storedName = "bbbb2222_spec.pdf",
+            guestPath = "/root/agynt/incoming/bbbb2222_spec.pdf",
+            localPath = "/tmp/bbbb2222_spec.pdf",
+            mimeType = "application/pdf",
+            sizeBytes = 2048L,
+            isImage = false,
+        )
+
+        controller.sendPrompt(
+            text = "Summarize these",
+            attachments = listOf(imageAtt, pdfAtt),
+            imageEncoder = { "FAKE_BASE64_DATA" to "image/jpeg" },
+        )
+
+        val blocks = capturedPromptFrame
+            ?.get("params")?.jsonObject
+            ?.get("prompt")?.jsonArray
+        assertNotNull(blocks)
+        assertEquals(3, blocks!!.size)
+
+        assertEquals("text", blocks[0].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Summarize these", blocks[0].jsonObject["text"]?.jsonPrimitive?.contentOrNull)
+
+        assertEquals("image", blocks[1].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("FAKE_BASE64_DATA", blocks[1].jsonObject["data"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("image/jpeg", blocks[1].jsonObject["mimeType"]?.jsonPrimitive?.contentOrNull)
+
+        assertEquals("resource_link", blocks[2].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("file:///root/agynt/incoming/bbbb2222_spec.pdf", blocks[2].jsonObject["uri"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("spec.pdf", blocks[2].jsonObject["name"]?.jsonPrimitive?.contentOrNull)
+
+        val userMsg = controller.state.value.items.firstOrNull() as? TimelineItem.UserMessage
+        assertNotNull(userMsg)
+        assertEquals(listOf(imageAtt, pdfAtt), userMsg!!.attachments)
+    }
+
+    @Test
+    fun sendPromptFallsBackToPlainTextPathReferencesWhenMultimodalRejected() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        val promptFrames = mutableListOf<JsonObject>()
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-fb") })
+                    },
+                )
+                "session/prompt" -> {
+                    promptFrames.add(frame)
+                    if (promptFrames.size == 1) {
+                        transport.emitFromServer(
+                            buildJsonObject {
+                                put("jsonrpc", "2.0")
+                                put("id", id!!)
+                                put(
+                                    "error",
+                                    buildJsonObject {
+                                        put("code", -32602)
+                                        put("message", "Unsupported content block type: resource_link")
+                                    },
+                                )
+                            },
+                        )
+                    } else {
+                        transport.emitFromServer(
+                            buildJsonObject {
+                                put("jsonrpc", "2.0")
+                                put("id", id!!)
+                                put("result", buildJsonObject { put("stopReason", "end_turn") })
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/root/agynt")
+
+        val pdfAtt = ComposerAttachment(
+            id = "att_pdf",
+            displayName = "report.pdf",
+            storedName = "cccc3333_report.pdf",
+            guestPath = "/root/agynt/incoming/cccc3333_report.pdf",
+            localPath = "/tmp/cccc3333_report.pdf",
+            mimeType = "application/pdf",
+            sizeBytes = 5120L,
+            isImage = false,
+        )
+
+        controller.sendPrompt(
+            text = "Read this report",
+            attachments = listOf(pdfAtt),
+            imageEncoder = { null },
+        )
+
+        assertEquals(2, promptFrames.size)
+        assertEquals("idle", controller.state.value.status)
+
+        val fallbackBlocks = promptFrames[1]["params"]?.jsonObject?.get("prompt")?.jsonArray
+        assertNotNull(fallbackBlocks)
+        assertEquals(1, fallbackBlocks!!.size)
+        assertEquals("text", fallbackBlocks[0].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        val fallbackText = fallbackBlocks[0].jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        assertTrue(fallbackText.contains("Read this report"))
+        assertTrue(fallbackText.contains("/root/agynt/incoming/cccc3333_report.pdf"))
     }
 }

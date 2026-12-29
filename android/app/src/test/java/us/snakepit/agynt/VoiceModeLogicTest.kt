@@ -6,6 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.snakepit.agynt.acp.AvailableCommand
+import us.snakepit.agynt.ui.applySlashCommand
+import us.snakepit.agynt.ui.filterSlashCommands
 import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceDescriptor
 import us.snakepit.agynt.voice.VoiceErrorMapper
@@ -198,5 +201,27 @@ class VoiceModeLogicTest {
                 lastSpokenMessageId = "m1",
             ),
         )
+    fun mergesDictationTextCleanly() {
+        assertEquals("check my calendar", VoiceSpeechFormatter.mergeDictationText("", "check my calendar"))
+        assertEquals("Draft: check my calendar", VoiceSpeechFormatter.mergeDictationText("Draft:", "check my calendar"))
+        assertEquals("Line 1\ncheck my calendar", VoiceSpeechFormatter.mergeDictationText("Line 1\n", "check my calendar"))
+        assertEquals("Keep me", VoiceSpeechFormatter.mergeDictationText("Keep me", "   "))
+    }
+
+    @Test
+    fun filtersAndAppliesSlashCommands() {
+        val commands = listOf(
+            AvailableCommand("plan", "Create a step-by-step plan"),
+            AvailableCommand("review", "Review current changes"),
+            AvailableCommand("memory", "Inspect workspace memory"),
+        )
+        assertEquals(3, filterSlashCommands("/", commands).size)
+        assertEquals(listOf("plan"), filterSlashCommands("/pl", commands).map { it.name })
+        assertEquals(listOf("memory"), filterSlashCommands("/workspace", commands).map { it.name })
+        assertTrue(filterSlashCommands("/plan already has args", commands).isEmpty())
+        assertTrue(filterSlashCommands("hello /plan", commands).isEmpty())
+
+        assertEquals("/plan ", applySlashCommand(commands[0]))
+        assertEquals("/review ", applySlashCommand(AvailableCommand("/review", "Review")))
     }
 }

@@ -138,6 +138,7 @@ fun AgyntShellRoute(
     bootstrapState: BootstrapState.Ready,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
     val activeConversationId by vm.activeConversationId.collectAsState()
@@ -148,6 +149,7 @@ fun AgyntShellRoute(
             activeConversationId = activeConversationId!!,
             vm = vm,
             onStartVoiceMode = onStartVoiceMode,
+            onStartDictation = onStartDictation,
             onVoiceRecoveryAction = onVoiceRecoveryAction,
         )
         return
@@ -231,6 +233,7 @@ private fun ChatConsoleRoute(
     activeConversationId: String,
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
     val sessionState by vm.sessionState.collectAsState()
@@ -341,14 +344,18 @@ private fun ChatConsoleRoute(
         onPruneBackups = vm::pruneOldBackups,
         onSignOut = vm::signOut,
         onOpenMind = onOpenMind,
-        composer = { isStreaming, voiceActive, isEditing, onSubmitDraft ->
+        composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
+                isProjectMode = activeConversationMode == ConversationRecord.MODE_PROJECT_SSH,
+                isCloudMode = activeConversationMode == ConversationRecord.MODE_PROJECT_CLOUD,
                 isStreaming = isStreaming,
                 voiceActive = voiceActive,
                 isEditing = isEditing,
                 onSubmitDraft = onSubmitDraft,
                 onStartVoiceMode = onStartVoiceMode,
+                onStartDictation = onStartDictation,
+                onOpenRemoteFilePicker = onOpenRemoteFilePicker,
             )
         },
     )
@@ -357,23 +364,47 @@ private fun ChatConsoleRoute(
 @Composable
 private fun ChatComposerRoute(
     vm: AgyntViewModel,
+    isProjectMode: Boolean,
+    isCloudMode: Boolean,
     isStreaming: Boolean,
     voiceActive: Boolean,
     isEditing: Boolean,
     onSubmitDraft: (String) -> Unit,
     onStartVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit,
+    onOpenRemoteFilePicker: () -> Unit,
 ) {
     val activeDraft by vm.activeDraft.collectAsState()
+    val stagedAttachments by vm.activeAttachments.collectAsState()
+    val composerNotice by vm.composerNotice.collectAsState()
+    val voiceDictatingFlow = remember(vm) { vm.voiceState.map { it.isDictating }.distinctUntilChanged() }
+    val isDictating by voiceDictatingFlow.collectAsState(initial = vm.voiceState.value.isDictating)
+    val availableCommandsFlow = remember(vm) { vm.sessionState.map { it.availableCommands }.distinctUntilChanged() }
+    val availableCommands by availableCommandsFlow.collectAsState(initial = vm.sessionState.value.availableCommands)
+
     ChatComposerBar(
         draftText = activeDraft,
+        stagedAttachments = stagedAttachments,
+        composerNotice = composerNotice,
+        availableCommands = availableCommands,
+        isProjectMode = isProjectMode,
+        isCloudMode = isCloudMode,
         isStreaming = isStreaming,
         voiceActive = voiceActive,
+        isDictating = isDictating,
         isEditing = isEditing,
         onDraftChange = vm::onDraftChange,
         onSendPrompt = onSubmitDraft,
         onCancelTurn = vm::cancelTurn,
         onStartVoiceMode = onStartVoiceMode,
         onStopVoiceMode = vm::stopVoiceMode,
+        onStartDictation = onStartDictation,
+        onStopDictation = vm::stopDictation,
+        onStageAttachmentUris = vm::stageAttachmentUris,
+        onRemoveStagedAttachment = vm::removeStagedAttachment,
+        onClearComposerNotice = vm::clearComposerNotice,
+        onCreateQuickNote = vm::createQuickNote,
+        onOpenRemoteFilePicker = onOpenRemoteFilePicker,
     )
 }
 

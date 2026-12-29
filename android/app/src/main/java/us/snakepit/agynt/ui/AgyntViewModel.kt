@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -23,6 +24,7 @@ import us.snakepit.agynt.acp.ChatErrorMapper
 import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
+import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.LocalProotAcpTransport
 import us.snakepit.agynt.acp.PermissionDecision
@@ -30,6 +32,7 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationExporter
 import us.snakepit.agynt.data.ConversationPersistSnapshot
@@ -79,6 +82,7 @@ import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 import us.snakepit.agynt.voice.VoiceRecoveryMode
+import us.snakepit.agynt.voice.VoiceSpeechFormatter
 import us.snakepit.agynt.voice.VoiceTurnAction
 import us.snakepit.agynt.voice.VoiceTurnCoordinator
 import us.snakepit.agynt.widget.AgyntWidgets
@@ -103,6 +107,7 @@ class AgyntViewModel internal constructor(
     private val sshClient = app.sshClientManager
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
+    private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
@@ -134,6 +139,7 @@ class AgyntViewModel internal constructor(
     private var detachedConvId: String? = null
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
+    private var dictationBaseDraft: String = ""
 
     private val idleReaper = IdleProcessReaper(
         scope = viewModelScope,
@@ -162,6 +168,8 @@ class AgyntViewModel internal constructor(
         context = app,
         initialSpeed = preferences.voiceSpeed.value,
         initialVoiceId = preferences.voiceId.value,
+        onDictationPartial = { partial -> handleDictationPartial(partial) },
+        onDictationFinal = { finalText -> handleDictationFinal(finalText) },
         onVoiceModeUtterance = { utterance -> handleVoiceUtterance(utterance) },
         onVoiceRecoveryError = { banner ->
             if (!voiceEngine.state.value.isActive) {
@@ -267,6 +275,12 @@ class AgyntViewModel internal constructor(
 
     private val _activeDraft = MutableStateFlow("")
     val activeDraft: StateFlow<String> = _activeDraft.asStateFlow()
+
+    private val _activeAttachments = MutableStateFlow<List<ComposerAttachment>>(emptyList())
+    val activeAttachments: StateFlow<List<ComposerAttachment>> = _activeAttachments.asStateFlow()
+
+    private val _composerNotice = MutableStateFlow<String?>(null)
+    val composerNotice: StateFlow<String?> = _composerNotice.asStateFlow()
 
     private val _runtimeAwake = MutableStateFlow(false)
     val runtimeAwake: StateFlow<Boolean> = _runtimeAwake.asStateFlow()
@@ -828,6 +842,9 @@ class AgyntViewModel internal constructor(
         _activeWorkspacePath.value = cleanProject ?: "default"
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
@@ -864,6 +881,9 @@ class AgyntViewModel internal constructor(
         _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
@@ -906,6 +926,9 @@ class AgyntViewModel internal constructor(
         _activeWorkspacePath.value = workspacePath
         _activeAttachMode.value = attachMode
         _activeDraft.value = ""
+        _activeAttachments.value = emptyList()
+        _composerNotice.value = null
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
@@ -1249,6 +1272,8 @@ class AgyntViewModel internal constructor(
         initialFindQuery: String? = null,
     ) {
         voiceEngine.stopStandaloneSpeech()
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
+        _composerNotice.value = null
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
@@ -1262,7 +1287,7 @@ class AgyntViewModel internal constructor(
                 Triple(
                     conversationStore.getConversation(conversationId),
                     conversationStore.loadMessages(conversationId),
-                    conversationStore.loadDraft(conversationId),
+                    conversationStore.loadComposerDraft(conversationId),
                 )
             }
             if (record == null) return@launch
@@ -1277,7 +1302,8 @@ class AgyntViewModel internal constructor(
                     _activeHostLabel.value = host?.label ?: "Remote"
                     _activeWorkspacePath.value = remoteTransport?.resolvedWorkspacePath ?: record.workspacePath
                     _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                    _activeDraft.value = draft
+                    _activeDraft.value = draft.text
+                    _activeAttachments.value = draft.attachments
                     _sessionState.value = remoteController!!.state.value
                 } else {
                     detachRemoteController(force = true)
@@ -1291,7 +1317,8 @@ class AgyntViewModel internal constructor(
                     } else {
                         RemoteAttachMode.ACP_DIRECT
                     }
-                    _activeDraft.value = draft
+                    _activeDraft.value = draft.text
+                    _activeAttachments.value = draft.attachments
                     _sessionState.value = SessionUiState(
                         sessionId = record.acpSessionId,
                         target = ExecutionTarget.RemoteSsh(record.hostId, record.workspacePath, _activeAttachMode.value),
@@ -1310,7 +1337,8 @@ class AgyntViewModel internal constructor(
                 _activeHostLabel.value = record.workspacePath
                 _activeWorkspacePath.value = record.workspacePath
                 _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                _activeDraft.value = draft
+                _activeDraft.value = draft.text
+                _activeAttachments.value = draft.attachments
                 _sessionState.value = cloudController?.state?.value ?: SessionUiState(
                     sessionId = record.acpSessionId,
                     target = ExecutionTarget.CloudRemoteAgent(record.workspacePath.takeUnless { it == "default" }),
@@ -1323,7 +1351,8 @@ class AgyntViewModel internal constructor(
                 _activeConversationId.value = record.conversationId
                 _activeConversationMode.value = record.mode
                 _activeWorkspacePath.value = record.workspacePath
-                _activeDraft.value = draft
+                _activeDraft.value = draft.text
+                _activeAttachments.value = draft.attachments
                 _activeHostId.value = null
                 _activeHostLabel.value = null
                 localController.restoreCachedView(record.acpSessionId, record.title, messages)
@@ -1336,15 +1365,18 @@ class AgyntViewModel internal constructor(
 
     fun backToHub() {
         voiceEngine.stopStandaloneSpeech()
+        if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         val activeId = _activeConversationId.value
         if (activeId != null) {
             persistenceScheduler.flushNow(activeId)
             val currentDraft = _activeDraft.value
+            val currentAttachments = _activeAttachments.value
             viewModelScope.launch(Dispatchers.IO) {
-                conversationStore.saveDraft(activeId, currentDraft)
+                conversationStore.saveDraft(activeId, currentDraft, currentAttachments)
                 refreshAllData()
             }
         }
+        _composerNotice.value = null
         detachRemoteController(force = false)
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
@@ -1363,7 +1395,7 @@ class AgyntViewModel internal constructor(
             ChatRecoveryAction.RECONNECT -> reconnectRemote()
             ChatRecoveryAction.RETRY_SEND -> {
                 val prompt = _activeDraft.value.trim().ifEmpty { lastFailedPrompt.orEmpty() }
-                if (prompt.isNotEmpty()) {
+                if (prompt.isNotEmpty() || _activeAttachments.value.isNotEmpty()) {
                     sendPrompt(prompt)
                 } else {
                     _chatRecoveryState.value = null
@@ -1386,21 +1418,40 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun clearDraftAfterDispatch(conversationId: String, sentPrompt: String) {
-        if (_activeConversationId.value == conversationId && _activeDraft.value.trim() == sentPrompt.trim()) {
-            _activeDraft.value = ""
+    private fun clearDraftAfterDispatch(
+        conversationId: String,
+        sentPrompt: String,
+        sentAttachments: List<ComposerAttachment> = emptyList(),
+    ) {
+        if (_activeConversationId.value == conversationId) {
+            if (_activeDraft.value.trim() == sentPrompt.trim()) {
+                _activeDraft.value = ""
+            }
+            if (sentAttachments.isNotEmpty()) {
+                val sentIds = sentAttachments.map { it.id }.toSet()
+                _activeAttachments.update { cur -> cur.filterNot { it.id in sentIds } }
+            }
         }
         _chatRecoveryState.value = null
         lastFailedPrompt = null
         viewModelScope.launch(Dispatchers.IO) {
-            conversationStore.clearDraft(conversationId)
+            val remainingText = if (_activeConversationId.value == conversationId) _activeDraft.value else ""
+            val remainingAtts = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList()
+            conversationStore.saveDraft(conversationId, remainingText, remainingAtts)
         }
     }
 
-    private suspend fun preserveDraftOnFailure(conversationId: String, prompt: String) {
+    private suspend fun preserveDraftOnFailure(
+        conversationId: String,
+        prompt: String,
+        attachments: List<ComposerAttachment> = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList(),
+    ) {
         lastFailedPrompt = prompt
-        if (_activeConversationId.value == conversationId && _activeDraft.value.isBlank()) {
-            _activeDraft.value = prompt
+        if (_activeConversationId.value == conversationId) {
+            if (_activeDraft.value.isBlank()) _activeDraft.value = prompt
+            if (_activeAttachments.value.isEmpty() && attachments.isNotEmpty()) {
+                _activeAttachments.value = attachments
+            }
         }
         val toPersist = if (_activeConversationId.value == conversationId) {
             _activeDraft.value.ifBlank { prompt }
@@ -1408,27 +1459,139 @@ class AgyntViewModel internal constructor(
             prompt
         }
         withContext(Dispatchers.IO) {
-            conversationStore.saveDraft(conversationId, toPersist)
+            conversationStore.saveDraft(conversationId, toPersist, attachments)
         }
     }
 
     fun onDraftChange(text: String) {
+        if (voiceEngine.state.value.isDictating) {
+            dictationBaseDraft = text
+        }
         _activeDraft.value = text
         val activeId = _activeConversationId.value ?: return
-        viewModelScope.launch(Dispatchers.IO) { conversationStore.saveDraft(activeId, text) }
+        val currentAttachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, text, currentAttachments)
+        }
+    }
+
+    fun clearComposerNotice() {
+        _composerNotice.value = null
+    }
+
+    fun stageAttachmentUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
+            _composerNotice.value = "File attachments are not yet supported in Cloud mode."
+            viewModelScope.launch(Dispatchers.IO) { cleanupTemporaryCameraFiles(uris) }
+            return
+        }
+        val activeId = _activeConversationId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val added = mutableListOf<ComposerAttachment>()
+            val errors = mutableListOf<String>()
+            uris.forEach { uri ->
+                try {
+                    attachmentStagingManager.stageUri(app.contentResolver, uri)
+                        .onSuccess { added.add(it) }
+                        .onFailure { err -> errors.add(err.message ?: "Failed to attach file.") }
+                } finally {
+                    cleanupTemporaryCameraFiles(listOf(uri))
+                }
+            }
+            if (added.isNotEmpty() && _activeConversationId.value == activeId) {
+                var snapshot: List<ComposerAttachment> = emptyList()
+                _activeAttachments.update { cur ->
+                    snapshot = cur + added
+                    snapshot
+                }
+                if (activeId != null) {
+                    conversationStore.saveDraft(activeId, _activeDraft.value, snapshot)
+                }
+            }
+            if (errors.isNotEmpty()) {
+                _composerNotice.value = errors.first()
+            } else {
+                _composerNotice.value = null
+            }
+        }
+    }
+
+    private fun cleanupTemporaryCameraFiles(uris: List<Uri>) {
+        val ownAuthority = "${app.packageName}.fileprovider"
+        val cameraDir = runCatching { File(app.cacheDir, "camera").canonicalFile }.getOrNull() ?: return
+        uris.forEach { uri ->
+            if (uri.scheme != "content" || uri.authority != ownAuthority) return@forEach
+            val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: return@forEach
+            if (!fileName.startsWith("capture_")) return@forEach
+            runCatching {
+                val target = File(cameraDir, fileName).canonicalFile
+                if (target.parentFile == cameraDir && target.isFile) {
+                    target.delete()
+                }
+            }
+        }
+    }
+
+    fun removeStagedAttachment(attachmentId: String) {
+        val current = _activeAttachments.value
+        val updated = current.filterNot { it.id == attachmentId }
+        if (updated.size == current.size) return
+        _activeAttachments.value = updated
+        val activeId = _activeConversationId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            if (activeId != null) {
+                conversationStore.saveDraft(activeId, _activeDraft.value, updated)
+            }
+            attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
+        }
+    }
+
+    fun createQuickNote(title: String, content: String) {
+        val cleanTitle = title.trim().ifEmpty { "Quick Note" }
+        val cleanBody = content.trim()
+        if (cleanBody.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val created = workspaceManager.createNote(cleanTitle, "# $cleanTitle\n\n$cleanBody\n")
+                _memoryFiles.value = workspaceManager.listFiles()
+                _statusMessage.value = "Saved note to ${created.relativePath}"
+            }.onFailure { err ->
+                _composerNotice.value = err.message ?: "Could not save quick note."
+            }
+        }
     }
 
     fun sendPrompt(text: String) {
+        if (voiceEngine.state.value.isDictating) {
+            voiceEngine.stopDictation()
+        }
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val attachments = _activeAttachments.value
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
+            _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
+            return
+        }
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && attachments.isNotEmpty()) {
+            if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
+                _composerNotice.value = "Attachments are not supported in detached SSH background mode. Remove attachments or switch to interactive SSH."
+                return
+            }
+            if (attachments.any { !it.isImage }) {
+                _composerNotice.value = "Only image attachments are supported over remote SSH right now. Remove non-image files to send."
+                return
+            }
+        }
         val activeId = _activeConversationId.value ?: run {
             startNewConversation(trimmed)
             return
         }
+        _composerNotice.value = null
         _chatRecoveryState.value = null
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-            sendRemotePrompt(activeId, trimmed)
+            sendRemotePrompt(activeId, trimmed, attachments)
             return
         }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
@@ -1459,12 +1622,15 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }
-                localController.sendPrompt(trimmed, wirePrompt) {
-                    clearDraftAfterDispatch(activeId, trimmed)
-                }
+                localController.sendPrompt(
+                    text = trimmed,
+                    wirePromptText = wirePrompt,
+                    attachments = attachments,
+                    onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments) },
+                )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                preserveDraftOnFailure(activeId, trimmed)
+                preserveDraftOnFailure(activeId, trimmed, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     throwable = t,
                     mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
@@ -1514,7 +1680,9 @@ class AgyntViewModel internal constructor(
         }?.let {
             when (it) {
                 is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
+                is TimelineItem.UserMessage -> it.text.ifBlank {
+                    it.attachments.firstOrNull()?.let { att -> "Attachment: ${att.displayName}" }.orEmpty()
+                }
                 else -> ""
             }
         }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
@@ -1522,6 +1690,7 @@ class AgyntViewModel internal constructor(
         persistenceScheduler.cancel(activeId)
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.replaceMessages(activeId, updated)
+            attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
             conversationStore.getConversation(activeId)?.let { existing ->
                 conversationStore.upsertConversation(
                     existing.copy(
@@ -1615,7 +1784,7 @@ class AgyntViewModel internal constructor(
                             )
                         }
                     }
-                    ctrl.sendPrompt(plan.promptToSend, wirePrompt)
+                    ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
                 } catch (t: Throwable) {
                     _statusMessage.value = t.message ?: "SSH session reset failed."
                 }
@@ -1645,7 +1814,7 @@ class AgyntViewModel internal constructor(
                             )
                         }
                     }
-                    ctrl.sendPrompt(plan.promptToSend, wirePrompt)
+                    ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
                 } catch (t: Throwable) {
                     _statusMessage.value = t.message ?: "Cloud session reset failed."
                 }
@@ -1676,7 +1845,7 @@ class AgyntViewModel internal constructor(
                         )
                     }
                 }
-                localController.sendPrompt(plan.promptToSend, wirePrompt)
+                localController.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to re-seed local agy session."
             }
@@ -1776,12 +1945,16 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun sendRemotePrompt(conversationId: String, prompt: String) {
+    private fun sendRemotePrompt(
+        conversationId: String,
+        prompt: String,
+        attachments: List<ComposerAttachment> = emptyList(),
+    ) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
         viewModelScope.launch {
             val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
-                preserveDraftOnFailure(conversationId, prompt)
+                preserveDraftOnFailure(conversationId, prompt, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "Remote host no longer exists.",
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -1794,7 +1967,7 @@ class AgyntViewModel internal constructor(
                 return@launch
             }
             val auth = loadAuthForHost(host) ?: run {
-                preserveDraftOnFailure(conversationId, prompt)
+                preserveDraftOnFailure(conversationId, prompt, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "SSH key not found in vault.",
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -1843,12 +2016,15 @@ class AgyntViewModel internal constructor(
                 if (_activeConversationId.value == conversationId) {
                     _activeWorkspacePath.value = resolvedCwd
                 }
-                ctrl.sendPrompt(prompt, wirePrompt) {
-                    clearDraftAfterDispatch(conversationId, prompt)
-                }
+                ctrl.sendPrompt(
+                    text = prompt,
+                    wirePromptText = wirePrompt,
+                    attachments = attachments,
+                    onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments) },
+                )
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                preserveDraftOnFailure(conversationId, prompt)
+                preserveDraftOnFailure(conversationId, prompt, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     throwable = t,
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -2275,7 +2451,11 @@ class AgyntViewModel internal constructor(
         persistenceScheduler.cancel(conversationId)
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.deleteConversation(conversationId)
-            if (_activeConversationId.value == conversationId) _activeConversationId.value = null
+            attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
+            if (_activeConversationId.value == conversationId) {
+                _activeConversationId.value = null
+                _activeAttachments.value = emptyList()
+            }
             refreshAllData()
         }
     }
@@ -2569,6 +2749,38 @@ class AgyntViewModel internal constructor(
         voiceEngine.stopVoiceMode()
     }
 
+    fun startDictation() {
+        _voiceRecoveryBanner.value = null
+        wasStreamingForVoice = false
+        dictationBaseDraft = _activeDraft.value
+        voiceEngine.startDictation()
+    }
+
+    fun stopDictation() {
+        voiceEngine.stopDictation()
+        val activeId = _activeConversationId.value ?: return
+        val draft = _activeDraft.value
+        val attachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, draft, attachments)
+        }
+    }
+
+    private fun handleDictationPartial(partial: String) {
+        _activeDraft.value = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial)
+    }
+
+    private fun handleDictationFinal(finalText: String) {
+        val merged = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, finalText)
+        _activeDraft.value = merged
+        dictationBaseDraft = merged
+        val activeId = _activeConversationId.value ?: return
+        val attachments = _activeAttachments.value
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.saveDraft(activeId, merged, attachments)
+        }
+    }
+
     fun toggleVoiceMicMuted() = voiceEngine.toggleMicMuted()
     fun toggleVoiceAgentMuted() = voiceEngine.toggleAgentMuted()
     fun cycleVoiceSpeed() = voiceEngine.cycleSpeed()
@@ -2577,10 +2789,13 @@ class AgyntViewModel internal constructor(
     fun selectVoice(voiceId: String) = voiceEngine.selectVoice(voiceId)
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeakingAndListen()
     fun retryVoiceListening() = voiceEngine.retryListening()
-    fun onAudioPermissionDenied(permanentlyDenied: Boolean) {
+    fun onAudioPermissionDenied(
+        permanentlyDenied: Boolean,
+        mode: VoiceRecoveryMode = VoiceRecoveryMode.VOICE,
+    ) {
         _voiceRecoveryBanner.value = VoiceErrorMapper.toPermissionDeniedBanner(
             permanentlyDenied = permanentlyDenied,
-            mode = VoiceRecoveryMode.VOICE,
+            mode = mode,
         )
     }
     fun dismissVoiceRecoveryBanner() { _voiceRecoveryBanner.value = null }
@@ -2800,6 +3015,11 @@ class AgyntViewModel internal constructor(
     }
 
     private suspend fun refreshAllData() = withContext(ioDispatcher) {
+        runCatching {
+            val camDir = File(app.cacheDir, "camera")
+            val cutoff = System.currentTimeMillis() - 3_600_000L
+            camDir.listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach { it.delete() }
+        }
         _conversations.value = conversationStore.listConversations(null)
         rerunActiveChatSearch()
         refreshRemoteData()

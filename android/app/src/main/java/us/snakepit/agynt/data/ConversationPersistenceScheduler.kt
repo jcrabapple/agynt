@@ -273,7 +273,9 @@ class ConversationPersistenceScheduler(
         }?.let {
             when (it) {
                 is TimelineItem.AssistantMessage -> it.text
-                is TimelineItem.UserMessage -> it.text
+                is TimelineItem.UserMessage -> it.text.ifBlank {
+                    it.attachments.firstOrNull()?.let { att -> "Attachment: ${att.displayName}" }.orEmpty()
+                }
                 else -> ""
             }
         }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
