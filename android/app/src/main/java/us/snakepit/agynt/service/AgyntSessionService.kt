@@ -28,12 +28,23 @@ class AgyntSessionService : Service() {
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Agynt"
         val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE) ?: "Working on-device..."
         val needsAttention = intent?.getBooleanExtra(EXTRA_NEEDS_ATTENTION, false) ?: false
+        val inlineGuard = intent?.getStringExtra(EXTRA_GUARD_REQUEST_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { reqId ->
+                InlineActionGuardPrompt(
+                    requestId = reqId,
+                    headline = intent.getStringExtra(EXTRA_GUARD_HEADLINE).orEmpty().ifBlank { title },
+                    summary = intent.getStringExtra(EXTRA_GUARD_SUMMARY).orEmpty().ifBlank { subtitle },
+                    isSensitive = intent.getBooleanExtra(EXTRA_GUARD_SENSITIVE, false),
+                )
+            }
 
         val notification = AgyntNotifications.buildOngoingNotification(
             context = this,
             title = title,
             subtitle = subtitle,
             needsAttention = needsAttention,
+            inlineGuard = inlineGuard,
         )
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -64,18 +75,29 @@ class AgyntSessionService : Service() {
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_SUBTITLE = "subtitle"
         private const val EXTRA_NEEDS_ATTENTION = "needs_attention"
+        private const val EXTRA_GUARD_REQUEST_ID = "guard_request_id"
+        private const val EXTRA_GUARD_HEADLINE = "guard_headline"
+        private const val EXTRA_GUARD_SUMMARY = "guard_summary"
+        private const val EXTRA_GUARD_SENSITIVE = "guard_sensitive"
 
         fun startOrUpdate(
             context: Context,
             title: String,
             subtitle: String,
             needsAttention: Boolean = false,
+            inlineGuard: InlineActionGuardPrompt? = null,
         ) {
             val intent = Intent(context, AgyntSessionService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_SUBTITLE, subtitle)
                 putExtra(EXTRA_NEEDS_ATTENTION, needsAttention)
+                if (inlineGuard != null) {
+                    putExtra(EXTRA_GUARD_REQUEST_ID, inlineGuard.requestId)
+                    putExtra(EXTRA_GUARD_HEADLINE, inlineGuard.headline)
+                    putExtra(EXTRA_GUARD_SUMMARY, inlineGuard.summary)
+                    putExtra(EXTRA_GUARD_SENSITIVE, inlineGuard.isSensitive)
+                }
             }
             try {
                 ContextCompat.startForegroundService(context, intent)

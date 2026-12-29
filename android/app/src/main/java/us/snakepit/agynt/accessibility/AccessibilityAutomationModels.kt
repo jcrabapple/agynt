@@ -189,6 +189,64 @@ object SensitiveUiActionDetector {
         pkg.split('.', '_', '-').any { segment -> segment == token || segment.contains(token) }
 }
 
+data class ScreenBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val isEmpty: Boolean get() = left >= right || top >= bottom
+
+    companion object {
+        private val BOUNDS_REGEX = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
+
+        fun parse(raw: String?): ScreenBounds? {
+            if (raw.isNullOrBlank()) return null
+            val match = BOUNDS_REGEX.matchEntire(raw.trim()) ?: return null
+            val left = match.groupValues[1].toIntOrNull() ?: return null
+            val top = match.groupValues[2].toIntOrNull() ?: return null
+            val right = match.groupValues[3].toIntOrNull() ?: return null
+            val bottom = match.groupValues[4].toIntOrNull() ?: return null
+            val bounds = ScreenBounds(left, top, right, bottom)
+            return if (bounds.isEmpty) null else bounds
+        }
+    }
+}
+
+object ActiveWindowPackageGuard {
+    /**
+     * Validates that the currently active accessibility window belongs to [expectedPackage]
+     * and never to Agynt itself ([selfPackage]). Returns an error message when invalid,
+     * or null when execution is safe.
+     */
+    fun validateTargetPackage(
+        activePackage: String?,
+        expectedPackage: String?,
+        selfPackage: String,
+    ): String? {
+        val active = activePackage?.trim().orEmpty()
+        val expected = expectedPackage?.trim().orEmpty()
+        val self = selfPackage.trim()
+
+        if (active.isEmpty()) {
+            return "No active screen window is accessible right now. Return to the target app and call screen_read_tree again."
+        }
+        if (self.isNotEmpty() && active == self) {
+            return if (expected.isNotEmpty() && expected != self) {
+                "Active window switched back to Agynt ($self) instead of '$expected'. Return to the target app and call screen_read_tree again."
+            } else {
+                "Active window is Agynt ($self). Switch to the target app and call screen_read_tree before acting."
+            }
+        }
+        if (expected.isNotEmpty() && active != expected) {
+            return "Active window changed from '$expected' to '$active'. Call screen_read_tree again before acting."
+        }
+        return null
+    }
+}
+
 object AndroidPackageNameValidator {
     private val pkgRegex = Regex("""^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$""")
 

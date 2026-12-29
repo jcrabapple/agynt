@@ -129,6 +129,13 @@ import us.snakepit.agynt.widget.AgyntWidgets
 import java.io.File
 import java.util.UUID
 
+private data class GuardNotificationState(
+    val session: SessionUiState,
+    val guard: PendingActionGuard?,
+    val inForeground: Boolean,
+    val overlayShowing: Boolean,
+)
+
 class AgyntViewModel internal constructor(
     application: Application,
     private val ioDispatcher: CoroutineDispatcher,
@@ -524,11 +531,33 @@ class AgyntViewModel internal constructor(
         }
         observeLocalController(localController)
         viewModelScope.launch {
-            combine(_sessionState, pendingActionGuard) { st, guard -> st to guard }
-                .collect { (st, guard) ->
+            combine(
+                _sessionState,
+                pendingActionGuard,
+                foregroundTracker.isInForeground,
+                us.snakepit.agynt.accessibility.AgyntAccessibilityService.isOverlayShowing,
+            ) { st, guard, inForeground, overlayShowing ->
+                GuardNotificationState(
+                    session = st,
+                    guard = guard,
+                    inForeground = inForeground,
+                    overlayShowing = overlayShowing,
+                )
+            }
+                .collect { (st, guard, inForeground, overlayShowing) ->
                     val activeId = _activeConversationId.value
                     val needsApproval = guard != null || st.status == "awaiting_approval"
                     val busy = needsApproval || st.status == "streaming" || st.status == "connecting"
+                    val inlineFallback = if (guard != null && !inForeground && !overlayShowing) {
+                        us.snakepit.agynt.service.InlineActionGuardPrompt(
+                            requestId = guard.requestId,
+                            headline = guard.headline,
+                            summary = guard.summary,
+                            isSensitive = guard.isSensitive,
+                        )
+                    } else {
+                        null
+                    }
 
                     // Auto-speak completed assistant reply in Voice Mode and recover from stalls
                     val voiceSt = voiceEngine.state.value
@@ -571,11 +600,26 @@ class AgyntViewModel internal constructor(
                             title = st.title.ifBlank { "Agynt" },
                             subtitle = if (needsApproval) "Waiting for your approval" else "Working...",
                             needsAttention = needsApproval,
+                            inlineGuard = inlineFallback,
+                        )
+                    } else if (inlineFallback != null) {
+                        idleReaper.markBusy()
+                        val fallbackNotif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
+                            context = app,
+                            title = st.title.ifBlank { "Agynt" },
+                            subtitle = "Waiting for your approval",
+                            needsAttention = true,
+                            inlineGuard = inlineFallback,
+                        )
+                        us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+                            app,
+                            us.snakepit.agynt.service.AgyntNotifications.NOTIF_ID_ONGOING,
+                            fallbackNotif,
                         )
                     } else {
                         AgyntSessionService.stop(app)
                         val localAwake = localController.state.value.transportState is TransportState.Connected
-                        if (localAwake && !foregroundTracker.isInForeground.value) {
+                        if (localAwake && !inForeground) {
                             idleReaper.markIdle()
                         } else {
                             idleReaper.markBusy()

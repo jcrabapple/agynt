@@ -11,9 +11,19 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import us.snakepit.agynt.AgyntApp
+import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
@@ -32,10 +42,19 @@ class AgyntAccessibilityService : AccessibilityService() {
 
     private val cachedNodes = ConcurrentHashMap<String, CachedNodeLocator>()
 
+    @Volatile
+    private var lastReadWindowPackage: String? = null
+
+    internal var rootInActiveWindowProvider: () -> AccessibilityNodeInfo? = { rootInActiveWindow }
+
+    private var overlayScope: CoroutineScope? = null
+    private var overlayController: ActionGuardOverlayController? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+        startOverlayObserver()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -45,7 +64,9 @@ class AgyntAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        stopOverlayObserver()
         cachedNodes.clear()
+        lastReadWindowPackage = null
         if (instance === this) {
             instance = null
         }
@@ -53,9 +74,58 @@ class AgyntAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun startOverlayObserver() {
+        stopOverlayObserver()
+        val app = applicationContext as? AgyntApp ?: return
+        val controller = ActionGuardOverlayController(
+            context = this,
+            onResolve = { requestId, decision ->
+                _isOverlayShowing.value = false
+                app.actionGuardBroker.resolve(requestId, decision)
+            },
+        )
+        overlayController = controller
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        overlayScope = scope
+        scope.launch {
+            combine(
+                app.actionGuardBroker.pendingGuard,
+                app.foregroundTracker.isInForeground,
+                app.preferences.themePreset,
+            ) { guard, inForeground, preset ->
+                Triple(guard, inForeground, preset)
+            }.collect { (guard, inForeground, preset) ->
+                syncOverlayState(controller, guard, inForeground, preset)
+            }
+        }
+    }
+
+    private fun syncOverlayState(
+        controller: ActionGuardOverlayController,
+        guard: PendingActionGuard?,
+        inForeground: Boolean,
+        preset: AgyntThemePreset,
+    ) {
+        if (guard != null && !inForeground) {
+            val shown = controller.showOrUpdate(guard, preset)
+            _isOverlayShowing.value = shown
+        } else {
+            controller.dismiss()
+            _isOverlayShowing.value = false
+        }
+    }
+
+    private fun stopOverlayObserver() {
+        overlayScope?.cancel()
+        overlayScope = null
+        overlayController?.dismiss()
+        overlayController = null
+        _isOverlayShowing.value = false
+    }
+
     fun readScreenTree(maxNodes: Int = 80): ScreenTreeSnapshot {
         val safeMax = maxNodes.coerceIn(1, 200)
-        val root = rootInActiveWindow
+        val root = rootInActiveWindowProvider()
             ?: throw IllegalStateException("No active screen window is accessible right now.")
         val pkgName = root.packageName?.toString().orEmpty()
         val summaries = mutableListOf<UiNodeSummary>()
@@ -121,6 +191,7 @@ class AgyntAccessibilityService : AccessibilityService() {
 
         cachedNodes.clear()
         cachedNodes.putAll(nextCache)
+        lastReadWindowPackage = pkgName.ifBlank { null }
         val formatted = AccessibilityTreeFormatter.format(pkgName, summaries, maxNodes = safeMax)
         return ScreenTreeSnapshot(
             packageName = pkgName,
@@ -134,6 +205,8 @@ class AgyntAccessibilityService : AccessibilityService() {
     fun tapNode(nodeId: String): String {
         val locator = cachedNodes[nodeId]
             ?: throw IllegalArgumentException("Unknown node_id '$nodeId'. Call screen_read_tree first.")
+        val expectedPkg = locator.summary.packageName.ifBlank { lastReadWindowPackage.orEmpty() }
+        verifyActiveWindowPackage(expectedPkg)
         val matched = findMatchingLiveNode(locator, requireEditable = false)
         if (matched != null) {
             try {
@@ -170,6 +243,8 @@ class AgyntAccessibilityService : AccessibilityService() {
     fun typeIntoNode(nodeId: String, text: String): String {
         val locator = cachedNodes[nodeId]
             ?: throw IllegalArgumentException("Unknown node_id '$nodeId'. Call screen_read_tree first.")
+        val expectedPkg = locator.summary.packageName.ifBlank { lastReadWindowPackage.orEmpty() }
+        verifyActiveWindowPackage(expectedPkg)
         val matched = findMatchingLiveNode(locator, requireEditable = true)
             ?: throw IllegalStateException("Editable node '${locator.summary.nodeId}' is no longer on screen. Call screen_read_tree again.")
         try {
@@ -189,7 +264,8 @@ class AgyntAccessibilityService : AccessibilityService() {
     }
 
     fun scroll(direction: ScrollDirection): String {
-        val root = rootInActiveWindow
+        verifyActiveWindowPackage(lastReadWindowPackage)
+        val root = rootInActiveWindowProvider()
         if (root != null && (direction == ScrollDirection.UP || direction == ScrollDirection.DOWN)) {
             val scrollable = findFirstScrollable(root)
             if (scrollable != null) {
@@ -219,7 +295,7 @@ class AgyntAccessibilityService : AccessibilityService() {
         locator: CachedNodeLocator,
         requireEditable: Boolean,
     ): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val root = rootInActiveWindowProvider() ?: return null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         val rect = Rect()
@@ -309,6 +385,23 @@ class AgyntAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    private fun verifyActiveWindowPackage(expectedPackage: String?) {
+        val root = rootInActiveWindowProvider()
+        val activePackage = try {
+            root?.packageName?.toString()
+        } finally {
+            if (root != null) safeRecycle(root)
+        }
+        val error = ActiveWindowPackageGuard.validateTargetPackage(
+            activePackage = activePackage,
+            expectedPackage = expectedPackage,
+            selfPackage = packageName,
+        )
+        if (error != null) {
+            throw IllegalStateException(error)
+        }
+    }
+
     private fun safeRecycle(node: AccessibilityNodeInfo) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             @Suppress("DEPRECATION")
@@ -319,6 +412,9 @@ class AgyntAccessibilityService : AccessibilityService() {
     companion object {
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _isOverlayShowing = MutableStateFlow(false)
+        val isOverlayShowing: StateFlow<Boolean> = _isOverlayShowing.asStateFlow()
 
         @Volatile
         var instance: AgyntAccessibilityService? = null
