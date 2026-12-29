@@ -191,9 +191,9 @@ class RoutineScheduleTest {
             prompt = "Check PRs & report 'blockers'",
             agentName = "reviewer",
         )
-        assertTrue(remoteCmd.contains("cd \"\$HOME/\"'src/agynt-api'"))
+        assertTrue(remoteCmd.contains("cd -- \"\$HOME/\"'src/agynt-api'"))
         assertTrue(remoteCmd.contains("\"\$HOME/\"'.local/bin/agy'"))
-        assertTrue(remoteCmd.contains("--agent 'reviewer'"))
+        assertTrue(remoteCmd.contains("'--agent=reviewer'"))
         assertTrue(remoteCmd.contains("--output-format json"))
         assertTrue(remoteCmd.contains("'-p=Check PRs & report '\"'\"'blockers'\"'\"''"))
     }

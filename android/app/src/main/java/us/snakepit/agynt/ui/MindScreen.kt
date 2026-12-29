@@ -1915,6 +1915,8 @@ fun MindScreen(
                 }
                 Spacer(Modifier.height(12.dp))
             }
+        }
+    }
 
     if (showDoctorSheet) {
         ModalBottomSheet(
