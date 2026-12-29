@@ -39,7 +39,7 @@ Phone layout uses a calm **3-tab floating pill bottom bar** (tablet `>=600.dp` u
 ## 3. Core Screens
 
 ### 3.1 First-Run Bootstrap Wizard
-- **Step 1 — Welcome & Consent Gate:** Explains what setup installs (`~35 MB` Debian `arm64` runtime, `~360 MB` official `agy` from Google, browser-owned sign-in, `~500–600 MB` total disk) and pauses until the user taps **`Begin Setup`** (or **`Resume Setup`** on a partial install) before any downloads begin.
+- **Step 1 — Welcome & Consent Gate:** Explains what setup installs (`~35 MB` Debian `arm64` runtime, `~360 MB` official `agy` from Google, browser-owned sign-in, `~700–800 MB` total disk) and pauses until the user taps **`Begin Setup`** (or **`Resume Setup`** on a partial install) before any downloads begin.
 - **Step 2 — Installing Runtime:** Single morphing M3 Expressive `LoadingIndicator` with 4 visible progress legs:
   1. `Preparing Debian arm64 environment`
   2. `Downloading official Antigravity CLI`

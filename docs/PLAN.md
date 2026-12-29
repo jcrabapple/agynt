@@ -39,7 +39,7 @@
 1. Implement `AgyntDbHelper` (`SQLiteOpenHelper` WAL schema from `SPEC.md` D13).
 2. Implement `AssistantWorkspaceManager`:
    - Seed `/root/agynt/` (`SOUL.md`, `USER.md`, `MEMORY.md`, `daily/`, `notes/`).
-   - Seed built-in `agynt` agent profile (`/root/.gemini/antigravity-cli/agents/agynt.md`).
+   - Seed built-in `agynt` agent profile (`/root/.gemini/config/agents/agynt.md`).
 3. Build Material 3 Expressive **Chat** and **Mind** tabs:
    - Streaming Markdown chat console, collapsed single-line tool/thought chips, docked non-blocking Approval & Elicitation cards.
    - **Memory** browser/editor (`SOUL.md`, `USER.md`, `MEMORY.md`, daily notes) + zip export/import.

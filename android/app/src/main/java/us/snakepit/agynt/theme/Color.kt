@@ -38,6 +38,8 @@ object ObsidianPalette {
     val StratumRaised = Color(0xFF1C1E26)
     val StratumElevated = Color(0xFF262833)
     val StratumUser = Color(0xFF1C1E26)
+    val InlineCodeBg = Color(0xFF141925)
+    val InlineCodeInk = Color(0xFF93B4E8)
     val Hairline = Color(0xFF232631)
     val HairlineStrong = Color(0xFF343846)
 
@@ -68,6 +70,8 @@ object WarmDaylightPalette {
     val Raised = Color(0xFFEAE6DF)
     val Elevated = Color(0xFFDFDAD1)
     val UserBubble = Color(0xFFEAE6DF)
+    val InlineCodeBg = Color(0xFFE5E2DA)
+    val InlineCodeInk = Color(0xFF0B57D0)
     val Hairline = Color(0xFFD9D4CA)
     val HairlineStrong = Color(0xFFC2BCB0)
 
@@ -96,6 +100,8 @@ data class AgyntColors(
     val stratumRaised: Color,
     val stratumElevated: Color,
     val stratumUser: Color,
+    val inlineCodeBg: Color,
+    val inlineCodeInk: Color,
     val hairline: Color,
     val hairlineStrong: Color,
     val inkPrimary: Color,
@@ -122,6 +128,8 @@ val ObsidianAgyntColors = AgyntColors(
     stratumRaised = ObsidianPalette.StratumRaised,
     stratumElevated = ObsidianPalette.StratumElevated,
     stratumUser = ObsidianPalette.StratumUser,
+    inlineCodeBg = ObsidianPalette.InlineCodeBg,
+    inlineCodeInk = ObsidianPalette.InlineCodeInk,
     hairline = ObsidianPalette.Hairline,
     hairlineStrong = ObsidianPalette.HairlineStrong,
     inkPrimary = ObsidianPalette.InkPrimary,
@@ -148,6 +156,8 @@ val WarmDaylightAgyntColors = AgyntColors(
     stratumRaised = WarmDaylightPalette.Raised,
     stratumElevated = WarmDaylightPalette.Elevated,
     stratumUser = WarmDaylightPalette.UserBubble,
+    inlineCodeBg = WarmDaylightPalette.InlineCodeBg,
+    inlineCodeInk = WarmDaylightPalette.InlineCodeInk,
     hairline = WarmDaylightPalette.Hairline,
     hairlineStrong = WarmDaylightPalette.HairlineStrong,
     inkPrimary = WarmDaylightPalette.InkPrimary,

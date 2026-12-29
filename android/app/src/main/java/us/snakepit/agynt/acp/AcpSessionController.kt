@@ -180,6 +180,83 @@ class AcpSessionController(
         return sessionId
     }
 
+    fun restoreCachedView(
+        acpSessionId: String?,
+        title: String,
+        items: List<TimelineItem>,
+    ) {
+        _state.update {
+            it.copy(
+                sessionId = acpSessionId,
+                title = title.ifBlank { "New Chat" },
+                items = items,
+                status = "idle",
+                errorMessage = null,
+                pendingPermission = null,
+                pendingQuestion = null,
+            )
+        }
+    }
+
+    suspend fun attachOrResume(acpSessionId: String?, cwd: String, timeoutMs: Long = 30_000L): String {
+        if (_state.value.transportState !is TransportState.Connected) {
+            initialize(timeoutMs)
+        }
+        val cachedItems = _state.value.items
+        val cachedTitle = _state.value.title
+        if (!acpSessionId.isNullOrBlank()) {
+            try {
+                loadSession(acpSessionId, cwd, timeoutMs)
+                if (_state.value.items.isEmpty() && cachedItems.isNotEmpty()) {
+                    _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+                }
+                return acpSessionId
+            } catch (rpc: AcpRpcException) {
+                if (rpc.code != -32002) throw rpc
+                // Underlying CLI no longer has that session on disk; start a fresh
+                // ACP session while preserving the cached transcript in the UI.
+                val freshId = newSession(cwd, timeoutMs)
+                if (cachedItems.isNotEmpty()) {
+                    _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+                }
+                return freshId
+            }
+        }
+        val freshId = newSession(cwd, timeoutMs)
+        if (cachedItems.isNotEmpty()) {
+            _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+        }
+        return freshId
+    }
+
+    suspend fun disconnectPreservingView() {
+        val sid = _state.value.sessionId
+        cancelPendingGates()
+        if (sid != null && _state.value.transportState is TransportState.Connected) {
+            runCatching {
+                sendRequest(
+                    method = "session/close",
+                    params = buildJsonObject { put("sessionId", sid) },
+                    timeoutMs = 1_500L,
+                )
+            }
+        }
+        transport.disconnect(graceful = true)
+        frameJob?.cancel()
+        transportStateJob?.cancel()
+        stderrJob?.cancel()
+        frameJob = null
+        transportStateJob = null
+        stderrJob = null
+        _state.update {
+            it.copy(
+                status = "idle",
+                pendingPermission = null,
+                pendingQuestion = null,
+            )
+        }
+    }
+
     suspend fun loadSession(sessionId: String, cwd: String, timeoutMs: Long = 30_000L) {
         _state.update {
             it.copy(
@@ -407,12 +484,11 @@ class AcpSessionController(
     }
 
     private suspend fun handleIncomingFrame(frame: JsonObject) {
-        val idElem = frame["id"]
-        val hasId = idElem != null && idElem !is JsonNull && idElem !is JsonObject && idElem !is JsonArray
+        val scalarId = frame["id"]?.takeIf { it !is JsonNull && it !is JsonObject && it !is JsonArray }
         val method = frame["method"]?.jsonPrimitive?.contentOrNull
 
-        if (hasId && method == null) {
-            val key = idElem!!.jsonPrimitive.content
+        if (scalarId != null && method == null) {
+            val key = scalarId.jsonPrimitive.content
             val deferred = pendingRequests.remove(key) ?: return
             val errorObj = frame["error"] as? JsonObject
             if (errorObj != null) {
@@ -426,7 +502,7 @@ class AcpSessionController(
         }
 
         val params = frame["params"] as? JsonObject ?: buildJsonObject {}
-        if (method != null && !hasId) {
+        if (method != null && scalarId == null) {
             if (method == "session/update") {
                 val update = params["update"] as? JsonObject ?: return
                 applySessionUpdate(update)
@@ -434,9 +510,9 @@ class AcpSessionController(
             return
         }
 
-        if (method != null && hasId) {
+        if (method != null && scalarId != null) {
             scope.launch {
-                handleServerRequest(idElem!!, method, params)
+                handleServerRequest(scalarId, method, params)
             }
         }
     }

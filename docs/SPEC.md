@@ -120,7 +120,7 @@ Inside `filesDir/home/agynt/` (mounted as `/root/agynt` in `proot`), Agynt initi
 └── routines/            # Local scheduled prompt definitions (JSON/Markdown)
 ```
 
-- **Built-in `agynt` Agent Profile** (`/root/.gemini/antigravity-cli/agents/agynt.md`): Instructs `agy` to read `SOUL.md`, `USER.md`, and `MEMORY.md` at session start, maintain concise durable memory updates, ask before destructive phone actions, and offer Project Mode handoff when a task needs desktop/repo access.
+- **Built-in `agynt` Agent Profile** (`/root/.gemini/config/agents/agynt.md`): Instructs `agy` to read `SOUL.md`, `USER.md`, and `MEMORY.md` at session start, maintain concise durable memory updates, ask before destructive phone actions, and offer Project Mode handoff when a task needs desktop/repo access.
 - **In-App Memory Editor:** Users can browse, search, edit, or delete any memory file directly from Agynt's **Memory** sheet—no opaque vector black box.
 - **Optional Sync / Backup:** Export/import `/root/agynt/` as a zip archive via Android Storage Access Framework, or push/pull via `git` / SFTP to a user's remote host.
 
@@ -333,7 +333,7 @@ Because Agynt shares the same Kotlin + Jetpack Compose + Material 3 Expressive t
 
 ## 4. Onboarding Flow (First Launch)
 
-1. **Welcome & Privacy Promise (Explicit Consent Gate):** Explains local-on-device `agy` execution, runtime download sizes (~35 MB Debian rootfs, ~360 MB official `agy`, ~500–600 MB total disk), and browser-owned Google sign-in; pauses until the user taps **`Begin Setup`** (or **`Resume Setup`** on a partial install) before starting any downloads or `proot` processes. Returning users with both `.rootfs_ready` and non-empty `agy` auto-resume into verification/chat.
+1. **Welcome & Privacy Promise (Explicit Consent Gate):** Explains local-on-device `agy` execution, runtime download sizes (~35 MB Debian rootfs, ~360 MB official `agy`, ~700–800 MB total disk), and browser-owned Google sign-in; pauses until the user taps **`Begin Setup`** (or **`Resume Setup`** on a partial install) before starting any downloads or `proot` processes. Returning users with both `.rootfs_ready` and non-empty `agy` auto-resume into verification/chat.
 2. **Runtime Bootstrap (`~2 min` on Wi-Fi):**
    - Extracts bundled `proot` from `nativeLibraryDir`.
    - Downloads & SHA-256-verifies minimal Debian `arm64` rootfs (`~35 MB`).

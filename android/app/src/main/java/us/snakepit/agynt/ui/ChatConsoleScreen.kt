@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -36,13 +38,16 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Logout
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
@@ -53,14 +58,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PendingQuestion
 import us.snakepit.agynt.acp.PermissionDecision
@@ -80,29 +84,79 @@ import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 
+sealed interface ChatDisplayEntry {
+    val key: String
+
+    data class Single(val item: TimelineItem) : ChatDisplayEntry {
+        override val key: String = item.id
+    }
+
+    data class ToolGroup(
+        override val key: String,
+        val tools: List<TimelineItem.ToolCallBlock>,
+    ) : ChatDisplayEntry
+}
+
+private fun isCompletedReadTool(item: TimelineItem): Boolean =
+    item is TimelineItem.ToolCallBlock &&
+        item.status == "completed" &&
+        (item.kind.equals("read", ignoreCase = true) || item.title.startsWith("File "))
+
+fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
+    val out = mutableListOf<ChatDisplayEntry>()
+    var i = 0
+    while (i < items.size) {
+        val item = items[i]
+        if (isCompletedReadTool(item)) {
+            val run = mutableListOf<TimelineItem.ToolCallBlock>()
+            while (i < items.size && isCompletedReadTool(items[i])) {
+                run.add(items[i] as TimelineItem.ToolCallBlock)
+                i++
+            }
+            if (run.size >= 2) {
+                out.add(ChatDisplayEntry.ToolGroup(key = "grp_${run.first().id}", tools = run))
+            } else {
+                out.add(ChatDisplayEntry.Single(run.first()))
+            }
+        } else {
+            out.add(ChatDisplayEntry.Single(item))
+            i++
+        }
+    }
+    return out
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun SpikeChatScreen(
+fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
+    runtimeAwake: Boolean,
+    draftText: String,
     bootstrapLogs: List<String>,
+    onBack: () -> Unit,
+    onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onNewChat: () -> Unit,
+    onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
-    onRefreshStorage: () -> Unit,
+    onOpenMind: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var draft by rememberSaveable { mutableStateOf("") }
+    var showMenu by remember { mutableStateOf(false) }
+    var showModelSheet by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(sessionState.items.size) {
-        if (sessionState.items.isNotEmpty()) {
-            listState.animateScrollToItem(sessionState.items.lastIndex)
+    val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
+
+    LaunchedEffect(displayEntries.size) {
+        if (displayEntries.isNotEmpty()) {
+            listState.animateScrollToItem(displayEntries.lastIndex)
         }
     }
 
@@ -116,15 +170,33 @@ fun SpikeChatScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // Header bar
+        // Calm Assistant Mode header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(colors.stratumRaised),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = colors.inkPrimary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Text(
                     text = sessionState.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -140,46 +212,74 @@ fun SpikeChatScreen(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(colors.signalAmber),
+                            .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
                     )
                     Text(
-                        text = "On Device · agy ${bootstrapState.agyVersion}",
+                        text = if (runtimeAwake) {
+                            "On Device · agy ${bootstrapState.agyVersion}"
+                        } else {
+                            "Sleeping · sends wake"
+                        },
                         style = AgyntTextStyles.monoMicro,
                         color = colors.inkSecondary,
                         maxLines = 1,
                     )
                 }
             }
-            IconButton(
-                onClick = {
-                    onRefreshStorage()
-                    showDiagnostics = true
-                },
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(colors.stratumRaised),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Tune,
-                    contentDescription = "Diagnostics",
-                    tint = colors.inkPrimary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            IconButton(
-                onClick = onNewChat,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(colors.stratumRaised),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "New Chat",
-                    tint = colors.inkPrimary,
-                    modifier = Modifier.size(22.dp),
-                )
+
+            Box {
+                IconButton(
+                    onClick = { showMenu = true },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(colors.stratumRaised),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Menu",
+                        tint = colors.inkPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false },
+                    containerColor = colors.stratumRaised,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Model & Effort") },
+                        leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            showModelSheet = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Memory & Mind") },
+                        leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            onOpenMind()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Runtime Diagnostics") },
+                        leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            showDiagnostics = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New Chat") },
+                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            onNewChat()
+                        },
+                    )
+                }
             }
         }
 
@@ -197,17 +297,17 @@ fun SpikeChatScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 64.dp, bottom = 24.dp),
+                            .padding(top = 72.dp, bottom = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Agynt is ready",
+                            text = "How can I help?",
                             style = MaterialTheme.typography.displaySmall,
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "Running locally via Debian proot + agy acp --stdio",
+                            text = "Ask anything — runs privately on your phone.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkMuted,
                         )
@@ -215,23 +315,9 @@ fun SpikeChatScreen(
                 }
             }
 
-            items(sessionState.items, key = { it.id }) { item ->
-                when (item) {
-                    is TimelineItem.UserMessage -> UserBubble(item.text)
-                    is TimelineItem.AssistantMessage -> AssistantProse(item.text)
-                    is TimelineItem.ThoughtBlock -> ExpandableChipCard(
-                        icon = {
-                            Icon(
-                                Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = colors.signalViolet,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = "Thought",
-                        body = item.text,
-                    )
-                    is TimelineItem.ToolCallBlock -> ExpandableChipCard(
+            items(displayEntries, key = { it.key }) { entry ->
+                when (entry) {
+                    is ChatDisplayEntry.ToolGroup -> ChatExpandableChip(
                         icon = {
                             Icon(
                                 Icons.Rounded.Build,
@@ -240,11 +326,43 @@ fun SpikeChatScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                         },
-                        label = "${item.title} · ${item.status}",
-                        body = item.detail.ifBlank { "kind: ${item.kind}" },
+                        label = "Checked ${entry.tools.size} files",
+                        body = entry.tools.joinToString("\n\n") { tool ->
+                            val detail = tool.detail.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                            "• ${tool.title}$detail"
+                        },
                         mono = true,
                     )
-                    is TimelineItem.SystemNotice -> NoticeBanner(item.message, item.isError)
+                    is ChatDisplayEntry.Single -> when (val item = entry.item) {
+                        is TimelineItem.UserMessage -> ChatUserBubble(item.text)
+                        is TimelineItem.AssistantMessage -> MarkdownContent(item.text)
+                        is TimelineItem.ThoughtBlock -> ChatExpandableChip(
+                            icon = {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = colors.signalViolet,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = "Thought",
+                            body = item.text,
+                        )
+                        is TimelineItem.ToolCallBlock -> ChatExpandableChip(
+                            icon = {
+                                Icon(
+                                    Icons.Rounded.Build,
+                                    contentDescription = null,
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = "${item.title} · ${item.status}",
+                            body = item.detail.ifBlank { "kind: ${item.kind}" },
+                            mono = true,
+                        )
+                        is TimelineItem.SystemNotice -> ChatNoticeBanner(item.message, item.isError)
+                    }
                 }
             }
 
@@ -257,7 +375,7 @@ fun SpikeChatScreen(
                     ) {
                         LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
                         Text(
-                            text = if (sessionState.status == "connecting") "Starting local agy..." else "Thinking...",
+                            text = if (sessionState.status == "connecting") "Waking local agy..." else "Thinking...",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -266,7 +384,7 @@ fun SpikeChatScreen(
             }
         }
 
-        // Docked non-blocking approval / question gates + 28.dp composer capsule
+        // Docked non-blocking approval / question gates + unified 28.dp composer capsule
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -274,7 +392,7 @@ fun SpikeChatScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             sessionState.pendingPermission?.let { perm ->
-                PermissionGateCard(
+                ChatPermissionGateCard(
                     permission = perm,
                     onResolve = { decision, optionId ->
                         onResolvePermission(perm.requestId, decision, optionId)
@@ -282,7 +400,7 @@ fun SpikeChatScreen(
                 )
             }
             sessionState.pendingQuestion?.let { question ->
-                QuestionGateCard(
+                ChatQuestionGateCard(
                     question = question,
                     onSubmit = { content ->
                         onResolveQuestion(question.requestId, "accept", content)
@@ -309,7 +427,7 @@ fun SpikeChatScreen(
                         .heightIn(min = 40.dp, max = 140.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    if (draft.isEmpty()) {
+                    if (draftText.isEmpty()) {
                         Text(
                             text = "Message Agynt...",
                             style = AgyntTextStyles.bodyProse,
@@ -317,8 +435,8 @@ fun SpikeChatScreen(
                         )
                     }
                     BasicTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
+                        value = draftText,
+                        onValueChange = onDraftChange,
                         textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
                         cursorBrush = SolidColor(colors.signalSky),
                         modifier = Modifier.fillMaxWidth(),
@@ -342,22 +460,21 @@ fun SpikeChatScreen(
                 } else {
                     IconButton(
                         onClick = {
-                            val text = draft.trim()
+                            val text = draftText.trim()
                             if (text.isNotEmpty()) {
-                                draft = ""
                                 onSendPrompt(text)
                             }
                         },
-                        enabled = draft.isNotBlank(),
+                        enabled = draftText.isNotBlank(),
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (draft.isNotBlank()) colors.signalSky else colors.stratumRaised),
+                            .background(if (draftText.isNotBlank()) colors.signalSky else colors.stratumRaised),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ArrowUpward,
                             contentDescription = "Send",
-                            tint = if (draft.isNotBlank()) colors.inkInverse else colors.inkMuted,
+                            tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
                         )
                     }
                 }
@@ -365,14 +482,26 @@ fun SpikeChatScreen(
         }
     }
 
-    if (showDiagnostics) {
+    if (showModelSheet) {
         ModalBottomSheet(
-            onDismissRequest = { showDiagnostics = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            onDismissRequest = { showModelSheet = false },
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
         ) {
-            DiagnosticsSheetContent(
+            ModelOptionsSheet(
+                options = sessionState.configOptions,
+                onSelect = onSelectConfigOption,
+            )
+        }
+    }
+
+    if (showDiagnostics) {
+        ModalBottomSheet(
+            onDismissRequest = { showDiagnostics = false },
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            ChatDiagnosticsSheet(
                 bootstrapState = bootstrapState,
                 sessionState = sessionState,
                 bootstrapLogs = bootstrapLogs,
@@ -387,7 +516,67 @@ fun SpikeChatScreen(
 }
 
 @Composable
-private fun UserBubble(text: String) {
+private fun ModelOptionsSheet(
+    options: List<ConfigOption>,
+    onSelect: (String, String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = "Model & Effort",
+            style = MaterialTheme.typography.titleLarge,
+            color = colors.inkPrimary,
+        )
+        if (options.isEmpty()) {
+            Text(
+                text = "Send a message first to wake the local runtime and load available options.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkSecondary,
+            )
+        } else {
+            options.forEach { opt ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = opt.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        opt.options.chunked(2).forEach { rowChoices ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowChoices.forEach { choice ->
+                                    FilterChip(
+                                        selected = opt.currentValue == choice.value,
+                                        onClick = { onSelect(opt.id, choice.value) },
+                                        label = { Text(choice.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    )
+                                }
+                                if (rowChoices.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun ChatUserBubble(text: String) {
     val colors = AgyntTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -410,23 +599,7 @@ private fun UserBubble(text: String) {
 }
 
 @Composable
-private fun AssistantProse(text: String) {
-    val colors = AgyntTheme.colors
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-    ) {
-        Text(
-            text = text,
-            style = AgyntTextStyles.bodyProse,
-            color = colors.inkPrimary,
-        )
-    }
-}
-
-@Composable
-private fun ExpandableChipCard(
+private fun ChatExpandableChip(
     icon: @Composable () -> Unit,
     label: String,
     body: String,
@@ -484,7 +657,7 @@ private fun ExpandableChipCard(
 }
 
 @Composable
-private fun NoticeBanner(message: String, isError: Boolean) {
+private fun ChatNoticeBanner(message: String, isError: Boolean) {
     val colors = AgyntTheme.colors
     Box(
         modifier = Modifier
@@ -502,7 +675,7 @@ private fun NoticeBanner(message: String, isError: Boolean) {
 }
 
 @Composable
-private fun PermissionGateCard(
+private fun ChatPermissionGateCard(
     permission: PendingPermission,
     onResolve: (PermissionDecision, String?) -> Unit,
 ) {
@@ -576,7 +749,7 @@ private fun PermissionGateCard(
 }
 
 @Composable
-private fun QuestionGateCard(
+private fun ChatQuestionGateCard(
     question: PendingQuestion,
     onSubmit: (Map<String, JsonElement>) -> Unit,
     onCancel: () -> Unit,
@@ -660,7 +833,7 @@ private fun QuestionGateCard(
 }
 
 @Composable
-private fun DiagnosticsSheetContent(
+private fun ChatDiagnosticsSheet(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
     bootstrapLogs: List<String>,
@@ -691,15 +864,16 @@ private fun DiagnosticsSheetContent(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            MetricRow("agy version", bootstrapState.agyVersion)
-            MetricRow("ACP server", sessionState.agyServerVersion ?: "connecting")
-            MetricRow("Bootstrap time", bootstrapState.bootstrapElapsedMs?.let { "${it} ms" } ?: "—")
-            MetricRow("Debian rootfs", formatMb(storage.rootfsBytes))
-            MetricRow("agy binary", formatMb(storage.agyBinaryBytes))
-            MetricRow("Old agy backups", formatMb(storage.oldBackupsBytes))
-            MetricRow("Home & memory", formatMb(storage.homeBytes))
-            MetricRow("Cache", formatMb(storage.cacheBytes))
-            MetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
+            DiagMetricRow("agy version", bootstrapState.agyVersion)
+            DiagMetricRow("ACP server", sessionState.agyServerVersion ?: "sleeping")
+            DiagMetricRow("Bootstrap time", bootstrapState.bootstrapElapsedMs?.let { "${it} ms" } ?: "—")
+            DiagMetricRow("Debian rootfs", formatMbDiag(storage.rootfsBytes))
+            DiagMetricRow("agy binary", formatMbDiag(storage.agyBinaryBytes))
+            DiagMetricRow("Old agy backups", formatMbDiag(storage.oldBackupsBytes))
+            DiagMetricRow("Home & memory", formatMbDiag(storage.homeBytes))
+            DiagMetricRow("Cache", formatMbDiag(storage.cacheBytes))
+            DiagMetricRow("Total", formatMbDiag(storage.totalBytes))
+            DiagMetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
         }
 
         Row(
@@ -722,7 +896,12 @@ private fun DiagnosticsSheetContent(
                     .weight(1f)
                     .heightIn(min = 48.dp),
             ) {
-                Icon(Icons.Rounded.Logout, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.AutoMirrored.Rounded.Logout,
+                    contentDescription = null,
+                    tint = colors.signalCrimson,
+                    modifier = Modifier.size(18.dp),
+                )
                 Spacer(Modifier.width(6.dp))
                 Text("Sign out", color = colors.signalCrimson)
             }
@@ -770,7 +949,7 @@ private fun DiagnosticsSheetContent(
 }
 
 @Composable
-private fun MetricRow(label: String, value: String) {
+private fun DiagMetricRow(label: String, value: String) {
     val colors = AgyntTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -781,4 +960,4 @@ private fun MetricRow(label: String, value: String) {
     }
 }
 
-private fun formatMb(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
+private fun formatMbDiag(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -25,7 +26,7 @@ data class StorageMetrics(
     val cacheBytes: Long,
 ) {
     val totalBytes: Long
-        get() = rootfsBytes + homeBytes + cacheBytes
+        get() = rootfsBytes + agyBinaryBytes + oldBackupsBytes + homeBytes + cacheBytes
 }
 
 data class ProcessResult(
@@ -114,7 +115,8 @@ class ProotRuntimeManager(private val context: Context) {
     private val localBinDir = File(paths.homeDir, ".local/bin")
     private val agyBinary = File(localBinDir, "agy")
     private val workspaceDir = File(paths.homeDir, "agynt")
-    private val agentFile = File(paths.homeDir, ".gemini/antigravity-cli/agents/agynt.md")
+    private val agentFile = File(paths.homeDir, ".gemini/config/agents/agynt.md")
+    val workspaceManager = AssistantWorkspaceManager(workspaceDir, agentFile)
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -377,6 +379,41 @@ class ProotRuntimeManager(private val context: Context) {
         _state.value = BootstrapState.AwaitingSignIn
     }
 
+    suspend fun updateAgyCli(): ProcessResult = withContext(Dispatchers.IO) {
+        appendLog("Running agy update...")
+        val res = runProotOneShot(
+            command = listOf(AgyCliContract.GUEST_AGY_BIN, "update"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 180_000L,
+        )
+        val verifiedVer = readAgyVersion()
+        if (verifiedVer != null) {
+            val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
+            appendLog("agy update finished (version $verifiedVer, pruned $pruned backup(s)).")
+            if (_state.value is BootstrapState.Ready) {
+                _state.value = BootstrapState.Ready(verifiedVer, measureStorageUsage(), lastBootstrapElapsedMs)
+            }
+        } else {
+            appendLog("agy update exited ${res.exitCode}: ${SecretRedactor.redact(res.stderr.takeLast(200))}")
+        }
+        res
+    }
+
+    suspend fun compactConversations(): ProcessResult = withContext(Dispatchers.IO) {
+        appendLog("Running agy conversations compact...")
+        val res = runProotOneShot(
+            command = listOf(AgyCliContract.GUEST_AGY_BIN, "conversations", "compact"),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 60_000L,
+        )
+        appendLog("Compaction finished (exit ${res.exitCode}).")
+        val ver = readAgyVersion()
+        if (ver != null && _state.value is BootstrapState.Ready) {
+            _state.value = BootstrapState.Ready(ver, measureStorageUsage(), lastBootstrapElapsedMs)
+        }
+        res
+    }
+
     private fun downloadAndVerifyRootfs(spec: AgyCliContract.RootfsSpec, destFile: File) {
         _state.value = BootstrapState.DownloadingRootfs(0f, spec.distroName)
         appendLog("Downloading ${spec.distroName}...")
@@ -480,47 +517,7 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     private fun seedWorkspaceAndAgent() {
-        workspaceDir.mkdirs()
-        File(workspaceDir, "daily").mkdirs()
-        File(workspaceDir, "notes").mkdirs()
-        agentFile.parentFile?.mkdirs()
-
-        val soul = File(workspaceDir, "SOUL.md")
-        if (!soul.exists()) {
-            soul.writeText(
-                """
-                # Agynt Persona
-
-                You are **Agynt**, a calm, concise, practical personal assistant running on the user's phone via Google Antigravity.
-
-                - Lead with clear, direct answers.
-                - Respect privacy and confirm before external or destructive actions.
-                - Remember durable preferences and facts inside `MEMORY.md` and `USER.md`.
-                """.trimIndent() + "\n",
-            )
-        }
-        val user = File(workspaceDir, "USER.md")
-        if (!user.exists()) {
-            user.writeText("# User Profile\n\nAdd preferences, timezone, and context here.\n")
-        }
-        val memory = File(workspaceDir, "MEMORY.md")
-        if (!memory.exists()) {
-            memory.writeText("# Memory\n\nDurable facts learned over time.\n")
-        }
-        if (!agentFile.exists()) {
-            agentFile.writeText(
-                """
-                ---
-                name: agynt
-                description: Calm personal assistant running on-device via Agynt.
-                ---
-
-                You are Agynt, a personal AI assistant running directly on the user's Android phone.
-                At the start of conversations involving personal context, read `/root/agynt/SOUL.md`, `/root/agynt/USER.md`, and `/root/agynt/MEMORY.md` if relevant.
-                Keep replies concise, warm, and well-suited to a mobile screen.
-                """.trimIndent() + "\n",
-            )
-        }
+        workspaceManager.seedIfMissing()
     }
 
     fun runProotOneShot(
@@ -575,13 +572,15 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     fun measureStorageUsage(): StorageMetrics {
+        val agyBytes = if (agyBinary.isFile) agyBinary.length() else 0L
         val oldBackups = localBinDir.listFiles { _, name -> Regex("""^agy\..+\.old$""").matches(name) }
             ?.sumOf { it.length() } ?: 0L
+        val rawHomeBytes = dirSize(paths.homeDir)
         return StorageMetrics(
             rootfsBytes = dirSize(paths.rootfsDir),
-            agyBinaryBytes = if (agyBinary.isFile) agyBinary.length() else 0L,
+            agyBinaryBytes = agyBytes,
             oldBackupsBytes = oldBackups,
-            homeBytes = dirSize(paths.homeDir),
+            homeBytes = (rawHomeBytes - agyBytes - oldBackups).coerceAtLeast(0L),
             cacheBytes = dirSize(context.cacheDir),
         )
     }

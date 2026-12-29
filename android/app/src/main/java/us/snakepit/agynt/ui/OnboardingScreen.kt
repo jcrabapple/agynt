@@ -202,7 +202,7 @@ fun OnboardingScreen(
                 )
                 SetupInfoRow(
                     icon = Icons.Rounded.FolderOpen,
-                    title = "Storage & Wi-Fi (~500–600 MB total)",
+                    title = "Storage & Wi-Fi (~700–800 MB total)",
                     description = "Seeds a transparent Markdown workspace (SOUL.md, USER.md, MEMORY.md) on-device. First-time setup downloads ~400 MB over Wi-Fi in 1–2 minutes.",
                 )
             }

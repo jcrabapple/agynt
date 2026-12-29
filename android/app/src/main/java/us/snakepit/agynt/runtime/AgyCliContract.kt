@@ -14,7 +14,7 @@ object AgyCliContract {
     const val GUEST_AGY_BIN = "/root/.local/bin/agy"
     const val GUEST_WORKSPACE = "/root/agynt"
     const val GUEST_AGENT_NAME = "agynt"
-    const val GUEST_AGENT_FILE = "/root/.gemini/antigravity-cli/agents/agynt.md"
+    const val GUEST_AGENT_FILE = "/root/.gemini/config/agents/agynt.md"
     const val GUEST_PATH =
         "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     const val FALLBACK_DNS_PRIMARY = "1.1.1.1"
