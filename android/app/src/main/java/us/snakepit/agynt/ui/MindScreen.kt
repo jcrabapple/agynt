@@ -62,8 +62,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import android.Manifest
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.memory.MemoryFileEntry
+import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.theme.AgyntShapes
@@ -86,6 +100,9 @@ fun MindScreen(
     themePreset: AgyntThemePreset,
     keepaliveEnabled: Boolean,
     idleTimeoutMinutes: Int,
+    mcpPort: Int,
+    enabledToolGroups: Set<PhoneToolGroup>,
+    permissionRules: List<PermissionRuleRecord>,
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
@@ -96,6 +113,8 @@ fun MindScreen(
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
+    onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onRevokePermissionRule: (String) -> Unit,
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -104,6 +123,25 @@ fun MindScreen(
     onClearStatusMessage: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
+    var exactAlarmsGranted by remember { mutableStateOf(ReminderScheduler.canScheduleExactAlarms(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
+                exactAlarmsGranted = ReminderScheduler.canScheduleExactAlarms(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
+    }
     var searchQuery by remember { mutableStateOf("") }
     var editingEntry by remember { mutableStateOf<MemoryFileEntry?>(null) }
     var editorText by remember { mutableStateOf("") }
@@ -122,6 +160,13 @@ fun MindScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) onImportMemoryZip(uri)
+    }
+    val calendarPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val granted = grants[Manifest.permission.READ_CALENDAR] == true ||
+            grants[Manifest.permission.WRITE_CALENDAR] == true
+        onToggleToolGroup(PhoneToolGroup.CALENDAR, granted)
     }
 
     LazyColumn(
@@ -378,6 +423,99 @@ fun MindScreen(
                     )
                 }
 
+                if (!notificationsGranted) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.signalAmberDim)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Notifications are disabled",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.signalAmber,
+                            )
+                        }
+                        Text(
+                            text = "Enable notifications so reminders and active-turn keepalive alerts appear.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkPrimary,
+                        )
+                        Button(
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    runCatching {
+                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        context.startActivity(intent)
+                                    }
+                                }
+                            },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalAmber,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text("Enable Notifications")
+                        }
+                    }
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !exactAlarmsGranted) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Exact reminder timing",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "Without this, Android may delay reminders by ~1 minute.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    val intent = Intent(
+                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}"),
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Allow", color = colors.signalSky)
+                        }
+                    }
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = "Idle runtime auto-sleep",
@@ -406,6 +544,114 @@ fun MindScreen(
                         Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Sleep Runtime Now")
+                    }
+                }
+            }
+        }
+
+        // Phone Tools (agynt-android-mcp)
+        item(key = "phone_tools") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Phone Tools (MCP)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                        )
+                        Text(
+                            text = if (mcpPort > 0) "Loopback active · 127.0.0.1:$mcpPort" else "Loopback server stopped",
+                            style = AgyntTextStyles.monoMicro,
+                            color = if (mcpPort > 0) colors.signalEmerald else colors.inkMuted,
+                        )
+                    }
+                }
+
+                PhoneToolGroup.entries.forEach { group ->
+                    val checked = group in enabledToolGroups
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = group.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = group.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        Switch(
+                            checked = checked,
+                            onCheckedChange = { wantEnable ->
+                                if (group == PhoneToolGroup.CALENDAR && wantEnable) {
+                                    calendarPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.READ_CALENDAR,
+                                            Manifest.permission.WRITE_CALENDAR,
+                                        ),
+                                    )
+                                } else {
+                                    onToggleToolGroup(group, wantEnable)
+                                }
+                            },
+                        )
+                    }
+                }
+
+                if (permissionRules.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Saved Allow Rules",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                        )
+                        permissionRules.forEach { rule ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = rule.toolName,
+                                        style = AgyntTextStyles.monoMicro,
+                                        color = colors.inkPrimary,
+                                    )
+                                    Text(
+                                        text = "Always allowed · ${rule.scope}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.inkMuted,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onRevokePermissionRule(rule.ruleId) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Revoke", color = colors.signalCrimson)
+                                }
+                            }
+                        }
                     }
                 }
             }

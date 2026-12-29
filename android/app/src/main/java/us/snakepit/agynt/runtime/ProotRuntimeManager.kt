@@ -137,6 +137,9 @@ class ProotRuntimeManager(private val context: Context) {
     var lastBootstrapElapsedMs: Long? = null
         private set
 
+    @Volatile
+    var onWorkspaceSeeded: (() -> Unit)? = null
+
     private val androidSymlinkOps = object : TarXzExtractor.SymlinkOps {
         override fun createSymlink(link: File, target: String) {
             if (link.exists() || isSymlink(link)) {
@@ -518,6 +521,7 @@ class ProotRuntimeManager(private val context: Context) {
 
     private fun seedWorkspaceAndAgent() {
         workspaceManager.seedIfMissing()
+        onWorkspaceSeeded?.invoke()
     }
 
     fun runProotOneShot(

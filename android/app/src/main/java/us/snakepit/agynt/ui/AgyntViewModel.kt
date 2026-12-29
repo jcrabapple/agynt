@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -22,6 +23,10 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyCliContract
@@ -29,6 +34,7 @@ import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.IdleProcessReaper
 import us.snakepit.agynt.service.AgyntSessionService
+import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.UUID
 
@@ -37,14 +43,18 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val runtimeManager = app.runtimeManager
     private val authFlow = app.authFlow
     private val conversationStore = app.conversationStore
+    private val permissionRuleStore = app.permissionRuleStore
+    private val shareInboxStore = app.shareInboxStore
     private val workspaceManager = app.workspaceManager
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
+    private val actionGuardBroker = app.actionGuardBroker
 
     private val transport = LocalProotAcpTransport(
         runtimeManager = runtimeManager,
         agentName = AgyCliContract.GUEST_AGENT_NAME,
         guestCwd = AgyCliContract.GUEST_WORKSPACE,
+        onBeforeConnect = { app.syncMcpConfig() },
     )
     private val sessionController = AcpSessionController(
         transport = transport,
@@ -67,6 +77,11 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     val themePreset: StateFlow<AgyntThemePreset> = preferences.themePreset
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
+    val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
+    val pendingActionGuard: StateFlow<PendingActionGuard?> = actionGuardBroker.pendingGuard
+
+    val mcpPort: Int
+        get() = app.mcpServer.port
 
     private val _disableSeccomp = MutableStateFlow(runtimeManager.disableSeccomp)
     val disableSeccomp: StateFlow<Boolean> = _disableSeccomp.asStateFlow()
@@ -92,6 +107,12 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val _memorySearchResults = MutableStateFlow<List<MemorySearchHit>>(emptyList())
     val memorySearchResults: StateFlow<List<MemorySearchHit>> = _memorySearchResults.asStateFlow()
 
+    private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
+    val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
+
+    private val _pendingShare = MutableStateFlow<PendingSharePayload?>(null)
+    val pendingShare: StateFlow<PendingSharePayload?> = _pendingShare.asStateFlow()
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
@@ -101,51 +122,54 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             refreshConversations()
             refreshMemoryFiles()
+            refreshPermissionRules()
         }
         viewModelScope.launch {
             bootstrapState.collect { state ->
                 if (state is BootstrapState.Ready) {
                     refreshMemoryFiles()
                     refreshConversations()
+                    refreshPermissionRules()
                 }
             }
         }
         viewModelScope.launch {
-            sessionState.collect { st ->
-                val connected = st.transportState is TransportState.Connected
-                _runtimeAwake.value = connected
+            combine(sessionState, pendingActionGuard) { st, guard -> st to guard }
+                .collect { (st, guard) ->
+                    val connected = st.transportState is TransportState.Connected
+                    _runtimeAwake.value = connected
 
-                val activeId = _activeConversationId.value
-                val busy = st.status == "streaming" ||
-                    st.status == "connecting" ||
-                    st.status == "awaiting_approval"
+                    val activeId = _activeConversationId.value
+                    val needsApproval = guard != null || st.status == "awaiting_approval"
+                    val busy = needsApproval || st.status == "streaming" || st.status == "connecting"
 
-                if (busy && preferences.keepaliveEnabled.value) {
-                    idleReaper.markBusy()
-                    AgyntSessionService.startOrUpdate(
-                        context = app,
-                        title = st.title.ifBlank { "Agynt" },
-                        subtitle = if (st.status == "awaiting_approval") "Waiting for your approval" else "Thinking on-device...",
-                        needsAttention = st.status == "awaiting_approval",
-                    )
-                } else {
-                    AgyntSessionService.stop(app)
-                    if (connected && !foregroundTracker.isInForeground.value) {
-                        idleReaper.markIdle()
-                    } else {
+                    if (busy && preferences.keepaliveEnabled.value) {
                         idleReaper.markBusy()
+                        AgyntSessionService.startOrUpdate(
+                            context = app,
+                            title = st.title.ifBlank { "Agynt" },
+                            subtitle = if (needsApproval) "Waiting for your approval" else "Thinking on-device...",
+                            needsAttention = needsApproval,
+                        )
+                    } else {
+                        AgyntSessionService.stop(app)
+                        if (connected && !foregroundTracker.isInForeground.value) {
+                            idleReaper.markIdle()
+                        } else {
+                            idleReaper.markBusy()
+                        }
+                    }
+
+                    if (activeId != null && (st.items.isNotEmpty() || st.sessionId != null)) {
+                        persistActiveConversation(activeId, st)
                     }
                 }
-
-                if (activeId != null && (st.items.isNotEmpty() || st.sessionId != null)) {
-                    persistActiveConversation(activeId, st)
-                }
-            }
         }
         viewModelScope.launch {
             foregroundTracker.isInForeground.collect { inForeground ->
                 val st = sessionState.value
-                val busy = st.status == "streaming" ||
+                val busy = pendingActionGuard.value != null ||
+                    st.status == "streaming" ||
                     st.status == "connecting" ||
                     st.status == "awaiting_approval"
                 if (inForeground || busy) {
@@ -193,7 +217,63 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = tab
         if (tab == AgyntTab.MIND) {
             refreshMemoryFiles()
+            refreshPermissionRules()
             viewModelScope.launch { runtimeManager.refreshReadyState() }
+        }
+    }
+
+    fun handleIncomingShare(payload: PendingSharePayload) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = shareInboxStore.addShare(
+                subject = payload.subject,
+                textContent = payload.text,
+                mimeType = payload.mimeType,
+                sourceUri = payload.uris.firstOrNull()?.toString(),
+            )
+            _pendingShare.value = payload.copy(shareId = saved.shareId)
+        }
+    }
+
+    fun dismissPendingShare() {
+        _pendingShare.value = null
+    }
+
+    fun askAgyntAboutShare(payload: PendingSharePayload, instruction: String) {
+        _pendingShare.value = null
+        val content = payload.formattedText().ifBlank { payload.uris.joinToString("\n") { it.toString() } }
+        val prompt = buildString {
+            if (instruction.isNotBlank()) {
+                appendLine(instruction.trim())
+                appendLine()
+            }
+            append(content)
+        }
+        payload.shareId?.let { id ->
+            viewModelScope.launch(Dispatchers.IO) { shareInboxStore.markConsumed(id) }
+        }
+        _currentTab.value = AgyntTab.CHAT
+        startNewConversation(prompt)
+    }
+
+    fun saveShareToNotes(payload: PendingSharePayload) {
+        _pendingShare.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val title = payload.subject?.ifBlank { null } ?: "Shared Clipping"
+            val body = buildString {
+                appendLine("# $title")
+                appendLine()
+                val text = payload.formattedText()
+                if (text.isNotBlank()) appendLine(text)
+                if (payload.uris.isNotEmpty()) {
+                    appendLine()
+                    payload.uris.forEach { appendLine("- $it") }
+                }
+            }
+            val created = workspaceManager.createNote(title, body)
+            payload.shareId?.let { shareInboxStore.markSavedToNote(it, created.relativePath) }
+            _memoryFiles.value = workspaceManager.listFiles()
+            _statusMessage.value = "Saved to ${created.relativePath}"
+            _currentTab.value = AgyntTab.MIND
         }
     }
 
@@ -303,6 +383,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelTurn() {
+        actionGuardBroker.cancelAll()
         viewModelScope.launch {
             sessionController.cancelTurn()
         }
@@ -363,6 +444,25 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resolveQuestion(requestId: String, action: String, content: Map<String, JsonElement>) {
         sessionController.resolveQuestion(requestId, action, content)
+    }
+
+    fun resolveActionGuard(requestId: String, decision: ActionGuardDecision) {
+        actionGuardBroker.resolve(requestId, decision)
+        if (decision == ActionGuardDecision.ALLOW_ALWAYS) {
+            viewModelScope.launch(Dispatchers.IO) { refreshPermissionRules() }
+        }
+    }
+
+    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
+        preferences.setToolGroupEnabled(group, enabled)
+    }
+
+    fun revokePermissionRule(ruleId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            permissionRuleStore.deleteRule(ruleId)
+            refreshPermissionRules()
+            _statusMessage.value = "Permission rule revoked."
+        }
     }
 
     fun refreshMemoryFiles() {
@@ -466,6 +566,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun sleepRuntimeNow() {
         viewModelScope.launch {
             idleReaper.cancel()
+            actionGuardBroker.cancelAll()
             sessionController.disconnectPreservingView()
             AgyntSessionService.stop(app)
             _runtimeAwake.value = false
@@ -507,6 +608,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     fun signOut() {
         viewModelScope.launch {
             idleReaper.cancel()
+            actionGuardBroker.cancelAll()
             AgyntSessionService.stop(app)
             sessionController.closeSession()
             _activeConversationId.value = null
@@ -519,8 +621,19 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _statusMessage.value = null
     }
 
+    val hasPromptedNotifications: Boolean
+        get() = preferences.hasPromptedNotifications
+
+    fun markNotificationsPrompted() {
+        preferences.markNotificationsPrompted()
+    }
+
     private fun refreshConversations() {
         _conversations.value = conversationStore.listConversations(ConversationRecord.MODE_ASSISTANT_LOCAL)
+    }
+
+    private fun refreshPermissionRules() {
+        _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
     }
 
     private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
@@ -586,6 +699,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         idleReaper.cancel()
+        actionGuardBroker.cancelAll()
         AgyntSessionService.stop(app)
         authFlow.cancel()
         super.onCleared()

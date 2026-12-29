@@ -170,14 +170,47 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent(),
         )
+
+        createV2Tables(db)
+    }
+
+    private fun createV2Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS reminders (
+                reminder_id          TEXT PRIMARY KEY,
+                title                TEXT NOT NULL,
+                notes                TEXT NOT NULL DEFAULT '',
+                trigger_at_ms        INTEGER NOT NULL,
+                fired                INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS share_inbox (
+                share_id             TEXT PRIMARY KEY,
+                subject              TEXT,
+                text_content         TEXT NOT NULL DEFAULT '',
+                mime_type            TEXT,
+                source_uri           TEXT,
+                saved_note_path      TEXT,
+                consumed             INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future schema migrations live here.
+        if (oldVersion < 2) {
+            createV2Tables(db)
+        }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
     }
 }

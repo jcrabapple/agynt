@@ -79,6 +79,8 @@ import us.snakepit.agynt.acp.PendingQuestion
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -134,6 +136,7 @@ fun ChatConsoleScreen(
     runtimeAwake: Boolean,
     draftText: String,
     bootstrapLogs: List<String>,
+    pendingActionGuard: PendingActionGuard?,
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -142,6 +145,7 @@ fun ChatConsoleScreen(
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
+    onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
@@ -391,6 +395,12 @@ fun ChatConsoleScreen(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            pendingActionGuard?.let { guard ->
+                ActionGuardGateCard(
+                    guard = guard,
+                    onResolve = { decision -> onResolveActionGuard(guard.requestId, decision) },
+                )
+            }
             sessionState.pendingPermission?.let { perm ->
                 ChatPermissionGateCard(
                     permission = perm,
@@ -671,6 +681,84 @@ private fun ChatNoticeBanner(message: String, isError: Boolean) {
             style = MaterialTheme.typography.bodyMedium,
             color = if (isError) colors.signalCrimson else colors.inkSecondary,
         )
+    }
+}
+
+@Composable
+private fun ActionGuardGateCard(
+    guard: PendingActionGuard,
+    onResolve: (ActionGuardDecision) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var showRaw by remember(guard.requestId) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.signalAmber, AgyntShapes.cardExpressive)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "Phone action approval",
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.signalAmber,
+        )
+        Text(
+            text = guard.headline,
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.inkPrimary,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(AgyntShapes.compactRow)
+                .background(colors.stratumWell)
+                .padding(10.dp),
+        ) {
+            Text(
+                text = if (showRaw) guard.rawArgsJson else guard.summary,
+                style = if (showRaw) AgyntTextStyles.monoCode else MaterialTheme.typography.bodyMedium,
+                color = colors.inkSecondary,
+            )
+        }
+        TextButton(
+            onClick = { showRaw = !showRaw },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text(if (showRaw) "Hide details" else "Details")
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { onResolve(ActionGuardDecision.DENY) },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Deny", color = colors.signalCrimson)
+            }
+            OutlinedButton(
+                onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Always")
+            }
+            Button(
+                onClick = { onResolve(ActionGuardDecision.ALLOW_ONCE) },
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalAmber,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Text("Allow once")
+            }
+        }
     }
 }
 

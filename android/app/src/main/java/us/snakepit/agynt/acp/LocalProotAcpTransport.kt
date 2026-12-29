@@ -37,6 +37,7 @@ class LocalProotAcpTransport(
     private val runtimeManager: ProotRuntimeManager,
     private val agentName: String? = AgyCliContract.GUEST_AGENT_NAME,
     private val guestCwd: String = AgyCliContract.GUEST_WORKSPACE,
+    private val onBeforeConnect: (() -> Unit)? = null,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : AcpTransport {
 
@@ -75,6 +76,7 @@ class LocalProotAcpTransport(
 
         try {
             runtimeManager.syncResolvConf()
+            onBeforeConnect?.invoke()
             val guestCmd = buildList {
                 add(AgyCliContract.GUEST_AGY_BIN)
                 add("acp")

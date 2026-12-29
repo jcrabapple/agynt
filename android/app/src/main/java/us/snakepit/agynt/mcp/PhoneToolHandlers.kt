@@ -1,0 +1,373 @@
+package us.snakepit.agynt.mcp
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import us.snakepit.agynt.data.PhoneToolGroup
+import java.net.URI
+import java.time.Instant
+
+data class PhoneToolResult(
+    val text: String,
+    val isError: Boolean = false,
+)
+
+data class PhoneToolDefinition(
+    val name: String,
+    val group: PhoneToolGroup,
+    val isTier2: Boolean,
+    val description: String,
+    val inputSchema: JsonObject,
+)
+
+/**
+ * Pure JVM backend contract so all 14 Wave 3 MCP tools can be unit-tested
+ * without Android instrumentation.
+ */
+interface PhoneToolBackend {
+    fun deviceStatus(): String
+    fun notesSearch(query: String): String
+    fun notesAppend(relativePath: String, content: String): String
+    fun remindersList(includeFired: Boolean): String
+    fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String
+    fun shareInboxList(limit: Int): String
+    fun clipboardRead(): String
+    fun clipboardWrite(text: String): String
+    fun calendarListEvents(daysAhead: Int): String
+    fun calendarCreateEvent(title: String, startMs: Long, endMs: Long, description: String): String
+    fun openUrl(url: String): String
+    fun composeEmail(to: String, subject: String, body: String): String
+    fun composeSms(to: String, body: String): String
+    fun postNotification(title: String, body: String): String
+}
+
+class PhoneToolRegistry(
+    private val backend: PhoneToolBackend,
+    private val enabledGroupsProvider: () -> Set<PhoneToolGroup>,
+    private val actionGuardBroker: ActionGuardBroker,
+) {
+    val definitions: List<PhoneToolDefinition> = listOf(
+        // Tier 1: Device, Notes & Reminders
+        PhoneToolDefinition(
+            name = "device_status",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Get phone battery level, charging state, network type, local time, and timezone.",
+            inputSchema = emptyObjectSchema(),
+        ),
+        PhoneToolDefinition(
+            name = "notes_search",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Search the user's personal Markdown memory and notes in /root/agynt/.",
+            inputSchema = objectSchema(
+                "query" to stringProp("Search text"),
+                required = listOf("query"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "notes_append",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Append Markdown text to a memory file or note (or create a new note if path starts with notes/).",
+            inputSchema = objectSchema(
+                "relative_path" to stringProp("Relative path inside /root/agynt/, e.g. MEMORY.md or notes/ideas.md"),
+                "content" to stringProp("Markdown text to append"),
+                required = listOf("relative_path", "content"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "reminders_list",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "List upcoming local reminders.",
+            inputSchema = objectSchema(
+                "include_fired" to buildJsonObject { put("type", "boolean"); put("description", "Include past fired reminders") },
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "reminders_create",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Schedule a local Android notification reminder via AlarmManager.",
+            inputSchema = objectSchema(
+                "title" to stringProp("Short reminder title"),
+                "notes" to stringProp("Optional details"),
+                "trigger_at_iso" to stringProp("ISO-8601 timestamp (e.g. 2026-12-29T18:00:00Z)"),
+                "delay_minutes" to buildJsonObject { put("type", "integer"); put("description", "Alternative: minutes from now") },
+                required = listOf("title"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "share_inbox_list",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "List recent items shared into Agynt from other Android apps.",
+            inputSchema = objectSchema(
+                "limit" to buildJsonObject { put("type", "integer"); put("description", "Max items (default 10)") },
+            ),
+        ),
+        // Clipboard
+        PhoneToolDefinition(
+            name = "clipboard_read",
+            group = PhoneToolGroup.CLIPBOARD,
+            isTier2 = false,
+            description = "Read the current text on the Android clipboard.",
+            inputSchema = emptyObjectSchema(),
+        ),
+        PhoneToolDefinition(
+            name = "clipboard_write",
+            group = PhoneToolGroup.CLIPBOARD,
+            isTier2 = true,
+            description = "Copy text to the Android clipboard (requires user approval).",
+            inputSchema = objectSchema(
+                "text" to stringProp("Text to place on the clipboard"),
+                required = listOf("text"),
+            ),
+        ),
+        // Calendar
+        PhoneToolDefinition(
+            name = "calendar_list_events",
+            group = PhoneToolGroup.CALENDAR,
+            isTier2 = false,
+            description = "List upcoming calendar events over the next N days.",
+            inputSchema = objectSchema(
+                "days_ahead" to buildJsonObject { put("type", "integer"); put("description", "Days ahead (default 7, max 60)") },
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "calendar_create_event",
+            group = PhoneToolGroup.CALENDAR,
+            isTier2 = true,
+            description = "Create a new Android calendar event (requires user approval).",
+            inputSchema = objectSchema(
+                "title" to stringProp("Event title"),
+                "start_iso" to stringProp("Event start ISO-8601 timestamp"),
+                "end_iso" to stringProp("Event end ISO-8601 timestamp (optional, defaults to +1h)"),
+                "description" to stringProp("Optional event description"),
+                required = listOf("title", "start_iso"),
+            ),
+        ),
+        // Tier 2 Android Intents & Notifications
+        PhoneToolDefinition(
+            name = "intent_open_url",
+            group = PhoneToolGroup.ANDROID_INTENTS,
+            isTier2 = true,
+            description = "Open an http:// or https:// URL in the phone browser (requires user approval).",
+            inputSchema = objectSchema(
+                "url" to stringProp("URL starting with http:// or https://"),
+                required = listOf("url"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "intent_compose_email",
+            group = PhoneToolGroup.ANDROID_INTENTS,
+            isTier2 = true,
+            description = "Open the email app with a pre-filled draft; never auto-sends (requires user approval).",
+            inputSchema = objectSchema(
+                "to" to stringProp("Recipient email address"),
+                "subject" to stringProp("Email subject"),
+                "body" to stringProp("Email body"),
+                required = listOf("to"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "intent_compose_sms",
+            group = PhoneToolGroup.ANDROID_INTENTS,
+            isTier2 = true,
+            description = "Open the SMS app with a pre-filled draft; never auto-sends (requires user approval).",
+            inputSchema = objectSchema(
+                "to" to stringProp("Recipient phone number"),
+                "body" to stringProp("Message body"),
+                required = listOf("to"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "notification_post",
+            group = PhoneToolGroup.ANDROID_INTENTS,
+            isTier2 = true,
+            description = "Post a local Android notification from Agynt (requires user approval).",
+            inputSchema = objectSchema(
+                "title" to stringProp("Notification title"),
+                "body" to stringProp("Notification text"),
+                required = listOf("title", "body"),
+            ),
+        ),
+    )
+
+    fun listEnabledToolsJson(): JsonArray {
+        val enabled = enabledGroupsProvider()
+        return buildJsonArray {
+            definitions.filter { it.group in enabled }.forEach { def ->
+                add(
+                    buildJsonObject {
+                        put("name", def.name)
+                        put("description", def.description)
+                        put("inputSchema", def.inputSchema)
+                    },
+                )
+            }
+        }
+    }
+
+    suspend fun callTool(name: String, args: JsonObject): PhoneToolResult {
+        val def = definitions.firstOrNull { it.name == name }
+            ?: return PhoneToolResult("Unknown tool: $name", isError = true)
+        if (def.group !in enabledGroupsProvider()) {
+            return PhoneToolResult("Tool group '${def.group.label}' is disabled in Agynt Mind settings.", isError = true)
+        }
+
+        return try {
+            when (name) {
+                "device_status" -> PhoneToolResult(backend.deviceStatus())
+                "notes_search" -> PhoneToolResult(backend.notesSearch(args.reqString("query")))
+                "notes_append" -> PhoneToolResult(backend.notesAppend(args.reqString("relative_path"), args.reqString("content")))
+                "reminders_list" -> PhoneToolResult(backend.remindersList(args["include_fired"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false))
+                "reminders_create" -> {
+                    val title = args.reqString("title")
+                    val notes = args.optString("notes")
+                    val triggerAtMs = parseReminderTriggerMs(args)
+                    PhoneToolResult(backend.remindersCreate(title, notes, triggerAtMs))
+                }
+                "share_inbox_list" -> {
+                    val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 10
+                    PhoneToolResult(backend.shareInboxList(limit))
+                }
+                "clipboard_read" -> PhoneToolResult(backend.clipboardRead())
+                "clipboard_write" -> {
+                    val text = args.reqString("text")
+                    if (!approve("clipboard_write", "Copy text to clipboard", text.take(220), args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.clipboardWrite(text))
+                }
+                "calendar_list_events" -> {
+                    val days = (args["days_ahead"]?.jsonPrimitive?.intOrNull ?: 7).coerceIn(1, 60)
+                    PhoneToolResult(backend.calendarListEvents(days))
+                }
+                "calendar_create_event" -> {
+                    val title = args.reqString("title")
+                    val startMs = parseIsoToEpochMs(args.reqString("start_iso"))
+                    val endIso = args["end_iso"]?.jsonPrimitive?.contentOrNull
+                    val endMs = if (!endIso.isNullOrBlank()) parseIsoToEpochMs(endIso) else startMs + 3_600_000L
+                    val description = args.optString("description")
+                    val summary = "$title\nStarts: ${Instant.ofEpochMilli(startMs)}" +
+                        (if (description.isNotBlank()) "\n$description" else "")
+                    if (!approve("calendar_create_event", "Create calendar event", summary, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.calendarCreateEvent(title, startMs, endMs, description))
+                }
+                "intent_open_url" -> {
+                    val url = args.reqString("url").trim()
+                    val scheme = runCatching { URI(url).scheme?.lowercase() }.getOrNull()
+                    if (scheme != "http" && scheme != "https") {
+                        return PhoneToolResult("Rejected URL scheme: only http:// and https:// are allowed.", isError = true)
+                    }
+                    if (!approve("intent_open_url", "Open link in browser", url, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.openUrl(url))
+                }
+                "intent_compose_email" -> {
+                    val to = args.reqString("to")
+                    val subject = args.optString("subject")
+                    val body = args.optString("body")
+                    val summary = "To: $to" +
+                        (if (subject.isNotBlank()) "\nSubject: $subject" else "") +
+                        (if (body.isNotBlank()) "\n\n${body.take(200)}" else "")
+                    if (!approve("intent_compose_email", "Draft email (won't auto-send)", summary, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.composeEmail(to, subject, body))
+                }
+                "intent_compose_sms" -> {
+                    val to = args.reqString("to")
+                    val body = args.optString("body")
+                    val summary = "To: $to" + (if (body.isNotBlank()) "\n\n${body.take(200)}" else "")
+                    if (!approve("intent_compose_sms", "Draft SMS (won't auto-send)", summary, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.composeSms(to, body))
+                }
+                "notification_post" -> {
+                    val title = args.reqString("title")
+                    val body = args.reqString("body")
+                    if (!approve("notification_post", "Post notification", "$title\n$body", args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.postNotification(title, body))
+                }
+                else -> PhoneToolResult("Unhandled tool: $name", isError = true)
+            }
+        } catch (t: Throwable) {
+            PhoneToolResult(t.message ?: t::class.java.simpleName, isError = true)
+        }
+    }
+
+    private suspend fun approve(
+        toolName: String,
+        headline: String,
+        summary: String,
+        args: JsonObject,
+    ): Boolean {
+        val decision = actionGuardBroker.requestApproval(
+            toolName = toolName,
+            headline = headline,
+            summary = summary,
+            rawArgsJson = args.toString(),
+        )
+        return decision != ActionGuardDecision.DENY
+    }
+
+    private fun denied(): PhoneToolResult = PhoneToolResult("User denied action.", isError = true)
+
+    private fun parseReminderTriggerMs(args: JsonObject): Long {
+        val iso = args["trigger_at_iso"]?.jsonPrimitive?.contentOrNull
+        if (!iso.isNullOrBlank()) return parseIsoToEpochMs(iso)
+        val delayMin = args["delay_minutes"]?.jsonPrimitive?.longOrNull ?: 60L
+        return System.currentTimeMillis() + delayMin.coerceAtLeast(1L) * 60_000L
+    }
+
+    private fun parseIsoToEpochMs(raw: String): Long =
+        Instant.parse(raw.trim()).toEpochMilli()
+
+    private fun JsonObject.reqString(key: String): String =
+        this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Missing required string argument: $key")
+
+    private fun JsonObject.optString(key: String): String =
+        this[key]?.jsonPrimitive?.contentOrNull.orEmpty()
+
+    private fun emptyObjectSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        put("properties", buildJsonObject {})
+    }
+
+    private fun stringProp(description: String): JsonObject = buildJsonObject {
+        put("type", "string")
+        put("description", description)
+    }
+
+    private fun objectSchema(
+        vararg props: Pair<String, JsonObject>,
+        required: List<String> = emptyList(),
+    ): JsonObject = buildJsonObject {
+        put("type", "object")
+        put(
+            "properties",
+            buildJsonObject {
+                props.forEach { (k, v) -> put(k, v) }
+            },
+        )
+        if (required.isNotEmpty()) {
+            put("required", buildJsonArray { required.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        }
+    }
+}

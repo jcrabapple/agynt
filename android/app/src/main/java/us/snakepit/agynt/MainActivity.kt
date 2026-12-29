@@ -1,29 +1,40 @@
 package us.snakepit.agynt
 
+import android.Manifest
+import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.lifecycle.viewmodel.compose.viewModel
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.ShareIntentParser
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntShellScreen
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.OnboardingScreen
+import us.snakepit.agynt.ui.ShareIntakeSheet
 
 class MainActivity : ComponentActivity() {
+    private val vm: AgyntViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        handleShareIntent(intent)
 
         setContent {
-            val vm: AgyntViewModel = viewModel()
             val bootstrapState by vm.bootstrapState.collectAsState()
             val authState by vm.authState.collectAsState()
             val bootstrapLogs by vm.bootstrapLogs.collectAsState()
@@ -40,6 +51,10 @@ class MainActivity : ComponentActivity() {
             val statusMessage by vm.statusMessage.collectAsState()
             val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
             val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
+            val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+            val permissionRules by vm.permissionRules.collectAsState()
+            val pendingActionGuard by vm.pendingActionGuard.collectAsState()
+            val pendingShare by vm.pendingShare.collectAsState()
 
             SideEffect {
                 val barStyle = if (themePreset.isLight) {
@@ -51,6 +66,22 @@ class MainActivity : ComponentActivity() {
                     statusBarStyle = barStyle,
                     navigationBarStyle = barStyle,
                 )
+            }
+
+            val notifPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { }
+
+            LaunchedEffect(bootstrapState is BootstrapState.Ready) {
+                if (
+                    bootstrapState is BootstrapState.Ready &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !AgyntNotifications.hasNotificationPermission(this@MainActivity) &&
+                    !vm.hasPromptedNotifications
+                ) {
+                    vm.markNotificationsPrompted()
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
 
             AgyntTheme(preset = themePreset) {
@@ -70,6 +101,10 @@ class MainActivity : ComponentActivity() {
                         themePreset = themePreset,
                         keepaliveEnabled = keepaliveEnabled,
                         idleTimeoutMinutes = idleTimeoutMinutes,
+                        mcpPort = vm.mcpPort,
+                        enabledToolGroups = enabledToolGroups,
+                        permissionRules = permissionRules,
+                        pendingActionGuard = pendingActionGuard,
                         onSelectTab = vm::selectTab,
                         onNewChat = { vm.startNewConversation() },
                         onStartWithPrompt = { prompt -> vm.startNewConversation(prompt) },
@@ -84,6 +119,7 @@ class MainActivity : ComponentActivity() {
                         onSelectConfigOption = vm::selectConfigOption,
                         onResolvePermission = vm::resolvePermission,
                         onResolveQuestion = vm::resolveQuestion,
+                        onResolveActionGuard = vm::resolveActionGuard,
                         onSearchMemory = vm::searchMemory,
                         onReadMemoryFile = vm::readMemoryFile,
                         onSaveMemoryFile = vm::saveMemoryFile,
@@ -94,6 +130,8 @@ class MainActivity : ComponentActivity() {
                         onSelectTheme = vm::setThemePreset,
                         onToggleKeepalive = vm::setKeepaliveEnabled,
                         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
+                        onToggleToolGroup = vm::setToolGroupEnabled,
+                        onRevokePermissionRule = vm::revokePermissionRule,
                         onSleepRuntimeNow = vm::sleepRuntimeNow,
                         onUpdateAgy = vm::updateAgyCli,
                         onPruneBackups = vm::pruneOldBackups,
@@ -101,6 +139,15 @@ class MainActivity : ComponentActivity() {
                         onSignOut = vm::signOut,
                         onClearStatusMessage = vm::clearStatusMessage,
                     )
+
+                    pendingShare?.let { share ->
+                        ShareIntakeSheet(
+                            payload = share,
+                            onAskAgynt = vm::askAgyntAboutShare,
+                            onSaveToNotes = vm::saveShareToNotes,
+                            onDismiss = vm::dismissPendingShare,
+                        )
+                    }
                 } else {
                     OnboardingScreen(
                         bootstrapState = bootstrapState,
@@ -117,5 +164,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        val payload = ShareIntentParser.extract(intent) ?: return
+        vm.handleIncomingShare(payload)
     }
 }

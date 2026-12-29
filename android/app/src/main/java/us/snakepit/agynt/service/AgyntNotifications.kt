@@ -17,6 +17,7 @@ import us.snakepit.agynt.R
 object AgyntNotifications {
     const val CHANNEL_ACTIVE = "agynt_active_session"
     const val CHANNEL_ATTENTION = "agynt_attention"
+    const val CHANNEL_REMINDERS = "agynt_reminders"
     const val NOTIF_ID_ONGOING = 1001
 
     fun ensureChannels(context: Context) {
@@ -37,8 +38,66 @@ object AgyntNotifications {
         ).apply {
             description = "Alerts when Agynt needs approval or input."
         }
+        val remindersChannel = NotificationChannel(
+            CHANNEL_REMINDERS,
+            "Reminders & Assistant Alerts",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Reminders and notifications posted by Agynt."
+        }
         nm.createNotificationChannel(activeChannel)
         nm.createNotificationChannel(attentionChannel)
+        nm.createNotificationChannel(remindersChannel)
+    }
+
+    fun buildReminderNotification(
+        context: Context,
+        title: String,
+        notes: String,
+    ): Notification {
+        ensureChannels(context)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            1,
+            launchIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(R.drawable.ic_splash)
+            .setContentTitle(title)
+            .setContentText(notes.ifBlank { "Agynt reminder" })
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setContentIntent(contentIntent)
+            .build()
+    }
+
+    fun buildAgentNotification(
+        context: Context,
+        title: String,
+        body: String,
+    ): Notification {
+        ensureChannels(context)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            2,
+            launchIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(R.drawable.ic_splash)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
     }
 
     fun buildOngoingNotification(
@@ -69,19 +128,23 @@ object AgyntNotifications {
             .build()
     }
 
-    fun safeNotify(context: Context, id: Int, notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        try {
+    fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun safeNotify(context: Context, id: Int, notification: Notification): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        return try {
             nm.notify(id, notification)
+            true
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
+            false
         }
     }
 

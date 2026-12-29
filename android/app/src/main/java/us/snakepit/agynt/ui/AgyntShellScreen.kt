@@ -28,6 +28,10 @@ import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.mcp.ActionGuardDecision
+import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.BootstrapState
@@ -56,6 +60,10 @@ fun AgyntShellScreen(
     themePreset: AgyntThemePreset,
     keepaliveEnabled: Boolean,
     idleTimeoutMinutes: Int,
+    mcpPort: Int,
+    enabledToolGroups: Set<PhoneToolGroup>,
+    permissionRules: List<PermissionRuleRecord>,
+    pendingActionGuard: PendingActionGuard?,
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
@@ -70,6 +78,7 @@ fun AgyntShellScreen(
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
+    onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
@@ -80,6 +89,8 @@ fun AgyntShellScreen(
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
+    onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onRevokePermissionRule: (String) -> Unit,
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -96,6 +107,7 @@ fun AgyntShellScreen(
             runtimeAwake = runtimeAwake,
             draftText = activeDraft,
             bootstrapLogs = bootstrapLogs,
+            pendingActionGuard = pendingActionGuard,
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
             onSendPrompt = onSendPrompt,
@@ -104,6 +116,7 @@ fun AgyntShellScreen(
             onSelectConfigOption = onSelectConfigOption,
             onResolvePermission = onResolvePermission,
             onResolveQuestion = onResolveQuestion,
+            onResolveActionGuard = onResolveActionGuard,
             onPruneBackups = onPruneBackups,
             onSignOut = onSignOut,
             onOpenMind = {
@@ -142,6 +155,9 @@ fun AgyntShellScreen(
                 themePreset = themePreset,
                 keepaliveEnabled = keepaliveEnabled,
                 idleTimeoutMinutes = idleTimeoutMinutes,
+                mcpPort = mcpPort,
+                enabledToolGroups = enabledToolGroups,
+                permissionRules = permissionRules,
                 onSearchMemory = onSearchMemory,
                 onReadMemoryFile = onReadMemoryFile,
                 onSaveMemoryFile = onSaveMemoryFile,
@@ -152,6 +168,8 @@ fun AgyntShellScreen(
                 onSelectTheme = onSelectTheme,
                 onToggleKeepalive = onToggleKeepalive,
                 onSelectIdleTimeout = onSelectIdleTimeout,
+                onToggleToolGroup = onToggleToolGroup,
+                onRevokePermissionRule = onRevokePermissionRule,
                 onSleepRuntimeNow = onSleepRuntimeNow,
                 onUpdateAgy = onUpdateAgy,
                 onPruneBackups = onPruneBackups,

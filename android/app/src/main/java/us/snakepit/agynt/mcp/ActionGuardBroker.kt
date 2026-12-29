@@ -1,0 +1,93 @@
+package us.snakepit.agynt.mcp
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
+
+enum class ActionGuardDecision {
+    ALLOW_ONCE,
+    ALLOW_ALWAYS,
+    DENY,
+}
+
+data class PendingActionGuard(
+    val requestId: String,
+    val toolName: String,
+    val headline: String,
+    val summary: String,
+    val rawArgsJson: String,
+)
+
+/**
+ * Suspends Tier 2 Android MCP tool calls until the user approves or denies them
+ * through the docked plain-English Action Guard card (or an existing saved rule).
+ */
+class ActionGuardBroker(
+    private val hasAllowRule: (toolName: String) -> Boolean,
+    private val saveAllowRule: (toolName: String) -> Unit,
+) {
+    private val mutex = Mutex()
+    private val _pendingGuard = MutableStateFlow<PendingActionGuard?>(null)
+    val pendingGuard: StateFlow<PendingActionGuard?> = _pendingGuard.asStateFlow()
+
+    @Volatile
+    private var activeDeferred: Pair<String, CompletableDeferred<ActionGuardDecision>>? = null
+
+    suspend fun requestApproval(
+        toolName: String,
+        headline: String,
+        summary: String,
+        rawArgsJson: String,
+    ): ActionGuardDecision {
+        if (hasAllowRule(toolName)) {
+            return ActionGuardDecision.ALLOW_ALWAYS
+        }
+
+        // Serialize approval cards so two concurrent Tier 2 calls never overwrite each other.
+        return mutex.withLock {
+            if (hasAllowRule(toolName)) {
+                return@withLock ActionGuardDecision.ALLOW_ALWAYS
+            }
+            val requestId = "guard_${UUID.randomUUID().toString().take(8)}"
+            val deferred = CompletableDeferred<ActionGuardDecision>()
+            activeDeferred = requestId to deferred
+            _pendingGuard.value = PendingActionGuard(
+                requestId = requestId,
+                toolName = toolName,
+                headline = headline,
+                summary = summary,
+                rawArgsJson = rawArgsJson,
+            )
+            try {
+                val decision = deferred.await()
+                if (decision == ActionGuardDecision.ALLOW_ALWAYS) {
+                    saveAllowRule(toolName)
+                }
+                decision
+            } finally {
+                if (activeDeferred?.first == requestId) {
+                    activeDeferred = null
+                }
+                if (_pendingGuard.value?.requestId == requestId) {
+                    _pendingGuard.value = null
+                }
+            }
+        }
+    }
+
+    fun resolve(requestId: String, decision: ActionGuardDecision): Boolean {
+        val current = activeDeferred ?: return false
+        if (current.first != requestId) return false
+        return current.second.complete(decision)
+    }
+
+    fun cancelAll() {
+        activeDeferred?.second?.complete(ActionGuardDecision.DENY)
+        activeDeferred = null
+        _pendingGuard.value = null
+    }
+}

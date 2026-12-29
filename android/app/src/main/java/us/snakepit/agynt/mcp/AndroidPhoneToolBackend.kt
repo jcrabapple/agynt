@@ -1,0 +1,254 @@
+package us.snakepit.agynt.mcp
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.provider.CalendarContract
+import androidx.core.content.ContextCompat
+import us.snakepit.agynt.data.ReminderStore
+import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.ReminderScheduler
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.util.TimeZone
+
+class AndroidPhoneToolBackend(
+    private val context: Context,
+    private val workspaceManager: AssistantWorkspaceManager,
+    private val reminderStore: ReminderStore,
+    private val shareInboxStore: ShareInboxStore,
+) : PhoneToolBackend {
+
+    override fun deviceStatus(): String {
+        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val network = when {
+            caps == null -> "offline"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "connected"
+        }
+
+        val now = ZonedDateTime.now()
+        return buildString {
+            appendLine("battery_percent: $pct%")
+            appendLine("charging: $charging")
+            appendLine("network: $network")
+            appendLine("local_time: $now")
+            appendLine("timezone: ${TimeZone.getDefault().id}")
+        }.trim()
+    }
+
+    override fun notesSearch(query: String): String {
+        val hits = workspaceManager.search(query)
+        if (hits.isEmpty()) return "No matches for '$query'."
+        return hits.joinToString("\n") { "${it.relativePath}:${it.lineNumber}: ${it.snippet}" }
+    }
+
+    override fun notesAppend(relativePath: String, content: String): String {
+        val existing = runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
+        val updated = if (existing.isEmpty()) {
+            content.trimEnd() + "\n"
+        } else {
+            existing.trimEnd() + "\n\n" + content.trimEnd() + "\n"
+        }
+        workspaceManager.writeFile(relativePath, updated)
+        return "Appended to $relativePath."
+    }
+
+    override fun remindersList(includeFired: Boolean): String {
+        val list = reminderStore.listReminders(includeFired)
+        if (list.isEmpty()) return "No reminders."
+        return list.joinToString("\n") { rem ->
+            val whenIso = Instant.ofEpochMilli(rem.triggerAtMs).toString()
+            "- [${if (rem.fired) "fired" else "pending"}] ${rem.title} @ $whenIso (${rem.reminderId})" +
+                if (rem.notes.isNotBlank()) " — ${rem.notes}" else ""
+        }
+    }
+
+    override fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String {
+        val rec = reminderStore.createReminder(title, notes, triggerAtMs)
+        val outcome = ReminderScheduler.scheduleReminderWithOutcome(context, rec)
+        val notifOk = AgyntNotifications.hasNotificationPermission(context)
+        val warnings = mutableListOf<String>()
+        if (!outcome.scheduled) {
+            warnings.add("alarm scheduling unavailable")
+        } else if (!outcome.exact) {
+            warnings.add("timing may be approximate because exact alarm permission is not granted")
+        }
+        if (!notifOk) {
+            warnings.add("POST_NOTIFICATIONS permission is disabled — ask the user to enable notifications in Mind → Appearance & Behavior so they see this reminder")
+        }
+        val suffix = if (warnings.isEmpty()) "." else " (warning: ${warnings.joinToString("; ")})."
+        return "Created reminder '${rec.title}' (${rec.reminderId}) for ${Instant.ofEpochMilli(triggerAtMs)}$suffix"
+    }
+
+    override fun shareInboxList(limit: Int): String {
+        val items = shareInboxStore.listRecent(limit)
+        if (items.isEmpty()) return "Share inbox is empty."
+        return items.joinToString("\n\n") { s ->
+            buildString {
+                append("[${s.shareId}] ")
+                if (!s.subject.isNullOrBlank()) append("${s.subject} — ")
+                append(s.textContent.take(300))
+                if (!s.sourceUri.isNullOrBlank()) append("\nuri: ${s.sourceUri}")
+                if (!s.savedNotePath.isNullOrBlank()) append("\nsaved: ${s.savedNotePath}")
+            }
+        }
+    }
+
+    override fun clipboardRead(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return "Clipboard unavailable."
+        val clip = cm.primaryClip ?: return "(clipboard empty)"
+        if (clip.itemCount == 0) return "(clipboard empty)"
+        return clip.getItemAt(0).coerceToText(context)?.toString().orEmpty().ifEmpty { "(clipboard empty)" }
+    }
+
+    override fun clipboardWrite(text: String): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return "Clipboard unavailable."
+        cm.setPrimaryClip(ClipData.newPlainText("Agynt", text))
+        return "Copied ${text.length} character(s) to clipboard."
+    }
+
+    override fun calendarListEvents(daysAhead: Int): String {
+        if (!hasPermission(Manifest.permission.READ_CALENDAR)) {
+            throw SecurityException("READ_CALENDAR permission not granted.")
+        }
+        val start = System.currentTimeMillis()
+        val end = start + daysAhead * 86_400_000L
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+            .appendPath(start.toString())
+            .appendPath(end.toString())
+            .build()
+        val projection = arrayOf(
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END,
+            CalendarContract.Instances.EVENT_LOCATION,
+        )
+        val lines = mutableListOf<String>()
+        context.contentResolver.query(uri, projection, null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { c ->
+            while (c.moveToNext() && lines.size < 40) {
+                val title = c.getString(0) ?: "(untitled)"
+                val begin = Instant.ofEpochMilli(c.getLong(1))
+                val loc = c.getString(3).orEmpty()
+                lines.add("- $begin: $title" + if (loc.isNotBlank()) " @ $loc" else "")
+            }
+        }
+        return if (lines.isEmpty()) "No events in the next $daysAhead day(s)." else lines.joinToString("\n")
+    }
+
+    override fun calendarCreateEvent(
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        description: String,
+    ): String {
+        if (!hasPermission(Manifest.permission.WRITE_CALENDAR)) {
+            throw SecurityException("WRITE_CALENDAR permission not granted.")
+        }
+        val calId = findPrimaryCalendarId()
+            ?: throw IllegalStateException("No writable calendar found on device.")
+        val values = ContentValues().apply {
+            put(CalendarContract.Events.CALENDAR_ID, calId)
+            put(CalendarContract.Events.TITLE, title)
+            put(CalendarContract.Events.DESCRIPTION, description)
+            put(CalendarContract.Events.DTSTART, startMs)
+            put(CalendarContract.Events.DTEND, endMs.coerceAtLeast(startMs + 60_000L))
+            put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
+        }
+        val inserted = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+            ?: throw IllegalStateException("Failed to insert calendar event.")
+        return "Created calendar event '$title' (${inserted.lastPathSegment})."
+    }
+
+    override fun openUrl(url: String): String {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return "Opened $url"
+    }
+
+    override fun composeEmail(to: String, subject: String, body: String): String {
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("mailto:")
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(to))
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, body)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return "Opened email composer draft to $to."
+    }
+
+    override fun composeSms(to: String, body: String): String {
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("smsto:${Uri.encode(to)}")
+            putExtra("sms_body", body)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return "Opened SMS composer draft to $to."
+    }
+
+    override fun postNotification(title: String, body: String): String {
+        if (!AgyntNotifications.hasNotificationPermission(context)) {
+            return "Notification not shown: POST_NOTIFICATIONS permission is disabled. Ask the user to enable notifications in Mind → Appearance & Behavior."
+        }
+        val id = 70_000 + ((title.hashCode() and 0x7fffffff) % 10_000)
+        val posted = AgyntNotifications.safeNotify(
+            context = context,
+            id = id,
+            notification = AgyntNotifications.buildAgentNotification(context, title, body),
+        )
+        return if (posted) {
+            "Posted notification '$title'."
+        } else {
+            "Failed to post notification '$title'."
+        }
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun findPrimaryCalendarId(): Long? {
+        val projection = arrayOf(
+            CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.IS_PRIMARY,
+            CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL,
+        )
+        var fallback: Long? = null
+        context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, projection, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val primary = c.getInt(1) != 0
+                val access = c.getInt(2)
+                if (access >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR) {
+                    if (primary) return id
+                    if (fallback == null) fallback = id
+                }
+            }
+        }
+        return fallback
+    }
+}
