@@ -1,0 +1,501 @@
+package us.snakepit.agynt
+
+import android.app.Application
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.backup.Argon2Params
+import us.snakepit.agynt.backup.BackupCrypto
+import us.snakepit.agynt.backup.BackupManifest
+import us.snakepit.agynt.backup.BackupValidationException
+import us.snakepit.agynt.backup.RestoreMode
+import us.snakepit.agynt.backup.WorkspaceBackupManager
+import us.snakepit.agynt.backup.WrongPassphraseException
+import us.snakepit.agynt.data.AgyntDbHelper
+import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.PermissionRuleStore
+import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.ReminderStore
+import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.data.RemoteHostStore
+import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.RoutineStore
+import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.security.EncryptedPayload
+import us.snakepit.agynt.security.SshKeyVault
+import us.snakepit.agynt.security.VaultCipherEngine
+import us.snakepit.agynt.theme.AgyntThemePreset
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+@RunWith(AgyntRobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class WorkspaceBackupManagerTest {
+    private lateinit var context: Context
+    private lateinit var tempRoot: File
+    private lateinit var dbHelper: AgyntDbHelper
+    private lateinit var workspaceManager: AssistantWorkspaceManager
+    private lateinit var preferences: AgyntPreferences
+    private lateinit var vault: SshKeyVault
+    private lateinit var backupManager: WorkspaceBackupManager
+    private lateinit var conversationStore: ConversationStore
+    private lateinit var routineStore: RoutineStore
+    private lateinit var remoteHostStore: RemoteHostStore
+    private lateinit var permissionRuleStore: PermissionRuleStore
+    private lateinit var reminderStore: ReminderStore
+    private lateinit var shareInboxStore: ShareInboxStore
+
+    private val fastParams = Argon2Params(memoryKiB = 1024, iterations = 1, parallelism = 1)
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private class PassthroughCipherEngine : VaultCipherEngine {
+        override fun encrypt(plaintext: ByteArray) = EncryptedPayload(ByteArray(12) { 1 }, plaintext.copyOf())
+        override fun decrypt(payload: EncryptedPayload) = payload.ciphertext.copyOf()
+    }
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+        context.getSharedPreferences("agynt_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+        tempRoot = Files.createTempDirectory("agynt_backup_test_").toFile()
+        dbHelper = AgyntDbHelper(context)
+        workspaceManager = AssistantWorkspaceManager(
+            workspaceDir = File(tempRoot, "root/agynt"),
+            agentFile = File(tempRoot, "root/.gemini/config/agents/agynt.md"),
+        )
+        workspaceManager.seedIfMissing()
+        preferences = AgyntPreferences(context)
+        vault = SshKeyVault(File(tempRoot, "vault.json"), PassthroughCipherEngine())
+        backupManager = WorkspaceBackupManager(
+            context = context,
+            dbHelper = dbHelper,
+            workspaceManager = workspaceManager,
+            preferences = preferences,
+            sshKeyVault = vault,
+            appVersion = "0.1.0-test",
+            snapshotsDir = File(tempRoot, "snapshots"),
+            argon2Params = fastParams,
+        )
+        conversationStore = ConversationStore(dbHelper)
+        routineStore = RoutineStore(dbHelper)
+        remoteHostStore = RemoteHostStore(dbHelper)
+        permissionRuleStore = PermissionRuleStore(dbHelper)
+        reminderStore = ReminderStore(dbHelper)
+        shareInboxStore = ShareInboxStore(dbHelper)
+    }
+
+    @After
+    fun tearDown() {
+        dbHelper.close()
+        tempRoot.deleteRecursively()
+    }
+
+    @Test
+    fun fullBackupContainsAllRequiredEntriesExcludesSecretsAndRestoresCleanly() {
+        // Seed rich workspace state
+        workspaceManager.writeFile("USER.md", "# User\nPrefers dark mode.\n")
+        workspaceManager.createNote("Migration Note", "# Migration\nRemember to test WebDAV.")
+
+        vault.storeKey("ssh_key_1", "PRIVATE_KEY_MATERIAL")
+        remoteHostStore.upsertHost(
+            RemoteHostRecord(
+                hostId = "h1",
+                label = "Prod Box",
+                hostname = "prod.example.org",
+                username = "dev",
+                authType = RemoteHostRecord.AUTH_ED25519_GENERATED,
+                vaultKeyRef = "ssh_key_1",
+                createdAt = "2026-01-01T00:00:00Z",
+            ),
+        )
+        remoteHostStore.upsertHost(
+            RemoteHostRecord(
+                hostId = "h2",
+                label = "Tailscale Box",
+                hostname = "ts.example.ts.net",
+                username = "dev",
+                authType = RemoteHostRecord.AUTH_TAILSCALE_SSH,
+                createdAt = "2026-01-01T00:00:00Z",
+            ),
+        )
+        remoteHostStore.upsertProject(
+            PinnedProjectRecord(
+                projectId = "p1",
+                hostId = "h1",
+                label = "agynt",
+                workspacePath = "/home/dev/agynt",
+                lastUsedAt = "2026-01-02T00:00:00Z",
+            ),
+        )
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "c1",
+                workspacePath = "/root/agynt",
+                title = "Backup Design",
+                preview = "Let's plan backups",
+                updatedAt = "2026-01-03T10:00:00Z",
+                createdAt = "2026-01-03T09:00:00Z",
+            ),
+        )
+        conversationStore.replaceMessages(
+            "c1",
+            listOf(
+                TimelineItem.UserMessage(id = "u1", text = "How do backups work?"),
+                TimelineItem.AssistantMessage(id = "a1", text = "Encrypted with Argon2id + ChaCha20-Poly1305."),
+            ),
+        )
+        conversationStore.saveDraft("c1", "unsent draft text")
+        routineStore.upsertRoutine(
+            RoutineRecord(
+                routineId = "r1",
+                title = "Morning Briefing",
+                prompt = "Summarize my day",
+                cronOrSchedule = "daily@07:30",
+                createdAt = "2026-01-01T07:00:00Z",
+            ),
+        )
+        permissionRuleStore.upsertAllowRule("local_mcp", "notes_read")
+        reminderStore.createReminder("Call Alice", "Discuss release", 1_900_000_000_000L)
+        shareInboxStore.addShare("Article", "Interesting link", "text/plain", null)
+
+        // Configure portable + device-specific preferences
+        preferences.setThemePreset(AgyntThemePreset.WARM_DAYLIGHT)
+        preferences.setIdleTimeoutMinutes(30)
+        preferences.setToolGroupEnabled(PhoneToolGroup.CALENDAR, true)
+        preferences.setVoiceSpeed(1.25f)
+        preferences.saveUpEndpoint("https://ntfy.sh/up_device_token", "https://ntfy.sh", "agynt_topic")
+        preferences.saveQuotaSnapshot("""{"quota": 99}""", "2026-01-03T00:00:00Z")
+
+        val (encrypted, stats) = backupManager.createEncryptedBackupBytes("my-secret-passphrase")
+        assertEquals(1, stats.conversationCount)
+        assertEquals(1, stats.routineCount)
+        assertEquals(2, stats.remoteHostCount)
+        assertEquals(1, stats.pinnedProjectCount)
+        assertEquals(1, stats.permissionRuleCount)
+        assertEquals(1, stats.reminderCount)
+        assertEquals(1, stats.shareInboxCount)
+
+        // Inspect decrypted ZIP contents
+        val decryptedZip = BackupCrypto.decrypt(encrypted, "my-secret-passphrase")
+        val entryNames = mutableSetOf<String>()
+        var prefsJson = ""
+        ZipInputStream(ByteArrayInputStream(decryptedZip)).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                entryNames.add(e.name)
+                if (e.name == BackupManifest.ENTRY_PREFERENCES) {
+                    prefsJson = zis.readBytes().toString(Charsets.UTF_8)
+                }
+                zis.closeEntry()
+            }
+        }
+        assertTrue(BackupManifest.ENTRY_MANIFEST in entryNames)
+        assertTrue(BackupManifest.ENTRY_DATABASE in entryNames)
+        assertTrue(BackupManifest.ENTRY_PREFERENCES in entryNames)
+        assertTrue("workspace/USER.md" in entryNames)
+        assertTrue("workspace/notes/migration-note.md" in entryNames)
+        // Must NEVER export vault.json or device-specific UnifiedPush tokens / quota cache
+        assertFalse(entryNames.any { it.contains("vault.json") })
+        assertFalse(prefsJson.contains("up_device_token"))
+        assertFalse(prefsJson.contains("quota"))
+
+        // Simulate a clean device install (wipe DB, memory, prefs, and vault)
+        dbHelper.close()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+        workspaceManager.workspaceDir.deleteRecursively()
+        workspaceManager.seedIfMissing()
+        preferences.setThemePreset(AgyntThemePreset.OBSIDIAN)
+        preferences.setIdleTimeoutMinutes(5)
+        preferences.clearUpRegistration(dismissAutoConfig = false)
+        vault.deleteKey("ssh_key_1")
+
+        // Restore encrypted archive onto clean install
+        val result = backupManager.restoreFromBytes(encrypted, "my-secret-passphrase", RestoreMode.OVERWRITE)
+        assertFalse(result.isLegacyMemoryZip)
+        assertNotNull(result.snapshotCreated)
+        // Prod Box needs SSH key re-import, Tailscale Box does not!
+        assertEquals(listOf("Prod Box"), result.hostsNeedingSshKeys)
+
+        // Verify all SQLite tables, memory files, and portable preferences restored
+        assertEquals(1, conversationStore.listConversations().size)
+        assertEquals("Backup Design", conversationStore.getConversation("c1")?.title)
+        assertEquals(2, conversationStore.loadMessages("c1").size)
+        assertEquals("unsent draft text", conversationStore.loadDraft("c1"))
+        assertEquals(1, routineStore.listRoutines().size)
+        assertEquals(2, remoteHostStore.listHosts().size)
+        assertEquals(1, remoteHostStore.listProjects().size)
+        assertTrue(permissionRuleStore.hasAllowRule("local_mcp", "notes_read"))
+        assertEquals(1, reminderStore.listReminders(includeFired = true).size)
+        assertEquals(1, shareInboxStore.listRecent().size)
+        assertTrue(workspaceManager.readFile("USER.md").contains("Prefers dark mode."))
+        assertTrue(workspaceManager.readFile("notes/migration-note.md").contains("Remember to test WebDAV."))
+        assertEquals(AgyntThemePreset.WARM_DAYLIGHT, preferences.themePreset.value)
+        assertEquals(30, preferences.idleTimeoutMinutes.value)
+        assertEquals(1.25f, preferences.voiceSpeed.value, 0.001f)
+        // Device-bound UnifiedPush endpoint was NOT restored from old device
+        assertNull(preferences.upEndpoint.value)
+    }
+
+    @Test
+    fun wrongPassphraseFailsCleanlyWithoutTouchingLiveData() {
+        workspaceManager.writeFile("USER.md", "Original user content")
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "live-1",
+                workspacePath = "/root/agynt",
+                title = "Live Chat",
+                updatedAt = "2026-01-05T00:00:00Z",
+                createdAt = "2026-01-05T00:00:00Z",
+            ),
+        )
+        val (encrypted, _) = backupManager.createEncryptedBackupBytes("correct-pass")
+
+        // Modify live state
+        workspaceManager.writeFile("USER.md", "Newer live content")
+
+        try {
+            backupManager.restoreFromBytes(encrypted, "wrong-pass", RestoreMode.OVERWRITE)
+            fail("Expected WrongPassphraseException")
+        } catch (_: WrongPassphraseException) {
+            // Expected
+        }
+
+        // Live data and snapshot list must remain untouched
+        assertEquals("Newer live content", workspaceManager.readFile("USER.md"))
+        assertEquals("Live Chat", conversationStore.getConversation("live-1")?.title)
+        assertTrue(backupManager.listSnapshots().isEmpty())
+    }
+
+    @Test
+    fun preRestoreSnapshotsRetainLastThreeAndRollbackRevertsState() {
+        workspaceManager.writeFile("USER.md", "State A")
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-a",
+                workspacePath = "/root/agynt",
+                title = "Chat A",
+                updatedAt = "2026-01-01T00:00:00Z",
+                createdAt = "2026-01-01T00:00:00Z",
+            ),
+        )
+        preferences.setThemePreset(AgyntThemePreset.WARM_DAYLIGHT)
+        val (backupA, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        // Mutate to State B
+        workspaceManager.writeFile("USER.md", "State B")
+        conversationStore.deleteConversation("conv-a")
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-b",
+                workspacePath = "/root/agynt",
+                title = "Chat B",
+                updatedAt = "2026-01-02T00:00:00Z",
+                createdAt = "2026-01-02T00:00:00Z",
+            ),
+        )
+        preferences.setThemePreset(AgyntThemePreset.OBSIDIAN)
+
+        // Restoring backupA creates a pre-restore snapshot of State B
+        val restoreRes = backupManager.restoreFromBytes(backupA, "pw", RestoreMode.OVERWRITE)
+        assertEquals("State A", workspaceManager.readFile("USER.md"))
+        assertNotNull(conversationStore.getConversation("conv-a"))
+        assertNull(conversationStore.getConversation("conv-b"))
+        assertEquals(AgyntThemePreset.WARM_DAYLIGHT, preferences.themePreset.value)
+
+        // Roll back to the pre-restore snapshot -> returns to State B!
+        val snapId = restoreRes.snapshotCreated!!.id
+        backupManager.rollbackToSnapshot(snapId)
+        assertEquals("State B", workspaceManager.readFile("USER.md"))
+        assertNull(conversationStore.getConversation("conv-a"))
+        assertNotNull(conversationStore.getConversation("conv-b"))
+        assertEquals(AgyntThemePreset.OBSIDIAN, preferences.themePreset.value)
+
+        // Create 4 more snapshots (separated by distinct timestamps) and verify only last 3 are kept
+        repeat(4) { idx ->
+            Thread.sleep(5)
+            backupManager.createPreRestoreSnapshot("snap-$idx")
+        }
+        assertEquals(WorkspaceBackupManager.MAX_SNAPSHOTS, backupManager.listSnapshots().size)
+    }
+
+    @Test
+    fun mergeRestorePreservesNewerRecordsAndInsertsMissingRecords() {
+        // Backup has conv-shared (older), conv-backup-only, routine-1 (older), and USER.md (older)
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-shared",
+                workspacePath = "/root/agynt",
+                title = "Old Title From Backup",
+                updatedAt = "2026-01-01T10:00:00Z",
+                createdAt = "2026-01-01T09:00:00Z",
+            ),
+        )
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-backup-only",
+                workspacePath = "/root/agynt",
+                title = "Only In Backup",
+                updatedAt = "2026-01-01T12:00:00Z",
+                createdAt = "2026-01-01T12:00:00Z",
+            ),
+        )
+        workspaceManager.writeFile("USER.md", "Old backup USER.md")
+        File(workspaceManager.workspaceDir, "USER.md").setLastModified(1_700_000_000_000L)
+        workspaceManager.createNote("Backup Note", "From backup")
+
+        val (backupBytes, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        // Now modify live workspace: newer conv-shared, new conv-local-only, remove conv-backup-only, newer USER.md
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-shared",
+                workspacePath = "/root/agynt",
+                title = "Newer Local Title",
+                updatedAt = "2026-01-05T10:00:00Z",
+                createdAt = "2026-01-01T09:00:00Z",
+            ),
+        )
+        conversationStore.deleteConversation("conv-backup-only")
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv-local-only",
+                workspacePath = "/root/agynt",
+                title = "Only On Device",
+                updatedAt = "2026-01-05T12:00:00Z",
+                createdAt = "2026-01-05T12:00:00Z",
+            ),
+        )
+        workspaceManager.writeFile("USER.md", "Newer local USER.md")
+        File(workspaceManager.workspaceDir, "USER.md").setLastModified(1_800_000_000_000L)
+        workspaceManager.deleteFile("notes/backup-note.md")
+
+        backupManager.restoreFromBytes(backupBytes, "pw", RestoreMode.MERGE)
+
+        assertEquals("Newer Local Title", conversationStore.getConversation("conv-shared")?.title)
+        assertEquals("Only In Backup", conversationStore.getConversation("conv-backup-only")?.title)
+        assertEquals("Only On Device", conversationStore.getConversation("conv-local-only")?.title)
+        assertEquals("Newer local USER.md", workspaceManager.readFile("USER.md"))
+        assertEquals("From backup", workspaceManager.readFile("notes/backup-note.md"))
+    }
+
+    @Test
+    fun legacyMemoryZipRestoresMarkdownWithoutDeletingDatabaseRecords() {
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "keep-me",
+                workspacePath = "/root/agynt",
+                title = "Must Survive Legacy Import",
+                updatedAt = "2026-01-05T00:00:00Z",
+                createdAt = "2026-01-05T00:00:00Z",
+            ),
+        )
+        routineStore.upsertRoutine(
+            RoutineRecord(
+                routineId = "r-keep",
+                title = "Keep Routine",
+                prompt = "hi",
+                cronOrSchedule = "daily@08:00",
+                createdAt = "2026-01-05T00:00:00Z",
+            ),
+        )
+
+        // Build legacy unencrypted agynt-memory.zip (no manifest.json)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry("SOUL.md"))
+            zos.write("# Legacy Soul\n".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("notes/imported.md"))
+            zos.write("# Legacy Note\n".toByteArray())
+            zos.closeEntry()
+        }
+
+        val res = backupManager.restoreFromBytes(baos.toByteArray(), passphrase = null, mode = RestoreMode.OVERWRITE)
+        assertTrue(res.isLegacyMemoryZip)
+        assertEquals(2, res.restoredMemoryFiles)
+        assertNotNull(res.snapshotCreated)
+        assertEquals("# Legacy Soul\n", workspaceManager.readFile("SOUL.md"))
+        assertEquals("# Legacy Note\n", workspaceManager.readFile("notes/imported.md"))
+        // SQLite records are completely intact!
+        assertNotNull(conversationStore.getConversation("keep-me"))
+        assertEquals(1, routineStore.listRoutines().size)
+    }
+
+    @Test
+    fun rejectsPathTraversalAndCorruptedChecksumBeforeModifyingLiveData() {
+        workspaceManager.writeFile("USER.md", "Safe content")
+
+        // 1. Path traversal ZIP
+        val evilZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("../evil.md"))
+                zos.write("pwned".toByteArray())
+                zos.closeEntry()
+            }
+        }.toByteArray()
+
+        try {
+            backupManager.restoreFromBytes(evilZip, null, RestoreMode.OVERWRITE)
+            fail("Expected BackupValidationException for path traversal")
+        } catch (_: BackupValidationException) {
+            // Expected
+        }
+        assertEquals("Safe content", workspaceManager.readFile("USER.md"))
+        assertTrue(backupManager.listSnapshots().isEmpty())
+
+        // 2. Corrupted checksum in manifest
+        val (validEncrypted, _) = backupManager.createEncryptedBackupBytes("pw")
+        val validZip = BackupCrypto.decrypt(validEncrypted, "pw")
+        val corruptedZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                ZipInputStream(ByteArrayInputStream(validZip)).use { zis ->
+                    while (true) {
+                        val e = zis.nextEntry ?: break
+                        val bytes = zis.readBytes()
+                        zos.putNextEntry(ZipEntry(e.name))
+                        if (e.name == "workspace/USER.md") {
+                            zos.write("TAMPERED CONTENT".toByteArray())
+                        } else {
+                            zos.write(bytes)
+                        }
+                        zos.closeEntry()
+                        zis.closeEntry()
+                    }
+                }
+            }
+        }.toByteArray()
+        val corruptedEncrypted = BackupCrypto.encrypt(corruptedZip, "pw", fastParams)
+
+        try {
+            backupManager.restoreFromBytes(corruptedEncrypted, "pw", RestoreMode.OVERWRITE)
+            fail("Expected BackupValidationException for checksum mismatch")
+        } catch (_: BackupValidationException) {
+            // Expected
+        }
+        assertEquals("Safe content", workspaceManager.readFile("USER.md"))
+    }
+}

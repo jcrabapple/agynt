@@ -14,9 +14,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.backup.BackupSyncScheduler
+import us.snakepit.agynt.backup.RemoteBackupEntry
+import us.snakepit.agynt.backup.RestoreMode
+import us.snakepit.agynt.backup.RestoreResult
+import us.snakepit.agynt.backup.WebDavClient
+import us.snakepit.agynt.backup.WebDavCredentials
+import us.snakepit.agynt.backup.WrongPassphraseException
+import us.snakepit.agynt.service.ReminderScheduler
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
 import us.snakepit.agynt.acp.ExecutionTarget
@@ -73,14 +86,21 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val permissionRuleStore = app.permissionRuleStore
     private val remoteHostStore = app.remoteHostStore
     private val routineStore = app.routineStore
+    private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val sshKeyVault = app.sshKeyVault
     private val sshClient = app.sshClientManager
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
+    private val backupManager = app.workspaceBackupManager
+    private val webDavClient = app.webDavClient
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
+    private val backupJson = Json { ignoreUnknownKeys = true }
+
+    @Volatile
+    private var isRestoringWorkspace: Boolean = false
 
     private val localTransport = LocalProotAcpTransport(
         runtimeManager = runtimeManager,
@@ -236,6 +256,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val _backupUiState = MutableStateFlow(BackupUiState())
+    val backupUiState: StateFlow<BackupUiState> = _backupUiState.asStateFlow()
+
     // Host onboarding / TOFU state
     private val _probeInProgress = MutableStateFlow(false)
     val probeInProgress: StateFlow<Boolean> = _probeInProgress.asStateFlow()
@@ -288,6 +311,9 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         }
         app.onPushStateChanged = {
             refreshPushDistributor()
+        }
+        app.onBackupSyncFinished = {
+            viewModelScope.launch(Dispatchers.IO) { refreshBackupState() }
         }
         app.onRoutineFinished = { routineId, title, status, summary ->
             _runningRoutineIds.value = _runningRoutineIds.value - routineId
@@ -420,7 +446,10 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
             refreshMemoryFiles()
             refreshPermissionRules()
             refreshPushDistributor()
-            viewModelScope.launch(Dispatchers.IO) { refreshRoutineData() }
+            viewModelScope.launch(Dispatchers.IO) {
+                refreshRoutineData()
+                refreshBackupState()
+            }
             viewModelScope.launch { runtimeManager.refreshReadyState() }
         } else if (tab == AgyntTab.PROJECTS) {
             viewModelScope.launch(Dispatchers.IO) { refreshRemoteData() }
@@ -1650,15 +1679,301 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importMemoryZip(uri: Uri) {
+        restoreFromLocalUri(uri, passphrase = null, mode = RestoreMode.OVERWRITE)
+    }
+
+    // ── Encrypted Full-Workspace Backup, WebDAV Sync & Snapshots ────────────
+
+    fun saveWebDavConfig(
+        serverUrl: String,
+        remotePath: String,
+        username: String,
+        password: String?,
+        backupPassphrase: String?,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val count = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZip(it) }
-                    ?: throw IllegalStateException("Could not open selected zip file.")
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Imported $count memory file(s)."
-            }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
+                val cleanUrl = WebDavClient.normalizeBaseUrl(serverUrl)
+                preferences.setWebDavConfig(
+                    serverUrl = cleanUrl,
+                    remotePath = remotePath,
+                    autoSyncEnabled = autoSyncEnabled,
+                    syncIntervalHours = syncIntervalHours,
+                )
+                val existingCreds = loadWebDavCredentials()
+                val effectivePassword = password?.takeIf { it.isNotBlank() } ?: existingCreds?.password.orEmpty()
+                if (username.isNotBlank() && effectivePassword.isNotBlank()) {
+                    val encoded = backupJson.encodeToString(
+                        WebDavCredentials(username = username.trim(), password = effectivePassword),
+                    )
+                    sshKeyVault.storeKey(
+                        keyRef = AgyntPreferences.WEBDAV_VAULT_KEY_REF,
+                        privateKeyPem = encoded,
+                    )
+                }
+                if (!backupPassphrase.isNullOrBlank()) {
+                    sshKeyVault.storeKey(
+                        keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
+                        privateKeyPem = backupPassphrase,
+                    )
+                }
+                BackupSyncScheduler.syncSchedule(app, preferences)
+                refreshBackupState()
+                _statusMessage.value = "WebDAV backup settings saved."
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Could not save WebDAV settings."
+            }
         }
     }
+
+    fun testWebDavConnection(
+        serverUrl: String,
+        remotePath: String,
+        username: String,
+        password: String?,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Testing WebDAV...")
+            try {
+                val effectivePassword = password?.takeIf { it.isNotBlank() }
+                    ?: loadWebDavCredentials()?.password
+                    ?: throw IllegalStateException("Enter your WebDAV password to test connection.")
+                val res = webDavClient.testConnection(
+                    serverUrl = serverUrl,
+                    remotePath = remotePath,
+                    username = username,
+                    password = effectivePassword,
+                )
+                _statusMessage.value = res.fold(
+                    onSuccess = { "WebDAV connection succeeded." },
+                    onFailure = { it.message ?: "WebDAV connection failed." },
+                )
+            } finally {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+            }
+        }
+    }
+
+    fun backupNowToWebDav(passphraseOverride: String? = null) {
+        if (_backupUiState.value.busy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Encrypting & uploading...")
+            try {
+                val serverUrl = preferences.webdavServerUrl.value
+                val remotePath = preferences.webdavRemotePath.value
+                val creds = loadWebDavCredentials()
+                    ?: throw IllegalStateException("Configure WebDAV server credentials first.")
+                val passphrase = passphraseOverride?.takeIf { it.isNotBlank() }
+                    ?: loadSavedBackupPassphrase()
+                    ?: throw IllegalStateException("Enter a backup passphrase.")
+
+                val (encrypted, stats) = backupManager.createEncryptedBackupBytes(passphrase)
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                val fileName = "agynt-backup-$stamp${WebDavClient.BACKUP_EXTENSION}"
+                webDavClient.uploadBackup(
+                    serverUrl = serverUrl,
+                    remotePath = remotePath,
+                    fileName = fileName,
+                    data = encrypted,
+                    username = creds.username,
+                    password = creds.password,
+                )
+                preferences.markBackupSynced(System.currentTimeMillis())
+                refreshBackupState()
+                _statusMessage.value = "Encrypted backup uploaded ($fileName · ${stats.conversationCount} chats, ${stats.memoryFileCount} memory files)."
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "WebDAV backup failed."
+            } finally {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+            }
+        }
+    }
+
+    fun refreshRemoteBackups() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _backupUiState.value = _backupUiState.value.copy(
+                remoteBackupsLoading = true,
+                remoteBackupsError = null,
+            )
+            runCatching {
+                val serverUrl = preferences.webdavServerUrl.value
+                val remotePath = preferences.webdavRemotePath.value
+                val creds = loadWebDavCredentials()
+                    ?: throw IllegalStateException("WebDAV credentials not configured.")
+                webDavClient.listBackups(
+                    serverUrl = serverUrl,
+                    remotePath = remotePath,
+                    username = creds.username,
+                    password = creds.password,
+                )
+            }.onSuccess { list ->
+                _backupUiState.value = _backupUiState.value.copy(
+                    remoteBackups = list,
+                    remoteBackupsLoading = false,
+                    remoteBackupsError = null,
+                )
+            }.onFailure { err ->
+                _backupUiState.value = _backupUiState.value.copy(
+                    remoteBackupsLoading = false,
+                    remoteBackupsError = err.message ?: "Could not list WebDAV backups.",
+                )
+            }
+        }
+    }
+
+    fun restoreFromWebDav(
+        entry: RemoteBackupEntry,
+        passphrase: String,
+        mode: RestoreMode,
+    ) {
+        if (_backupUiState.value.busy) return
+        viewModelScope.launch {
+            runWorkspaceRestoreLocked("Restoring ${entry.name}...") {
+                val serverUrl = preferences.webdavServerUrl.value
+                val remotePath = preferences.webdavRemotePath.value
+                val creds = loadWebDavCredentials()
+                    ?: throw IllegalStateException("WebDAV credentials not configured.")
+                val effectivePass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
+                val bytes = webDavClient.downloadBackup(
+                    serverUrl = serverUrl,
+                    remotePath = remotePath,
+                    fileName = entry.name,
+                    username = creds.username,
+                    password = creds.password,
+                )
+                backupManager.restoreFromBytes(bytes, effectivePass, mode)
+            }
+        }
+    }
+
+    fun exportEncryptedBackup(uri: Uri, passphrase: String) {
+        if (_backupUiState.value.busy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Encrypting archive...")
+            try {
+                val stats = app.contentResolver.openOutputStream(uri)?.use { out ->
+                    backupManager.exportEncryptedBackup(out, passphrase)
+                } ?: throw IllegalStateException("Could not open export destination.")
+                _statusMessage.value = "Exported encrypted backup (${stats.conversationCount} chats, ${stats.memoryFileCount} memory files)."
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Encrypted export failed."
+            } finally {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+            }
+        }
+    }
+
+    fun restoreFromLocalUri(
+        uri: Uri,
+        passphrase: String?,
+        mode: RestoreMode,
+    ) {
+        if (_backupUiState.value.busy) return
+        viewModelScope.launch {
+            runWorkspaceRestoreLocked("Restoring backup...") {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    backupManager.restoreFromStream(input, passphrase, mode)
+                } ?: throw IllegalStateException("Could not open selected backup file.")
+            }
+        }
+    }
+
+    fun rollbackToSnapshot(snapshotId: String) {
+        if (_backupUiState.value.busy) return
+        viewModelScope.launch {
+            runWorkspaceRestoreLocked("Rolling back snapshot...") {
+                backupManager.rollbackToSnapshot(snapshotId)
+            }
+        }
+    }
+
+    fun dismissRestoredSshNotice() {
+        _backupUiState.value = _backupUiState.value.copy(hostsNeedingSshKeys = emptyList())
+    }
+
+    private suspend fun runWorkspaceRestoreLocked(
+        busyLabel: String,
+        action: () -> RestoreResult,
+    ) {
+        isRestoringWorkspace = true
+        _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = busyLabel)
+        try {
+            // Pause active sessions and writes before modifying live DB and workspace files.
+            idleReaper.cancel()
+            actionGuardBroker.cancelAll()
+            detachRemoteController(force = true)
+            detachCloudController()
+            localController.disconnectPreservingView()
+            AgyntSessionService.stop(app)
+            _activeConversationId.value = null
+            lastPersistedSignature = ""
+
+            val result = withContext(Dispatchers.IO) { action() }
+
+            // Reload all stores and reschedule background work immediately without app restart.
+            withContext(Dispatchers.IO) {
+                refreshAllData()
+                ReminderScheduler.rescheduleAllPending(app, reminderStore)
+                RoutineScheduler.rescheduleAllEnabled(app, routineStore)
+                BackupSyncScheduler.syncSchedule(app, preferences)
+                ntfySubscriber.syncWithPreferences()
+                refreshBackupState()
+            }
+
+            _backupUiState.value = _backupUiState.value.copy(
+                hostsNeedingSshKeys = result.hostsNeedingSshKeys,
+            )
+            _statusMessage.value = when {
+                result.isLegacyMemoryZip ->
+                    "Imported ${result.restoredMemoryFiles} memory file(s) from legacy archive (pre-restore snapshot saved)."
+                result.snapshotCreated == null ->
+                    "Rolled back workspace to pre-restore snapshot."
+                else -> {
+                    val modeLabel = if (result.mode == RestoreMode.MERGE) "Merged" else "Restored"
+                    val chatCount = result.stats?.conversationCount ?: _conversations.value.size
+                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files)."
+                }
+            }
+        } catch (e: WrongPassphraseException) {
+            _statusMessage.value = e.message ?: "Incorrect backup passphrase."
+        } catch (t: Throwable) {
+            _statusMessage.value = t.message ?: "Restore failed."
+        } finally {
+            isRestoringWorkspace = false
+            _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+        }
+    }
+
+    private fun refreshBackupState() {
+        val summary = runCatching { backupManager.computeSummary() }.getOrDefault(_backupUiState.value.summary)
+        val snapshots = runCatching { backupManager.listSnapshots() }.getOrDefault(emptyList())
+        val creds = loadWebDavCredentials()
+        val hasPassphrase = !loadSavedBackupPassphrase().isNullOrBlank()
+        _backupUiState.value = _backupUiState.value.copy(
+            summary = summary,
+            webdavServerUrl = preferences.webdavServerUrl.value,
+            webdavRemotePath = preferences.webdavRemotePath.value,
+            webdavUsername = creds?.username.orEmpty(),
+            hasWebdavPassword = !creds?.password.isNullOrBlank(),
+            hasSavedPassphrase = hasPassphrase,
+            webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
+            webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
+            lastSyncedAtMs = preferences.lastBackupSyncedAtMs.value,
+            snapshots = snapshots,
+        )
+    }
+
+    private fun loadWebDavCredentials(): WebDavCredentials? = runCatching {
+        val raw = sshKeyVault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem ?: return null
+        backupJson.decodeFromString<WebDavCredentials>(raw)
+    }.getOrNull()
+
+    private fun loadSavedBackupPassphrase(): String? = runCatching {
+        sshKeyVault.loadKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)?.privateKeyPem
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
 
@@ -2072,6 +2387,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         _hasNtfyToken.value = runCatching {
             !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
         }.getOrDefault(false)
+        refreshBackupState()
         AgyntWidgets.refreshAll(app)
     }
 
@@ -2096,6 +2412,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
+        if (isRestoringWorkspace) return
         val lastItemText = st.items.lastOrNull()?.let {
             when (it) {
                 is TimelineItem.AssistantMessage -> it.text
@@ -2164,6 +2481,7 @@ class AgyntViewModel(application: Application) : AndroidViewModel(application) {
         app.remoteTaskDispatcher = null
         app.onInboxChanged = null
         app.onPushStateChanged = null
+        app.onBackupSyncFinished = null
         app.onRoutineFinished = null
         app.isInteractiveChatActive = false
         voiceEngine.release()

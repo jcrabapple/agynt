@@ -28,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.backup.RemoteBackupEntry
+import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
@@ -116,6 +118,7 @@ fun AgyntShellScreen(
     upEndpoint: String?,
     upRegistrationError: String?,
     detectedPushDistributor: UnifiedPushDistributor?,
+    backupUiState: BackupUiState,
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
@@ -183,6 +186,15 @@ fun AgyntShellScreen(
     onDeleteMemoryFile: (String) -> Unit,
     onExportMemoryZip: (Uri) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
+    onSaveWebDavConfig: (String, String, String, String?, String?, Boolean, Int) -> Unit,
+    onTestWebDavConnection: (String, String, String, String?) -> Unit,
+    onBackupNow: (String?) -> Unit,
+    onRefreshRemoteBackups: () -> Unit,
+    onRestoreFromWebDav: (RemoteBackupEntry, String, RestoreMode) -> Unit,
+    onExportEncryptedBackup: (Uri, String) -> Unit,
+    onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit,
+    onRollbackSnapshot: (String) -> Unit,
+    onDismissRestoredSshNotice: () -> Unit,
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
@@ -334,6 +346,7 @@ fun AgyntShellScreen(
                 upEndpoint = upEndpoint,
                 upRegistrationError = upRegistrationError,
                 detectedPushDistributor = detectedPushDistributor,
+                backupUiState = backupUiState,
                 onSearchMemory = onSearchMemory,
                 onReadMemoryFile = onReadMemoryFile,
                 onSaveMemoryFile = onSaveMemoryFile,
@@ -341,6 +354,15 @@ fun AgyntShellScreen(
                 onDeleteMemoryFile = onDeleteMemoryFile,
                 onExportMemoryZip = onExportMemoryZip,
                 onImportMemoryZip = onImportMemoryZip,
+                onSaveWebDavConfig = onSaveWebDavConfig,
+                onTestWebDavConnection = onTestWebDavConnection,
+                onBackupNow = onBackupNow,
+                onRefreshRemoteBackups = onRefreshRemoteBackups,
+                onRestoreFromWebDav = onRestoreFromWebDav,
+                onExportEncryptedBackup = onExportEncryptedBackup,
+                onRestoreFromLocalUri = onRestoreFromLocalUri,
+                onRollbackSnapshot = onRollbackSnapshot,
+                onDismissRestoredSshNotice = onDismissRestoredSshNotice,
                 onSelectTheme = onSelectTheme,
                 onToggleKeepalive = onToggleKeepalive,
                 onSelectIdleTimeout = onSelectIdleTimeout,

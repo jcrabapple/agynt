@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
             val upEndpoint by vm.upEndpoint.collectAsState()
             val upRegistrationError by vm.upRegistrationError.collectAsState()
             val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
+            val backupUiState by vm.backupUiState.collectAsState()
 
             SideEffect {
                 val barStyle = if (themePreset.isLight) {
@@ -234,6 +235,7 @@ class MainActivity : ComponentActivity() {
                         upEndpoint = upEndpoint,
                         upRegistrationError = upRegistrationError,
                         detectedPushDistributor = detectedPushDistributor,
+                        backupUiState = backupUiState,
                         onSelectTab = vm::selectTab,
                         onNewChat = { vm.startNewConversation() },
                         onStartWithPrompt = { prompt -> vm.startNewConversation(prompt) },
@@ -315,6 +317,15 @@ class MainActivity : ComponentActivity() {
                         onDeleteMemoryFile = vm::deleteMemoryFile,
                         onExportMemoryZip = vm::exportMemoryZip,
                         onImportMemoryZip = vm::importMemoryZip,
+                        onSaveWebDavConfig = vm::saveWebDavConfig,
+                        onTestWebDavConnection = vm::testWebDavConnection,
+                        onBackupNow = vm::backupNowToWebDav,
+                        onRefreshRemoteBackups = vm::refreshRemoteBackups,
+                        onRestoreFromWebDav = vm::restoreFromWebDav,
+                        onExportEncryptedBackup = vm::exportEncryptedBackup,
+                        onRestoreFromLocalUri = vm::restoreFromLocalUri,
+                        onRollbackSnapshot = vm::rollbackToSnapshot,
+                        onDismissRestoredSshNotice = vm::dismissRestoredSshNotice,
                         onSelectTheme = vm::setThemePreset,
                         onToggleKeepalive = vm::setKeepaliveEnabled,
                         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,

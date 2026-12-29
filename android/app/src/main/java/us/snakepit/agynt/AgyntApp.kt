@@ -1,6 +1,9 @@
 package us.snakepit.agynt
 
 import android.app.Application
+import us.snakepit.agynt.backup.BackupSyncScheduler
+import us.snakepit.agynt.backup.WebDavClient
+import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
@@ -61,6 +64,13 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServer: AgyntAndroidMcpServer
         private set
+    lateinit var workspaceBackupManager: WorkspaceBackupManager
+        private set
+    lateinit var webDavClient: WebDavClient
+        private set
+
+    @Volatile
+    var onBackupSyncFinished: (() -> Unit)? = null
 
     @Volatile
     var remoteTaskDispatcher: ((hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String)? = null
@@ -95,6 +105,15 @@ class AgyntApp : Application() {
         sshClientManager = SshClientManager()
         workspaceManager = runtimeManager.workspaceManager
         preferences = AgyntPreferences(this)
+        workspaceBackupManager = WorkspaceBackupManager(
+            context = this,
+            dbHelper = dbHelper,
+            workspaceManager = workspaceManager,
+            preferences = preferences,
+            sshKeyVault = sshKeyVault,
+        )
+        webDavClient = WebDavClient()
+        BackupSyncScheduler.syncSchedule(this, preferences)
         ntfyPushSubscriber = NtfyPushSubscriber(
             context = this,
             preferences = preferences,

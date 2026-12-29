@@ -113,6 +113,11 @@
             android:enabled="true"
             android:exported="false" />
 
+        <receiver
+            android:name=".backup.BackupSyncReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <service
             android:name=".service.RoutineRunnerService"
             android:enabled="true"
