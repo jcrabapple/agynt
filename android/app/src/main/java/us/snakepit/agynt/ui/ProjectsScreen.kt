@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -122,6 +123,8 @@ fun ProjectsScreen(
     onReverifyHost: (RemoteHostRecord) -> Unit,
     onDeleteHost: (RemoteHostRecord) -> Unit,
     onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit,
+    onStartCloudChat: (String?) -> Unit,
+    onPinCloudProject: (String, String) -> Unit,
     onOpenPinnedProject: (PinnedProjectRecord) -> Unit,
     onDeletePinnedProject: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
@@ -133,6 +136,9 @@ fun ProjectsScreen(
 ) {
     val colors = AgyntTheme.colors
     var showAddHostSheet by remember { mutableStateOf(false) }
+    var showPinCloudSheet by remember { mutableStateOf(false) }
+    var cloudLabelDraft by remember { mutableStateOf("") }
+    var cloudProjectDraft by remember { mutableStateOf("") }
     var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
     var deleteHostTarget by remember { mutableStateOf<RemoteHostRecord?>(null) }
 
@@ -239,6 +245,60 @@ fun ProjectsScreen(
             }
         }
 
+        // Cloud Agents (--remote-agent)
+        item(key = "cloud_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.Rounded.CloudQueue, contentDescription = null, tint = colors.signalViolet, modifier = Modifier.size(20.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Cloud Agents", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                        Text(
+                            "Run Google-hosted `--remote-agent` repos without an SSH host.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            cloudLabelDraft = ""
+                            cloudProjectDraft = ""
+                            showPinCloudSheet = true
+                        },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text("Pin Project")
+                    }
+                    Button(
+                        onClick = { onStartCloudChat(null) },
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalViolet,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text("New Cloud Chat")
+                    }
+                }
+            }
+        }
+
         // Pinned Workspaces
         if (pinnedProjects.isNotEmpty()) {
             item(key = "pinned_card") {
@@ -266,10 +326,33 @@ fun ProjectsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(Icons.Rounded.PushPin, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = if (proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
+                                    Icons.Rounded.CloudQueue
+                                } else {
+                                    Icons.Rounded.PushPin
+                                },
+                                contentDescription = null,
+                                tint = if (proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
+                                    colors.signalViolet
+                                } else {
+                                    colors.signalEmerald
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(proj.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
-                                Text(proj.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = if (proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
+                                        "Cloud · ${proj.workspacePath.ifBlank { "default" }}"
+                                    } else {
+                                        proj.workspacePath
+                                    },
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             IconButton(
                                 onClick = { onDeletePinnedProject(proj.projectId) },
@@ -305,16 +388,88 @@ fun ProjectsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(20.dp))
+                        Icon(
+                            imageVector = if (convo.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                                Icons.Rounded.CloudQueue
+                            } else {
+                                Icons.Rounded.Terminal
+                            },
+                            contentDescription = null,
+                            tint = if (convo.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                                colors.signalViolet
+                            } else {
+                                colors.signalEmerald
+                            },
+                            modifier = Modifier.size(20.dp),
+                        )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(convo.title, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(convo.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (convo.preview.isNotBlank()) {
-                                Text(convo.preview, style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = AgyntMarkdownParser.toPlainPreview(convo.preview, 140),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showPinCloudSheet) {
+        val cloudSheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(
+            onDismissRequest = { showPinCloudSheet = false },
+            sheetState = cloudSheetState,
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Pin Cloud Project", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                OutlinedTextField(
+                    value = cloudLabelDraft,
+                    onValueChange = { cloudLabelDraft = it },
+                    label = { Text("Display label") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = cloudProjectDraft,
+                    onValueChange = { cloudProjectDraft = it },
+                    label = { Text("Remote project ID or name (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        onPinCloudProject(cloudLabelDraft, cloudProjectDraft)
+                        showPinCloudSheet = false
+                    },
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalViolet,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text("Save Cloud Project")
+                }
+                Spacer(Modifier.height(12.dp))
             }
         }
     }

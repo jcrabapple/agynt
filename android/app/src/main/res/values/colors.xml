@@ -2,4 +2,18 @@
 <resources>
     <color name="chassis_void">#050608</color>
     <color name="signal_sky">#8AB4F8</color>
+
+    <color name="widget_bg">#111217</color>
+    <color name="widget_surface">#1C1E26</color>
+    <color name="widget_hairline">#232631</color>
+    <color name="widget_ink_primary">#F3F4F8</color>
+    <color name="widget_ink_secondary">#A6ADBE</color>
+    <color name="widget_sky">#8AB4F8</color>
+    <color name="widget_sky_dim">#192840</color>
+    <color name="widget_emerald">#6DD58C</color>
+    <color name="widget_amber">#F6C358</color>
+    <color name="widget_violet">#C58AF9</color>
+    <color name="widget_violet_dim">#261B38</color>
+    <color name="widget_crimson">#F28B82</color>
+    <color name="widget_muted">#8890A4</color>
 </resources>

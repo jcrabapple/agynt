@@ -72,6 +72,36 @@ object AgyntMarkdownParser {
     private val unorderedRegex = Regex("""^\s*[-*+]\s+(.+)$""")
     private val orderedRegex = Regex("""^\s*(\d+)\.\s+(.+)$""")
     private val hrRegex = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
+    private val previewFenceLineRegex = Regex("""(?m)^\s*(?:```|~~~).*$""")
+    private val previewLinkRegex = Regex("""\[([^\]\n]+)\]\(([^\s)]+)\)""")
+    private val previewHeadingRegex = Regex("""(?m)^\s*#{1,6}\s+""")
+    private val previewQuoteRegex = Regex("""(?m)^\s*>\s?""")
+    private val previewBulletRegex = Regex("""(?m)^\s*[-*+]\s+""")
+    private val previewBoldRegex = Regex("""\*\*([^*\n]+)\*\*|__([^_\n]+)__""")
+    private val previewStrikeRegex = Regex("""~~([^~\n]+)~~""")
+    private val previewItalicRegex = Regex("""\*([^*\n]+)\*""")
+    private val previewWhitespaceRegex = Regex("""\s+""")
+
+    fun toPlainPreview(markdown: String, maxChars: Int = 160): String {
+        if (markdown.isBlank()) return ""
+        val cleaned = markdown
+            .replace("\r\n", "\n")
+            .replace(previewFenceLineRegex, " ")
+            .replace(previewLinkRegex, "$1")
+            .replace(previewHeadingRegex, "")
+            .replace(previewQuoteRegex, "")
+            .replace(previewBulletRegex, "• ")
+            .replace(previewBoldRegex) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+            .replace(previewStrikeRegex, "$1")
+            .replace(previewItalicRegex, "$1")
+            .replace("`", "")
+            .replace("**", "")
+            .replace("__", "")
+            .replace("~~", "")
+            .replace(previewWhitespaceRegex, " ")
+            .trim()
+        return cleaned.take(maxChars)
+    }
 
     fun parseBlocks(markdown: String): List<AgyntMdBlock> {
         if (markdown.isEmpty()) return emptyList()
@@ -189,33 +219,40 @@ object AgyntMarkdownParser {
 }
 
 private val inlineTokenRegex = Regex(
-    """(`[^`\n]+`)|(\[([^\]\n]+)\]\((https?://[^\s)]+)\))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)""",
+    """(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^\s)]+)\))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)""",
 )
 
 internal fun buildInlineAnnotatedString(text: String, colors: AgyntColors): AnnotatedString =
     buildAnnotatedString {
-        var cursor = 0
-        for (match in inlineTokenRegex.findAll(text)) {
-            if (match.range.first > cursor) {
-                append(text.substring(cursor, match.range.first))
-            }
-            val token = match.value
-            when {
-                token.startsWith("`") && token.endsWith("`") -> {
-                    withStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.5.sp,
-                            color = colors.inlineCodeInk,
-                            background = colors.inlineCodeBg,
-                        ),
-                    ) {
-                        append(token.substring(1, token.length - 1))
-                    }
+        appendInlineMarkdown(text, colors)
+    }
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: AgyntColors) {
+    var cursor = 0
+    for (match in inlineTokenRegex.findAll(text)) {
+        if (match.range.first > cursor) {
+            append(text.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        when {
+            token.startsWith("`") && token.endsWith("`") -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.5.sp,
+                        color = colors.inlineCodeInk,
+                        background = colors.inlineCodeBg,
+                    ),
+                ) {
+                    append(token.substring(1, token.length - 1))
                 }
-                match.groups[2] != null -> {
-                    val label = match.groupValues[3]
-                    val url = match.groupValues[4]
+            }
+            match.groups[2] != null -> {
+                val label = match.groupValues[3]
+                val url = match.groupValues[4]
+                val isWebUrl = url.startsWith("http://", ignoreCase = true) ||
+                    url.startsWith("https://", ignoreCase = true)
+                if (isWebUrl) {
                     withLink(
                         LinkAnnotation.Url(
                             url = url,
@@ -227,32 +264,45 @@ internal fun buildInlineAnnotatedString(text: String, colors: AgyntColors): Anno
                             ),
                         ),
                     ) {
+                        appendInlineMarkdown(label, colors)
+                    }
+                } else {
+                    // Render non-HTTP links (e.g. file:///root/agynt/SOUL.md) cleanly without emitting a file:// LinkAnnotation.
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.5.sp,
+                            color = colors.inlineCodeInk,
+                            background = colors.inlineCodeBg,
+                        ),
+                    ) {
                         append(label)
                     }
                 }
-                token.startsWith("**") && token.endsWith("**") -> {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                        append(token.substring(2, token.length - 2))
-                    }
-                }
-                token.startsWith("~~") && token.endsWith("~~") -> {
-                    withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.inkSecondary)) {
-                        append(token.substring(2, token.length - 2))
-                    }
-                }
-                token.startsWith("*") && token.endsWith("*") -> {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                        append(token.substring(1, token.length - 1))
-                    }
-                }
-                else -> append(token)
             }
-            cursor = match.range.last + 1
+            token.startsWith("**") && token.endsWith("**") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    appendInlineMarkdown(token.substring(2, token.length - 2), colors)
+                }
+            }
+            token.startsWith("~~") && token.endsWith("~~") -> {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.inkSecondary)) {
+                    appendInlineMarkdown(token.substring(2, token.length - 2), colors)
+                }
+            }
+            token.startsWith("*") && token.endsWith("*") -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineMarkdown(token.substring(1, token.length - 1), colors)
+                }
+            }
+            else -> append(token)
         }
-        if (cursor < text.length) {
-            append(text.substring(cursor))
-        }
+        cursor = match.range.last + 1
     }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
+    }
+}
 
 @Composable
 fun MarkdownContent(
@@ -365,7 +415,7 @@ private fun CodeFenceCard(language: String, code: String) {
             )
             Row(
                 modifier = Modifier
-                    .heightIn(min = 36.dp)
+                    .heightIn(min = 48.dp)
                     .clip(AgyntShapes.pill)
                     .clickable {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

@@ -7,6 +7,7 @@ import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PermissionRuleStore
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
+import us.snakepit.agynt.data.RoutineStore
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
@@ -18,6 +19,8 @@ import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AppForegroundTracker
+import us.snakepit.agynt.service.NtfyPushSubscriber
+import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ssh.SshClientManager
 import java.io.File
 
@@ -36,11 +39,15 @@ class AgyntApp : Application() {
         private set
     lateinit var remoteHostStore: RemoteHostStore
         private set
+    lateinit var routineStore: RoutineStore
+        private set
     lateinit var shareInboxStore: ShareInboxStore
         private set
     lateinit var sshKeyVault: SshKeyVault
         private set
     lateinit var sshClientManager: SshClientManager
+        private set
+    lateinit var ntfyPushSubscriber: NtfyPushSubscriber
         private set
     lateinit var workspaceManager: AssistantWorkspaceManager
         private set
@@ -58,6 +65,18 @@ class AgyntApp : Application() {
     @Volatile
     var remoteTaskDispatcher: ((hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String)? = null
 
+    @Volatile
+    var onInboxChanged: (() -> Unit)? = null
+
+    @Volatile
+    var onPushStateChanged: (() -> Unit)? = null
+
+    @Volatile
+    var onRoutineFinished: ((routineId: String, title: String, status: String, summary: String) -> Unit)? = null
+
+    @Volatile
+    var isInteractiveChatActive: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
         foregroundTracker = AppForegroundTracker()
@@ -70,11 +89,21 @@ class AgyntApp : Application() {
         permissionRuleStore = PermissionRuleStore(dbHelper)
         reminderStore = ReminderStore(dbHelper)
         remoteHostStore = RemoteHostStore(dbHelper)
+        routineStore = RoutineStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         sshKeyVault = SshKeyVault(File(filesDir, "vault.json"))
         sshClientManager = SshClientManager()
         workspaceManager = runtimeManager.workspaceManager
         preferences = AgyntPreferences(this)
+        ntfyPushSubscriber = NtfyPushSubscriber(
+            context = this,
+            preferences = preferences,
+            sshKeyVault = sshKeyVault,
+            routineStore = routineStore,
+            onInboxUpdated = { onInboxChanged?.invoke() },
+        )
+        UnifiedPushManager.autoConfigureIfEligible(this, preferences)
+        ntfyPushSubscriber.syncWithPreferences()
 
         actionGuardBroker = ActionGuardBroker(
             hasAllowRule = { toolName ->
@@ -83,6 +112,7 @@ class AgyntApp : Application() {
             saveAllowRule = { toolName ->
                 permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
             },
+            isInteractiveUiAvailable = { isInteractiveChatActive },
         )
         val backend = AndroidPhoneToolBackend(
             context = this,
@@ -124,6 +154,7 @@ class AgyntApp : Application() {
     }
 
     override fun onTerminate() {
+        ntfyPushSubscriber.stop()
         mcpServer.stop()
         super.onTerminate()
     }

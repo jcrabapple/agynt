@@ -1,0 +1,517 @@
+package us.snakepit.agynt.ui
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.theme.AgyntTextStyles
+import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.voice.VoiceModePhase
+import us.snakepit.agynt.voice.VoiceModeUiState
+import us.snakepit.agynt.voice.VoiceOption
+import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import java.util.Locale
+
+@Composable
+fun VoiceRecoveryBanner(
+    banner: VoiceRecoveryBannerState,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(AgyntShapes.compactRow)
+            .background(colors.signalCrimsonDim)
+            .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.compactRow)
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ErrorOutline,
+            contentDescription = null,
+            tint = colors.signalCrimson,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = banner.message,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onAction,
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text(banner.actionLabel, color = colors.signalCrimson)
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+fun VoiceModeCallPanel(
+    voiceState: VoiceModeUiState,
+    onToggleMicMuted: () -> Unit,
+    onToggleAgentMuted: () -> Unit,
+    onCycleSpeed: () -> Unit,
+    onOpenVoicePicker: () -> Unit,
+    onToggleMinimized: () -> Unit,
+    onInterruptSpeaking: () -> Unit,
+    onEndCall: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val isUserTurn = voiceState.phase == VoiceModePhase.LISTENING && voiceState.partialTranscript.isNotBlank()
+    val speakerLabel = if (isUserTurn) "You" else "Agynt"
+    val speakerAccent = when {
+        voiceState.micMuted -> colors.signalCrimson
+        isUserTurn -> colors.signalEmerald
+        voiceState.phase == VoiceModePhase.SPEAKING -> colors.signalSky
+        else -> colors.signalViolet
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "voice_pulse")
+    val idleWave by pulseTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(720), RepeatMode.Reverse),
+        label = "voice_wave",
+    )
+    val smoothRms by animateFloatAsState(
+        targetValue = voiceState.rmsLevel.coerceIn(0f, 1f),
+        animationSpec = tween(110),
+        label = "voice_rms",
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardExpressive),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clickable {
+                        if (voiceState.phase == VoiceModePhase.SPEAKING) onInterruptSpeaking()
+                    }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(speakerAccent.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isUserTurn) Icons.Rounded.Mic else Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = speakerAccent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = speakerLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = formatVoiceElapsed(voiceState.elapsedSeconds),
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkMuted,
+                    )
+                }
+            }
+
+            if (voiceState.minimized) {
+                VoiceControlCircle(
+                    icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (voiceState.micMuted) "Unmute microphone" else "Mute microphone",
+                    tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
+                    containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
+                    onClick = onToggleMicMuted,
+                )
+            }
+
+            VoiceControlCircle(
+                icon = if (voiceState.minimized) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (voiceState.minimized) "Expand voice panel" else "Minimize voice panel",
+                tint = colors.inkSecondary,
+                containerColor = colors.stratumRaised,
+                onClick = onToggleMinimized,
+            )
+
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(onClick = onEndCall),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(colors.signalCrimson)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CallEnd,
+                        contentDescription = "End voice mode",
+                        tint = colors.inkInverse,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+
+        if (!voiceState.minimized) {
+            HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        enabled = voiceState.phase == VoiceModePhase.SPEAKING,
+                        onClick = onInterruptSpeaking,
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.height(26.dp),
+                ) {
+                    val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
+                    val energy = when (voiceState.phase) {
+                        VoiceModePhase.SPEAKING -> idleWave
+                        VoiceModePhase.LISTENING -> if (voiceState.micMuted) 0.15f else maxOf(0.25f, smoothRms)
+                        VoiceModePhase.PROCESSING -> idleWave * 0.6f
+                        else -> 0.2f
+                    }
+                    multipliers.forEach { mult ->
+                        val barDp = (6f + 18f * energy * mult).dp
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(barDp)
+                                .clip(AgyntShapes.pill)
+                                .background(speakerAccent),
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val primaryLine = when {
+                        voiceState.errorMessage != null -> voiceState.errorMessage
+                        voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
+                        voiceState.phase == VoiceModePhase.SPEAKING && voiceState.lastSpokenReply.isNotBlank() ->
+                            voiceState.lastSpokenReply
+                        else -> voiceState.statusHint
+                    }
+                    Text(
+                        text = primaryLine,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val hintSub = when (voiceState.phase) {
+                        VoiceModePhase.SPEAKING -> "Tap here to interrupt and speak"
+                        VoiceModePhase.PROCESSING -> "Say \"stop\" to cancel · \"bye\" to end"
+                        else -> "Say \"bye\" to end voice chat"
+                    }
+                    Text(
+                        text = hintSub,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                VoiceControlCircle(
+                    icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (voiceState.micMuted) "Unmute microphone" else "Mute microphone",
+                    tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
+                    containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
+                    onClick = onToggleMicMuted,
+                )
+
+                VoiceControlCircle(
+                    icon = if (voiceState.agentMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                    contentDescription = if (voiceState.agentMuted) "Unmute Agynt" else "Mute Agynt",
+                    tint = if (voiceState.agentMuted) colors.signalAmber else colors.inkPrimary,
+                    containerColor = if (voiceState.agentMuted) colors.signalAmberDim else colors.stratumRaised,
+                    onClick = onToggleAgentMuted,
+                )
+
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onCycleSpeed),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(colors.stratumRaised)
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.2gx", voiceState.speed),
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+
+                VoiceControlCircle(
+                    icon = Icons.Rounded.RecordVoiceOver,
+                    contentDescription = "Choose voice",
+                    tint = colors.inkSecondary,
+                    containerColor = colors.stratumRaised,
+                    onClick = onOpenVoicePicker,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceControlCircle(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    containerColor: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(containerColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun VoicePickerSheet(
+    voices: List<VoiceOption>,
+    selectedVoiceId: String?,
+    onSelectVoice: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        contentColor = colors.inkPrimary,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Choose Agynt's voice", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                Text(
+                    text = "Tap a voice to preview and apply immediately.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            }
+
+            if (voices.isEmpty()) {
+                Text(
+                    text = "Using system default speech voice.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkMuted,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().height(260.dp),
+                ) {
+                    items(voices, key = { it.id }) { opt ->
+                        val selected = opt.id == selectedVoiceId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .background(if (selected) colors.signalSkyDim else colors.stratumRaised)
+                                .border(
+                                    1.dp,
+                                    if (selected) colors.signalSky else colors.hairline,
+                                    AgyntShapes.compactRow,
+                                )
+                                .clickable { onSelectVoice(opt.id) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = opt.displayName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (selected) colors.signalSky else colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = opt.localeTag,
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+internal fun formatVoiceElapsed(totalSeconds: Long): String {
+    val mins = totalSeconds / 60L
+    val secs = totalSeconds % 60L
+    return String.format(Locale.US, "%d:%02d", mins, secs)
+}

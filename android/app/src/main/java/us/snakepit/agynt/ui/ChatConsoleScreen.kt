@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -94,6 +95,9 @@ import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.voice.VoiceModeUiState
+import us.snakepit.agynt.voice.VoiceRecoveryAction
+import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
 sealed interface ChatDisplayEntry {
     val key: String
@@ -143,6 +147,7 @@ fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
     isProjectMode: Boolean,
+    isCloudMode: Boolean,
     projectHostLabel: String?,
     projectWorkspacePath: String?,
     projectAttachMode: RemoteAttachMode,
@@ -156,6 +161,8 @@ fun ChatConsoleScreen(
     remoteDiffError: String?,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
+    voiceState: VoiceModeUiState,
+    voiceRecoveryBanner: VoiceRecoveryBannerState?,
     onBack: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
@@ -170,6 +177,17 @@ fun ChatConsoleScreen(
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
+    onStartVoiceMode: () -> Unit,
+    onStopVoiceMode: () -> Unit,
+    onToggleVoiceMicMuted: () -> Unit,
+    onToggleVoiceAgentMuted: () -> Unit,
+    onCycleVoiceSpeed: () -> Unit,
+    onSetVoiceMinimized: (Boolean) -> Unit,
+    onSetShowVoicePicker: (Boolean) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onInterruptVoiceSpeaking: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
@@ -240,6 +258,8 @@ fun ChatConsoleScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val dotColor = when {
+                        isCloudMode && sessionState.transportState is TransportState.Connected -> colors.signalViolet
+                        isCloudMode -> colors.signalSky
                         isProjectMode && isReconnecting -> colors.signalAmber
                         isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
                         isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
@@ -249,6 +269,7 @@ fun ChatConsoleScreen(
                         else -> colors.signalAmber
                     }
                     val subtitleText = when {
+                        isCloudMode -> "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"}"
                         isProjectMode -> {
                             val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
                             val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
@@ -513,6 +534,25 @@ fun ChatConsoleScreen(
                 )
             }
 
+            voiceRecoveryBanner?.let { banner ->
+                VoiceRecoveryBanner(
+                    banner = banner,
+                    onAction = { onVoiceRecoveryAction(banner.action) },
+                    onDismiss = onDismissVoiceRecoveryBanner,
+                )
+            }
+            if (voiceState.isActive) {
+                VoiceModeCallPanel(
+                    voiceState = voiceState,
+                    onToggleMicMuted = onToggleVoiceMicMuted,
+                    onToggleAgentMuted = onToggleVoiceAgentMuted,
+                    onCycleSpeed = onCycleVoiceSpeed,
+                    onOpenVoicePicker = { onSetShowVoicePicker(true) },
+                    onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
+                    onInterruptSpeaking = onInterruptVoiceSpeaking,
+                    onEndCall = onStopVoiceMode,
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -521,7 +561,7 @@ fun ChatConsoleScreen(
                     .border(1.dp, colors.hairline, AgyntShapes.dock)
                     .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -542,6 +582,22 @@ fun ChatConsoleScreen(
                         textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
                         cursorBrush = SolidColor(colors.signalSky),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        if (voiceState.isActive) onStopVoiceMode() else onStartVoiceMode()
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (voiceState.isActive) colors.signalVioletDim else colors.stratumRaised),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = if (voiceState.isActive) "Stop Voice Mode" else "Start Voice Mode",
+                        tint = if (voiceState.isActive) colors.signalViolet else colors.inkSecondary,
                     )
                 }
 
@@ -623,6 +679,15 @@ fun ChatConsoleScreen(
             isLoading = remoteDiffLoading,
             errorMessage = remoteDiffError,
             onDismiss = { showDiffSheet = false },
+        )
+    }
+
+    if (voiceState.showVoicePicker) {
+        VoicePickerSheet(
+            voices = voiceState.availableVoices,
+            selectedVoiceId = voiceState.selectedVoiceId,
+            onSelectVoice = onSelectVoice,
+            onDismiss = { onSetShowVoicePicker(false) },
         )
     }
 

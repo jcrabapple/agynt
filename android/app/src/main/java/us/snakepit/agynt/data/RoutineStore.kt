@@ -1,0 +1,202 @@
+package us.snakepit.agynt.data
+
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+
+data class RoutineRecord(
+    val routineId: String,
+    val title: String,
+    val prompt: String,
+    val targetMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
+    val projectId: String? = null,
+    val cronOrSchedule: String,
+    val enabled: Boolean = true,
+    val requireWifi: Boolean = false,
+    val requireCharging: Boolean = false,
+    val lastRunAt: String? = null,
+    val lastStatus: String? = null,
+    val lastSummary: String? = null,
+    val lastConversationId: String? = null,
+    val createdAt: String,
+)
+
+data class InboxItemRecord(
+    val itemId: String,
+    val source: String,
+    val title: String,
+    val summaryMarkdown: String,
+    val conversationId: String? = null,
+    val isRead: Boolean = false,
+    val createdAt: String,
+) {
+    companion object {
+        const val SOURCE_ROUTINE = "routine"
+        const val SOURCE_REMOTE_HANDOFF = "remote_handoff"
+        const val SOURCE_PUSH_HOOK = "push_hook"
+    }
+}
+
+/**
+ * Thread-safe SQLite repository for local scheduled routines and the assistant inbox.
+ */
+class RoutineStore(private val dbHelper: AgyntDbHelper) {
+    private val lock = Any()
+
+    fun upsertRoutine(record: RoutineRecord) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("routine_id", record.routineId)
+            put("title", record.title.trim())
+            put("prompt", record.prompt.trim())
+            put("target_mode", record.targetMode)
+            put("project_id", record.projectId)
+            put("cron_or_schedule", record.cronOrSchedule.trim())
+            put("enabled", if (record.enabled) 1 else 0)
+            put("require_wifi", if (record.requireWifi) 1 else 0)
+            put("require_charging", if (record.requireCharging) 1 else 0)
+            put("last_run_at", record.lastRunAt)
+            put("last_status", record.lastStatus)
+            put("last_summary", record.lastSummary)
+            put("last_conversation_id", record.lastConversationId)
+            put("created_at", record.createdAt)
+        }
+        db.insertWithOnConflict("routines", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getRoutine(routineId: String): RoutineRecord? = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        db.rawQuery("SELECT * FROM routines WHERE routine_id = ? LIMIT 1", arrayOf(routineId)).use { c ->
+            if (c.moveToFirst()) c.toRoutineRecord() else null
+        }
+    }
+
+    fun listRoutines(enabledOnly: Boolean = false): List<RoutineRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val sql = if (enabledOnly) {
+            "SELECT * FROM routines WHERE enabled = 1 ORDER BY created_at DESC"
+        } else {
+            "SELECT * FROM routines ORDER BY created_at DESC"
+        }
+        val out = mutableListOf<RoutineRecord>()
+        db.rawQuery(sql, emptyArray()).use { c ->
+            while (c.moveToNext()) out.add(c.toRoutineRecord())
+        }
+        out
+    }
+
+    fun setRoutineEnabled(routineId: String, enabled: Boolean) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("enabled", if (enabled) 1 else 0)
+        }
+        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun recordRunResult(
+        routineId: String,
+        runAtIso: String,
+        status: String,
+        summary: String,
+        conversationId: String?,
+    ) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("last_run_at", runAtIso)
+            put("last_status", status)
+            put("last_summary", summary)
+            put("last_conversation_id", conversationId)
+        }
+        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun deleteRoutine(routineId: String): Boolean = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.delete("routines", "routine_id = ?", arrayOf(routineId)) > 0
+    }
+
+    fun addInboxItem(record: InboxItemRecord) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("item_id", record.itemId)
+            put("source", record.source)
+            put("title", record.title.trim())
+            put("summary_markdown", record.summaryMarkdown)
+            put("conversation_id", record.conversationId)
+            put("is_read", if (record.isRead) 1 else 0)
+            put("created_at", record.createdAt)
+        }
+        db.insertWithOnConflict("inbox_items", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun listInboxItems(unreadOnly: Boolean = false, limit: Int = 50): List<InboxItemRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val safeLimit = limit.coerceIn(1, 200)
+        val sql = if (unreadOnly) {
+            "SELECT * FROM inbox_items WHERE is_read = 0 ORDER BY created_at DESC LIMIT $safeLimit"
+        } else {
+            "SELECT * FROM inbox_items ORDER BY created_at DESC LIMIT $safeLimit"
+        }
+        val out = mutableListOf<InboxItemRecord>()
+        db.rawQuery(sql, emptyArray()).use { c ->
+            while (c.moveToNext()) out.add(c.toInboxItemRecord())
+        }
+        out
+    }
+
+    fun unreadCount(): Int = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        db.rawQuery("SELECT COUNT(*) FROM inbox_items WHERE is_read = 0", emptyArray()).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun markInboxRead(itemId: String) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply { put("is_read", 1) }
+        db.update("inbox_items", values, "item_id = ?", arrayOf(itemId))
+    }
+
+    fun markAllInboxRead() = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply { put("is_read", 1) }
+        db.update("inbox_items", values, "is_read = 0", emptyArray())
+    }
+
+    fun deleteInboxItem(itemId: String): Boolean = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.delete("inbox_items", "item_id = ?", arrayOf(itemId)) > 0
+    }
+
+    private fun Cursor.toRoutineRecord(): RoutineRecord = RoutineRecord(
+        routineId = getString(getColumnIndexOrThrow("routine_id")),
+        title = getString(getColumnIndexOrThrow("title")),
+        prompt = getString(getColumnIndexOrThrow("prompt")),
+        targetMode = getString(getColumnIndexOrThrow("target_mode")),
+        projectId = getNullableString("project_id"),
+        cronOrSchedule = getString(getColumnIndexOrThrow("cron_or_schedule")),
+        enabled = getInt(getColumnIndexOrThrow("enabled")) != 0,
+        requireWifi = getInt(getColumnIndexOrThrow("require_wifi")) != 0,
+        requireCharging = getInt(getColumnIndexOrThrow("require_charging")) != 0,
+        lastRunAt = getNullableString("last_run_at"),
+        lastStatus = getNullableString("last_status"),
+        lastSummary = getNullableString("last_summary"),
+        lastConversationId = getNullableString("last_conversation_id"),
+        createdAt = getString(getColumnIndexOrThrow("created_at")),
+    )
+
+    private fun Cursor.toInboxItemRecord(): InboxItemRecord = InboxItemRecord(
+        itemId = getString(getColumnIndexOrThrow("item_id")),
+        source = getString(getColumnIndexOrThrow("source")),
+        title = getString(getColumnIndexOrThrow("title")),
+        summaryMarkdown = getString(getColumnIndexOrThrow("summary_markdown")),
+        conversationId = getNullableString("conversation_id"),
+        isRead = getInt(getColumnIndexOrThrow("is_read")) != 0,
+        createdAt = getString(getColumnIndexOrThrow("created_at")),
+    )
+
+    private fun Cursor.getNullableString(col: String): String? {
+        val idx = getColumnIndexOrThrow(col)
+        return if (isNull(idx)) null else getString(idx)
+    }
+}

@@ -26,17 +26,25 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Upload
@@ -75,13 +83,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.service.RoutineSchedule
+import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.runtime.AgyQuotaParser
+import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.QuotaBucketSnapshot
+import us.snakepit.agynt.runtime.QuotaTier
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.IconButton
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -105,6 +125,20 @@ fun MindScreen(
     mcpPort: Int,
     enabledToolGroups: Set<PhoneToolGroup>,
     permissionRules: List<PermissionRuleRecord>,
+    routines: List<RoutineRecord>,
+    runningRoutineIds: Set<String>,
+    inboxItems: List<InboxItemRecord>,
+    unreadInboxCount: Int,
+    quotaSnapshot: AgyQuotaSnapshot?,
+    quotaRefreshing: Boolean,
+    ntfyEnabled: Boolean,
+    ntfyServerUrl: String,
+    ntfyTopic: String,
+    ntfyConnected: Boolean,
+    hasNtfyToken: Boolean,
+    upEndpoint: String?,
+    upRegistrationError: String?,
+    detectedPushDistributor: UnifiedPushDistributor?,
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: (String) -> String,
     onSaveMemoryFile: (String, String) -> Unit,
@@ -117,6 +151,20 @@ fun MindScreen(
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onRevokePermissionRule: (String) -> Unit,
+    onSaveRoutine: (String, String, String, Boolean, Boolean) -> Unit,
+    onToggleRoutineEnabled: (String, Boolean) -> Unit,
+    onDeleteRoutine: (String) -> Unit,
+    onRunRoutineNow: (String) -> Unit,
+    onOpenInboxItem: (InboxItemRecord) -> Unit,
+    onMarkInboxRead: (String) -> Unit,
+    onMarkAllInboxRead: () -> Unit,
+    onDeleteInboxItem: (String) -> Unit,
+    onSaveNtfyConfig: (Boolean, String, String, String?) -> Unit,
+    onSendTestNtfyAlert: () -> Unit,
+    onRefreshPushDistributor: () -> Unit,
+    onAutoConfigureNtfy: () -> Unit,
+    onDisconnectUnifiedPush: () -> Unit,
+    onRefreshQuota: () -> Unit,
     onSleepRuntimeNow: () -> Unit,
     onUpdateAgy: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -134,6 +182,7 @@ fun MindScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
                 exactAlarmsGranted = ReminderScheduler.canScheduleExactAlarms(context)
+                onRefreshPushDistributor()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -150,6 +199,16 @@ fun MindScreen(
     var showNewNoteDialog by remember { mutableStateOf(false) }
     var newNoteTitle by remember { mutableStateOf("") }
     var newNoteBody by remember { mutableStateOf("") }
+    var showAddRoutineSheet by remember { mutableStateOf(false) }
+    var routineTitle by remember { mutableStateOf("") }
+    var routinePrompt by remember { mutableStateOf("") }
+    var routineSchedule by remember { mutableStateOf("daily@07:30") }
+    var routineWifi by remember { mutableStateOf(false) }
+    var routineCharging by remember { mutableStateOf(false) }
+    var ntfyEnabledDraft by remember(ntfyEnabled) { mutableStateOf(ntfyEnabled) }
+    var ntfyServerDraft by remember(ntfyServerUrl) { mutableStateOf(ntfyServerUrl) }
+    var ntfyTopicDraft by remember(ntfyTopic) { mutableStateOf(ntfyTopic) }
+    var ntfyTokenDraft by remember { mutableStateOf("") }
     var showUpdateConfirm by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
 
@@ -370,6 +429,451 @@ fun MindScreen(
                         Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Import zip")
+                    }
+                }
+            }
+        }
+
+        // Account Quota
+        item(key = "quota_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                        val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
+                        Text(
+                            text = if (quotaRefreshing) "Refreshing from local agy..." else age?.let { "Synced $it" } ?: "Tap refresh to read agy usage",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    TextButton(
+                        onClick = onRefreshQuota,
+                        enabled = !quotaRefreshing,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Refresh")
+                    }
+                }
+                if (quotaSnapshot != null) {
+                    val nowMs = System.currentTimeMillis()
+                    quotaSnapshot.geminiFiveHour?.let { QuotaRow("Gemini · 5h", it, nowMs) }
+                    quotaSnapshot.geminiWeekly?.let { QuotaRow("Gemini · Weekly", it, nowMs) }
+                    quotaSnapshot.thirdPartyFiveHour?.let { QuotaRow("Claude & GPT · 5h", it, nowMs) }
+                    quotaSnapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, nowMs) }
+                }
+            }
+        }
+
+        // Inbox (Routines & Remote Push Alerts)
+        item(key = "inbox_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Inbox, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = if (unreadInboxCount > 0) "Inbox ($unreadInboxCount unread)" else "Inbox",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                    if (unreadInboxCount > 0) {
+                        TextButton(onClick = onMarkAllInboxRead, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("Mark all read", color = colors.signalSky)
+                        }
+                    }
+                }
+                if (inboxItems.isEmpty()) {
+                    Text(
+                        text = "Routine briefings and remote push alerts will appear here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    inboxItems.take(8).forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(if (item.isRead) colors.stratumRaised else colors.signalAmberDim)
+                                .clickable { onOpenInboxItem(item) }
+                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
+                                )
+                                Text(
+                                    text = AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkSecondary,
+                                    maxLines = 2,
+                                )
+                            }
+                            if (!item.isRead) {
+                                TextButton(onClick = { onMarkInboxRead(item.itemId) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("Read", color = colors.signalSky)
+                                }
+                            }
+                            IconButton(
+                                onClick = { onDeleteInboxItem(item.itemId) },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete alert", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scheduled Routines
+        item(key = "routines_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Schedule, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+                        Text("Scheduled Routines", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                    }
+                    TextButton(
+                        onClick = {
+                            routineTitle = ""
+                            routinePrompt = ""
+                            routineSchedule = "daily@07:30"
+                            routineWifi = false
+                            routineCharging = false
+                            showAddRoutineSheet = true
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add")
+                    }
+                }
+                if (routines.isEmpty()) {
+                    Text(
+                        text = "Schedule recurring check-ins like a Morning Briefing. Replies starting with [SILENT] skip notifications.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    routines.forEach { rt ->
+                        val isRunning = rt.routineId in runningRoutineIds
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                                    Text(
+                                        text = RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule) +
+                                            (if (rt.requireWifi) " · Wi-Fi" else "") +
+                                            (if (rt.requireCharging) " · Charging" else ""),
+                                        style = AgyntTextStyles.monoMicro,
+                                        color = colors.signalEmerald,
+                                    )
+                                }
+                                Switch(
+                                    checked = rt.enabled,
+                                    onCheckedChange = { onToggleRoutineEnabled(rt.routineId, it) },
+                                )
+                            }
+                            if (isRunning) {
+                                Text(
+                                    text = "Running now...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalSky,
+                                )
+                            } else if (!rt.lastSummary.isNullOrBlank()) {
+                                val displayedSummary = if (rt.lastStatus == "error") {
+                                    rt.lastSummary
+                                } else {
+                                    AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
+                                }
+                                Text(
+                                    text = "${rt.lastStatus ?: "last"}: $displayedSummary",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (rt.lastStatus == "error") colors.signalCrimson else colors.inkSecondary,
+                                    maxLines = 3,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { onRunRoutineNow(rt.routineId) },
+                                    enabled = !isRunning,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isRunning) "Running..." else "Run now")
+                                }
+                                TextButton(
+                                    onClick = { onDeleteRoutine(rt.routineId) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Delete", color = colors.signalCrimson)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remote Push Alerts (ntfy.sh / UnifiedPush)
+        item(key = "ntfy_card") {
+            val activeUpEndpoint = upEndpoint?.takeIf { it.isNotBlank() }
+            val distributorLabel = detectedPushDistributor?.label ?: "ntfy"
+            val hookSnippet = if (activeUpEndpoint != null) {
+                NtfyHookSnippetGenerator.generateUnifiedPushCurlSnippet(activeUpEndpoint)
+            } else {
+                NtfyHookSnippetGenerator.generateCurlSnippet(
+                    serverUrl = ntfyServerDraft,
+                    topic = ntfyTopicDraft,
+                    hasAuthToken = hasNtfyToken || ntfyTokenDraft.isNotBlank(),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardExpressive)
+                    .background(colors.stratumBase)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Remote Push Alerts (ntfy.sh)", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkMuted,
+                                    ),
+                            )
+                            Text(
+                                text = when {
+                                    activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
+                                    ntfyConnected -> "Connected (SSE stream)"
+                                    ntfyEnabled -> "Connecting..."
+                                    else -> "Disabled (optional)"
+                                },
+                                style = AgyntTextStyles.monoMicro,
+                                color = if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkSecondary,
+                            )
+                        }
+                    }
+                    if (activeUpEndpoint != null) {
+                        TextButton(
+                            onClick = onDisconnectUnifiedPush,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Disconnect", color = colors.signalCrimson)
+                        }
+                    } else {
+                        Switch(
+                            checked = ntfyEnabledDraft,
+                            onCheckedChange = { ntfyEnabledDraft = it },
+                        )
+                    }
+                }
+
+                if (activeUpEndpoint != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumWell)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text("Server: $ntfyServerUrl", style = AgyntTextStyles.monoMicro, color = colors.inkSecondary)
+                        Text("Topic: $ntfyTopic", style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                        Text("Endpoint: $activeUpEndpoint", style = AgyntTextStyles.monoMicro, color = colors.inkMuted)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onSendTestNtfyAlert,
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Test Alert")
+                        }
+                        OutlinedButton(
+                            onClick = onAutoConfigureNtfy,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Re-sync")
+                        }
+                    }
+                } else {
+                    if (detectedPushDistributor != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.signalSkyDim)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Detected ${detectedPushDistributor.label} on this device. Auto-configure to receive push alerts via UnifiedPush without keeping a background stream open.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.signalSky,
+                            )
+                            if (!upRegistrationError.isNullOrBlank()) {
+                                Text(
+                                    text = upRegistrationError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalCrimson,
+                                )
+                            }
+                            Button(
+                                onClick = onAutoConfigureNtfy,
+                                shape = AgyntShapes.pill,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text("Auto-configure with ${detectedPushDistributor.label}")
+                            }
+                        }
+                    } else if (!upRegistrationError.isNullOrBlank()) {
+                        Text(
+                            text = upRegistrationError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = ntfyServerDraft,
+                        onValueChange = { ntfyServerDraft = it },
+                        label = { Text("Server URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = ntfyTopicDraft,
+                        onValueChange = { ntfyTopicDraft = it },
+                        label = { Text("Topic") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = ntfyTokenDraft,
+                        onValueChange = { ntfyTokenDraft = it },
+                        label = { Text(if (hasNtfyToken) "Bearer token (saved in KeyStore — blank keeps)" else "Bearer token (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                onSaveNtfyConfig(
+                                    ntfyEnabledDraft,
+                                    ntfyServerDraft,
+                                    ntfyTopicDraft,
+                                    ntfyTokenDraft.takeIf { it.isNotBlank() },
+                                )
+                                ntfyTokenDraft = ""
+                            },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Save")
+                        }
+                        OutlinedButton(
+                            onClick = onSendTestNtfyAlert,
+                            enabled = ntfyTopicDraft.isNotBlank(),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Test Alert")
+                        }
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumWell)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (activeUpEndpoint != null) "Remote host UnifiedPush hook:" else "Remote host completion hook:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                    )
+                    Text(hookSnippet, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("ntfy hook", hookSnippet))
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy hook snippet")
                     }
                 }
             }
@@ -909,6 +1413,99 @@ fun MindScreen(
         )
     }
 
+    if (showAddRoutineSheet) {
+        val routineSheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(
+            onDismissRequest = { showAddRoutineSheet = false },
+            sheetState = routineSheetState,
+            containerColor = colors.stratumBase,
+            shape = AgyntShapes.sheetTop,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("New Scheduled Routine", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = routineTitle == "Morning Briefing",
+                        onClick = {
+                            routineTitle = "Morning Briefing"
+                            routinePrompt = "Summarize today's calendar events, reminders, and notes in /root/agynt/. Reply concisely."
+                            routineSchedule = "daily@07:30"
+                        },
+                        label = { Text("Morning Briefing") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    FilterChip(
+                        selected = routineTitle == "Evening Tidy",
+                        onClick = {
+                            routineTitle = "Evening Tidy"
+                            routinePrompt = "Review today's notes and suggest durable updates for MEMORY.md. Reply [SILENT] if nothing needs attention."
+                            routineSchedule = "daily@21:00"
+                        },
+                        label = { Text("Evening Tidy") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+                OutlinedTextField(
+                    value = routineTitle,
+                    onValueChange = { routineTitle = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = routinePrompt,
+                    onValueChange = { routinePrompt = it },
+                    label = { Text("Prompt") },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = routineSchedule,
+                    onValueChange = { routineSchedule = it },
+                    label = { Text("Schedule (daily@HH:mm, weekdays@HH:mm, every:6h)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = routineWifi,
+                        onClick = { routineWifi = !routineWifi },
+                        label = { Text("Require Wi-Fi") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    FilterChip(
+                        selected = routineCharging,
+                        onClick = { routineCharging = !routineCharging },
+                        label = { Text("Require charging") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+                Button(
+                    onClick = {
+                        onSaveRoutine(routineTitle, routinePrompt, routineSchedule, routineWifi, routineCharging)
+                        showAddRoutineSheet = false
+                    },
+                    enabled = routineTitle.isNotBlank() && routinePrompt.isNotBlank(),
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text("Save Routine")
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
     if (showUpdateConfirm) {
         AlertDialog(
             onDismissRequest = { showUpdateConfirm = false },
@@ -935,6 +1532,32 @@ fun MindScreen(
                     Text("Cancel", color = colors.inkSecondary)
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun QuotaRow(label: String, bucket: QuotaBucketSnapshot, nowMs: Long) {
+    val colors = AgyntTheme.colors
+    val tint = when (bucket.tier) {
+        QuotaTier.CRITICAL -> colors.signalCrimson
+        QuotaTier.WARNING -> colors.signalAmber
+        QuotaTier.HEALTHY -> if (label.startsWith("Claude")) colors.signalViolet else colors.signalSky
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+            Text(
+                text = "${AgyQuotaParser.formatPercent(bucket.remainingPercent)} · ${AgyQuotaParser.formatFriendlyReset(bucket.resetTimeIso, nowMs)}",
+                style = AgyntTextStyles.monoMicro,
+                color = tint,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { (bucket.remainingPercent / 100.0).toFloat().coerceIn(0f, 1f) },
+            color = tint,
+            trackColor = colors.stratumRaised,
+            modifier = Modifier.fillMaxWidth().height(6.dp),
         )
     }
 }

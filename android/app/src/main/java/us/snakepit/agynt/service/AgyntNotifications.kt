@@ -19,6 +19,7 @@ object AgyntNotifications {
     const val CHANNEL_ATTENTION = "agynt_attention"
     const val CHANNEL_REMINDERS = "agynt_reminders"
     const val NOTIF_ID_ONGOING = 1001
+    const val NOTIF_ID_ROUTINE = 1002
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -87,6 +88,38 @@ object AgyntNotifications {
         val contentIntent = PendingIntent.getActivity(
             context,
             2,
+            launchIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(R.drawable.ic_splash)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+    }
+
+    fun buildInboxNotification(
+        context: Context,
+        title: String,
+        body: String,
+        conversationId: String? = null,
+    ): Notification {
+        ensureChannels(context)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!conversationId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
+            } else {
+                putExtra(MainActivity.EXTRA_LAUNCH_ACTION, MainActivity.LAUNCH_ACTION_INBOX)
+            }
+        }
+        val reqCode = conversationId?.hashCode() ?: 3
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            reqCode,
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )

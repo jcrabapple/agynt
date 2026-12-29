@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Agynt</string>
+    <string name="tile_ask_agynt">Ask Agynt</string>
+    <string name="widget_quick_ask_label">Agynt Quick Ask</string>
+    <string name="widget_quick_ask_description">Jump into a new chat, voice mode, or Inbox alerts</string>
+    <string name="widget_active_tasks_label">Agynt Active Tasks</string>
+    <string name="widget_active_tasks_description">Recent local, SSH, and cloud conversations</string>
+    <string name="widget_quota_gauge_label">Agynt Quota Gauge</string>
+    <string name="widget_quota_gauge_description">Gemini and Claude/GPT quota limits from local agy</string>
 </resources>

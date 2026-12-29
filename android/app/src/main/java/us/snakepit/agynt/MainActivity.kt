@@ -16,23 +16,33 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import android.content.pm.PackageManager
+import android.provider.Settings
+import android.net.Uri
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ShareIntentParser
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntShellScreen
+import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.OnboardingScreen
 import us.snakepit.agynt.ui.ShareIntakeSheet
+import us.snakepit.agynt.voice.VoiceRecoveryAction
 
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
+    private var pendingLaunchAction by mutableStateOf<String?>(null)
+    private var pendingOpenConversationId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        handleShareIntent(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             val bootstrapState by vm.bootstrapState.collectAsState()
@@ -76,6 +86,22 @@ class MainActivity : ComponentActivity() {
             val remoteDiffError by vm.remoteDiffError.collectAsState()
             val remoteFiles by vm.remoteFiles.collectAsState()
             val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
+            val voiceState by vm.voiceState.collectAsState()
+            val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
+            val routines by vm.routines.collectAsState()
+            val runningRoutineIds by vm.runningRoutineIds.collectAsState()
+            val inboxItems by vm.inboxItems.collectAsState()
+            val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+            val quotaSnapshot by vm.quotaSnapshot.collectAsState()
+            val quotaRefreshing by vm.quotaRefreshing.collectAsState()
+            val ntfyEnabled by vm.ntfyEnabled.collectAsState()
+            val ntfyServerUrl by vm.ntfyServerUrl.collectAsState()
+            val ntfyTopic by vm.ntfyTopic.collectAsState()
+            val ntfyConnected by vm.ntfyConnected.collectAsState()
+            val hasNtfyToken by vm.hasNtfyToken.collectAsState()
+            val upEndpoint by vm.upEndpoint.collectAsState()
+            val upRegistrationError by vm.upRegistrationError.collectAsState()
+            val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
 
             SideEffect {
                 val barStyle = if (themePreset.isLight) {
@@ -92,6 +118,24 @@ class MainActivity : ComponentActivity() {
             val notifPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
             ) { }
+            val audioPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                if (granted) {
+                    vm.startVoiceMode()
+                }
+            }
+            val startVoiceWithPermission: () -> Unit = {
+                val granted = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    vm.startVoiceMode()
+                } else {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
 
             LaunchedEffect(bootstrapState is BootstrapState.Ready) {
                 if (
@@ -102,6 +146,33 @@ class MainActivity : ComponentActivity() {
                 ) {
                     vm.markNotificationsPrompted()
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+
+            LaunchedEffect(bootstrapState is BootstrapState.Ready, pendingLaunchAction, pendingOpenConversationId) {
+                if (bootstrapState !is BootstrapState.Ready) return@LaunchedEffect
+                val convId = pendingOpenConversationId
+                if (!convId.isNullOrBlank()) {
+                    pendingOpenConversationId = null
+                    vm.selectTab(AgyntTab.CHAT)
+                    vm.openConversation(convId)
+                }
+                val action = pendingLaunchAction
+                if (!action.isNullOrBlank()) {
+                    pendingLaunchAction = null
+                    when (action) {
+                        LAUNCH_ACTION_NEW_CHAT -> {
+                            vm.selectTab(AgyntTab.CHAT)
+                            vm.startNewConversation()
+                        }
+                        LAUNCH_ACTION_VOICE -> {
+                            vm.selectTab(AgyntTab.CHAT)
+                            startVoiceWithPermission()
+                        }
+                        LAUNCH_ACTION_INBOX -> {
+                            vm.selectTab(AgyntTab.MIND)
+                        }
+                    }
                 }
             }
 
@@ -147,6 +218,22 @@ class MainActivity : ComponentActivity() {
                         remoteDiffError = remoteDiffError,
                         remoteFiles = remoteFiles,
                         remoteFilesLoading = remoteFilesLoading,
+                        voiceState = voiceState,
+                        voiceRecoveryBanner = voiceRecoveryBanner,
+                        routines = routines,
+                        runningRoutineIds = runningRoutineIds,
+                        inboxItems = inboxItems,
+                        unreadInboxCount = unreadInboxCount,
+                        quotaSnapshot = quotaSnapshot,
+                        quotaRefreshing = quotaRefreshing,
+                        ntfyEnabled = ntfyEnabled,
+                        ntfyServerUrl = ntfyServerUrl,
+                        ntfyTopic = ntfyTopic,
+                        ntfyConnected = ntfyConnected,
+                        hasNtfyToken = hasNtfyToken,
+                        upEndpoint = upEndpoint,
+                        upRegistrationError = upRegistrationError,
+                        detectedPushDistributor = detectedPushDistributor,
                         onSelectTab = vm::selectTab,
                         onNewChat = { vm.startNewConversation() },
                         onStartWithPrompt = { prompt -> vm.startNewConversation(prompt) },
@@ -174,7 +261,48 @@ class MainActivity : ComponentActivity() {
                         onReverifyHost = vm::reverifyHost,
                         onDeleteHost = vm::deleteHost,
                         onStartHostChat = { h, p, m -> vm.startHostChat(h, p, m) },
+                        onStartCloudChat = { project -> vm.startCloudProjectChat(project) },
+                        onPinCloudProject = vm::pinCloudProject,
                         onOpenPinnedProject = vm::openPinnedProject,
+                        onStartVoiceMode = startVoiceWithPermission,
+                        onStopVoiceMode = vm::stopVoiceMode,
+                        onToggleVoiceMicMuted = vm::toggleVoiceMicMuted,
+                        onToggleVoiceAgentMuted = vm::toggleVoiceAgentMuted,
+                        onCycleVoiceSpeed = vm::cycleVoiceSpeed,
+                        onSetVoiceMinimized = vm::setVoiceMinimized,
+                        onSetShowVoicePicker = vm::setShowVoicePicker,
+                        onSelectVoice = vm::selectVoice,
+                        onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
+                        onVoiceRecoveryAction = { action ->
+                            vm.dismissVoiceRecoveryBanner()
+                            if (action == VoiceRecoveryAction.OPEN_SETTINGS) {
+                                runCatching {
+                                    startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", packageName, null),
+                                        ),
+                                    )
+                                }
+                            } else {
+                                startVoiceWithPermission()
+                            }
+                        },
+                        onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
+                        onSaveRoutine = vm::saveRoutine,
+                        onToggleRoutineEnabled = vm::toggleRoutineEnabled,
+                        onDeleteRoutine = vm::deleteRoutine,
+                        onRunRoutineNow = vm::runRoutineNow,
+                        onOpenInboxItem = vm::openInboxItem,
+                        onMarkInboxRead = vm::markInboxRead,
+                        onMarkAllInboxRead = vm::markAllInboxRead,
+                        onDeleteInboxItem = vm::deleteInboxItem,
+                        onSaveNtfyConfig = vm::saveNtfyConfig,
+                        onSendTestNtfyAlert = vm::sendTestNtfyAlert,
+                        onRefreshPushDistributor = vm::refreshPushDistributor,
+                        onAutoConfigureNtfy = vm::autoConfigureWithNtfy,
+                        onDisconnectUnifiedPush = vm::disconnectUnifiedPush,
+                        onRefreshQuota = vm::refreshQuotaUsage,
                         onDeletePinnedProject = vm::deletePinnedProject,
                         onOpenFolderBrowser = vm::openFolderBrowser,
                         onNavigateFolder = vm::navigateFolder,
@@ -229,11 +357,31 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShareIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleShareIntent(intent: Intent?) {
-        val payload = ShareIntentParser.extract(intent) ?: return
-        vm.handleIncomingShare(payload)
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val share = ShareIntentParser.extract(intent)
+        if (share != null) {
+            vm.handleIncomingShare(share)
+            return
+        }
+        intent.getStringExtra(EXTRA_OPEN_CONVERSATION_ID)?.takeIf { it.isNotBlank() }?.let {
+            pendingOpenConversationId = it
+            intent.removeExtra(EXTRA_OPEN_CONVERSATION_ID)
+        }
+        intent.getStringExtra(EXTRA_LAUNCH_ACTION)?.takeIf { it.isNotBlank() }?.let {
+            pendingLaunchAction = it
+            intent.removeExtra(EXTRA_LAUNCH_ACTION)
+        }
+    }
+
+    companion object {
+        const val EXTRA_LAUNCH_ACTION = "us.snakepit.agynt.extra.LAUNCH_ACTION"
+        const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
+        const val LAUNCH_ACTION_NEW_CHAT = "new_chat"
+        const val LAUNCH_ACTION_VOICE = "voice"
+        const val LAUNCH_ACTION_INBOX = "inbox"
     }
 }

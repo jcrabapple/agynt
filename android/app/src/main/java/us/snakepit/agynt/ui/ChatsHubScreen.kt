@@ -25,6 +25,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.AlertDialog
@@ -65,7 +67,11 @@ fun ChatsHubScreen(
     agyVersion: String,
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
+    unreadInboxCount: Int,
     onNewChat: () -> Unit,
+    onStartVoiceMode: () -> Unit,
+    onOpenInbox: () -> Unit,
+    onMarkAllInboxRead: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
@@ -119,19 +125,72 @@ fun ChatsHubScreen(
                 }
             }
 
-            Button(
-                onClick = onNewChat,
-                shape = AgyntShapes.pill,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.signalSky,
-                    contentColor = colors.inkInverse,
-                ),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                IconButton(
+                    onClick = onStartVoiceMode,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalVioletDim),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = "Start Voice Mode",
+                        tint = colors.signalViolet,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                Button(
+                    onClick = onNewChat,
+                    shape = AgyntShapes.pill,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        if (unreadInboxCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.signalAmberDim)
+                    .clickable(onClick = onOpenInbox)
+                    .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Inbox,
+                    contentDescription = null,
+                    tint = colors.signalAmber,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = if (unreadInboxCount == 1) "1 unread alert in Inbox" else "$unreadInboxCount unread alerts in Inbox",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.signalAmber,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onMarkAllInboxRead,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Mark read", color = colors.signalAmber)
+                }
             }
         }
 
@@ -319,7 +378,7 @@ private fun ConversationRowCard(
             }
             if (conversation.preview.isNotBlank()) {
                 Text(
-                    text = conversation.preview,
+                    text = AgyntMarkdownParser.toPlainPreview(conversation.preview, 160),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                     maxLines = 2,

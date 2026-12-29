@@ -230,6 +230,32 @@ class AgyntAndroidMcpServerTest {
         }
     }
 
+    @Test
+    fun deniesWithoutBlockingWhenInteractiveUiUnavailableUnlessSavedRuleExists() = runBlocking {
+        val allowRules = mutableSetOf("calendar_create_event")
+        val broker = ActionGuardBroker(
+            hasAllowRule = { it in allowRules },
+            saveAllowRule = { allowRules.add(it) },
+            isInteractiveUiAvailable = { false },
+        )
+
+        val denied = broker.requestApproval(
+            toolName = "notification_post",
+            headline = "Post notification",
+            summary = "Background test",
+            rawArgsJson = "{}",
+        )
+        assertEquals(ActionGuardDecision.DENY, denied)
+
+        val allowed = broker.requestApproval(
+            toolName = "calendar_create_event",
+            headline = "Create event",
+            summary = "Saved rule test",
+            rawArgsJson = "{}",
+        )
+        assertEquals(ActionGuardDecision.ALLOW_ALWAYS, allowed)
+    }
+
     private suspend fun waitForPending(broker: ActionGuardBroker): us.snakepit.agynt.mcp.PendingActionGuard {
         repeat(50) {
             broker.pendingGuard.value?.let { return it }

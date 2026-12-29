@@ -29,6 +29,7 @@ data class PendingActionGuard(
 class ActionGuardBroker(
     private val hasAllowRule: (toolName: String) -> Boolean,
     private val saveAllowRule: (toolName: String) -> Unit,
+    private val isInteractiveUiAvailable: () -> Boolean = { true },
 ) {
     private val mutex = Mutex()
     private val _pendingGuard = MutableStateFlow<PendingActionGuard?>(null)
@@ -45,6 +46,9 @@ class ActionGuardBroker(
     ): ActionGuardDecision {
         if (hasAllowRule(toolName)) {
             return ActionGuardDecision.ALLOW_ALWAYS
+        }
+        if (!isInteractiveUiAvailable()) {
+            return ActionGuardDecision.DENY
         }
 
         // Serialize approval cards so two concurrent Tier 2 calls never overwrite each other.

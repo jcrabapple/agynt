@@ -17,6 +17,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.acp.CloudStreamJsonParser
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.SshCryptoInit
@@ -344,7 +345,7 @@ class SshClientManager {
 
     /**
      * Runs a prompt via Antigravity's built-in persistent daemon (`agy server start`
-     * + `agy -p --server --output-format stream-json`), allowing long remote coding
+     * + `agy --server --output-format stream-json -p=<prompt>`), allowing long remote coding
      * jobs to finish on the host even if the phone disconnects.
      */
     suspend fun runDetachedServerTurn(
@@ -374,7 +375,7 @@ class SshClientManager {
                 append(REMOTE_PATH_EXPORT)
                 append("$agyCmd server start >/dev/null 2>&1 || true; ")
                 append("cd $cwdQuoted && ")
-                append("$agyCmd -p --server --output-format stream-json $convFlag${SshShellEscaper.quote(prompt)}")
+                append("$agyCmd --server --output-format stream-json $convFlag${SshShellEscaper.quote("-p=$prompt")}")
             }
             val ch = session.openChannel("exec") as ChannelExec
             channel = ch
@@ -385,20 +386,25 @@ class SshClientManager {
             ch.connect(15_000)
 
             val rawOut = StringBuilder()
+            var streamedDelta = false
+            var finalFallback: String? = null
             BufferedReader(InputStreamReader(stdout, StandardCharsets.UTF_8), 32_768).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
                     rawOut.appendLine(line)
-                    val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-                    val sid = obj["conversation_id"]?.jsonPrimitive?.contentOrNull
-                        ?: obj["session_id"]?.jsonPrimitive?.contentOrNull
-                    if (!sid.isNullOrBlank()) onSessionId(sid)
-                    val delta = obj["delta"]?.jsonPrimitive?.contentOrNull
-                        ?: obj["text"]?.jsonPrimitive?.contentOrNull
-                        ?: (obj["content"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
-                        ?: obj["result"]?.jsonPrimitive?.contentOrNull
-                    if (!delta.isNullOrBlank()) onTextDelta(delta)
+                    val ev = CloudStreamJsonParser.parseLine(line) ?: continue
+                    ev.conversationId?.takeIf { it.isNotBlank() }?.let { onSessionId(it) }
+                    if (!ev.textDelta.isNullOrEmpty()) {
+                        streamedDelta = true
+                        onTextDelta(ev.textDelta)
+                    }
+                    if (!ev.finalResponse.isNullOrBlank()) {
+                        finalFallback = ev.finalResponse
+                    }
                 }
+            }
+            if (!streamedDelta && !finalFallback.isNullOrBlank()) {
+                onTextDelta(finalFallback)
             }
 
             while (!ch.isClosed) {

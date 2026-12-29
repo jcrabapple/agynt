@@ -29,22 +29,29 @@ import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.voice.VoiceModeUiState
+import us.snakepit.agynt.voice.VoiceRecoveryAction
+import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
 enum class AgyntTab(val label: String) {
     CHAT("Chat"),
@@ -93,6 +100,22 @@ fun AgyntShellScreen(
     remoteDiffError: String?,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
+    voiceState: VoiceModeUiState,
+    voiceRecoveryBanner: VoiceRecoveryBannerState?,
+    routines: List<RoutineRecord>,
+    runningRoutineIds: Set<String>,
+    inboxItems: List<InboxItemRecord>,
+    unreadInboxCount: Int,
+    quotaSnapshot: AgyQuotaSnapshot?,
+    quotaRefreshing: Boolean,
+    ntfyEnabled: Boolean,
+    ntfyServerUrl: String,
+    ntfyTopic: String,
+    ntfyConnected: Boolean,
+    hasNtfyToken: Boolean,
+    upEndpoint: String?,
+    upRegistrationError: String?,
+    detectedPushDistributor: UnifiedPushDistributor?,
     onSelectTab: (AgyntTab) -> Unit,
     onNewChat: () -> Unit,
     onStartWithPrompt: (String) -> Unit,
@@ -120,7 +143,34 @@ fun AgyntShellScreen(
     onReverifyHost: (RemoteHostRecord) -> Unit,
     onDeleteHost: (RemoteHostRecord) -> Unit,
     onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit,
+    onStartCloudChat: (String?) -> Unit,
+    onPinCloudProject: (String, String) -> Unit,
     onOpenPinnedProject: (PinnedProjectRecord) -> Unit,
+    onStartVoiceMode: () -> Unit,
+    onStopVoiceMode: () -> Unit,
+    onToggleVoiceMicMuted: () -> Unit,
+    onToggleVoiceAgentMuted: () -> Unit,
+    onCycleVoiceSpeed: () -> Unit,
+    onSetVoiceMinimized: (Boolean) -> Unit,
+    onSetShowVoicePicker: (Boolean) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onInterruptVoiceSpeaking: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onDismissVoiceRecoveryBanner: () -> Unit,
+    onSaveRoutine: (String, String, String, Boolean, Boolean) -> Unit,
+    onToggleRoutineEnabled: (String, Boolean) -> Unit,
+    onDeleteRoutine: (String) -> Unit,
+    onRunRoutineNow: (String) -> Unit,
+    onOpenInboxItem: (InboxItemRecord) -> Unit,
+    onMarkInboxRead: (String) -> Unit,
+    onMarkAllInboxRead: () -> Unit,
+    onDeleteInboxItem: (String) -> Unit,
+    onSaveNtfyConfig: (Boolean, String, String, String?) -> Unit,
+    onSendTestNtfyAlert: () -> Unit,
+    onRefreshPushDistributor: () -> Unit,
+    onAutoConfigureNtfy: () -> Unit,
+    onDisconnectUnifiedPush: () -> Unit,
+    onRefreshQuota: () -> Unit,
     onDeletePinnedProject: (String) -> Unit,
     onOpenFolderBrowser: (RemoteHostRecord, String) -> Unit,
     onNavigateFolder: (String) -> Unit,
@@ -152,6 +202,7 @@ fun AgyntShellScreen(
             bootstrapState = bootstrapState,
             sessionState = sessionState,
             isProjectMode = activeConversationMode == ConversationRecord.MODE_PROJECT_SSH,
+            isCloudMode = activeConversationMode == ConversationRecord.MODE_PROJECT_CLOUD,
             projectHostLabel = activeHostLabel,
             projectWorkspacePath = activeWorkspacePath,
             projectAttachMode = activeAttachMode,
@@ -165,6 +216,8 @@ fun AgyntShellScreen(
             remoteDiffError = remoteDiffError,
             remoteFiles = remoteFiles,
             remoteFilesLoading = remoteFilesLoading,
+            voiceState = voiceState,
+            voiceRecoveryBanner = voiceRecoveryBanner,
             onBack = onBackToHub,
             onDraftChange = onDraftChange,
             onSendPrompt = onSendPrompt,
@@ -179,6 +232,17 @@ fun AgyntShellScreen(
             onResolvePermission = onResolvePermission,
             onResolveQuestion = onResolveQuestion,
             onResolveActionGuard = onResolveActionGuard,
+            onStartVoiceMode = onStartVoiceMode,
+            onStopVoiceMode = onStopVoiceMode,
+            onToggleVoiceMicMuted = onToggleVoiceMicMuted,
+            onToggleVoiceAgentMuted = onToggleVoiceAgentMuted,
+            onCycleVoiceSpeed = onCycleVoiceSpeed,
+            onSetVoiceMinimized = onSetVoiceMinimized,
+            onSetShowVoicePicker = onSetShowVoicePicker,
+            onSelectVoice = onSelectVoice,
+            onInterruptVoiceSpeaking = onInterruptVoiceSpeaking,
+            onVoiceRecoveryAction = onVoiceRecoveryAction,
+            onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
             onPruneBackups = onPruneBackups,
             onSignOut = onSignOut,
             onOpenMind = {
@@ -199,7 +263,11 @@ fun AgyntShellScreen(
                 agyVersion = bootstrapState.agyVersion,
                 runtimeAwake = runtimeAwake,
                 conversations = conversations,
+                unreadInboxCount = unreadInboxCount,
                 onNewChat = onNewChat,
+                onStartVoiceMode = onStartVoiceMode,
+                onOpenInbox = { onSelectTab(AgyntTab.MIND) },
+                onMarkAllInboxRead = onMarkAllInboxRead,
                 onStartWithPrompt = onStartWithPrompt,
                 onOpenConversation = onOpenConversation,
                 onTogglePin = onTogglePin,
@@ -227,6 +295,8 @@ fun AgyntShellScreen(
                 onReverifyHost = onReverifyHost,
                 onDeleteHost = onDeleteHost,
                 onStartHostChat = onStartHostChat,
+                onStartCloudChat = onStartCloudChat,
+                onPinCloudProject = onPinCloudProject,
                 onOpenPinnedProject = onOpenPinnedProject,
                 onDeletePinnedProject = onDeletePinnedProject,
                 onOpenConversation = onOpenConversation,
@@ -250,6 +320,20 @@ fun AgyntShellScreen(
                 mcpPort = mcpPort,
                 enabledToolGroups = enabledToolGroups,
                 permissionRules = permissionRules,
+                routines = routines,
+                runningRoutineIds = runningRoutineIds,
+                inboxItems = inboxItems,
+                unreadInboxCount = unreadInboxCount,
+                quotaSnapshot = quotaSnapshot,
+                quotaRefreshing = quotaRefreshing,
+                ntfyEnabled = ntfyEnabled,
+                ntfyServerUrl = ntfyServerUrl,
+                ntfyTopic = ntfyTopic,
+                ntfyConnected = ntfyConnected,
+                hasNtfyToken = hasNtfyToken,
+                upEndpoint = upEndpoint,
+                upRegistrationError = upRegistrationError,
+                detectedPushDistributor = detectedPushDistributor,
                 onSearchMemory = onSearchMemory,
                 onReadMemoryFile = onReadMemoryFile,
                 onSaveMemoryFile = onSaveMemoryFile,
@@ -262,6 +346,20 @@ fun AgyntShellScreen(
                 onSelectIdleTimeout = onSelectIdleTimeout,
                 onToggleToolGroup = onToggleToolGroup,
                 onRevokePermissionRule = onRevokePermissionRule,
+                onSaveRoutine = onSaveRoutine,
+                onToggleRoutineEnabled = onToggleRoutineEnabled,
+                onDeleteRoutine = onDeleteRoutine,
+                onRunRoutineNow = onRunRoutineNow,
+                onOpenInboxItem = onOpenInboxItem,
+                onMarkInboxRead = onMarkInboxRead,
+                onMarkAllInboxRead = onMarkAllInboxRead,
+                onDeleteInboxItem = onDeleteInboxItem,
+                onSaveNtfyConfig = onSaveNtfyConfig,
+                onSendTestNtfyAlert = onSendTestNtfyAlert,
+                onRefreshPushDistributor = onRefreshPushDistributor,
+                onAutoConfigureNtfy = onAutoConfigureNtfy,
+                onDisconnectUnifiedPush = onDisconnectUnifiedPush,
+                onRefreshQuota = onRefreshQuota,
                 onSleepRuntimeNow = onSleepRuntimeNow,
                 onUpdateAgy = onUpdateAgy,
                 onPruneBackups = onPruneBackups,

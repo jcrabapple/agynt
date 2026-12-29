@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import us.snakepit.agynt.theme.AgyntThemePreset
+import java.util.UUID
 
 enum class PhoneToolGroup(
     val storageKey: String,
@@ -32,6 +33,41 @@ class AgyntPreferences(context: Context) {
     private val _enabledToolGroups = MutableStateFlow(readEnabledToolGroups())
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
 
+    private val _ntfyEnabled = MutableStateFlow(prefs.getBoolean(KEY_NTFY_ENABLED, false))
+    val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
+
+    private val _ntfyServerUrl = MutableStateFlow(
+        prefs.getString(KEY_NTFY_SERVER_URL, DEFAULT_NTFY_SERVER_URL) ?: DEFAULT_NTFY_SERVER_URL,
+    )
+    val ntfyServerUrl: StateFlow<String> = _ntfyServerUrl.asStateFlow()
+
+    private val _ntfyTopic = MutableStateFlow(prefs.getString(KEY_NTFY_TOPIC, "").orEmpty())
+    val ntfyTopic: StateFlow<String> = _ntfyTopic.asStateFlow()
+
+    private val _upDistributorPackage = MutableStateFlow(prefs.getString(KEY_UP_DISTRIBUTOR, null))
+    val upDistributorPackage: StateFlow<String?> = _upDistributorPackage.asStateFlow()
+
+    private val _upEndpoint = MutableStateFlow(prefs.getString(KEY_UP_ENDPOINT, null))
+    val upEndpoint: StateFlow<String?> = _upEndpoint.asStateFlow()
+
+    private val _upRegistrationError = MutableStateFlow(prefs.getString(KEY_UP_ERROR, null))
+    val upRegistrationError: StateFlow<String?> = _upRegistrationError.asStateFlow()
+
+    val upAutoConfigDismissed: Boolean
+        get() = prefs.getBoolean(KEY_UP_DISMISSED, false)
+
+    private val _cachedQuotaJson = MutableStateFlow(prefs.getString(KEY_QUOTA_JSON, null))
+    val cachedQuotaJson: StateFlow<String?> = _cachedQuotaJson.asStateFlow()
+
+    private val _cachedQuotaFetchedAt = MutableStateFlow(prefs.getString(KEY_QUOTA_FETCHED_AT, null))
+    val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
+
+    private val _voiceSpeed = MutableStateFlow(prefs.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f))
+    val voiceSpeed: StateFlow<Float> = _voiceSpeed.asStateFlow()
+
+    private val _voiceId = MutableStateFlow(prefs.getString(KEY_VOICE_ID, null))
+    val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
+
     fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
         _themePreset.value = preset
@@ -53,6 +89,99 @@ class AgyntPreferences(context: Context) {
         if (enabled) updated.add(group) else updated.remove(group)
         prefs.edit().putStringSet(KEY_TOOL_GROUPS, updated.map { it.storageKey }.toSet()).apply()
         _enabledToolGroups.value = updated
+    }
+
+    fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String) {
+        val cleanUrl = serverUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
+        val cleanTopic = topic.trim().trim('/')
+        prefs.edit()
+            .putBoolean(KEY_NTFY_ENABLED, enabled)
+            .putString(KEY_NTFY_SERVER_URL, cleanUrl)
+            .putString(KEY_NTFY_TOPIC, cleanTopic)
+            .apply()
+        _ntfyEnabled.value = enabled
+        _ntfyServerUrl.value = cleanUrl
+        _ntfyTopic.value = cleanTopic
+    }
+
+    fun getUpToken(): String? = prefs.getString(KEY_UP_TOKEN, null)?.takeIf { it.isNotBlank() }
+
+    fun getOrCreateUpToken(): String {
+        getUpToken()?.let { return it }
+        val created = "agynt_${UUID.randomUUID()}"
+        prefs.edit().putString(KEY_UP_TOKEN, created).apply()
+        return created
+    }
+
+    fun setUpPendingRegistration(distributorPackage: String) {
+        prefs.edit()
+            .putString(KEY_UP_DISTRIBUTOR, distributorPackage)
+            .remove(KEY_UP_ERROR)
+            .putBoolean(KEY_UP_DISMISSED, false)
+            .apply()
+        _upDistributorPackage.value = distributorPackage
+        _upRegistrationError.value = null
+    }
+
+    fun saveUpEndpoint(endpoint: String, serverUrl: String, topic: String) {
+        val cleanEndpoint = endpoint.trim()
+        val cleanUrl = serverUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
+        val cleanTopic = topic.trim().trim('/')
+        prefs.edit()
+            .putString(KEY_UP_ENDPOINT, cleanEndpoint)
+            .putString(KEY_NTFY_SERVER_URL, cleanUrl)
+            .putString(KEY_NTFY_TOPIC, cleanTopic)
+            .putBoolean(KEY_NTFY_ENABLED, true)
+            .remove(KEY_UP_ERROR)
+            .apply()
+        _upEndpoint.value = cleanEndpoint
+        _ntfyServerUrl.value = cleanUrl
+        _ntfyTopic.value = cleanTopic
+        _ntfyEnabled.value = true
+        _upRegistrationError.value = null
+    }
+
+    fun setUpRegistrationError(error: String) {
+        val clean = error.trim().ifEmpty { "UnifiedPush registration failed." }
+        prefs.edit().putString(KEY_UP_ERROR, clean).apply()
+        _upRegistrationError.value = clean
+    }
+
+    fun clearUpRegistration(dismissAutoConfig: Boolean) {
+        val editor = prefs.edit()
+            .remove(KEY_UP_ENDPOINT)
+            .remove(KEY_UP_DISTRIBUTOR)
+            .remove(KEY_UP_ERROR)
+            .putBoolean(KEY_NTFY_ENABLED, false)
+            .putBoolean(KEY_UP_DISMISSED, dismissAutoConfig)
+        if (dismissAutoConfig) {
+            editor.remove(KEY_UP_TOKEN)
+        }
+        editor.apply()
+        _upEndpoint.value = null
+        _upDistributorPackage.value = null
+        _upRegistrationError.value = null
+        _ntfyEnabled.value = false
+    }
+
+    fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String) {
+        prefs.edit()
+            .putString(KEY_QUOTA_JSON, rawJson)
+            .putString(KEY_QUOTA_FETCHED_AT, fetchedAtIso)
+            .apply()
+        _cachedQuotaJson.value = rawJson
+        _cachedQuotaFetchedAt.value = fetchedAtIso
+    }
+
+    fun setVoiceSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 2.0f)
+        prefs.edit().putFloat(KEY_VOICE_SPEED, clamped).apply()
+        _voiceSpeed.value = clamped
+    }
+
+    fun setVoiceId(id: String?) {
+        prefs.edit().putString(KEY_VOICE_ID, id).apply()
+        _voiceId.value = id
     }
 
     var hasPromptedNotifications: Boolean
@@ -83,7 +212,21 @@ class AgyntPreferences(context: Context) {
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"
         private const val KEY_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
+        private const val KEY_NTFY_ENABLED = "ntfy_enabled"
+        private const val KEY_NTFY_SERVER_URL = "ntfy_server_url"
+        private const val KEY_NTFY_TOPIC = "ntfy_topic"
+        private const val KEY_UP_DISTRIBUTOR = "up_distributor_package"
+        private const val KEY_UP_ENDPOINT = "up_endpoint"
+        private const val KEY_UP_TOKEN = "up_token"
+        private const val KEY_UP_ERROR = "up_registration_error"
+        private const val KEY_UP_DISMISSED = "up_auto_config_dismissed"
+        private const val KEY_QUOTA_JSON = "cached_quota_json"
+        private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
+        private const val KEY_VOICE_SPEED = "voice_speed"
+        private const val KEY_VOICE_ID = "voice_id"
         const val DEFAULT_IDLE_MINUTES = 10
+        const val DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh"
+        const val NTFY_VAULT_KEY_REF = "ntfy_bearer_token"
         val DEFAULT_TOOL_GROUPS: Set<PhoneToolGroup> = setOf(
             PhoneToolGroup.DEVICE_AND_NOTES,
             PhoneToolGroup.CLIPBOARD,

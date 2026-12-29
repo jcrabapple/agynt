@@ -1,0 +1,259 @@
+package us.snakepit.agynt.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.view.View
+import android.widget.RemoteViews
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import us.snakepit.agynt.AgyntApp
+import us.snakepit.agynt.MainActivity
+import us.snakepit.agynt.R
+import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.runtime.AgyCliContract
+import us.snakepit.agynt.runtime.AgyQuotaParser
+import us.snakepit.agynt.runtime.QuotaTier
+
+object AgyntWidgets {
+    const val ACTION_REFRESH_QUOTA = "us.snakepit.agynt.widget.ACTION_REFRESH_QUOTA"
+
+    fun refreshAll(context: Context) {
+        val appCtx = context.applicationContext
+        runCatching { renderQuickAsk(appCtx) }
+        runCatching { renderActiveTasks(appCtx) }
+        runCatching { renderQuotaGauge(appCtx) }
+    }
+
+    internal fun renderQuickAsk(context: Context) {
+        val manager = AppWidgetManager.getInstance(context) ?: return
+        val ids = manager.getAppWidgetIds(ComponentName(context, QuickAskWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+
+        val app = context.applicationContext as? AgyntApp
+        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
+        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        val state = AgyntWidgetModels.buildQuickAskState(unread, convos)
+
+        val views = RemoteViews(context.packageName, R.layout.widget_quick_ask)
+        views.setTextViewText(R.id.qa_subtitle, state.subtitle)
+        views.setImageViewResource(
+            R.id.qa_status_dot,
+            if (convos.any { it.status == "awaiting_approval" }) {
+                R.drawable.widget_dot_amber
+            } else if (convos.any { it.status == "streaming" || it.status == "connecting" }) {
+                R.drawable.widget_dot_emerald
+            } else {
+                R.drawable.widget_dot_sky
+            },
+        )
+        if (state.unreadInboxCount > 0) {
+            views.setViewVisibility(R.id.qa_inbox_badge, View.VISIBLE)
+            views.setTextViewText(
+                R.id.qa_inbox_badge,
+                if (state.unreadInboxCount > 9) "9+" else state.unreadInboxCount.toString(),
+            )
+        } else {
+            views.setViewVisibility(R.id.qa_inbox_badge, View.GONE)
+        }
+
+        views.setOnClickPendingIntent(
+            R.id.qa_ask_btn,
+            activityPendingIntent(context, 9101, MainActivity.LAUNCH_ACTION_NEW_CHAT),
+        )
+        views.setOnClickPendingIntent(
+            R.id.qa_voice_btn,
+            activityPendingIntent(context, 9102, MainActivity.LAUNCH_ACTION_VOICE),
+        )
+        views.setOnClickPendingIntent(
+            R.id.qa_inbox_btn,
+            activityPendingIntent(context, 9103, MainActivity.LAUNCH_ACTION_INBOX),
+        )
+        manager.updateAppWidget(ids, views)
+    }
+
+    internal fun renderActiveTasks(context: Context) {
+        val manager = AppWidgetManager.getInstance(context) ?: return
+        val ids = manager.getAppWidgetIds(ComponentName(context, ActiveTasksWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+
+        val app = context.applicationContext as? AgyntApp
+        val convos = app?.let { runCatching { it.conversationStore.listConversations() }.getOrDefault(emptyList()) }.orEmpty()
+        val unread = app?.let { runCatching { it.routineStore.unreadCount() }.getOrDefault(0) } ?: 0
+        val state = AgyntWidgetModels.buildActiveTasksState(convos, unread)
+
+        val views = RemoteViews(context.packageName, R.layout.widget_active_tasks)
+        views.setTextViewText(R.id.at_summary, state.summaryLine)
+        views.setOnClickPendingIntent(
+            R.id.at_header,
+            activityPendingIntent(context, 9200, null),
+        )
+
+        val rowIds = listOf(
+            Triple(R.id.at_row_1, R.id.at_row_1_title, R.id.at_row_1_sub) to R.id.at_row_1_dot,
+            Triple(R.id.at_row_2, R.id.at_row_2_title, R.id.at_row_2_sub) to R.id.at_row_2_dot,
+            Triple(R.id.at_row_3, R.id.at_row_3_title, R.id.at_row_3_sub) to R.id.at_row_3_dot,
+        )
+
+        if (state.rows.isEmpty()) {
+            views.setViewVisibility(R.id.at_empty, View.VISIBLE)
+        } else {
+            views.setViewVisibility(R.id.at_empty, View.GONE)
+        }
+
+        rowIds.forEachIndexed { idx, (idsTriple, dotId) ->
+            val (rowId, titleId, subId) = idsTriple
+            val row = state.rows.getOrNull(idx)
+            if (row == null) {
+                views.setViewVisibility(rowId, View.GONE)
+            } else {
+                views.setViewVisibility(rowId, View.VISIBLE)
+                views.setTextViewText(titleId, row.title)
+                views.setTextViewText(subId, row.subtitle)
+                views.setImageViewResource(
+                    dotId,
+                    when {
+                        row.isActive -> R.drawable.widget_dot_emerald
+                        row.isRemoteOrCloud -> R.drawable.widget_dot_sky
+                        else -> R.drawable.widget_dot_muted
+                    },
+                )
+                views.setOnClickPendingIntent(
+                    rowId,
+                    conversationPendingIntent(context, 9210 + idx, row.conversationId),
+                )
+            }
+        }
+        manager.updateAppWidget(ids, views)
+    }
+
+    internal fun renderQuotaGauge(context: Context) {
+        val manager = AppWidgetManager.getInstance(context) ?: return
+        val ids = manager.getAppWidgetIds(ComponentName(context, QuotaGaugeWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+
+        val app = context.applicationContext as? AgyntApp
+        val raw = app?.preferences?.cachedQuotaJson?.value
+        val fetchedAt = app?.preferences?.cachedQuotaFetchedAt?.value
+        val snapshot = raw?.let { AgyQuotaParser.parse(it, fetchedAt) }
+        val state = AgyntWidgetModels.buildQuotaGaugeState(snapshot)
+
+        val views = RemoteViews(context.packageName, R.layout.widget_quota_gauge)
+        views.setTextViewText(R.id.qg_subtitle, state.subtitle)
+        views.setTextViewText(R.id.qg_gemini_5h_pct, state.gemini5hPct)
+        views.setTextViewText(R.id.qg_gemini_5h_reset, state.gemini5hReset)
+        views.setProgressBar(R.id.qg_gemini_5h_bar, 100, state.gemini5hProgress, false)
+        views.setTextViewText(R.id.qg_gemini_weekly_pct, state.geminiWeeklyPct)
+        views.setProgressBar(R.id.qg_gemini_weekly_bar, 100, state.geminiWeeklyProgress, false)
+        views.setTextViewText(R.id.qg_3p_5h_pct, state.thirdParty5hPct)
+        views.setProgressBar(R.id.qg_3p_5h_bar, 100, state.thirdParty5hProgress, false)
+
+        val colorRes = when (state.gemini5hTier) {
+            QuotaTier.CRITICAL -> R.color.widget_crimson
+            QuotaTier.WARNING -> R.color.widget_amber
+            QuotaTier.HEALTHY -> R.color.widget_sky
+        }
+        views.setTextColor(R.id.qg_gemini_5h_pct, context.getColor(colorRes))
+
+        val refreshIntent = Intent(context, QuotaGaugeWidgetProvider::class.java).apply {
+            action = ACTION_REFRESH_QUOTA
+        }
+        val refreshPi = PendingIntent.getBroadcast(
+            context,
+            9301,
+            refreshIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        views.setOnClickPendingIntent(R.id.qg_refresh_btn, refreshPi)
+        views.setOnClickPendingIntent(
+            R.id.qg_open_root,
+            activityPendingIntent(context, 9302, null),
+        )
+        manager.updateAppWidget(ids, views)
+    }
+
+    private fun activityPendingIntent(
+        context: Context,
+        requestCode: Int,
+        launchAction: String?,
+    ): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (launchAction != null) {
+                putExtra(MainActivity.EXTRA_LAUNCH_ACTION, launchAction)
+            }
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun conversationPendingIntent(
+        context: Context,
+        requestCode: Int,
+        conversationId: String,
+    ): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+}
+
+class QuickAskWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        AgyntWidgets.renderQuickAsk(context.applicationContext)
+    }
+}
+
+class ActiveTasksWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        AgyntWidgets.renderActiveTasks(context.applicationContext)
+    }
+}
+
+class QuotaGaugeWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        AgyntWidgets.renderQuotaGauge(context.applicationContext)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        if (intent.action != AgyntWidgets.ACTION_REFRESH_QUOTA) return
+        val app = context.applicationContext as? AgyntApp ?: return
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val res = app.runtimeManager.runProotOneShot(
+                    command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
+                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                    timeoutMs = 25_000L,
+                )
+                if (res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
+                    app.preferences.saveQuotaSnapshot(res.stdout, ConversationStore.nowIso())
+                }
+                AgyntWidgets.renderQuotaGauge(app)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
