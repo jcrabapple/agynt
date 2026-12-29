@@ -550,8 +550,11 @@ fun MindScreen(
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
                                 )
+                                val summaryPreview = remember(item.summaryMarkdown, 180) {
+                                    AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180)
+                                }
                                 Text(
-                                    text = AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180),
+                                    text = summaryPreview,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.inkSecondary,
                                     maxLines = 2,
@@ -656,7 +659,9 @@ fun MindScreen(
                                 val displayedSummary = if (rt.lastStatus == "error") {
                                     rt.lastSummary
                                 } else {
-                                    AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
+                                    remember(rt.lastSummary, 180) {
+                                        AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
+                                    }
                                 }
                                 Text(
                                     text = "${rt.lastStatus ?: "last"}: $displayedSummary",

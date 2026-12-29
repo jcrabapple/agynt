@@ -72,149 +72,572 @@ object AgyntMarkdownParser {
     private val unorderedRegex = Regex("""^\s*[-*+]\s+(.+)$""")
     private val orderedRegex = Regex("""^\s*(\d+)\.\s+(.+)$""")
     private val hrRegex = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
-    private val previewFenceLineRegex = Regex("""(?m)^\s*(?:```|~~~).*$""")
     private val previewLinkRegex = Regex("""\[([^\]\n]+)\]\(([^\s)]+)\)""")
-    private val previewHeadingRegex = Regex("""(?m)^\s*#{1,6}\s+""")
-    private val previewQuoteRegex = Regex("""(?m)^\s*>\s?""")
-    private val previewBulletRegex = Regex("""(?m)^\s*[-*+]\s+""")
     private val previewBoldRegex = Regex("""\*\*([^*\n]+)\*\*|__([^_\n]+)__""")
     private val previewStrikeRegex = Regex("""~~([^~\n]+)~~""")
     private val previewItalicRegex = Regex("""\*([^*\n]+)\*""")
-    private val previewWhitespaceRegex = Regex("""\s+""")
 
     fun toPlainPreview(markdown: String, maxChars: Int = 160): String {
-        if (markdown.isBlank()) return ""
-        val cleaned = markdown
-            .replace("\r\n", "\n")
-            .replace(previewFenceLineRegex, " ")
-            .replace(previewLinkRegex, "$1")
-            .replace(previewHeadingRegex, "")
-            .replace(previewQuoteRegex, "")
-            .replace(previewBulletRegex, "• ")
-            .replace(previewBoldRegex) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
-            .replace(previewStrikeRegex, "$1")
-            .replace(previewItalicRegex, "$1")
-            .replace("`", "")
-            .replace("**", "")
-            .replace("__", "")
-            .replace("~~", "")
-            .replace(previewWhitespaceRegex, " ")
-            .trim()
-        return cleaned.take(maxChars)
+        if (maxChars <= 0) return markdown.take(maxChars)
+        if (markdown.isEmpty()) return ""
+
+        val out = StringBuilder(minOf(maxChars + 16, markdown.length))
+        val len = markdown.length
+        var pos = 0
+
+        while (pos < len && out.length < maxChars) {
+            var lineEnd = pos
+            while (lineEnd < len) {
+                val c = markdown[lineEnd]
+                if (c == '\n' || c == '\r') break
+                lineEnd++
+            }
+            val nextPos = when {
+                lineEnd >= len -> len
+                markdown[lineEnd] == '\r' && lineEnd + 1 < len && markdown[lineEnd + 1] == '\n' -> lineEnd + 2
+                else -> lineEnd + 1
+            }
+
+            // Skip leading whitespace within the line
+            var firstNonWs = pos
+            while (firstNonWs < lineEnd && markdown[firstNonWs].isWhitespace()) {
+                firstNonWs++
+            }
+
+            if (firstNonWs < lineEnd) {
+                val isFence = (lineEnd - firstNonWs >= 3) && (
+                    (markdown[firstNonWs] == '`' && markdown[firstNonWs + 1] == '`' && markdown[firstNonWs + 2] == '`') ||
+                        (markdown[firstNonWs] == '~' && markdown[firstNonWs + 1] == '~' && markdown[firstNonWs + 2] == '~')
+                    )
+                if (!isFence) {
+                    val remaining = maxChars - out.length
+                    // Bound giant single-line inputs to a safe window past the remaining preview budget
+                    val windowLimit = maxOf(remaining * 4, 512)
+                    val effectiveEnd = if (lineEnd - pos > windowLimit) {
+                        findBoundedLineEnd(markdown, pos, lineEnd, pos + windowLimit)
+                    } else {
+                        lineEnd
+                    }
+                    val cleanedLine = cleanPreviewLine(markdown.substring(pos, effectiveEnd))
+                    appendCollapsedWhitespace(out, cleanedLine, maxChars)
+                }
+            }
+            pos = nextPos
+        }
+
+        return if (out.length <= maxChars) out.toString() else out.substring(0, maxChars)
+    }
+
+    private fun findBoundedLineEnd(text: String, lineStart: Int, lineEnd: Int, target: Int): Int {
+        var idx = minOf(target, lineEnd)
+        // Avoid slicing inside an open Markdown link [label](url)
+        val openBracket = text.lastIndexOf('[', idx - 1)
+        if (openBracket >= lineStart) {
+            val closeParen = text.indexOf(')', openBracket)
+            if (closeParen in idx until lineEnd) {
+                idx = closeParen + 1
+            }
+        }
+        // Advance to next whitespace so we don't split a token mid-delimiter
+        while (idx < lineEnd && !text[idx].isWhitespace()) {
+            idx++
+        }
+        return idx
+    }
+
+    private fun cleanPreviewLine(rawLine: String): String {
+        var line = rawLine
+        if (line.contains("](")) {
+            line = previewLinkRegex.replace(line, "$1")
+        }
+        var start = 0
+        val len = line.length
+        while (start < len && line[start].isWhitespace()) start++
+        // Heading prefix: ^\s*#{1,6}\s+
+        if (start < len && line[start] == '#') {
+            var h = start
+            while (h < len && h - start < 6 && line[h] == '#') h++
+            if (h < len && line[h].isWhitespace()) {
+                var ws = h
+                while (ws < len && line[ws].isWhitespace()) ws++
+                line = line.substring(ws)
+                start = 0
+                while (start < line.length && line[start].isWhitespace()) start++
+            }
+        }
+        // Quote prefix: ^\s*>\s?
+        if (start < line.length && line[start] == '>') {
+            var q = start + 1
+            if (q < line.length && line[q].isWhitespace()) q++
+            line = line.substring(q)
+            start = 0
+            while (start < line.length && line[start].isWhitespace()) start++
+        }
+        // Bullet prefix: ^\s*[-*+]\s+
+        if (start < line.length && (line[start] == '-' || line[start] == '*' || line[start] == '+')) {
+            val afterMarker = start + 1
+            if (afterMarker < line.length && line[afterMarker].isWhitespace()) {
+                var ws = afterMarker
+                while (ws < line.length && line[ws].isWhitespace()) ws++
+                line = "• " + line.substring(ws)
+            }
+        }
+        if (line.contains("**") || line.contains("__")) {
+            line = previewBoldRegex.replace(line) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+        }
+        if (line.contains("~~")) {
+            line = previewStrikeRegex.replace(line, "$1")
+        }
+        if (line.contains('*')) {
+            line = previewItalicRegex.replace(line, "$1")
+        }
+        if (line.contains('`')) line = line.replace("`", "")
+        if (line.contains("**")) line = line.replace("**", "")
+        if (line.contains("__")) line = line.replace("__", "")
+        if (line.contains("~~")) line = line.replace("~~", "")
+        return line
+    }
+
+    private fun appendCollapsedWhitespace(out: StringBuilder, text: String, maxChars: Int) {
+        var i = 0
+        val len = text.length
+        while (i < len && out.length < maxChars) {
+            while (i < len && text[i].isWhitespace()) i++
+            if (i >= len) break
+            if (out.isNotEmpty()) {
+                out.append(' ')
+                if (out.length >= maxChars) break
+            }
+            while (i < len && !text[i].isWhitespace() && out.length < maxChars) {
+                out.append(text[i])
+                i++
+            }
+        }
     }
 
     fun parseBlocks(markdown: String): List<AgyntMdBlock> {
         if (markdown.isEmpty()) return emptyList()
-        val lines = markdown.replace("\r\n", "\n").lines()
-        val blocks = mutableListOf<AgyntMdBlock>()
+        return parseBlocksInternal(markdown, startOffset = 0).blocks.map { it.block }
+    }
+
+    internal data class ParsedLine(
+        val text: String,
+        val startOffset: Int,
+        val nextOffset: Int,
+        val hasCompleteTerminator: Boolean,
+    )
+
+    internal data class ParsedBlockSpan(
+        val block: AgyntMdBlock,
+        val startOffset: Int,
+        val endOffset: Int,
+        val firstLineTerminated: Boolean,
+        val lastLineTerminated: Boolean,
+        val followedByCompletedBlankLine: Boolean,
+        val afterBlankOffset: Int,
+    )
+
+    internal data class ParsedBlocksResult(
+        val blocks: List<ParsedBlockSpan>,
+        val leadingCompletedBlankEndOffset: Int,
+    )
+
+    internal fun parseBlocksInternal(markdown: String, startOffset: Int): ParsedBlocksResult {
+        if (startOffset >= markdown.length) {
+            return ParsedBlocksResult(emptyList(), startOffset)
+        }
+        val lines = scanLines(markdown, startOffset)
+        val spans = mutableListOf<ParsedBlockSpan>()
         var i = 0
+        var leadingCompletedBlankEnd = startOffset
 
         while (i < lines.size) {
-            val line = lines[i]
+            val lineObj = lines[i]
+            val line = lineObj.text
             val trimmed = line.trimStart()
 
             // Fenced code block (tolerant of unclosed streaming fences)
             if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                val blockStart = lineObj.startOffset
+                val firstTerminated = lineObj.hasCompleteTerminator
                 val marker = trimmed.take(3)
                 val lang = trimmed.drop(3).trim()
                 val codeLines = mutableListOf<String>()
                 var closed = false
+                var lastLine = lineObj
                 i++
                 while (i < lines.size) {
-                    if (lines[i].trimStart().startsWith(marker)) {
+                    lastLine = lines[i]
+                    if (lines[i].text.trimStart().startsWith(marker)) {
                         closed = true
                         i++
                         break
                     }
-                    codeLines.add(lines[i])
+                    codeLines.add(lines[i].text)
                     i++
                 }
-                blocks.add(
-                    AgyntMdBlock.CodeFence(
-                        language = lang,
-                        code = codeLines.joinToString("\n"),
-                        isClosed = closed,
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.CodeFence(
+                            language = lang,
+                            code = codeLines.joinToString("\n"),
+                            isClosed = closed,
+                        ),
+                        startOffset = blockStart,
+                        endOffset = lastLine.nextOffset,
+                        firstLineTerminated = firstTerminated,
+                        lastLineTerminated = lastLine.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
                     ),
                 )
                 continue
             }
 
             if (trimmed.isBlank()) {
+                if (spans.isEmpty() && lineObj.hasCompleteTerminator) {
+                    leadingCompletedBlankEnd = lineObj.nextOffset
+                }
                 i++
                 continue
             }
 
-            if (hrRegex.matches(line)) {
-                blocks.add(AgyntMdBlock.Rule)
-                i++
+            if (isHrCandidate(trimmed) && hrRegex.matches(line)) {
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i + 1, lineObj.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.Rule,
+                        startOffset = lineObj.startOffset,
+                        endOffset = lineObj.nextOffset,
+                        firstLineTerminated = lineObj.hasCompleteTerminator,
+                        lastLineTerminated = lineObj.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
+                    ),
+                )
                 continue
             }
 
-            headingRegex.matchEntire(trimmed)?.let { m ->
-                blocks.add(AgyntMdBlock.Heading(level = m.groupValues[1].length, text = m.groupValues[2].trim()))
-                i++
-                continue
+            if (isHeadingCandidate(trimmed)) {
+                headingRegex.matchEntire(trimmed)?.let { m ->
+                    val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i + 1, lineObj.nextOffset)
+                    i = afterBlank.nextIndex
+                    spans.add(
+                        ParsedBlockSpan(
+                            block = AgyntMdBlock.Heading(level = m.groupValues[1].length, text = m.groupValues[2].trim()),
+                            startOffset = lineObj.startOffset,
+                            endOffset = lineObj.nextOffset,
+                            firstLineTerminated = lineObj.hasCompleteTerminator,
+                            lastLineTerminated = lineObj.hasCompleteTerminator,
+                            followedByCompletedBlankLine = hasBlank,
+                            afterBlankOffset = afterBlank.completedBlankEndOffset,
+                        ),
+                    )
+                    continue
+                }
             }
 
             if (trimmed.startsWith(">")) {
+                val blockStart = lineObj.startOffset
+                val firstTerminated = lineObj.hasCompleteTerminator
                 val quoteLines = mutableListOf<String>()
-                while (i < lines.size && lines[i].trimStart().startsWith(">")) {
-                    quoteLines.add(lines[i].trimStart().removePrefix(">").trimStart())
+                var lastLine = lineObj
+                while (i < lines.size && lines[i].text.trimStart().startsWith(">")) {
+                    lastLine = lines[i]
+                    quoteLines.add(lines[i].text.trimStart().removePrefix(">").trimStart())
                     i++
                 }
-                blocks.add(AgyntMdBlock.BlockQuote(quoteLines.joinToString("\n")))
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.BlockQuote(quoteLines.joinToString("\n")),
+                        startOffset = blockStart,
+                        endOffset = lastLine.nextOffset,
+                        firstLineTerminated = firstTerminated,
+                        lastLineTerminated = lastLine.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
+                    ),
+                )
                 continue
             }
 
-            unorderedRegex.matchEntire(line)?.let {
-                val items = mutableListOf<String>()
-                while (i < lines.size) {
-                    val m = unorderedRegex.matchEntire(lines[i]) ?: break
-                    items.add(m.groupValues[1].trim())
-                    i++
+            if (isUnorderedCandidate(trimmed)) {
+                unorderedRegex.matchEntire(line)?.let {
+                    val blockStart = lineObj.startOffset
+                    val firstTerminated = lineObj.hasCompleteTerminator
+                    val items = mutableListOf<String>()
+                    var lastLine = lineObj
+                    while (i < lines.size) {
+                        val m = unorderedRegex.matchEntire(lines[i].text) ?: break
+                        lastLine = lines[i]
+                        items.add(m.groupValues[1].trim())
+                        i++
+                    }
+                    val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                    i = afterBlank.nextIndex
+                    spans.add(
+                        ParsedBlockSpan(
+                            block = AgyntMdBlock.ListBlock(ordered = false, items = items),
+                            startOffset = blockStart,
+                            endOffset = lastLine.nextOffset,
+                            firstLineTerminated = firstTerminated,
+                            lastLineTerminated = lastLine.hasCompleteTerminator,
+                            followedByCompletedBlankLine = hasBlank,
+                            afterBlankOffset = afterBlank.completedBlankEndOffset,
+                        ),
+                    )
+                    continue
                 }
-                blocks.add(AgyntMdBlock.ListBlock(ordered = false, items = items))
-                continue
             }
 
-            orderedRegex.matchEntire(line)?.let { first ->
-                val startNum = first.groupValues[1].toIntOrNull() ?: 1
-                val items = mutableListOf<String>()
-                while (i < lines.size) {
-                    val m = orderedRegex.matchEntire(lines[i]) ?: break
-                    items.add(m.groupValues[2].trim())
-                    i++
+            if (isOrderedCandidate(trimmed)) {
+                orderedRegex.matchEntire(line)?.let { first ->
+                    val blockStart = lineObj.startOffset
+                    val firstTerminated = lineObj.hasCompleteTerminator
+                    val startNum = first.groupValues[1].toIntOrNull() ?: 1
+                    val items = mutableListOf<String>()
+                    var lastLine = lineObj
+                    while (i < lines.size) {
+                        val m = orderedRegex.matchEntire(lines[i].text) ?: break
+                        lastLine = lines[i]
+                        items.add(m.groupValues[2].trim())
+                        i++
+                    }
+                    val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                    i = afterBlank.nextIndex
+                    spans.add(
+                        ParsedBlockSpan(
+                            block = AgyntMdBlock.ListBlock(ordered = true, items = items, startNumber = startNum),
+                            startOffset = blockStart,
+                            endOffset = lastLine.nextOffset,
+                            firstLineTerminated = firstTerminated,
+                            lastLineTerminated = lastLine.hasCompleteTerminator,
+                            followedByCompletedBlankLine = hasBlank,
+                            afterBlankOffset = afterBlank.completedBlankEndOffset,
+                        ),
+                    )
+                    continue
                 }
-                blocks.add(AgyntMdBlock.ListBlock(ordered = true, items = items, startNumber = startNum))
-                continue
             }
 
             // Paragraph until blank line or next structural token
+            val blockStart = lineObj.startOffset
+            val firstTerminated = lineObj.hasCompleteTerminator
             val paraLines = mutableListOf<String>()
+            var lastLine = lineObj
             while (i < lines.size) {
-                val cur = lines[i]
+                val cur = lines[i].text
                 val curTrim = cur.trimStart()
                 if (curTrim.isBlank() ||
                     curTrim.startsWith("```") ||
                     curTrim.startsWith("~~~") ||
                     curTrim.startsWith(">") ||
-                    hrRegex.matches(cur) ||
-                    headingRegex.matches(curTrim) ||
-                    unorderedRegex.matches(cur) ||
-                    orderedRegex.matches(cur)
+                    (isHrCandidate(curTrim) && hrRegex.matches(cur)) ||
+                    (isHeadingCandidate(curTrim) && headingRegex.matches(curTrim)) ||
+                    (isUnorderedCandidate(curTrim) && unorderedRegex.matches(cur)) ||
+                    (isOrderedCandidate(curTrim) && orderedRegex.matches(cur))
                 ) {
                     break
                 }
+                lastLine = lines[i]
                 paraLines.add(cur)
                 i++
             }
             if (paraLines.isNotEmpty()) {
-                blocks.add(AgyntMdBlock.Paragraph(paraLines.joinToString("\n")))
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.Paragraph(paraLines.joinToString("\n")),
+                        startOffset = blockStart,
+                        endOffset = lastLine.nextOffset,
+                        firstLineTerminated = firstTerminated,
+                        lastLineTerminated = lastLine.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
+                    ),
+                )
             } else {
                 i++
             }
         }
-        return blocks
+        return ParsedBlocksResult(spans, leadingCompletedBlankEnd)
+    }
+
+    private fun isHrCandidate(trimmed: String): Boolean =
+        trimmed.length >= 3 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '_')
+
+    private fun isHeadingCandidate(trimmed: String): Boolean =
+        trimmed.isNotEmpty() && trimmed[0] == '#'
+
+    private fun isUnorderedCandidate(trimmed: String): Boolean =
+        trimmed.length >= 2 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+')
+
+    private fun isOrderedCandidate(trimmed: String): Boolean =
+        trimmed.length >= 3 && trimmed[0] in '0'..'9'
+
+    private data class TrailingBlanks(
+        val nextIndex: Int,
+        val completedBlankEndOffset: Int,
+    )
+
+    private fun consumeTrailingBlanks(
+        lines: List<ParsedLine>,
+        startIndex: Int,
+        fallbackOffset: Int,
+    ): Pair<Boolean, TrailingBlanks> {
+        var idx = startIndex
+        var hasCompletedBlank = false
+        var completedEnd = fallbackOffset
+        while (idx < lines.size && lines[idx].text.isBlank()) {
+            if (lines[idx].hasCompleteTerminator) {
+                hasCompletedBlank = true
+                completedEnd = lines[idx].nextOffset
+            }
+            idx++
+        }
+        return hasCompletedBlank to TrailingBlanks(idx, completedEnd)
+    }
+
+    private fun scanLines(markdown: String, startOffset: Int): List<ParsedLine> {
+        val len = markdown.length
+        val result = ArrayList<ParsedLine>()
+        var pos = startOffset
+        var endedWithTerminator = false
+
+        while (pos < len) {
+            var lineEnd = pos
+            while (lineEnd < len) {
+                val c = markdown[lineEnd]
+                if (c == '\n' || c == '\r') break
+                lineEnd++
+            }
+            if (lineEnd >= len) {
+                result.add(
+                    ParsedLine(
+                        text = markdown.substring(pos, len),
+                        startOffset = pos,
+                        nextOffset = len,
+                        hasCompleteTerminator = false,
+                    ),
+                )
+                endedWithTerminator = false
+                break
+            }
+            val isCrLf = markdown[lineEnd] == '\r' && lineEnd + 1 < len && markdown[lineEnd + 1] == '\n'
+            val nextPos = if (isCrLf) lineEnd + 2 else lineEnd + 1
+            // A trailing '\r' at the very end of the string may become '\r\n' on the next streaming chunk.
+            val completeTerminator = markdown[lineEnd] == '\n' || isCrLf || lineEnd + 1 < len
+            result.add(
+                ParsedLine(
+                    text = markdown.substring(pos, lineEnd),
+                    startOffset = pos,
+                    nextOffset = nextPos,
+                    hasCompleteTerminator = completeTerminator,
+                ),
+            )
+            pos = nextPos
+            endedWithTerminator = true
+        }
+
+        // Match CharSequence.lines() which emits a trailing empty line after a final line terminator.
+        if (endedWithTerminator) {
+            result.add(
+                ParsedLine(
+                    text = "",
+                    startOffset = len,
+                    nextOffset = len,
+                    hasCompleteTerminator = false,
+                ),
+            )
+        }
+        return result
+    }
+}
+
+/**
+ * Stateful append-aware incremental Markdown block parser.
+ * Retains closed prefix blocks when [markdown] extends the previous input and
+ * re-parses only from the last open block boundary, falling back to a full parse
+ * on non-append edits.
+ */
+class IncrementalMarkdownParser {
+    private var lastMarkdown: String = ""
+    private var stableBlocks: MutableList<AgyntMdBlock> = mutableListOf()
+    private var stableEndOffset: Int = 0
+    private var lastBlocks: List<AgyntMdBlock> = emptyList()
+
+    fun update(markdown: String): List<AgyntMdBlock> {
+        if (markdown == lastMarkdown) return lastBlocks
+        if (markdown.isEmpty()) {
+            reset()
+            return emptyList()
+        }
+
+        val isAppend = lastMarkdown.isNotEmpty() &&
+            markdown.length >= lastMarkdown.length &&
+            markdown.startsWith(lastMarkdown)
+        if (!isAppend) {
+            reset()
+        }
+
+        val parsed = AgyntMarkdownParser.parseBlocksInternal(markdown, stableEndOffset)
+        val spans = parsed.blocks
+
+        if (spans.isEmpty()) {
+            if (parsed.leadingCompletedBlankEndOffset > stableEndOffset) {
+                stableEndOffset = parsed.leadingCompletedBlankEndOffset
+            }
+            lastMarkdown = markdown
+            lastBlocks = if (stableBlocks.isEmpty()) emptyList() else stableBlocks.toList()
+            return lastBlocks
+        }
+
+        var frozenCount = 0
+        for (j in spans.indices) {
+            val span = spans[j]
+            val isSelfClosed = when (val b = span.block) {
+                is AgyntMdBlock.Heading, AgyntMdBlock.Rule -> span.lastLineTerminated
+                is AgyntMdBlock.CodeFence -> b.isClosed && span.lastLineTerminated
+                else -> false
+            }
+            val isFollowedByStableBoundary = span.followedByCompletedBlankLine ||
+                (j < spans.lastIndex && spans[j + 1].firstLineTerminated)
+
+            if (isSelfClosed || isFollowedByStableBoundary) {
+                stableBlocks.add(span.block)
+                stableEndOffset = if (span.followedByCompletedBlankLine) {
+                    span.afterBlankOffset
+                } else {
+                    span.endOffset
+                }
+                frozenCount++
+            } else {
+                break
+            }
+        }
+
+        val combined = ArrayList<AgyntMdBlock>(stableBlocks.size + (spans.size - frozenCount))
+        combined.addAll(stableBlocks)
+        for (j in frozenCount until spans.size) {
+            combined.add(spans[j].block)
+        }
+
+        lastMarkdown = markdown
+        lastBlocks = combined
+        return combined
+    }
+
+    private fun reset() {
+        lastMarkdown = ""
+        stableBlocks = mutableListOf()
+        stableEndOffset = 0
+        lastBlocks = emptyList()
     }
 }
 
@@ -222,12 +645,20 @@ private val inlineTokenRegex = Regex(
     """(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^\s)]+)\))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)""",
 )
 
-internal fun buildInlineAnnotatedString(text: String, colors: AgyntColors): AnnotatedString =
-    buildAnnotatedString {
+internal var onInlineSpanBuiltForTest: ((String) -> Unit)? = null
+
+internal fun buildInlineAnnotatedString(text: String, colors: AgyntColors): AnnotatedString {
+    onInlineSpanBuiltForTest?.invoke(text)
+    return buildAnnotatedString {
         appendInlineMarkdown(text, colors)
     }
+}
 
 private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: AgyntColors) {
+    if (!hasInlineMarkdownTrigger(text)) {
+        append(text)
+        return
+    }
     var cursor = 0
     for (match in inlineTokenRegex.findAll(text)) {
         if (match.range.first > cursor) {
@@ -304,13 +735,23 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: A
     }
 }
 
+private fun hasInlineMarkdownTrigger(text: String): Boolean {
+    for (i in text.indices) {
+        when (text[i]) {
+            '`', '[', '*', '~' -> return true
+        }
+    }
+    return false
+}
+
 @Composable
 fun MarkdownContent(
     markdown: String,
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
-    val blocks = remember(markdown) { AgyntMarkdownParser.parseBlocks(markdown) }
+    val parser = remember { IncrementalMarkdownParser() }
+    val blocks = remember(markdown) { parser.update(markdown) }
 
     SelectionContainer(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -322,15 +763,21 @@ fun MarkdownContent(
                             2 -> MaterialTheme.typography.titleMedium
                             else -> MaterialTheme.typography.labelLarge
                         }
+                        val annotatedText = remember(block.text, colors) {
+                            buildInlineAnnotatedString(block.text, colors)
+                        }
                         Text(
-                            text = buildInlineAnnotatedString(block.text, colors),
+                            text = annotatedText,
                             style = style,
                             color = colors.inkPrimary,
                         )
                     }
                     is AgyntMdBlock.Paragraph -> {
+                        val annotatedText = remember(block.text, colors) {
+                            buildInlineAnnotatedString(block.text, colors)
+                        }
                         Text(
-                            text = buildInlineAnnotatedString(block.text, colors),
+                            text = annotatedText,
                             style = AgyntTextStyles.bodyProse,
                             color = colors.inkPrimary,
                         )
@@ -339,6 +786,9 @@ fun MarkdownContent(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             block.items.forEachIndexed { idx, item ->
                                 val prefix = if (block.ordered) "${block.startNumber + idx}." else "•"
+                                val annotatedItem = remember(item, colors) {
+                                    buildInlineAnnotatedString(item, colors)
+                                }
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.padding(start = 4.dp),
@@ -349,7 +799,7 @@ fun MarkdownContent(
                                         color = colors.inkSecondary,
                                     )
                                     Text(
-                                        text = buildInlineAnnotatedString(item, colors),
+                                        text = annotatedItem,
                                         style = AgyntTextStyles.bodyProse,
                                         color = colors.inkPrimary,
                                         modifier = Modifier.weight(1f),
@@ -359,6 +809,9 @@ fun MarkdownContent(
                         }
                     }
                     is AgyntMdBlock.BlockQuote -> {
+                        val annotatedText = remember(block.text, colors) {
+                            buildInlineAnnotatedString(block.text, colors)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -373,7 +826,7 @@ fun MarkdownContent(
                                 color = colors.signalSky,
                             )
                             Text(
-                                text = buildInlineAnnotatedString(block.text, colors),
+                                text = annotatedText,
                                 style = AgyntTextStyles.bodyProse.copy(fontStyle = FontStyle.Italic),
                                 color = colors.inkSecondary,
                                 modifier = Modifier.weight(1f),

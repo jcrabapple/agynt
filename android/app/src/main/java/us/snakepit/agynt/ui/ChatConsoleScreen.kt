@@ -141,7 +141,6 @@ fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
     return out
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ChatConsoleScreen(
     bootstrapState: BootstrapState.Ready,
@@ -191,6 +190,116 @@ fun ChatConsoleScreen(
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
+) {
+    ChatConsoleScreenContent(
+        bootstrapState = bootstrapState,
+        sessionState = sessionState,
+        isProjectMode = isProjectMode,
+        isCloudMode = isCloudMode,
+        projectHostLabel = projectHostLabel,
+        projectWorkspacePath = projectWorkspacePath,
+        projectAttachMode = projectAttachMode,
+        isReconnecting = isReconnecting,
+        runtimeAwake = runtimeAwake,
+        bootstrapLogs = bootstrapLogs,
+        pendingActionGuard = pendingActionGuard,
+        remoteDiffText = remoteDiffText,
+        remoteDiffLoading = remoteDiffLoading,
+        remoteDiffError = remoteDiffError,
+        remoteFiles = remoteFiles,
+        remoteFilesLoading = remoteFilesLoading,
+        voiceState = voiceState,
+        voiceRecoveryBanner = voiceRecoveryBanner,
+        onBack = onBack,
+        onAppendFileMention = { filePath ->
+            val prefix = if (draftText.isEmpty() || draftText.endsWith(" ")) "" else " "
+            onDraftChange("$draftText$prefix@$filePath ")
+        },
+        onNewChat = onNewChat,
+        onOpenConversation = onOpenConversation,
+        onReconnectRemote = onReconnectRemote,
+        onToggleAttachMode = onToggleAttachMode,
+        onFetchRemoteDiff = onFetchRemoteDiff,
+        onFetchRemoteFiles = onFetchRemoteFiles,
+        onSelectConfigOption = onSelectConfigOption,
+        onResolvePermission = onResolvePermission,
+        onResolveQuestion = onResolveQuestion,
+        onResolveActionGuard = onResolveActionGuard,
+        onStopVoiceMode = onStopVoiceMode,
+        onToggleVoiceMicMuted = onToggleVoiceMicMuted,
+        onToggleVoiceAgentMuted = onToggleVoiceAgentMuted,
+        onCycleVoiceSpeed = onCycleVoiceSpeed,
+        onSetVoiceMinimized = onSetVoiceMinimized,
+        onSetShowVoicePicker = onSetShowVoicePicker,
+        onSelectVoice = onSelectVoice,
+        onInterruptVoiceSpeaking = onInterruptVoiceSpeaking,
+        onVoiceRecoveryAction = onVoiceRecoveryAction,
+        onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
+        onPruneBackups = onPruneBackups,
+        onSignOut = onSignOut,
+        onOpenMind = onOpenMind,
+        composer = { isStreaming, voiceActive ->
+            ChatComposerBar(
+                draftText = draftText,
+                isStreaming = isStreaming,
+                voiceActive = voiceActive,
+                onDraftChange = onDraftChange,
+                onSendPrompt = onSendPrompt,
+                onCancelTurn = onCancelTurn,
+                onStartVoiceMode = onStartVoiceMode,
+                onStopVoiceMode = onStopVoiceMode,
+            )
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ChatConsoleScreenContent(
+    bootstrapState: BootstrapState.Ready,
+    sessionState: SessionUiState,
+    isProjectMode: Boolean,
+    isCloudMode: Boolean,
+    projectHostLabel: String?,
+    projectWorkspacePath: String?,
+    projectAttachMode: RemoteAttachMode,
+    isReconnecting: Boolean,
+    runtimeAwake: Boolean,
+    bootstrapLogs: List<String>,
+    pendingActionGuard: PendingActionGuard?,
+    remoteDiffText: String,
+    remoteDiffLoading: Boolean,
+    remoteDiffError: String?,
+    remoteFiles: List<String>,
+    remoteFilesLoading: Boolean,
+    voiceState: VoiceModeUiState,
+    voiceRecoveryBanner: VoiceRecoveryBannerState?,
+    onBack: () -> Unit,
+    onAppendFileMention: (String) -> Unit,
+    onNewChat: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+    onReconnectRemote: () -> Unit,
+    onToggleAttachMode: () -> Unit,
+    onFetchRemoteDiff: () -> Unit,
+    onFetchRemoteFiles: (String) -> Unit,
+    onSelectConfigOption: (String, String) -> Unit,
+    onResolvePermission: (String, PermissionDecision, String?) -> Unit,
+    onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
+    onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
+    onStopVoiceMode: () -> Unit,
+    onToggleVoiceMicMuted: () -> Unit,
+    onToggleVoiceAgentMuted: () -> Unit,
+    onCycleVoiceSpeed: () -> Unit,
+    onSetVoiceMinimized: (Boolean) -> Unit,
+    onSetShowVoicePicker: (Boolean) -> Unit,
+    onSelectVoice: (String) -> Unit,
+    onInterruptVoiceSpeaking: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onDismissVoiceRecoveryBanner: () -> Unit,
+    onPruneBackups: () -> Unit,
+    onSignOut: () -> Unit,
+    onOpenMind: () -> Unit,
+    composer: @Composable (isStreaming: Boolean, voiceActive: Boolean) -> Unit,
 ) {
     val colors = AgyntTheme.colors
     var showMenu by remember { mutableStateOf(false) }
@@ -553,90 +662,7 @@ fun ChatConsoleScreen(
                     onEndCall = onStopVoiceMode,
                 )
             }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.dock)
-                    .background(colors.stratumBase)
-                    .border(1.dp, colors.hairline, AgyntShapes.dock)
-                    .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp, max = 140.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draftText.isEmpty()) {
-                        Text(
-                            text = "Message Agynt...",
-                            style = AgyntTextStyles.bodyProse,
-                            color = colors.inkMuted,
-                        )
-                    }
-                    BasicTextField(
-                        value = draftText,
-                        onValueChange = onDraftChange,
-                        textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
-                        cursorBrush = SolidColor(colors.signalSky),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        if (voiceState.isActive) onStopVoiceMode() else onStartVoiceMode()
-                    },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(if (voiceState.isActive) colors.signalVioletDim else colors.stratumRaised),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = if (voiceState.isActive) "Stop Voice Mode" else "Start Voice Mode",
-                        tint = if (voiceState.isActive) colors.signalViolet else colors.inkSecondary,
-                    )
-                }
-
-                if (isStreaming) {
-                    IconButton(
-                        onClick = onCancelTurn,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(colors.signalCrimsonDim),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = "Stop",
-                            tint = colors.signalCrimson,
-                        )
-                    }
-                } else {
-                    IconButton(
-                        onClick = {
-                            val text = draftText.trim()
-                            if (text.isNotEmpty()) {
-                                onSendPrompt(text)
-                            }
-                        },
-                        enabled = draftText.isNotBlank(),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(if (draftText.isNotBlank()) colors.signalSky else colors.stratumRaised),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ArrowUpward,
-                            contentDescription = "Send",
-                            tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
-                        )
-                    }
-                }
-            }
+            composer(isStreaming, voiceState.isActive)
         }
     }
 
@@ -738,8 +764,7 @@ fun ChatConsoleScreen(
                                     .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
                                     .clickable {
-                                        val prefix = if (draftText.isEmpty() || draftText.endsWith(" ")) "" else " "
-                                        onDraftChange("$draftText$prefix@$filePath ")
+                                        onAppendFileMention(filePath)
                                         showFilePickerSheet = false
                                     }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -753,6 +778,104 @@ fun ChatConsoleScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ChatComposerBar(
+    draftText: String,
+    isStreaming: Boolean,
+    voiceActive: Boolean,
+    onDraftChange: (String) -> Unit,
+    onSendPrompt: (String) -> Unit,
+    onCancelTurn: () -> Unit,
+    onStartVoiceMode: () -> Unit,
+    onStopVoiceMode: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.dock)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.dock)
+            .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp, max = 140.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (draftText.isEmpty()) {
+                Text(
+                    text = "Message Agynt...",
+                    style = AgyntTextStyles.bodyProse,
+                    color = colors.inkMuted,
+                )
+            }
+            BasicTextField(
+                value = draftText,
+                onValueChange = onDraftChange,
+                textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
+                cursorBrush = SolidColor(colors.signalSky),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        IconButton(
+            onClick = {
+                if (voiceActive) onStopVoiceMode() else onStartVoiceMode()
+            },
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(if (voiceActive) colors.signalVioletDim else colors.stratumRaised),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = if (voiceActive) "Stop Voice Mode" else "Start Voice Mode",
+                tint = if (voiceActive) colors.signalViolet else colors.inkSecondary,
+            )
+        }
+
+        if (isStreaming) {
+            IconButton(
+                onClick = onCancelTurn,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(colors.signalCrimsonDim),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Stop,
+                    contentDescription = "Stop",
+                    tint = colors.signalCrimson,
+                )
+            }
+        } else {
+            IconButton(
+                onClick = {
+                    val text = draftText.trim()
+                    if (text.isNotEmpty()) {
+                        onSendPrompt(text)
+                    }
+                },
+                enabled = draftText.isNotBlank(),
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(if (draftText.isNotBlank()) colors.signalSky else colors.stratumRaised),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ArrowUpward,
+                    contentDescription = "Send",
+                    tint = if (draftText.isNotBlank()) colors.inkInverse else colors.inkMuted,
+                )
             }
         }
     }

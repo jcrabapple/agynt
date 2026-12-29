@@ -377,8 +377,11 @@ private fun ConversationRowCard(
                 )
             }
             if (conversation.preview.isNotBlank()) {
+                val previewText = remember(conversation.preview, 160) {
+                    AgyntMarkdownParser.toPlainPreview(conversation.preview, 160)
+                }
                 Text(
-                    text = AgyntMarkdownParser.toPlainPreview(conversation.preview, 160),
+                    text = previewText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                     maxLines = 2,
