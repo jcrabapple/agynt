@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -37,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
@@ -44,19 +48,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.data.McpServerRecord
@@ -72,7 +77,7 @@ import us.snakepit.agynt.theme.AgyntTheme
 
 private data class SecretKeyValueRow(
     val key: String = "",
-    val value: String = "",
+    val valueState: TextFieldState = TextFieldState(),
     val revealed: Boolean = false,
 )
 
@@ -405,18 +410,28 @@ private fun McpServerEditorSheet(
     var endpointUrl by remember(existing?.serverId) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
     var command by remember(existing?.serverId) { mutableStateOf(existing?.command.orEmpty()) }
     var argsText by remember(existing?.serverId) { mutableStateOf(formatCommandArgs(existing?.args.orEmpty())) }
-    var bearerToken by remember(existing?.serverId) { mutableStateOf(initialSecret.bearerToken.orEmpty()) }
+    val bearerTokenState = rememberTextFieldState(initialSecret.bearerToken.orEmpty())
     var bearerRevealed by remember(existing?.serverId) { mutableStateOf(false) }
     var showDeleteConfirm by remember(existing?.serverId) { mutableStateOf(false) }
 
+    LaunchedEffect(bearerTokenState) {
+        snapshotFlow { bearerTokenState.text.toString() }
+            .drop(1)
+            .collect { onClearTestResult() }
+    }
+
     val headerRows = remember(existing?.serverId) {
         mutableStateListOf<SecretKeyValueRow>().apply {
-            initialSecret.headers.forEach { (k, v) -> add(SecretKeyValueRow(key = k, value = v, revealed = false)) }
+            initialSecret.headers.forEach { (k, v) ->
+                add(SecretKeyValueRow(key = k, valueState = TextFieldState(initialText = v), revealed = false))
+            }
         }
     }
     val envRows = remember(existing?.serverId) {
         mutableStateListOf<SecretKeyValueRow>().apply {
-            initialSecret.env.forEach { (k, v) -> add(SecretKeyValueRow(key = k, value = v, revealed = false)) }
+            initialSecret.env.forEach { (k, v) ->
+                add(SecretKeyValueRow(key = k, valueState = TextFieldState(initialText = v), revealed = false))
+            }
         }
     }
 
@@ -434,17 +449,17 @@ private fun McpServerEditorSheet(
         endpointUrl = endpointUrl.trim(),
         command = command.trim(),
         args = parseCommandArgs(argsText),
-        bearerToken = bearerToken,
+        bearerToken = bearerTokenState.text.toString(),
         headers = headerRows
             .mapNotNull { row ->
                 val k = row.key.trim()
-                if (k.isEmpty()) null else k to row.value
+                if (k.isEmpty()) null else k to row.valueState.text.toString()
             }
             .toMap(linkedMapOf()),
         env = envRows
             .mapNotNull { row ->
                 val k = row.key.trim()
-                if (k.isEmpty()) null else k to row.value
+                if (k.isEmpty()) null else k to row.valueState.text.toString()
             }
             .toMap(linkedMapOf()),
         enabled = existing?.enabled ?: true,
@@ -561,15 +576,10 @@ private fun McpServerEditorSheet(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = bearerToken,
-                    onValueChange = {
-                        bearerToken = it
-                        onClearTestResult()
-                    },
+                OutlinedSecureTextField(
+                    state = bearerTokenState,
                     label = { Text("Bearer Token (optional, Keystore-encrypted)") },
-                    singleLine = true,
-                    visualTransformation = if (bearerRevealed) VisualTransformation.None else PasswordVisualTransformation(),
+                    textObfuscationMode = if (bearerRevealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
                         IconButton(onClick = { bearerRevealed = !bearerRevealed }) {
                             Icon(
@@ -729,6 +739,11 @@ private fun SecretKeyValueEditorSection(
             }
         }
         rows.forEachIndexed { idx, row ->
+            LaunchedEffect(row.valueState) {
+                snapshotFlow { row.valueState.text.toString() }
+                    .drop(1)
+                    .collect { onMutated() }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -744,15 +759,10 @@ private fun SecretKeyValueEditorSection(
                     singleLine = true,
                     modifier = Modifier.weight(0.42f),
                 )
-                OutlinedTextField(
-                    value = row.value,
-                    onValueChange = {
-                        rows[idx] = row.copy(value = it)
-                        onMutated()
-                    },
+                OutlinedSecureTextField(
+                    state = row.valueState,
                     label = { Text(valueLabel) },
-                    singleLine = true,
-                    visualTransformation = if (row.revealed) VisualTransformation.None else PasswordVisualTransformation(),
+                    textObfuscationMode = if (row.revealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
                         IconButton(onClick = { rows[idx] = row.copy(revealed = !row.revealed) }) {
                             Icon(

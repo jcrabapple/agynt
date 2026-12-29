@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -42,6 +44,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
@@ -49,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,8 +61,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.backup.PortablePreferences
@@ -548,12 +550,18 @@ private fun WebDavConfigSheet(
     var serverUrl by remember(state.webdavServerUrl) { mutableStateOf(state.webdavServerUrl) }
     var remotePath by remember(state.webdavRemotePath) { mutableStateOf(state.webdavRemotePath) }
     var username by remember(state.webdavUsername) { mutableStateOf(state.webdavUsername) }
-    var password by remember { mutableStateOf("") }
-    var backupPassphrase by remember { mutableStateOf("") }
+    val passwordState = rememberTextFieldState()
+    val backupPassphraseState = rememberTextFieldState()
+    val password = passwordState.text.toString()
+    val backupPassphrase = backupPassphraseState.text.toString()
     var autoSyncEnabled by remember(state.webdavAutoSyncEnabled) { mutableStateOf(state.webdavAutoSyncEnabled) }
     var intervalHours by remember(state.webdavSyncIntervalHours) { mutableIntStateOf(state.webdavSyncIntervalHours) }
     var showSecrets by remember { mutableStateOf(false) }
     var configError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(backupPassphrase) {
+        if (backupPassphrase.isNotEmpty()) configError = null
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -607,14 +615,12 @@ private fun WebDavConfigSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
+            OutlinedSecureTextField(
+                state = passwordState,
                 label = {
                     Text(if (state.hasWebdavPassword) "Password / App Token (leave blank to keep)" else "Password / App Token")
                 },
-                singleLine = true,
-                visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
+                textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                 trailingIcon = {
                     IconButton(
                         onClick = { showSecrets = !showSecrets },
@@ -628,12 +634,8 @@ private fun WebDavConfigSheet(
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = backupPassphrase,
-                onValueChange = {
-                    backupPassphrase = it
-                    configError = null
-                },
+            OutlinedSecureTextField(
+                state = backupPassphraseState,
                 label = {
                     Text(
                         if (state.hasSavedPassphrase) {
@@ -643,8 +645,7 @@ private fun WebDavConfigSheet(
                         },
                     )
                 },
-                singleLine = true,
-                visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
+                textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -754,9 +755,14 @@ private fun RestoreBackupSheet(
 ) {
     val colors = AgyntTheme.colors
     var mode by remember { mutableStateOf(RestoreMode.OVERWRITE) }
-    var passphrase by remember { mutableStateOf("") }
+    val passphraseState = rememberTextFieldState()
+    val passphrase = passphraseState.text.toString()
     var showPass by remember { mutableStateOf(false) }
     var passphraseError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(passphrase) {
+        if (passphrase.isNotEmpty()) passphraseError = null
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -839,12 +845,8 @@ private fun RestoreBackupSheet(
                     }
                 }
 
-                OutlinedTextField(
-                    value = passphrase,
-                    onValueChange = {
-                        passphrase = it
-                        passphraseError = null
-                    },
+                OutlinedSecureTextField(
+                    state = passphraseState,
                     label = {
                         Text(
                             if (state.hasSavedPassphrase) {
@@ -858,8 +860,7 @@ private fun RestoreBackupSheet(
                     supportingText = passphraseError?.let { msg ->
                         { Text(msg, color = colors.signalCrimson) }
                     },
-                    singleLine = true,
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    textObfuscationMode = if (showPass) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
                         IconButton(
                             onClick = { showPass = !showPass },
@@ -949,8 +950,10 @@ private fun PassphrasePromptDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var passphrase by remember { mutableStateOf("") }
-    var confirmPass by remember { mutableStateOf("") }
+    val passphraseState = rememberTextFieldState()
+    val confirmPassState = rememberTextFieldState()
+    val passphrase = passphraseState.text.toString()
+    val confirmPass = confirmPassState.text.toString()
     var showPass by remember { mutableStateOf(false) }
 
     val mismatch = requireConfirmation && confirmPass.isNotEmpty() && passphrase != confirmPass
@@ -966,12 +969,10 @@ private fun PassphrasePromptDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(description, style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
-                OutlinedTextField(
-                    value = passphrase,
-                    onValueChange = { passphrase = it },
+                OutlinedSecureTextField(
+                    state = passphraseState,
                     label = { Text("Passphrase") },
-                    singleLine = true,
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    textObfuscationMode = if (showPass) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
                         IconButton(
                             onClick = { showPass = !showPass },
@@ -986,13 +987,11 @@ private fun PassphrasePromptDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (requireConfirmation) {
-                    OutlinedTextField(
-                        value = confirmPass,
-                        onValueChange = { confirmPass = it },
+                    OutlinedSecureTextField(
+                        state = confirmPassState,
                         label = { Text("Confirm Passphrase") },
-                        singleLine = true,
                         isError = mismatch,
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        textObfuscationMode = if (showPass) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (mismatch) {

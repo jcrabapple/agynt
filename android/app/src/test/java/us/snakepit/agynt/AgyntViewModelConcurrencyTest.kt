@@ -146,6 +146,7 @@ class AgyntViewModelConcurrencyTest {
 
     @Test
     fun readMemoryFileExecutesOffMainThreadAndReturnsContent() = runBlocking {
+        app.mcpInitJob.join()
         app.workspaceManager.writeFile("notes/async-test.md", "# Hello Async Memory")
 
         val readThreads = CopyOnWriteArrayList<Thread>()

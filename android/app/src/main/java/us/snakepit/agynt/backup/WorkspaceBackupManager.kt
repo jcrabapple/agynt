@@ -722,7 +722,7 @@ class WorkspaceBackupManager(
                     val localKeyRef = existing.vaultKeyRef
                     if (!localKeyRef.isNullOrBlank() &&
                         mcpSecretVault != null &&
-                        runCatching { mcpSecretVault.loadSecret(localKeyRef) != null }.getOrDefault(false)
+                        runCatching { mcpSecretVault?.loadSecret(localKeyRef) != null }.getOrDefault(false)
                     ) {
                         values.put("vault_key_ref", localKeyRef)
                     }

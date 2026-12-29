@@ -331,6 +331,8 @@ fun ChatConsoleScreen(
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
+    onSwitchPersona: (String) -> Unit = {},
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
 ) {
     ChatConsoleScreenContent(
         bootstrapState = bootstrapState,
@@ -1754,6 +1756,46 @@ internal fun ChatConsoleScreenContent(
             },
         )
     }
+
+    if (showPersonaSheet && !isProjectMode && !isCloudMode) {
+        SwitchPersonaBottomSheet(
+            personas = personas,
+            activePersonaSlug = activePersonaSlug,
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { showPersonaSheet = false },
+            onSelectPersona = { selected ->
+                if (selected.slug != activePersonaSlug) {
+                    onSwitchPersona(selected.slug)
+                }
+            },
+            onManageInMind = onOpenMind,
+            onCreateCustomPersona = { showCreatePersonaDialog = true },
+        )
+    }
+
+    if (showCreatePersonaDialog) {
+        PersonaEditorDialog(
+            editingPersona = null,
+            initialInstructions = "",
+            globalEnabledGroups = enabledToolGroups,
+            onDismiss = { showCreatePersonaDialog = false },
+            onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions ->
+                onSavePersona(
+                    null,
+                    displayName,
+                    slugInput,
+                    description,
+                    iconKey,
+                    defaultModelId,
+                    defaultThoughtLevel,
+                    groups,
+                    instructions,
+                    true,
+                )
+                showCreatePersonaDialog = false
+            },
+        )
+    }
 }
 
 private sealed interface PendingTruncateAction {
@@ -2075,46 +2117,6 @@ private fun InlineEditBanner(
                 modifier = Modifier.size(18.dp),
             )
         }
-    }
-
-    if (showPersonaSheet && !isProjectMode && !isCloudMode) {
-        SwitchPersonaBottomSheet(
-            personas = personas,
-            activePersonaSlug = activePersonaSlug,
-            globalEnabledGroups = enabledToolGroups,
-            onDismiss = { showPersonaSheet = false },
-            onSelectPersona = { selected ->
-                if (selected.slug != activePersonaSlug) {
-                    onSwitchPersona(selected.slug)
-                }
-            },
-            onManageInMind = onOpenMind,
-            onCreateCustomPersona = { showCreatePersonaDialog = true },
-        )
-    }
-
-    if (showCreatePersonaDialog) {
-        PersonaEditorDialog(
-            editingPersona = null,
-            initialInstructions = "",
-            globalEnabledGroups = enabledToolGroups,
-            onDismiss = { showCreatePersonaDialog = false },
-            onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions ->
-                onSavePersona(
-                    null,
-                    displayName,
-                    slugInput,
-                    description,
-                    iconKey,
-                    defaultModelId,
-                    defaultThoughtLevel,
-                    groups,
-                    instructions,
-                    true,
-                )
-                showCreatePersonaDialog = false
-            },
-        )
     }
 }
 

@@ -3265,7 +3265,7 @@ class AgyntViewModel internal constructor(
             try {
                 val sameOrigin = sameWebDavOrigin(serverUrl, preferences.webdavServerUrl.value)
                 val effectivePassword = password?.takeIf { it.isNotBlank() }
-                    ?: if (sameOrigin) loadWebDavCredentials()?.password else null
+                    ?: (if (sameOrigin) loadWebDavCredentials()?.password else null)
                     ?: throw IllegalStateException("Enter your WebDAV password to test connection.")
                 val res = webDavClient.testConnection(
                     serverUrl = serverUrl,
@@ -4360,6 +4360,10 @@ class AgyntViewModel internal constructor(
         if (refreshWidgets) {
             AgyntWidgets.refreshAll(app)
         }
+    }
+
+    private suspend fun refreshMcpServers() = withContext(ioDispatcher) {
+        _mcpServers.value = mcpServerStore.listServers()
     }
 
     private suspend fun refreshPermissionRules() = withContext(ioDispatcher) {
