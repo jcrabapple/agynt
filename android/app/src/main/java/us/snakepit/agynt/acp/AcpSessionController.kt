@@ -284,9 +284,33 @@ class AcpSessionController(
         }
     }
 
-    suspend fun sendPrompt(text: String) {
+    fun replaceTimelineItems(items: List<TimelineItem>) {
+        _state.update { it.copy(items = items) }
+    }
+
+    suspend fun startFreshSessionWithItems(
+        cwd: String,
+        title: String,
+        retainedItems: List<TimelineItem>,
+        timeoutMs: Long = 30_000L,
+    ): String {
+        if (_state.value.transportState !is TransportState.Connected) {
+            initialize(timeoutMs)
+        }
+        val freshId = newSession(cwd, timeoutMs)
+        _state.update {
+            it.copy(
+                items = retainedItems,
+                title = title.ifBlank { "New Chat" },
+            )
+        }
+        return freshId
+    }
+
+    suspend fun sendPrompt(text: String, wirePromptText: String = text) {
         val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
         val trimmed = text.trim()
+        val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
         if (trimmed.isEmpty()) return
 
         appendItem(TimelineItem.UserMessage(nextItemId("u"), trimmed))
@@ -303,7 +327,7 @@ class AcpSessionController(
                             add(
                                 buildJsonObject {
                                     put("type", "text")
-                                    put("text", trimmed)
+                                    put("text", wireTrimmed)
                                 },
                             )
                         },

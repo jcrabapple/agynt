@@ -1229,6 +1229,7 @@ class AgyntViewModel internal constructor(
         targetMessageSeq: Int? = null,
         initialFindQuery: String? = null,
     ) {
+        voiceEngine.stopStandaloneSpeech()
         val previousActiveId = _activeConversationId.value
         if (previousActiveId != null && previousActiveId != conversationId) {
             persistenceScheduler.flushNow(previousActiveId)
@@ -1312,6 +1313,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun backToHub() {
+        voiceEngine.stopStandaloneSpeech()
         val activeId = _activeConversationId.value
         if (activeId != null) {
             persistenceScheduler.flushNow(activeId)
@@ -1354,6 +1356,15 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             withContext(Dispatchers.IO) { conversationStore.clearDraft(activeId) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
+            val existingItems = _sessionState.value.items
+            val needsSeed = record?.acpSessionId.isNullOrBlank() &&
+                localController.state.value.sessionId.isNullOrBlank() &&
+                existingItems.isNotEmpty()
+            val wirePrompt = if (needsSeed) {
+                MessageActionsHelper.buildSeededPrompt(existingItems, trimmed)
+            } else {
+                trimmed
+            }
             try {
                 val sid = localController.attachOrResume(
                     acpSessionId = record?.acpSessionId ?: localController.state.value.sessionId,
@@ -1366,13 +1377,311 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }
-                localController.sendPrompt(trimmed)
+                localController.sendPrompt(trimmed, wirePrompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Failed to start local agy session."
                 if (voiceEngine.state.value.isActive) {
                     wasStreamingForVoice = false
                     voiceEngine.resumeListening()
                 }
+            }
+        }
+    }
+
+    private fun isTurnBusy(): Boolean {
+        val st = _sessionState.value.status
+        return st == "streaming" || st == "connecting"
+    }
+
+    fun readAloudMessage(messageId: String, text: String) {
+        voiceEngine.speakStandalone(messageId, text)
+    }
+
+    fun stopReadAloud() {
+        voiceEngine.stopStandaloneSpeech()
+    }
+
+    fun deleteMessage(messageId: String) {
+        if (isTurnBusy()) return
+        val activeId = _activeConversationId.value ?: return
+        val currentItems = _sessionState.value.items
+        val updated = currentItems.filterNot { it.id == messageId }
+        if (updated.size == currentItems.size) return
+
+        if (voiceState.value.speakingMessageId == messageId) {
+            voiceEngine.stopStandaloneSpeech()
+        }
+
+        when (_activeConversationMode.value) {
+            ConversationRecord.MODE_PROJECT_SSH -> remoteController?.replaceTimelineItems(updated)
+            ConversationRecord.MODE_PROJECT_CLOUD -> cloudController?.replaceTimelineItems(updated)
+            else -> localController.replaceTimelineItems(updated)
+        }
+        _sessionState.value = _sessionState.value.copy(items = updated)
+
+        val preview = updated.lastOrNull {
+            it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
+        }?.let {
+            when (it) {
+                is TimelineItem.AssistantMessage -> it.text
+                is TimelineItem.UserMessage -> it.text
+                else -> ""
+            }
+        }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
+
+        persistenceScheduler.cancel(activeId)
+        viewModelScope.launch(Dispatchers.IO) {
+            conversationStore.replaceMessages(activeId, updated)
+            conversationStore.getConversation(activeId)?.let { existing ->
+                conversationStore.upsertConversation(
+                    existing.copy(
+                        preview = preview,
+                        updatedAt = ConversationStore.nowIso(),
+                    ),
+                )
+            }
+            refreshAllData()
+        }
+        _statusMessage.value = "Message deleted."
+    }
+
+    fun editAndResendMessage(messageId: String, newText: String) {
+        if (isTurnBusy()) return
+        val plan = MessageActionsHelper.computeEditRewind(_sessionState.value.items, messageId, newText)
+            ?: return
+        if (plan.promptToSend.isBlank()) return
+        executeRewindAndSend(plan)
+    }
+
+    fun regenerateAssistantMessage(messageId: String) {
+        if (isTurnBusy()) return
+        val plan = MessageActionsHelper.computeRegenerateRewind(_sessionState.value.items, messageId)
+            ?: run {
+                _statusMessage.value = "No preceding prompt found to regenerate."
+                return
+            }
+        executeRewindAndSend(plan)
+    }
+
+    private fun executeRewindAndSend(plan: RewindPlan) {
+        val activeId = _activeConversationId.value ?: return
+        voiceEngine.stopStandaloneSpeech()
+        persistenceScheduler.cancel(activeId)
+        val currentTitle = _sessionState.value.title
+        val wirePrompt = MessageActionsHelper.buildSeededPrompt(plan.retainedItems, plan.promptToSend)
+        val mode = _activeConversationMode.value
+
+        if (mode == ConversationRecord.MODE_PROJECT_SSH) {
+            val hostId = _activeHostId.value ?: return
+            val workspace = _activeWorkspacePath.value ?: "~"
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    conversationStore.replaceMessages(activeId, plan.retainedItems)
+                    conversationStore.getConversation(activeId)?.let { existing ->
+                        conversationStore.upsertConversation(
+                            existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
+                        )
+                    }
+                }
+                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
+                    _statusMessage.value = "Remote host no longer exists."
+                    return@launch
+                }
+                val auth = loadAuthForHost(host) ?: run {
+                    _statusMessage.value = "SSH key not found in vault."
+                    return@launch
+                }
+                if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
+                    _sessionState.value = _sessionState.value.copy(
+                        sessionId = null,
+                        items = plan.retainedItems,
+                    )
+                    runDetachedPrompt(
+                        conversationId = activeId,
+                        host = host,
+                        auth = auth,
+                        workspace = workspace,
+                        existingSid = null,
+                        prompt = plan.promptToSend,
+                        wirePrompt = wirePrompt,
+                    )
+                    return@launch
+                }
+                try {
+                    val ctrl = ensureRemoteController(activeId, host, auth, workspace, null)
+                    if (ctrl.state.value.transportState !is TransportState.Connected) {
+                        ctrl.initialize()
+                    }
+                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    val sid = ctrl.startFreshSessionWithItems(resolvedCwd, currentTitle, plan.retainedItems)
+                    withContext(Dispatchers.IO) {
+                        conversationStore.getConversation(activeId)?.let { existing ->
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    workspacePath = resolvedCwd,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                        }
+                    }
+                    ctrl.sendPrompt(plan.promptToSend, wirePrompt)
+                } catch (t: Throwable) {
+                    _statusMessage.value = t.message ?: "SSH session reset failed."
+                }
+            }
+            return
+        }
+
+        if (mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+            val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
+            val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    conversationStore.replaceMessages(activeId, plan.retainedItems)
+                    conversationStore.getConversation(activeId)?.let { existing ->
+                        conversationStore.upsertConversation(
+                            existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
+                        )
+                    }
+                }
+                try {
+                    val ctrl = ensureCloudController(activeId, projectName, agyVer, null)
+                    val sid = ctrl.startFreshSessionWithItems(projectName ?: "default", currentTitle, plan.retainedItems)
+                    withContext(Dispatchers.IO) {
+                        conversationStore.getConversation(activeId)?.let { existing ->
+                            conversationStore.upsertConversation(
+                                existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
+                            )
+                        }
+                    }
+                    ctrl.sendPrompt(plan.promptToSend, wirePrompt)
+                } catch (t: Throwable) {
+                    _statusMessage.value = t.message ?: "Cloud session reset failed."
+                }
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            localController.replaceTimelineItems(plan.retainedItems)
+            withContext(Dispatchers.IO) {
+                conversationStore.replaceMessages(activeId, plan.retainedItems)
+                conversationStore.getConversation(activeId)?.let { existing ->
+                    conversationStore.upsertConversation(
+                        existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
+                    )
+                }
+            }
+            try {
+                val sid = localController.startFreshSessionWithItems(
+                    cwd = AgyCliContract.GUEST_WORKSPACE,
+                    title = currentTitle,
+                    retainedItems = plan.retainedItems,
+                )
+                withContext(Dispatchers.IO) {
+                    conversationStore.getConversation(activeId)?.let { existing ->
+                        conversationStore.upsertConversation(
+                            existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
+                        )
+                    }
+                }
+                localController.sendPrompt(plan.promptToSend, wirePrompt)
+            } catch (t: Throwable) {
+                _statusMessage.value = t.message ?: "Failed to re-seed local agy session."
+            }
+        }
+    }
+
+    fun forkConversationAtMessage(messageId: String) {
+        val activeId = _activeConversationId.value ?: return
+        val prefix = MessageActionsHelper.computeForkPrefix(_sessionState.value.items, messageId)
+            ?: return
+        val currentTitle = _sessionState.value.title
+        val currentMode = _activeConversationMode.value
+        val currentHostId = _activeHostId.value
+        val currentWorkspace = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE
+
+        viewModelScope.launch {
+            val newConvId = withContext(Dispatchers.IO) {
+                val existing = conversationStore.getConversation(activeId)
+                val idPrefix = when (existing?.mode ?: currentMode) {
+                    ConversationRecord.MODE_PROJECT_SSH -> "pconv"
+                    ConversationRecord.MODE_PROJECT_CLOUD -> "cconv"
+                    else -> "conv"
+                }
+                val forkedId = "${idPrefix}_${UUID.randomUUID().toString().take(12)}"
+                val now = ConversationStore.nowIso()
+                val preview = prefix.lastOrNull {
+                    it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
+                }?.let {
+                    when (it) {
+                        is TimelineItem.AssistantMessage -> it.text
+                        is TimelineItem.UserMessage -> it.text
+                        else -> ""
+                    }
+                }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
+
+                val forkedRecord = ConversationRecord(
+                    conversationId = forkedId,
+                    mode = existing?.mode ?: currentMode,
+                    hostId = existing?.hostId ?: currentHostId,
+                    projectId = existing?.projectId,
+                    acpSessionId = null,
+                    workspacePath = existing?.workspacePath ?: currentWorkspace,
+                    title = MessageActionsHelper.deriveForkTitle(existing?.title ?: currentTitle),
+                    preview = preview,
+                    status = "idle",
+                    modelId = existing?.modelId,
+                    thoughtLevel = existing?.thoughtLevel,
+                    agentId = existing?.agentId,
+                    parentConversationId = activeId,
+                    isPinned = false,
+                    updatedAt = now,
+                    createdAt = now,
+                )
+                conversationStore.upsertConversation(forkedRecord)
+                conversationStore.replaceMessages(forkedId, prefix)
+                refreshAllData()
+                forkedId
+            }
+            openConversation(newConvId)
+            _statusMessage.value = "Forked to new chat."
+        }
+    }
+
+    fun saveMessageToMemory(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                workspaceManager.seedIfMissing()
+                val existing = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
+                val updated = MessageActionsHelper.formatMemoryAppend(
+                    existingContent = existing,
+                    messageText = clean,
+                    timestampIso = ConversationStore.nowIso(),
+                )
+                workspaceManager.writeFile("MEMORY.md", updated)
+                _memoryFiles.value = workspaceManager.listFiles()
+                _statusMessage.value = "Saved to MEMORY.md"
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Could not save to MEMORY.md."
+            }
+        }
+    }
+
+    fun saveMessageAsNote(title: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val resolvedTitle = title.trim().ifEmpty { MessageActionsHelper.deriveNoteTitle(clean) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val created = workspaceManager.createNote(resolvedTitle, clean)
+                _memoryFiles.value = workspaceManager.listFiles()
+                _statusMessage.value = "Saved to ${created.relativePath}"
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Could not save note."
             }
         }
     }
@@ -1399,9 +1708,16 @@ class AgyntViewModel internal constructor(
                 return@launch
             }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
+            val existingItems = _sessionState.value.items
+            val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
+            val wirePrompt = if (needsSeed) {
+                MessageActionsHelper.buildSeededPrompt(existingItems, prompt)
+            } else {
+                prompt
+            }
 
             if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
-                runDetachedPrompt(conversationId, host, auth, workspace, record?.acpSessionId, prompt)
+                runDetachedPrompt(conversationId, host, auth, workspace, record?.acpSessionId, prompt, wirePrompt)
                 return@launch
             }
 
@@ -1428,7 +1744,7 @@ class AgyntViewModel internal constructor(
                 if (_activeConversationId.value == conversationId) {
                     _activeWorkspacePath.value = resolvedCwd
                 }
-                ctrl.sendPrompt(prompt)
+                ctrl.sendPrompt(prompt, wirePrompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "SSH connection failed."
                 if (voiceEngine.state.value.isActive) {
@@ -1446,6 +1762,7 @@ class AgyntViewModel internal constructor(
         workspace: String,
         existingSid: String?,
         prompt: String,
+        wirePrompt: String = prompt,
     ) {
         detachedJob?.cancel()
         detachedConvId = conversationId
@@ -1465,7 +1782,7 @@ class AgyntViewModel internal constructor(
                     auth = auth,
                     workspacePath = workspace,
                     acpSessionId = existingSid,
-                    prompt = prompt,
+                    prompt = wirePrompt,
                     onSessionId = { sid = it },
                     onTextDelta = { chunk ->
                         accum += chunk
@@ -1952,6 +2269,13 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             withContext(Dispatchers.IO) { conversationStore.clearDraft(conversationId) }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
+            val existingItems = _sessionState.value.items
+            val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
+            val wirePrompt = if (needsSeed) {
+                MessageActionsHelper.buildSeededPrompt(existingItems, prompt)
+            } else {
+                prompt
+            }
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             try {
                 val ctrl = ensureCloudController(conversationId, projectName, agyVer, record?.acpSessionId)
@@ -1963,7 +2287,7 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }
-                ctrl.sendPrompt(prompt)
+                ctrl.sendPrompt(prompt, wirePrompt)
             } catch (t: Throwable) {
                 _statusMessage.value = t.message ?: "Cloud agent request failed."
                 if (voiceEngine.state.value.isActive) {

@@ -247,6 +247,7 @@ private fun ChatConsoleRoute(
     val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
+    val statusMessage by vm.statusMessage.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
 
@@ -288,12 +289,26 @@ private fun ChatConsoleRoute(
         remoteFilesLoading = remoteFilesLoading,
         voiceState = voiceState,
         voiceRecoveryBanner = voiceRecoveryBanner,
+        conversationId = activeConversationId,
+        statusMessage = statusMessage,
         pendingScrollToMessageSeq = pendingScrollToMessageSeq,
         pendingInitialFindQuery = pendingInitialFindQuery,
         onConsumePendingScrollTarget = vm::consumePendingScrollTarget,
         onExportChat = onExportChat,
         onBack = vm::backToHub,
+        onGetCurrentDraft = remember(vm) { { vm.activeDraft.value } },
+        onDraftChange = vm::onDraftChange,
+        onSendPrompt = vm::sendPrompt,
         onAppendFileMention = onAppendFileMention,
+        onEditAndResend = vm::editAndResendMessage,
+        onRegenerateMessage = vm::regenerateAssistantMessage,
+        onForkAtMessage = vm::forkConversationAtMessage,
+        onDeleteMessage = vm::deleteMessage,
+        onSaveToMemory = vm::saveMessageToMemory,
+        onSaveAsNote = vm::saveMessageAsNote,
+        onReadAloudMessage = vm::readAloudMessage,
+        onStopReadAloud = vm::stopReadAloud,
+        onClearStatusMessage = vm::clearStatusMessage,
         onNewChat = onNewChat,
         onOpenConversation = onOpenConversation,
         onReconnectRemote = vm::reconnectRemote,
@@ -318,11 +333,13 @@ private fun ChatConsoleRoute(
         onPruneBackups = vm::pruneOldBackups,
         onSignOut = vm::signOut,
         onOpenMind = onOpenMind,
-        composer = { isStreaming, voiceActive ->
+        composer = { isStreaming, voiceActive, isEditing, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
                 isStreaming = isStreaming,
                 voiceActive = voiceActive,
+                isEditing = isEditing,
+                onSubmitDraft = onSubmitDraft,
                 onStartVoiceMode = onStartVoiceMode,
             )
         },
@@ -334,6 +351,8 @@ private fun ChatComposerRoute(
     vm: AgyntViewModel,
     isStreaming: Boolean,
     voiceActive: Boolean,
+    isEditing: Boolean,
+    onSubmitDraft: (String) -> Unit,
     onStartVoiceMode: () -> Unit,
 ) {
     val activeDraft by vm.activeDraft.collectAsState()
@@ -341,8 +360,9 @@ private fun ChatComposerRoute(
         draftText = activeDraft,
         isStreaming = isStreaming,
         voiceActive = voiceActive,
+        isEditing = isEditing,
         onDraftChange = vm::onDraftChange,
-        onSendPrompt = vm::sendPrompt,
+        onSendPrompt = onSubmitDraft,
         onCancelTurn = vm::cancelTurn,
         onStartVoiceMode = onStartVoiceMode,
         onStopVoiceMode = vm::stopVoiceMode,

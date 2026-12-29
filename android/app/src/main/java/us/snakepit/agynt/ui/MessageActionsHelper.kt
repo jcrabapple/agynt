@@ -1,0 +1,169 @@
+package us.snakepit.agynt.ui
+
+import us.snakepit.agynt.acp.TimelineItem
+
+data class RewindPlan(
+    val retainedItems: List<TimelineItem>,
+    val promptToSend: String,
+    val truncatedMessageCount: Int,
+) {
+    val truncatesLaterTurns: Boolean
+        get() = truncatedMessageCount > 0
+}
+
+/**
+ * Pure, unit-testable helpers for per-message chat actions (quote, edit & resend,
+ * regenerate, fork, and save to memory).
+ */
+object MessageActionsHelper {
+    private const val MAX_SEEDED_TURNS = 16
+    private const val MAX_TURN_CHARS = 1200
+
+    /**
+     * Prepends a Markdown blockquote for [quotedText] ahead of [replyText].
+     */
+    fun formatQuotedPrompt(quotedText: String, replyText: String): String {
+        val cleanReply = replyText.trim()
+        val cleanQuote = quotedText.trim()
+        if (cleanQuote.isEmpty()) return cleanReply
+        val quotedLines = cleanQuote
+            .replace("\r\n", "\n")
+            .lines()
+            .joinToString("\n") { line ->
+                if (line.isBlank()) ">" else "> $line"
+            }
+        return if (cleanReply.isEmpty()) quotedLines else "$quotedLines\n\n$cleanReply"
+    }
+
+    /**
+     * Seeds prior [retainedItems] turns as a concise transcript prefix ahead of [nextUserPrompt]
+     * when starting a fresh ACP session after Edit & Resend, Regenerate, or Fork.
+     * Returns [nextUserPrompt] unchanged when there are no prior user/assistant turns.
+     */
+    fun buildSeededPrompt(retainedItems: List<TimelineItem>, nextUserPrompt: String): String {
+        val cleanPrompt = nextUserPrompt.trim()
+        val turns = retainedItems.mapNotNull { item ->
+            when (item) {
+                is TimelineItem.UserMessage -> "User: ${item.text.trim().take(MAX_TURN_CHARS)}"
+                is TimelineItem.AssistantMessage -> "Assistant: ${item.text.trim().take(MAX_TURN_CHARS)}"
+                else -> null
+            }
+        }.takeLast(MAX_SEEDED_TURNS)
+
+        if (turns.isEmpty()) return cleanPrompt
+
+        return buildString {
+            appendLine("[Prior conversation context]")
+            turns.forEach { appendLine(it) }
+            appendLine()
+            appendLine("[Current message]")
+            append(cleanPrompt)
+        }
+    }
+
+    /**
+     * Computes the timeline truncation plan for editing and resending [targetMessageId].
+     * Returns null if [targetMessageId] is not a [TimelineItem.UserMessage] in [items].
+     */
+    fun computeEditRewind(
+        items: List<TimelineItem>,
+        targetMessageId: String,
+        editedText: String,
+    ): RewindPlan? {
+        val idx = items.indexOfFirst { it.id == targetMessageId && it is TimelineItem.UserMessage }
+        if (idx < 0) return null
+        val retained = items.subList(0, idx).toList()
+        val trailingTurns = items.subList(idx + 1, items.size).count {
+            it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
+        }
+        return RewindPlan(
+            retainedItems = retained,
+            promptToSend = editedText.trim(),
+            truncatedMessageCount = trailingTurns,
+        )
+    }
+
+    /**
+     * Computes the timeline truncation plan for regenerating [targetAssistantId].
+     * Locates the preceding [TimelineItem.UserMessage], retains everything before it,
+     * and counts any conversational turns after [targetAssistantId] that will be discarded.
+     */
+    fun computeRegenerateRewind(
+        items: List<TimelineItem>,
+        targetAssistantId: String,
+    ): RewindPlan? {
+        val assistantIdx = items.indexOfFirst {
+            it.id == targetAssistantId && it is TimelineItem.AssistantMessage
+        }
+        if (assistantIdx < 0) return null
+
+        val userIdx = (assistantIdx - 1 downTo 0).firstOrNull {
+            items[it] is TimelineItem.UserMessage
+        } ?: return null
+        val userMsg = items[userIdx] as TimelineItem.UserMessage
+
+        val retained = items.subList(0, userIdx).toList()
+        val trailingTurns = items.subList(assistantIdx + 1, items.size).count {
+            it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
+        }
+        return RewindPlan(
+            retainedItems = retained,
+            promptToSend = userMsg.text,
+            truncatedMessageCount = trailingTurns,
+        )
+    }
+
+    /**
+     * Returns the inclusive prefix of [items] up to and including [targetMessageId] for forking.
+     */
+    fun computeForkPrefix(items: List<TimelineItem>, targetMessageId: String): List<TimelineItem>? {
+        val idx = items.indexOfFirst { it.id == targetMessageId }
+        if (idx < 0) return null
+        return items.subList(0, idx + 1).toList()
+    }
+
+    fun deriveForkTitle(existingTitle: String): String {
+        val clean = existingTitle.trim().ifEmpty { "New Chat" }
+        return if (clean.endsWith("(Fork)")) clean else "$clean (Fork)"
+    }
+
+    /**
+     * Appends [messageText] as a timestamped Markdown section to existing `MEMORY.md` content.
+     */
+    fun formatMemoryAppend(
+        existingContent: String,
+        messageText: String,
+        timestampIso: String,
+    ): String {
+        val cleanMsg = messageText.trim()
+        val base = existingContent.trimEnd()
+        val dateTag = timestampIso.take(10).ifBlank { "note" }
+        return buildString {
+            if (base.isNotEmpty()) {
+                append(base)
+                append("\n\n")
+            }
+            append("- [$dateTag] ")
+            val lines = cleanMsg.replace("\r\n", "\n").lines()
+            if (lines.size <= 1) {
+                append(cleanMsg)
+            } else {
+                appendLine(lines.first())
+                lines.drop(1).forEach { line ->
+                    appendLine(if (line.isBlank()) "" else "  $line")
+                }
+            }
+            if (!endsWith("\n")) append("\n")
+        }
+    }
+
+    fun deriveNoteTitle(messageText: String): String {
+        val firstLine = messageText
+            .replace("\r\n", "\n")
+            .lineSequence()
+            .map { it.trim().trimStart('#', '-', '*', '>', ' ') }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        return firstLine.take(56).trim().ifEmpty { "Saved Message" }
+    }
+}

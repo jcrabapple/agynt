@@ -53,6 +53,7 @@ data class VoiceModeUiState(
     val showVoicePicker: Boolean = false,
     val errorMessage: String? = null,
     val isRetryPaused: Boolean = false,
+    val speakingMessageId: String? = null,
 )
 
 enum class VoiceRecoveryAction {
@@ -388,6 +389,8 @@ class AndroidVoiceEngine(
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeechAfterInit: String? = null
+    private var pendingStandaloneSpeech: Pair<String, String>? = null
+    private var activeStandaloneUtteranceId: String? = null
     private var elapsedTicker: Runnable? = null
     private var voiceStartedAtMs: Long = 0L
     private var isRestartScheduled = false
@@ -412,6 +415,9 @@ class AndroidVoiceEngine(
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         mainHandler.post {
+                            if (utteranceId != null && utteranceId == activeStandaloneUtteranceId) {
+                                return@post
+                            }
                             if (_state.value.isActive) {
                                 _state.update {
                                     it.copy(
@@ -425,6 +431,11 @@ class AndroidVoiceEngine(
 
                     override fun onDone(utteranceId: String?) {
                         mainHandler.post {
+                            if (utteranceId != null && utteranceId == activeStandaloneUtteranceId) {
+                                activeStandaloneUtteranceId = null
+                                _state.update { it.copy(speakingMessageId = null) }
+                                return@post
+                            }
                             if (_state.value.isActive) {
                                 _state.update {
                                     it.copy(
@@ -448,6 +459,9 @@ class AndroidVoiceEngine(
                 pendingSpeechAfterInit?.let { queued ->
                     pendingSpeechAfterInit = null
                     speak(queued)
+                } ?: pendingStandaloneSpeech?.let { (msgId, queuedText) ->
+                    pendingStandaloneSpeech = null
+                    speakStandaloneInternal(msgId, queuedText)
                 }
             } else {
                 mainHandler.post {
@@ -455,6 +469,9 @@ class AndroidVoiceEngine(
                     tts = null
                     ttsReady = false
                     pendingSpeechAfterInit = null
+                    pendingStandaloneSpeech = null
+                    activeStandaloneUtteranceId = null
+                    _state.update { it.copy(speakingMessageId = null) }
                     if (_state.value.isActive && _state.value.phase == VoiceModePhase.PROCESSING) {
                         _state.update {
                             it.copy(
@@ -533,6 +550,8 @@ class AndroidVoiceEngine(
                 return@post
             }
             stopDictationInternal()
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
             initializeTtsIfNeeded()
             consecutiveErrorCount = 0
             voiceStartedAtMs = System.currentTimeMillis()
@@ -549,6 +568,7 @@ class AndroidVoiceEngine(
                     statusHint = "Connecting...",
                     errorMessage = null,
                     isRetryPaused = false,
+                    speakingMessageId = null,
                 )
             }
             if (startListeningInternal()) {
@@ -591,6 +611,8 @@ class AndroidVoiceEngine(
         stopElapsedTimer()
         stopListeningInternal()
         tts?.stop()
+        pendingStandaloneSpeech = null
+        activeStandaloneUtteranceId = null
         voiceStartedAtMs = 0L
         consecutiveErrorCount = 0
         _state.update {
@@ -603,6 +625,7 @@ class AndroidVoiceEngine(
                 showVoicePicker = false,
                 errorMessage = null,
                 isRetryPaused = false,
+                speakingMessageId = null,
             )
         }
     }
@@ -642,6 +665,9 @@ class AndroidVoiceEngine(
             _state.update { it.copy(agentMuted = nextMuted) }
             if (nextMuted) {
                 tts?.stop()
+                pendingStandaloneSpeech = null
+                activeStandaloneUtteranceId = null
+                _state.update { it.copy(speakingMessageId = null) }
                 if (_state.value.isActive && !_state.value.micMuted) {
                     _state.update { it.copy(phase = VoiceModePhase.LISTENING, statusHint = "Listening. Ask anything.") }
                     startListeningInternal()
@@ -667,6 +693,9 @@ class AndroidVoiceEngine(
             onVoiceSelected(voiceId)
             if (preview && ttsReady && !_state.value.agentMuted) {
                 stopListeningInternal()
+                pendingStandaloneSpeech = null
+                activeStandaloneUtteranceId = null
+                _state.update { it.copy(speakingMessageId = null) }
                 tts?.setSpeechRate(_state.value.speed)
                 val result = tts?.speak(
                     "Hi, I'm Agynt. Ready when you are.",
@@ -761,6 +790,9 @@ class AndroidVoiceEngine(
                 return@post
             }
             if (interruptMic) stopListeningInternal()
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
+            _state.update { it.copy(speakingMessageId = null) }
             if (!ttsReady) {
                 pendingSpeechAfterInit = spoken
                 initializeTtsIfNeeded()
@@ -774,9 +806,59 @@ class AndroidVoiceEngine(
         }
     }
 
+    /**
+     * Speaks a single message aloud without activating Voice Mode or opening the microphone.
+     */
+    fun speakStandalone(messageId: String, rawText: String) {
+        val spoken = VoiceSpeechFormatter.toSpokenText(rawText, maxChars = 4000)
+        if (spoken.isBlank()) return
+        mainHandler.post {
+            if (isReleased) return@post
+            if (_state.value.isDictating) stopDictationInternal()
+            if (_state.value.isActive) stopVoiceModeInternal()
+            _state.update { it.copy(speakingMessageId = messageId) }
+            if (!ttsReady) {
+                pendingStandaloneSpeech = messageId to spoken
+                initializeTtsIfNeeded()
+                return@post
+            }
+            speakStandaloneInternal(messageId, spoken)
+        }
+    }
+
+    private fun speakStandaloneInternal(messageId: String, spoken: String) {
+        if (isReleased) return
+        val utteranceId = "standalone_${UUID.randomUUID()}"
+        activeStandaloneUtteranceId = utteranceId
+        _state.update { it.copy(speakingMessageId = messageId) }
+        tts?.setSpeechRate(_state.value.speed)
+        val result = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (result != TextToSpeech.SUCCESS) {
+            activeStandaloneUtteranceId = null
+            _state.update { it.copy(speakingMessageId = null) }
+        }
+    }
+
+    fun stopStandaloneSpeech() {
+        mainHandler.post {
+            val hadStandalone = activeStandaloneUtteranceId != null ||
+                pendingStandaloneSpeech != null ||
+                _state.value.speakingMessageId != null
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
+            if (hadStandalone) {
+                tts?.stop()
+                _state.update { it.copy(speakingMessageId = null) }
+            }
+        }
+    }
+
     fun interruptSpeakingAndListen() {
         mainHandler.post {
             tts?.stop()
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
+            _state.update { it.copy(speakingMessageId = null) }
             if (_state.value.isActive && !_state.value.micMuted) {
                 consecutiveErrorCount = 0
                 _state.update {
@@ -1033,10 +1115,16 @@ class AndroidVoiceEngine(
         mainHandler.post {
             stopElapsedTimer()
             stopListeningInternal()
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
+            _state.update { it.copy(speakingMessageId = null) }
             runCatching { tts?.stop() }
             runCatching { tts?.shutdown() }
             tts = null
             ttsReady = false
+            pendingSpeechAfterInit = null
+            pendingStandaloneSpeech = null
+            activeStandaloneUtteranceId = null
             voiceStartedAtMs = 0L
             _state.value = VoiceModeUiState()
         }
