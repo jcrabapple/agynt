@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,7 +50,14 @@ class AcpSessionController(
     private val clientName: String = "agynt-android",
     private val clientVersion: String = "0.1.0",
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val flushIntervalMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
 ) {
+    private enum class TailKind {
+        ASSISTANT,
+        USER,
+        THOUGHT,
+    }
+
     private val nextRequestId = AtomicInteger(1)
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
     private val pendingPermissionDeferreds = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
@@ -59,10 +67,20 @@ class AcpSessionController(
     private val _state = MutableStateFlow(SessionUiState(target = target))
     val state: StateFlow<SessionUiState> = _state.asStateFlow()
 
+    private val timelineLock = Any()
+    private val backingItems = ArrayList<TimelineItem>()
+    private val toolCallIndex = HashMap<String, Int>()
+    private var tailKind: TailKind? = null
+    private var tailId: String? = null
+    private var tailAttachments: List<ComposerAttachment> = emptyList()
+    private val tailBuffer = StringBuilder()
+    private var timelineDirty = false
+    private var flushJob: Job? = null
+
     private var frameJob: Job? = null
     private var transportStateJob: Job? = null
     private var stderrJob: Job? = null
-    private var itemCounter = 0
+    private val itemCounter = AtomicInteger(0)
 
     private fun startCollectors() {
         if (frameJob != null) return
@@ -167,17 +185,20 @@ class AcpSessionController(
         val sessionId = result["sessionId"]?.jsonPrimitive?.contentOrNull
             ?: throw IOException("session/new did not return a sessionId.")
         val configOptions = parseConfigOptions(result["configOptions"])
-        _state.update {
-            it.copy(
-                sessionId = sessionId,
-                configOptions = configOptions.ifEmpty { it.configOptions },
-                items = emptyList(),
-                title = "New Chat",
-                status = "idle",
-                errorMessage = null,
-                pendingPermission = null,
-                pendingQuestion = null,
-            )
+        synchronized(timelineLock) {
+            resetTimelineLocked(emptyList())
+            _state.update {
+                it.copy(
+                    sessionId = sessionId,
+                    configOptions = configOptions.ifEmpty { it.configOptions },
+                    items = emptyList(),
+                    title = "New Chat",
+                    status = "idle",
+                    errorMessage = null,
+                    pendingPermission = null,
+                    pendingQuestion = null,
+                )
+            }
         }
         return sessionId
     }
@@ -187,16 +208,20 @@ class AcpSessionController(
         title: String,
         items: List<TimelineItem>,
     ) {
-        _state.update {
-            it.copy(
-                sessionId = acpSessionId,
-                title = title.ifBlank { "New Chat" },
-                items = items,
-                status = "idle",
-                errorMessage = null,
-                pendingPermission = null,
-                pendingQuestion = null,
-            )
+        synchronized(timelineLock) {
+            resetTimelineLocked(items)
+            val snapshot = snapshotLocked()
+            _state.update {
+                it.copy(
+                    sessionId = acpSessionId,
+                    title = title.ifBlank { "New Chat" },
+                    items = snapshot,
+                    status = "idle",
+                    errorMessage = null,
+                    pendingPermission = null,
+                    pendingQuestion = null,
+                )
+            }
         }
     }
 
@@ -204,13 +229,19 @@ class AcpSessionController(
         if (_state.value.transportState !is TransportState.Connected) {
             initialize(timeoutMs)
         }
+        flushTimeline()
         val cachedItems = _state.value.items
         val cachedTitle = _state.value.title
         if (!acpSessionId.isNullOrBlank()) {
             try {
                 loadSession(acpSessionId, cwd, timeoutMs)
-                if (_state.value.items.isEmpty() && cachedItems.isNotEmpty()) {
-                    _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+                synchronized(timelineLock) {
+                    flushPendingLocked()
+                    if (backingItems.isEmpty() && tailKind == null && cachedItems.isNotEmpty()) {
+                        resetTimelineLocked(cachedItems)
+                        val snapshot = snapshotLocked()
+                        _state.update { it.copy(items = snapshot, title = cachedTitle) }
+                    }
                 }
                 return acpSessionId
             } catch (rpc: AcpRpcException) {
@@ -219,20 +250,29 @@ class AcpSessionController(
                 // ACP session while preserving the cached transcript in the UI.
                 val freshId = newSession(cwd, timeoutMs)
                 if (cachedItems.isNotEmpty()) {
-                    _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+                    synchronized(timelineLock) {
+                        resetTimelineLocked(cachedItems)
+                        val snapshot = snapshotLocked()
+                        _state.update { it.copy(items = snapshot, title = cachedTitle) }
+                    }
                 }
                 return freshId
             }
         }
         val freshId = newSession(cwd, timeoutMs)
         if (cachedItems.isNotEmpty()) {
-            _state.update { it.copy(items = cachedItems, title = cachedTitle) }
+            synchronized(timelineLock) {
+                resetTimelineLocked(cachedItems)
+                val snapshot = snapshotLocked()
+                _state.update { it.copy(items = snapshot, title = cachedTitle) }
+            }
         }
         return freshId
     }
 
     suspend fun disconnectPreservingView() {
         val sid = _state.value.sessionId
+        flushTimeline()
         cancelPendingGates()
         if (sid != null && _state.value.transportState is TransportState.Connected) {
             runCatching {
@@ -250,23 +290,33 @@ class AcpSessionController(
         frameJob = null
         transportStateJob = null
         stderrJob = null
-        _state.update {
-            it.copy(
-                status = "idle",
-                pendingPermission = null,
-                pendingQuestion = null,
-            )
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            timelineDirty = false
+            val snapshot = snapshotLocked()
+            _state.update {
+                it.copy(
+                    items = snapshot,
+                    status = "idle",
+                    pendingPermission = null,
+                    pendingQuestion = null,
+                )
+            }
         }
     }
 
     suspend fun loadSession(sessionId: String, cwd: String, timeoutMs: Long = 30_000L) {
-        _state.update {
-            it.copy(
-                sessionId = sessionId,
-                items = emptyList(),
-                status = "connecting",
-                errorMessage = null,
-            )
+        synchronized(timelineLock) {
+            resetTimelineLocked(emptyList())
+            _state.update {
+                it.copy(
+                    sessionId = sessionId,
+                    items = emptyList(),
+                    status = "connecting",
+                    errorMessage = null,
+                )
+            }
         }
         val result = sendRequest(
             method = "session/load",
@@ -278,16 +328,27 @@ class AcpSessionController(
             timeoutMs = timeoutMs,
         ) as? JsonObject
         val configOptions = parseConfigOptions(result?.get("configOptions"))
-        _state.update {
-            it.copy(
-                configOptions = configOptions.ifEmpty { it.configOptions },
-                status = "idle",
-            )
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            timelineDirty = false
+            val snapshot = snapshotLocked()
+            _state.update {
+                it.copy(
+                    items = snapshot,
+                    configOptions = configOptions.ifEmpty { it.configOptions },
+                    status = "idle",
+                )
+            }
         }
     }
 
     fun replaceTimelineItems(items: List<TimelineItem>) {
-        _state.update { it.copy(items = items) }
+        synchronized(timelineLock) {
+            resetTimelineLocked(items)
+            val snapshot = snapshotLocked()
+            _state.update { it.copy(items = snapshot) }
+        }
     }
 
     suspend fun startFreshSessionWithItems(
@@ -300,11 +361,15 @@ class AcpSessionController(
             initialize(timeoutMs)
         }
         val freshId = newSession(cwd, timeoutMs)
-        _state.update {
-            it.copy(
-                items = retainedItems,
-                title = title.ifBlank { "New Chat" },
-            )
+        synchronized(timelineLock) {
+            resetTimelineLocked(retainedItems)
+            val snapshot = snapshotLocked()
+            _state.update {
+                it.copy(
+                    items = snapshot,
+                    title = title.ifBlank { "New Chat" },
+                )
+            }
         }
         return freshId
     }
@@ -372,32 +437,55 @@ class AcpSessionController(
             if (stopReason == "cancelled") {
                 appendItem(TimelineItem.SystemNotice(nextItemId("sys"), "Turn cancelled."))
             }
-            _state.update {
-                it.copy(
-                    status = "idle",
-                    pendingPermission = null,
-                    pendingQuestion = null,
-                )
+            synchronized(timelineLock) {
+                flushJob?.cancel()
+                flushJob = null
+                timelineDirty = false
+                val snapshot = snapshotLocked()
+                _state.update {
+                    it.copy(
+                        items = snapshot,
+                        status = "idle",
+                        pendingPermission = null,
+                        pendingQuestion = null,
+                    )
+                }
             }
         } catch (t: Throwable) {
             cancelPendingGates()
-            if (t is CancellationException) throw t
+            if (t is CancellationException) {
+                flushTimeline()
+                throw t
+            }
             if (!dispatched) {
-                _state.update { current ->
-                    current.copy(
-                        items = current.items.filterNot { it.id == userItemId },
-                        status = "error",
-                        errorMessage = t.message ?: "Prompt failed.",
-                    )
+                synchronized(timelineLock) {
+                    flushJob?.cancel()
+                    flushJob = null
+                    finalizeTailLocked()
+                    if (backingItems.removeAll { it.id == userItemId }) {
+                        rebuildToolCallIndexLocked()
+                    }
+                    timelineDirty = false
+                    val snapshot = snapshotLocked()
+                    _state.update { current ->
+                        current.copy(
+                            items = snapshot,
+                            status = "error",
+                            errorMessage = t.message ?: "Prompt failed.",
+                        )
+                    }
                 }
                 throw t
             }
             val mapped = ChatErrorMapper.mapMidTurnError(t, target)
-            _state.update {
-                it.copy(
-                    status = "error",
-                    errorMessage = mapped.summary,
-                )
+            synchronized(timelineLock) {
+                flushPendingLocked()
+                _state.update {
+                    it.copy(
+                        status = "error",
+                        errorMessage = mapped.summary,
+                    )
+                }
             }
             appendItem(
                 TimelineItem.SystemNotice(
@@ -490,17 +578,23 @@ class AcpSessionController(
     }
 
     fun updateHandoffCardStatus(targetConversationId: String, status: String) {
-        _state.update { current ->
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            finalizeTailLocked()
             var changed = false
-            val updated = current.items.map { item ->
+            for (i in backingItems.indices) {
+                val item = backingItems[i]
                 if (item is TimelineItem.HandoffCard && item.targetConversationId == targetConversationId) {
+                    backingItems[i] = item.copy(status = status)
                     changed = true
-                    item.copy(status = status)
-                } else {
-                    item
                 }
             }
-            if (changed) current.copy(items = updated) else current
+            if (changed || timelineDirty) {
+                timelineDirty = false
+                val snapshot = snapshotLocked()
+                _state.update { it.copy(items = snapshot) }
+            }
         }
     }
 
@@ -592,6 +686,7 @@ class AcpSessionController(
 
     suspend fun closeSession() {
         val sid = _state.value.sessionId
+        flushTimeline()
         cancelPendingGates()
         if (sid != null) {
             runCatching {
@@ -609,13 +704,20 @@ class AcpSessionController(
         frameJob = null
         transportStateJob = null
         stderrJob = null
-        _state.update {
-            it.copy(
-                sessionId = null,
-                status = "idle",
-                pendingPermission = null,
-                pendingQuestion = null,
-            )
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            timelineDirty = false
+            val snapshot = snapshotLocked()
+            _state.update {
+                it.copy(
+                    items = snapshot,
+                    sessionId = null,
+                    status = "idle",
+                    pendingPermission = null,
+                    pendingQuestion = null,
+                )
+            }
         }
     }
 
@@ -752,19 +854,30 @@ class AcpSessionController(
         pendingPermissionDeferreds[requestId] = deferred
         pendingPermissionOptions[requestId] = options
 
-        _state.update {
-            it.copy(
-                status = "awaiting_approval",
-                pendingPermission = PendingPermission(
-                    requestId = requestId,
-                    toolCallId = toolCallId,
-                    title = title,
-                    kind = kind,
-                    summary = summary,
-                    rawInputJson = rawInput?.toString(),
-                    options = options,
-                ),
-            )
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            val snapshot = if (timelineDirty) {
+                timelineDirty = false
+                snapshotLocked()
+            } else {
+                null
+            }
+            _state.update {
+                it.copy(
+                    items = snapshot ?: it.items,
+                    status = "awaiting_approval",
+                    pendingPermission = PendingPermission(
+                        requestId = requestId,
+                        toolCallId = toolCallId,
+                        title = title,
+                        kind = kind,
+                        summary = summary,
+                        rawInputJson = rawInput?.toString(),
+                        options = options,
+                    ),
+                )
+            }
         }
         return deferred.await()
     }
@@ -777,21 +890,32 @@ class AcpSessionController(
         val deferred = CompletableDeferred<JsonObject>()
         pendingQuestionDeferreds[requestId] = deferred
 
-        _state.update {
-            it.copy(
-                status = "awaiting_approval",
-                pendingQuestion = PendingQuestion(
-                    requestId = requestId,
-                    message = message,
-                    fields = fields,
-                    requestedSchema = schema,
-                ),
-            )
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            val snapshot = if (timelineDirty) {
+                timelineDirty = false
+                snapshotLocked()
+            } else {
+                null
+            }
+            _state.update {
+                it.copy(
+                    items = snapshot ?: it.items,
+                    status = "awaiting_approval",
+                    pendingQuestion = PendingQuestion(
+                        requestId = requestId,
+                        message = message,
+                        fields = fields,
+                        requestedSchema = schema,
+                    ),
+                )
+            }
         }
         return deferred.await()
     }
 
-    private fun applySessionUpdate(update: JsonObject) {
+    internal fun applySessionUpdate(update: JsonObject) {
         val updateType = update["sessionUpdate"]?.jsonPrimitive?.contentOrNull ?: return
         when (updateType) {
             "agent_message_chunk" -> {
@@ -837,39 +961,56 @@ class AcpSessionController(
     }
 
     private fun appendItem(item: TimelineItem) {
-        _state.update { it.copy(items = it.items + item) }
+        synchronized(timelineLock) {
+            flushJob?.cancel()
+            flushJob = null
+            finalizeTailLocked()
+            backingItems.add(item)
+            if (item is TimelineItem.ToolCallBlock) {
+                toolCallIndex[item.toolCallId] = backingItems.lastIndex
+            }
+            timelineDirty = false
+            val snapshot = snapshotLocked()
+            _state.update { it.copy(items = snapshot) }
+        }
     }
 
     private fun appendOrMergeText(isAssistant: Boolean, chunk: String) {
         if (chunk.isEmpty()) return
-        _state.update { current ->
-            val last = current.items.lastOrNull()
-            val updated = if (isAssistant && last is TimelineItem.AssistantMessage) {
-                current.items.dropLast(1) + last.copy(text = last.text + chunk)
-            } else if (!isAssistant && last is TimelineItem.UserMessage) {
-                current.items.dropLast(1) + last.copy(text = last.text + chunk)
-            } else {
-                val item = if (isAssistant) {
-                    TimelineItem.AssistantMessage(nextItemId("a"), chunk)
-                } else {
-                    TimelineItem.UserMessage(nextItemId("u"), chunk)
-                }
-                current.items + item
-            }
-            current.copy(items = updated)
-        }
+        val targetKind = if (isAssistant) TailKind.ASSISTANT else TailKind.USER
+        val prefix = if (isAssistant) "a" else "u"
+        appendToTail(targetKind, prefix, chunk)
     }
 
     private fun appendOrMergeThought(chunk: String) {
         if (chunk.isEmpty()) return
-        _state.update { current ->
-            val last = current.items.lastOrNull()
-            val updated = if (last is TimelineItem.ThoughtBlock) {
-                current.items.dropLast(1) + last.copy(text = last.text + chunk)
-            } else {
-                current.items + TimelineItem.ThoughtBlock(nextItemId("th"), chunk)
+        appendToTail(TailKind.THOUGHT, "th", chunk)
+    }
+
+    private fun appendToTail(targetKind: TailKind, prefix: String, chunk: String) {
+        synchronized(timelineLock) {
+            if (tailKind == targetKind) {
+                tailBuffer.append(chunk)
+                timelineDirty = true
+                scheduleFlushLocked()
+                return
             }
-            current.copy(items = updated)
+
+            if (tailKind == null && tryPromoteBackingTailLocked(targetKind)) {
+                tailBuffer.append(chunk)
+                timelineDirty = true
+                scheduleFlushLocked()
+                return
+            }
+
+            finalizeTailLocked()
+            tailKind = targetKind
+            tailId = nextItemId(prefix)
+            tailAttachments = emptyList()
+            tailBuffer.setLength(0)
+            tailBuffer.append(chunk)
+            timelineDirty = true
+            flushPendingLocked()
         }
     }
 
@@ -880,23 +1021,23 @@ class AcpSessionController(
         status: String?,
         detail: String?,
     ) {
-        _state.update { current ->
-            val idx = current.items.indexOfLast { it is TimelineItem.ToolCallBlock && it.toolCallId == callId }
-            val updated = if (idx >= 0) {
-                val existing = current.items[idx] as TimelineItem.ToolCallBlock
-                current.items.toMutableList().apply {
-                    set(
-                        idx,
-                        existing.copy(
-                            title = title?.takeIf { it.isNotBlank() } ?: existing.title,
-                            kind = kind?.takeIf { it.isNotBlank() } ?: existing.kind,
-                            status = status?.takeIf { it.isNotBlank() } ?: existing.status,
-                            detail = detail?.takeIf { it.isNotBlank() } ?: existing.detail,
-                        ),
-                    )
-                }
+        synchronized(timelineLock) {
+            finalizeTailLocked()
+            val idx = toolCallIndex[callId]
+            val existing = if (idx != null && idx in backingItems.indices) {
+                backingItems[idx] as? TimelineItem.ToolCallBlock
             } else {
-                current.items + TimelineItem.ToolCallBlock(
+                null
+            }
+            if (existing != null && existing.toolCallId == callId && idx != null) {
+                backingItems[idx] = existing.copy(
+                    title = title?.takeIf { it.isNotBlank() } ?: existing.title,
+                    kind = kind?.takeIf { it.isNotBlank() } ?: existing.kind,
+                    status = status?.takeIf { it.isNotBlank() } ?: existing.status,
+                    detail = detail?.takeIf { it.isNotBlank() } ?: existing.detail,
+                )
+            } else {
+                val item = TimelineItem.ToolCallBlock(
                     id = nextItemId("tc"),
                     toolCallId = callId,
                     title = title ?: "Tool call",
@@ -904,8 +1045,136 @@ class AcpSessionController(
                     status = status ?: "pending",
                     detail = detail.orEmpty(),
                 )
+                backingItems.add(item)
+                toolCallIndex[callId] = backingItems.lastIndex
             }
-            current.copy(items = updated)
+            timelineDirty = true
+            flushPendingLocked()
+        }
+    }
+
+    private fun tryPromoteBackingTailLocked(targetKind: TailKind): Boolean {
+        val last = backingItems.lastOrNull() ?: return false
+        when (targetKind) {
+            TailKind.ASSISTANT -> {
+                if (last !is TimelineItem.AssistantMessage) return false
+                backingItems.removeAt(backingItems.lastIndex)
+                tailKind = TailKind.ASSISTANT
+                tailId = last.id
+                tailAttachments = emptyList()
+                tailBuffer.setLength(0)
+                tailBuffer.append(last.text)
+                return true
+            }
+            TailKind.USER -> {
+                if (last !is TimelineItem.UserMessage) return false
+                backingItems.removeAt(backingItems.lastIndex)
+                tailKind = TailKind.USER
+                tailId = last.id
+                tailAttachments = last.attachments
+                tailBuffer.setLength(0)
+                tailBuffer.append(last.text)
+                return true
+            }
+            TailKind.THOUGHT -> {
+                if (last !is TimelineItem.ThoughtBlock) return false
+                backingItems.removeAt(backingItems.lastIndex)
+                tailKind = TailKind.THOUGHT
+                tailId = last.id
+                tailAttachments = emptyList()
+                tailBuffer.setLength(0)
+                tailBuffer.append(last.text)
+                return true
+            }
+        }
+    }
+
+    private fun buildTailItemLocked(): TimelineItem? {
+        val kind = tailKind ?: return null
+        val id = tailId ?: return null
+        val text = tailBuffer.toString()
+        return when (kind) {
+            TailKind.ASSISTANT -> TimelineItem.AssistantMessage(id, text)
+            TailKind.USER -> TimelineItem.UserMessage(id, text, tailAttachments)
+            TailKind.THOUGHT -> TimelineItem.ThoughtBlock(id, text)
+        }
+    }
+
+    private fun finalizeTailLocked() {
+        val item = buildTailItemLocked() ?: return
+        backingItems.add(item)
+        tailKind = null
+        tailId = null
+        tailAttachments = emptyList()
+        tailBuffer.setLength(0)
+    }
+
+    private fun resetTimelineLocked(items: List<TimelineItem>) {
+        flushJob?.cancel()
+        flushJob = null
+        tailKind = null
+        tailId = null
+        tailAttachments = emptyList()
+        tailBuffer.setLength(0)
+        timelineDirty = false
+        backingItems.clear()
+        backingItems.addAll(items)
+        rebuildToolCallIndexLocked()
+    }
+
+    private fun rebuildToolCallIndexLocked() {
+        toolCallIndex.clear()
+        for (i in backingItems.indices) {
+            val item = backingItems[i]
+            if (item is TimelineItem.ToolCallBlock) {
+                toolCallIndex[item.toolCallId] = i
+            }
+        }
+    }
+
+    private fun snapshotLocked(): List<TimelineItem> {
+        val tailItem = buildTailItemLocked()
+        if (tailItem == null) {
+            return if (backingItems.isEmpty()) emptyList() else ArrayList(backingItems)
+        }
+        val result = ArrayList<TimelineItem>(backingItems.size + 1)
+        result.addAll(backingItems)
+        result.add(tailItem)
+        return result
+    }
+
+    private fun scheduleFlushLocked() {
+        if (flushIntervalMs <= 0L) {
+            flushPendingLocked()
+            return
+        }
+        if (flushJob?.isActive == true) return
+        flushJob = scope.launch {
+            delay(flushIntervalMs)
+            val self = coroutineContext[Job]
+            synchronized(timelineLock) {
+                if (flushJob !== self) return@synchronized
+                flushJob = null
+                if (!timelineDirty) return@synchronized
+                val snapshot = snapshotLocked()
+                timelineDirty = false
+                _state.update { it.copy(items = snapshot) }
+            }
+        }
+    }
+
+    private fun flushPendingLocked() {
+        flushJob?.cancel()
+        flushJob = null
+        if (!timelineDirty) return
+        val snapshot = snapshotLocked()
+        timelineDirty = false
+        _state.update { it.copy(items = snapshot) }
+    }
+
+    private fun flushTimeline() {
+        synchronized(timelineLock) {
+            flushPendingLocked()
         }
     }
 
@@ -931,9 +1200,10 @@ class AcpSessionController(
         cancelPendingGates()
     }
 
-    private fun nextItemId(prefix: String): String = "${prefix}_${++itemCounter}"
+    private fun nextItemId(prefix: String): String = "${prefix}_${itemCounter.incrementAndGet()}"
 
     companion object {
+        const val DEFAULT_FLUSH_INTERVAL_MS = 33L
         internal fun buildPermissionOutcome(
             decision: PermissionDecision,
             options: List<PermissionOption>,
