@@ -423,7 +423,7 @@ class ConversationStore(
             return@synchronized SyncMessagesResult(inserted = inserted, updated = 0, deleted = deleted)
         }
 
-        val existing = cached!!
+        val existing = cached ?: return@synchronized SyncMessagesResult(inserted = 0, updated = 0, deleted = 0)
         val existingSize = existing.size
         val newSize = newHashes.size
         val commonSize = minOf(existingSize, newSize)

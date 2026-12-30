@@ -65,6 +65,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Delete
@@ -87,6 +88,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
@@ -111,6 +113,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -178,6 +182,8 @@ import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.SkillEntry
@@ -550,222 +556,6 @@ internal fun formatLocalPersonaLabel(personaName: String, runtimeAwake: Boolean)
     ExperimentalFoundationApi::class,
 )
 @Composable
-fun ChatConsoleScreen(
-    bootstrapState: BootstrapState.Ready,
-    sessionState: SessionUiState,
-    isProjectMode: Boolean,
-    isCloudMode: Boolean,
-    projectHostLabel: String?,
-    projectWorkspacePath: String?,
-    projectAttachMode: RemoteAttachMode,
-    isReconnecting: Boolean,
-    runtimeAwake: Boolean,
-    personas: List<PersonaRecord>,
-    activePersonaSlug: String,
-    enabledToolGroups: Set<PhoneToolGroup>,
-    draftText: String,
-    stagedAttachments: List<ComposerAttachment> = emptyList(),
-    composerNotice: String? = null,
-    skills: List<SkillEntry> = emptyList(),
-    stackedSkills: List<SkillEntry> = emptyList(),
-    bootstrapLogs: List<String>,
-    doctorReport: DoctorReport?,
-    doctorRunning: Boolean,
-    storageMetrics: StorageMetrics? = null,
-    pendingActionGuard: PendingActionGuard?,
-    remoteDiffState: DiffUiState,
-    remoteDiffActionBusyPath: String? = null,
-    remoteFiles: List<String>,
-    remoteFilesLoading: Boolean,
-    remoteFilesError: String?,
-    chatRecoveryState: ChatRecoveryState?,
-    statusMessage: String?,
-    voiceState: VoiceModeUiState,
-    voiceRecoveryBanner: VoiceRecoveryBannerState?,
-    pendingScrollToMessageSeq: Int? = null,
-    pendingInitialFindQuery: String? = null,
-    onConsumePendingScrollTarget: () -> Unit = {},
-    onExportChat: () -> Unit = {},
-    onBack: () -> Unit,
-    onDraftChange: (String) -> Unit,
-    onStageAttachmentUris: (List<Uri>) -> Unit = {},
-    onRemoveStagedAttachment: (String) -> Unit = {},
-    onClearComposerNotice: () -> Unit = {},
-    onCreateQuickNote: (String, String, (Boolean, String?) -> Unit) -> Unit = { _, _, onResult -> onResult(true, null) },
-    onSendPrompt: (String) -> Unit,
-    onEditAndResend: (String, String) -> Unit,
-    onRegenerateMessage: (String) -> Unit,
-    onForkAtMessage: (String) -> Unit,
-    onDeleteMessage: (String) -> Unit,
-    onSaveToMemory: (String) -> Unit,
-    onSaveAsNote: (String, String) -> Unit,
-    onReadAloudMessage: (String, String) -> Unit,
-    onStopReadAloud: () -> Unit,
-    onClearStatusMessage: () -> Unit,
-    onAddStackedSkill: (SkillEntry) -> Unit = {},
-    onRemoveStackedSkill: (String) -> Unit = {},
-    onCancelTurn: () -> Unit,
-    onNewChat: () -> Unit,
-    onOpenConversation: (String) -> Unit,
-    onReconnectRemote: () -> Unit,
-    onToggleAttachMode: () -> Unit,
-    onFetchRemoteDiff: () -> Unit,
-    onStageRemoteFile: (String) -> Unit = {},
-    onUnstageRemoteFile: (String) -> Unit = {},
-    onRevertRemoteFile: (String) -> Unit = {},
-    onFetchRemoteFiles: (String) -> Unit,
-    onChatRecoveryAction: (ChatRecoveryAction) -> Unit,
-    onDismissChatRecovery: () -> Unit,
-    onSelectConfigOption: (String, String) -> Unit,
-    onResolvePermission: (String, PermissionDecision, String?) -> Unit,
-    onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
-    onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
-    onStartVoiceMode: () -> Unit,
-    onStopVoiceMode: () -> Unit,
-    onStartDictation: () -> Unit = {},
-    onStopDictation: () -> Unit = {},
-    onToggleVoiceMicMuted: () -> Unit,
-    onToggleVoiceAgentMuted: () -> Unit,
-    onCycleVoiceSpeed: () -> Unit,
-    onSetVoiceMinimized: (Boolean) -> Unit,
-    onSetShowVoicePicker: (Boolean) -> Unit,
-    onSelectVoice: (String) -> Unit,
-    onInterruptVoiceSpeaking: () -> Unit,
-    onRetryVoiceListening: () -> Unit = {},
-    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
-    onDismissVoiceRecoveryBanner: () -> Unit,
-    onRunSystemDoctor: () -> Unit = {},
-    onRefreshStorage: () -> Unit = {},
-    onBuildRedactedBundle: () -> String = { "" },
-    onPruneBackups: () -> Unit,
-    onSignOut: () -> Unit,
-    onOpenMind: () -> Unit,
-    onSwitchPersona: (String) -> Unit = {},
-    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
-) {
-    ChatConsoleScreenContent(
-        bootstrapState = bootstrapState,
-        sessionState = sessionState,
-        isProjectMode = isProjectMode,
-        isCloudMode = isCloudMode,
-        projectHostLabel = projectHostLabel,
-        projectWorkspacePath = projectWorkspacePath,
-        projectAttachMode = projectAttachMode,
-        isReconnecting = isReconnecting,
-        runtimeAwake = runtimeAwake,
-        bootstrapLogs = bootstrapLogs,
-        doctorReport = doctorReport,
-        doctorRunning = doctorRunning,
-        storageMetrics = storageMetrics,
-        onRunSystemDoctor = onRunSystemDoctor,
-        onRefreshStorage = onRefreshStorage,
-        onBuildRedactedBundle = onBuildRedactedBundle,
-        pendingActionGuard = pendingActionGuard,
-        remoteDiffState = remoteDiffState,
-        remoteDiffActionBusyPath = remoteDiffActionBusyPath,
-        remoteFiles = remoteFiles,
-        remoteFilesLoading = remoteFilesLoading,
-        remoteFilesError = remoteFilesError,
-        chatRecoveryState = chatRecoveryState,
-        onChatRecoveryAction = onChatRecoveryAction,
-        onDismissChatRecovery = onDismissChatRecovery,
-        voiceState = voiceState,
-        voiceRecoveryBanner = voiceRecoveryBanner,
-        pendingScrollToMessageSeq = pendingScrollToMessageSeq,
-        pendingInitialFindQuery = pendingInitialFindQuery,
-        onConsumePendingScrollTarget = onConsumePendingScrollTarget,
-        onExportChat = onExportChat,
-        onBack = onBack,
-        onAppendFileMention = { filePath ->
-            val prefix = if (draftText.isEmpty() || draftText.endsWith(" ")) "" else " "
-            onDraftChange("$draftText$prefix@$filePath ")
-        },
-        onNewChat = onNewChat,
-        onOpenConversation = onOpenConversation,
-        onReconnectRemote = onReconnectRemote,
-        onToggleAttachMode = onToggleAttachMode,
-        onFetchRemoteDiff = onFetchRemoteDiff,
-        onStageRemoteFile = onStageRemoteFile,
-        onUnstageRemoteFile = onUnstageRemoteFile,
-        onRevertRemoteFile = onRevertRemoteFile,
-        onFetchRemoteFiles = onFetchRemoteFiles,
-        onSelectConfigOption = onSelectConfigOption,
-        onResolvePermission = onResolvePermission,
-        onResolveQuestion = onResolveQuestion,
-        onResolveActionGuard = onResolveActionGuard,
-        onStopVoiceMode = onStopVoiceMode,
-        onToggleVoiceMicMuted = onToggleVoiceMicMuted,
-        onToggleVoiceAgentMuted = onToggleVoiceAgentMuted,
-        onCycleVoiceSpeed = onCycleVoiceSpeed,
-        onSetVoiceMinimized = onSetVoiceMinimized,
-        onSetShowVoicePicker = onSetShowVoicePicker,
-        onSelectVoice = onSelectVoice,
-        onInterruptVoiceSpeaking = onInterruptVoiceSpeaking,
-        onRetryVoiceListening = onRetryVoiceListening,
-        onVoiceRecoveryAction = onVoiceRecoveryAction,
-        onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
-        onPruneBackups = onPruneBackups,
-        onSignOut = onSignOut,
-        onOpenMind = onOpenMind,
-        personas = personas,
-        activePersonaSlug = activePersonaSlug,
-        enabledToolGroups = enabledToolGroups,
-        onSwitchPersona = onSwitchPersona,
-        onSavePersona = onSavePersona,
-        conversationId = "",
-        statusMessage = statusMessage,
-        onGetCurrentDraft = { draftText },
-        onDraftChange = onDraftChange,
-        onSendPrompt = onSendPrompt,
-        onEditAndResend = onEditAndResend,
-        onRegenerateMessage = onRegenerateMessage,
-        onForkAtMessage = onForkAtMessage,
-        onDeleteMessage = onDeleteMessage,
-        onSaveToMemory = onSaveToMemory,
-        onSaveAsNote = onSaveAsNote,
-        onReadAloudMessage = onReadAloudMessage,
-        onStopReadAloud = onStopReadAloud,
-        onClearStatusMessage = onClearStatusMessage,
-        composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
-            ChatComposerBar(
-                draftText = draftText,
-                stagedAttachments = stagedAttachments,
-                composerNotice = composerNotice,
-                skills = skills,
-                stackedSkills = stackedSkills,
-                availableCommands = sessionState.availableCommands,
-                isProjectMode = isProjectMode,
-                isCloudMode = isCloudMode,
-                isStreaming = isStreaming,
-                voiceActive = voiceActive,
-                isDictating = voiceState.isDictating,
-                isEditing = isEditing,
-                onDraftChange = onDraftChange,
-                onSendPrompt = onSubmitDraft,
-                onCancelTurn = onCancelTurn,
-                onStartVoiceMode = onStartVoiceMode,
-                onStopVoiceMode = onStopVoiceMode,
-                onStartDictation = onStartDictation,
-                onStopDictation = onStopDictation,
-                onStageAttachmentUris = onStageAttachmentUris,
-                onRemoveStagedAttachment = onRemoveStagedAttachment,
-                onClearComposerNotice = onClearComposerNotice,
-                onCreateQuickNote = onCreateQuickNote,
-                onOpenRemoteFilePicker = onOpenRemoteFilePicker,
-                onAddStackedSkill = onAddStackedSkill,
-                onRemoveStackedSkill = onRemoveStackedSkill,
-                onOpenMind = onOpenMind,
-            )
-        },
-    )
-}
-
-@OptIn(
-    ExperimentalMaterial3Api::class,
-    ExperimentalMaterial3ExpressiveApi::class,
-    ExperimentalFoundationApi::class,
-)
-@Composable
 internal fun ChatConsoleScreenContent(
     bootstrapState: BootstrapState.Ready,
     sessionState: SessionUiState,
@@ -866,6 +656,13 @@ internal fun ChatConsoleScreenContent(
     onApprovePendingMemoryFact: (String, String) -> Unit = { _, _ -> },
     onDismissPendingMemoryFact: (String) -> Unit = {},
     onDismissAllPendingMemoryFacts: () -> Unit = {},
+    remoteHosts: List<RemoteHostRecord> = emptyList(),
+    pinnedProjects: List<PinnedProjectRecord> = emptyList(),
+    onHandOffToProject: (RemoteHostRecord, String, String, Boolean, String?) -> Unit = { _, _, _, _, _ -> },
+    onHandOffToCloud: (String?, String, String?) -> Unit = { _, _, _ -> },
+    onSwitchWorkspace: (PinnedProjectRecord) -> Unit = {},
+    onSwitchToHostWorkspace: (RemoteHostRecord, String) -> Unit = { _, _ -> },
+    onOpenProjects: () -> Unit = {},
     composer: @Composable (
         isStreaming: Boolean,
         voiceActive: Boolean,
@@ -885,6 +682,8 @@ internal fun ChatConsoleScreenContent(
     var showDiffSheet by rememberSaveable { mutableStateOf(false) }
     var showFilePickerSheet by rememberSaveable { mutableStateOf(false) }
     var showMemoryContextSheet by rememberSaveable { mutableStateOf(false) }
+    var showHandOffSheet by rememberSaveable { mutableStateOf(false) }
+    var showSwitchWorkspaceSheet by rememberSaveable { mutableStateOf(false) }
     var fileFilter by rememberSaveable { mutableStateOf("") }
     var showFindBar by rememberSaveable(conversationId) { mutableStateOf(false) }
     var findQuery by rememberSaveable(conversationId) { mutableStateOf("") }
@@ -1290,124 +1089,41 @@ internal fun ChatConsoleScreenContent(
                     onDismissRequest = { showMenu = false },
                     containerColor = colors.stratumRaised,
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_menu_find)) },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            showFindBar = true
+                    ChatOverflowMenuItems(
+                        isProjectMode = isProjectMode,
+                        isCloudMode = isCloudMode,
+                        projectAttachMode = projectAttachMode,
+                        isDistillingSession = isDistillingSession,
+                        hasConversationTurns = sessionState.items.any {
+                            it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
                         },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_menu_export)) },
-                        leadingIcon = { Icon(Icons.Rounded.IosShare, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            onExportChat()
+                        onDismiss = { showMenu = false },
+                        onFind = { showFindBar = true },
+                        onExportChat = onExportChat,
+                        onShowModelSheet = { showModelSheet = true },
+                        onShowHandOffSheet = { showHandOffSheet = true },
+                        onShowSwitchWorkspaceSheet = { showSwitchWorkspaceSheet = true },
+                        onShowDiffSheet = {
+                            showDiffSheet = true
+                            if (isProjectMode) {
+                                onFetchRemoteDiff()
+                            }
                         },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_menu_model)) },
-                        leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            showModelSheet = true
+                        onShowFilePickerSheet = {
+                            fileFilter = ""
+                            showFilePickerSheet = true
+                            onFetchRemoteFiles("")
                         },
-                    )
-                    if (isProjectMode || isCloudMode) {
-                        DropdownMenuItem(
-                            text = { Text(if (isProjectMode) "Files Changed (Git Diff)" else "Files Changed") },
-                            leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                showDiffSheet = true
-                                if (isProjectMode) {
-                                    onFetchRemoteDiff()
-                                }
-                            },
-                        )
-                    }
-                    if (isProjectMode) {
-                        DropdownMenuItem(
-                            text = { Text("Insert @file") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                fileFilter = ""
-                                showFilePickerSheet = true
-                                onFetchRemoteFiles("")
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) {
-                                        "Mode: Background run"
-                                    } else {
-                                        "Mode: Live interactive"
-                                    },
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.CloudQueue, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onToggleAttachMode()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Reconnect SSH") },
-                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onReconnectRemote()
-                            },
-                        )
-                    }
-                    if (isProjectMode || isCloudMode) {
-                        DropdownMenuItem(
-                            text = { Text("Memory Context") },
-                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                            onClick = {
-                                showMenu = false
-                                onRefreshProjectMemoryBrief()
-                                showMemoryContextSheet = true
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(if (isDistillingSession) "Saving to Memory…" else "Save to Memory") },
-                            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
-                            enabled = !isDistillingSession && sessionState.items.any {
-                                it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
-                            },
-                            onClick = {
-                                showMenu = false
-                                onDistillSessionToDailyLog()
-                            },
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("Memory & Mind") },
-                        leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            onOpenMind()
+                        onToggleAttachMode = onToggleAttachMode,
+                        onReconnectRemote = onReconnectRemote,
+                        onShowMemoryContextSheet = {
+                            onRefreshProjectMemoryBrief()
+                            showMemoryContextSheet = true
                         },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Runtime Diagnostics") },
-                        leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            showDiagnostics = true
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_menu_new_chat)) },
-                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                        onClick = {
-                            showMenu = false
-                            onNewChat()
-                        },
+                        onDistillSessionToDailyLog = onDistillSessionToDailyLog,
+                        onOpenMind = onOpenMind,
+                        onShowDiagnostics = { showDiagnostics = true },
+                        onNewChat = onNewChat,
                     )
                 }
             }
@@ -2241,6 +1957,48 @@ internal fun ChatConsoleScreenContent(
             },
             onSetAutoDistill = onSetAutoDistillProjectSessions,
             onDismiss = { showMemoryContextSheet = false },
+        )
+    }
+
+    if (showHandOffSheet && !isProjectMode && !isCloudMode) {
+        HandOffToProjectSheet(
+            remoteHosts = remoteHosts,
+            pinnedProjects = pinnedProjects,
+            initialPrompt = onGetCurrentDraft().ifBlank { lastUserPrompt.orEmpty() },
+            onHandOffToSsh = { host, path, taskPrompt, background, projId ->
+                showHandOffSheet = false
+                onHandOffToProject(host, path, taskPrompt, background, projId)
+            },
+            onHandOffToCloud = { projectName, taskPrompt, projId ->
+                showHandOffSheet = false
+                onHandOffToCloud(projectName, taskPrompt, projId)
+            },
+            onOpenProjects = {
+                showHandOffSheet = false
+                onOpenProjects()
+            },
+            onDismiss = { showHandOffSheet = false },
+        )
+    }
+
+    if (showSwitchWorkspaceSheet && (isProjectMode || isCloudMode)) {
+        SwitchWorkspaceSheet(
+            currentWorkspacePath = projectWorkspacePath,
+            remoteHosts = remoteHosts,
+            pinnedProjects = pinnedProjects,
+            onSelectPinnedProject = { proj ->
+                showSwitchWorkspaceSheet = false
+                onSwitchWorkspace(proj)
+            },
+            onSelectHostDefault = { host ->
+                showSwitchWorkspaceSheet = false
+                onSwitchToHostWorkspace(host, host.defaultWorkspace)
+            },
+            onOpenProjects = {
+                showSwitchWorkspaceSheet = false
+                onOpenProjects()
+            },
+            onDismiss = { showSwitchWorkspaceSheet = false },
         )
     }
 
@@ -4807,6 +4565,12 @@ private fun ChatDiagnosticsSheet(
                         DiagMetricRow("Cache", storage?.let { formatMbDiag(it.cacheBytes) } ?: "Calculating...")
                         DiagMetricRow("Total", storage?.let { formatMbDiag(it.totalBytes) } ?: "Calculating...")
                         DiagMetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
+                        Text(
+                            text = stringResource(R.string.chat_remote_quota_honest_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
                 }
             }
@@ -4952,3 +4716,470 @@ private fun DiagMetricRow(label: String, value: String) {
 }
 
 private fun formatMbDiag(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
+
+@Composable
+internal fun ChatOverflowMenuItems(
+    isProjectMode: Boolean,
+    isCloudMode: Boolean,
+    projectAttachMode: RemoteAttachMode,
+    isDistillingSession: Boolean = false,
+    hasConversationTurns: Boolean = false,
+    onDismiss: () -> Unit = {},
+    onFind: () -> Unit = {},
+    onExportChat: () -> Unit = {},
+    onShowModelSheet: () -> Unit = {},
+    onShowHandOffSheet: () -> Unit = {},
+    onShowSwitchWorkspaceSheet: () -> Unit = {},
+    onShowDiffSheet: () -> Unit = {},
+    onShowFilePickerSheet: () -> Unit = {},
+    onToggleAttachMode: () -> Unit = {},
+    onReconnectRemote: () -> Unit = {},
+    onShowMemoryContextSheet: () -> Unit = {},
+    onDistillSessionToDailyLog: () -> Unit = {},
+    onOpenMind: () -> Unit = {},
+    onShowDiagnostics: () -> Unit = {},
+    onNewChat: () -> Unit = {},
+) {
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.chat_menu_find)) },
+        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onFind()
+        },
+    )
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.chat_menu_export)) },
+        leadingIcon = { Icon(Icons.Rounded.IosShare, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onExportChat()
+        },
+    )
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.chat_menu_model)) },
+        leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onShowModelSheet()
+        },
+    )
+    if (!isProjectMode && !isCloudMode) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.chat_menu_hand_off_to_project)) },
+            leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onShowHandOffSheet()
+            },
+        )
+    }
+    if (isProjectMode || isCloudMode) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.chat_menu_switch_workspace)) },
+            leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onShowSwitchWorkspaceSheet()
+            },
+        )
+    }
+    if (isProjectMode || isCloudMode) {
+        DropdownMenuItem(
+            text = { Text(if (isProjectMode) "Files Changed (Git Diff)" else "Files Changed") },
+            leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onShowDiffSheet()
+            },
+        )
+    }
+    if (isProjectMode) {
+        DropdownMenuItem(
+            text = { Text("Insert @file") },
+            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onShowFilePickerSheet()
+            },
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) {
+                        "Mode: Background run"
+                    } else {
+                        "Mode: Live interactive"
+                    },
+                )
+            },
+            leadingIcon = { Icon(Icons.Rounded.CloudQueue, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onToggleAttachMode()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("Reconnect SSH") },
+            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onReconnectRemote()
+            },
+        )
+    }
+    if (isProjectMode || isCloudMode) {
+        DropdownMenuItem(
+            text = { Text("Memory Context") },
+            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onShowMemoryContextSheet()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(if (isDistillingSession) "Saving to Memory…" else "Save to Memory") },
+            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
+            enabled = !isDistillingSession && hasConversationTurns,
+            onClick = {
+                onDismiss()
+                onDistillSessionToDailyLog()
+            },
+        )
+    }
+    DropdownMenuItem(
+        text = { Text("Memory & Mind") },
+        leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onOpenMind()
+        },
+    )
+    DropdownMenuItem(
+        text = { Text("Runtime Diagnostics") },
+        leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onShowDiagnostics()
+        },
+    )
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.chat_menu_new_chat)) },
+        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onNewChat()
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun HandOffToProjectSheet(
+    remoteHosts: List<RemoteHostRecord>,
+    pinnedProjects: List<PinnedProjectRecord>,
+    initialPrompt: String,
+    onHandOffToSsh: (RemoteHostRecord, String, String, Boolean, String?) -> Unit,
+    onHandOffToCloud: (String?, String, String?) -> Unit,
+    onOpenProjects: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var promptText by rememberSaveable { mutableStateOf(initialPrompt) }
+    var runInBackground by rememberSaveable { mutableStateOf(false) }
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_handoff_sheet_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = stringResource(R.string.chat_handoff_sheet_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkSecondary,
+            )
+            OutlinedTextField(
+                value = promptText,
+                onValueChange = { promptText = it },
+                label = { Text(stringResource(R.string.chat_handoff_prompt_label)) },
+                placeholder = { Text(stringResource(R.string.chat_handoff_prompt_placeholder)) },
+                minLines = 2,
+                maxLines = 5,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.chat_handoff_background_toggle),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_handoff_background_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = runInBackground,
+                    onCheckedChange = { runInBackground = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.inkInverse,
+                        checkedTrackColor = colors.signalSky,
+                    ),
+                )
+            }
+
+            val hostsById = remember(remoteHosts) { remoteHosts.associateBy { it.hostId } }
+            if (pinnedProjects.isEmpty() && remoteHosts.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.chat_handoff_no_workspaces),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkMuted,
+                )
+                OutlinedButton(
+                    onClick = onOpenProjects,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.chat_handoff_open_projects))
+                }
+            } else {
+                pinnedProjects.forEach { proj ->
+                    val isCloud = proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
+                    val host = proj.hostId?.let { hostsById[it] }
+                    if (isCloud || host != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .clickable {
+                                    if (isCloud) {
+                                        onHandOffToCloud(proj.workspacePath.takeIf { it.isNotBlank() }, promptText, proj.projectId)
+                                    } else if (host != null) {
+                                        onHandOffToSsh(host, proj.workspacePath, promptText, runInBackground, proj.projectId)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isCloud) Icons.Rounded.CloudQueue else Icons.Rounded.PushPin,
+                                contentDescription = null,
+                                tint = if (isCloud) colors.signalViolet else colors.signalEmerald,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(proj.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                                Text(
+                                    text = if (isCloud) "Cloud · ${proj.workspacePath.ifBlank { "default" }}" else "${host?.label ?: "SSH"} · ${proj.workspacePath}",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.chat_handoff_start_action),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.signalSky,
+                            )
+                        }
+                    }
+                }
+                remoteHosts.forEach { host ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .clickable {
+                                onHandOffToSsh(host, host.defaultWorkspace, promptText, runInBackground, null)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(host.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                            Text(
+                                text = "${host.username}@${host.hostname} · ${host.defaultWorkspace}",
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.chat_handoff_start_action),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SwitchWorkspaceSheet(
+    currentWorkspacePath: String?,
+    remoteHosts: List<RemoteHostRecord>,
+    pinnedProjects: List<PinnedProjectRecord>,
+    onSelectPinnedProject: (PinnedProjectRecord) -> Unit,
+    onSelectHostDefault: (RemoteHostRecord) -> Unit,
+    onOpenProjects: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val hostsById = remember(remoteHosts) { remoteHosts.associateBy { it.hostId } }
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_switch_workspace_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = stringResource(R.string.chat_switch_workspace_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkSecondary,
+            )
+            Text(
+                text = stringResource(R.string.chat_remote_quota_honest_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkMuted,
+            )
+            pinnedProjects.forEach { proj ->
+                val isCloud = proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
+                val hostLabel = proj.hostId?.let { hostsById[it]?.label } ?: "SSH"
+                val isCurrent = currentWorkspacePath == proj.workspacePath
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(AgyntShapes.compactRow)
+                        .background(if (isCurrent) colors.signalSkyDim else colors.stratumRaised)
+                        .clickable { onSelectPinnedProject(proj) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isCloud) Icons.Rounded.CloudQueue else Icons.Rounded.PushPin,
+                        contentDescription = null,
+                        tint = if (isCloud) colors.signalViolet else colors.signalEmerald,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(proj.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                        Text(
+                            text = if (isCloud) "Cloud · ${proj.workspacePath.ifBlank { "default" }}" else "$hostLabel · ${proj.workspacePath}",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            remoteHosts.forEach { host ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .clickable { onSelectHostDefault(host) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Computer,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(host.label, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                        Text(
+                            text = "${host.username}@${host.hostname} · ${host.defaultWorkspace}",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenProjects,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.chat_handoff_open_projects))
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}

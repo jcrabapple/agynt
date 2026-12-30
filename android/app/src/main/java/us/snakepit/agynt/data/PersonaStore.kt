@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import us.snakepit.agynt.runtime.AgyCliContract
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class PersonaRecord(
     val personaId: String,
@@ -115,7 +116,7 @@ object PersonaToolScope {
         return JsonArray(ordered.map { JsonPrimitive(it.storageKey) }).toString()
     }
 
-    fun decodeToolGroups(rawJson: String?, json: Json = Json { ignoreUnknownKeys = true }): Set<PhoneToolGroup> {
+    fun decodeToolGroups(rawJson: String?, json: Json = SharedClients.json): Set<PhoneToolGroup> {
         if (rawJson.isNullOrBlank()) return emptySet()
         val arr = runCatching { json.parseToJsonElement(rawJson).jsonArray }.getOrNull() ?: return emptySet()
         return arr.mapNotNull { elem ->
@@ -246,11 +247,27 @@ object BuiltinPersonas {
  */
 class PersonaStore(
     private val dbHelper: AgyntDbHelper,
-    private val json: Json = Json { ignoreUnknownKeys = true },
+    private val json: Json = SharedClients.json,
 ) {
     private val lock = Any()
+    private val builtinsSeeded = AtomicBoolean(false)
+    @Volatile
+    private var cachedPersonas: List<PersonaRecord>? = null
+
+    fun invalidateSeedCache() {
+        synchronized(lock) {
+            builtinsSeeded.set(false)
+            cachedPersonas = null
+        }
+    }
 
     fun seedBuiltinsIfMissing(): List<PersonaRecord> = synchronized(lock) {
+        if (builtinsSeeded.get()) {
+            cachedPersonas?.let { return@synchronized it }
+            val current = listPersonas()
+            cachedPersonas = current
+            return@synchronized current
+        }
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
         db.beginTransaction()
@@ -273,7 +290,10 @@ class PersonaStore(
         } finally {
             db.endTransaction()
         }
-        listPersonas()
+        builtinsSeeded.set(true)
+        val result = listPersonas()
+        cachedPersonas = result
+        result
     }
 
     fun listPersonas(): List<PersonaRecord> = synchronized(lock) {
@@ -338,6 +358,7 @@ class PersonaStore(
         if (updated == 0) {
             db.insertOrThrow("personas", null, values)
         }
+        cachedPersonas = null
         normalized
     }
 
@@ -364,7 +385,11 @@ class PersonaStore(
             throw IllegalStateException("Built-in personas cannot be deleted.")
         }
         val db = dbHelper.writableDatabase
-        db.delete("personas", "persona_id = ?", arrayOf(personaId)) > 0
+        val deleted = db.delete("personas", "persona_id = ?", arrayOf(personaId)) > 0
+        if (deleted) {
+            cachedPersonas = null
+        }
+        deleted
     }
 
     private fun PersonaRecord.toContentValues(): ContentValues = ContentValues().apply {

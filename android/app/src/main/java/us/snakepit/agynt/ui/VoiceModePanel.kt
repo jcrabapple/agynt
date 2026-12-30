@@ -149,13 +149,20 @@ fun VoiceModeCallPanel(
         else -> colors.signalViolet
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "voice_pulse")
-    val idleWave by pulseTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(720), RepeatMode.Reverse),
-        label = "voice_wave",
-    )
+    val shouldPulse = !voiceState.minimized &&
+        (voiceState.phase == VoiceModePhase.SPEAKING || voiceState.phase == VoiceModePhase.PROCESSING)
+    val idleWave = if (shouldPulse) {
+        val pulseTransition = rememberInfiniteTransition(label = "voice_pulse")
+        val wave by pulseTransition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(720), RepeatMode.Reverse),
+            label = "voice_wave",
+        )
+        wave
+    } else {
+        0.35f
+    }
     val smoothRms by animateFloatAsState(
         targetValue = voiceState.rmsLevel.coerceIn(0f, 1f),
         animationSpec = tween(110),

@@ -2,6 +2,7 @@ package us.snakepit.agynt
 
 import android.app.Application
 import android.os.StrictMode
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +34,7 @@ import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AppForegroundTracker
@@ -299,19 +301,19 @@ class AgyntApp : Application() {
                 val upThread = Thread.currentThread()
                 onStartupBackgroundStep?.invoke(STEP_UNIFIED_PUSH, upThread)
                 testOnStartupStepHook?.invoke(STEP_UNIFIED_PUSH, upThread)
-            }
+            }.onFailure { t -> logStartupWarning(STEP_UNIFIED_PUSH, t) }
             runCatching {
                 ntfyPushSubscriber.syncWithPreferences()
                 val ntfyThread = Thread.currentThread()
                 onStartupBackgroundStep?.invoke(STEP_NTFY_SYNC, ntfyThread)
                 testOnStartupStepHook?.invoke(STEP_NTFY_SYNC, ntfyThread)
-            }
+            }.onFailure { t -> logStartupWarning(STEP_NTFY_SYNC, t) }
             runCatching {
                 ReminderBootReceiver.rescheduleAll(this@AgyntApp)
                 val reschedThread = Thread.currentThread()
                 onStartupBackgroundStep?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
                 testOnStartupStepHook?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
-            }
+            }.onFailure { t -> logStartupWarning(STEP_RESCHEDULE_ALL, t) }
         }
         mcpInitJob = appScope.launch(Dispatchers.IO) {
             val seeded = syncPersonasToWorkspaceInternal()
@@ -322,6 +324,7 @@ class AgyntApp : Application() {
             onStartupBackgroundStep?.invoke(STEP_PERSONAS, personaThread)
             testOnStartupStepHook?.invoke(STEP_PERSONAS, personaThread)
             runCatching { mcpServer.start() }
+                .onFailure { t -> logStartupWarning("mcp_server_start", t) }
             syncMcpConfig()
             startupInitJob.join()
         }
@@ -337,7 +340,16 @@ class AgyntApp : Application() {
                 val all = personaStore.seedBuiltinsIfMissing()
                 workspaceManager.syncAllPersonas(all)
                 all
+            }.onFailure { t ->
+                logStartupWarning(STEP_PERSONAS, t)
             }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun logStartupWarning(step: String, error: Throwable) {
+        val redacted = SecretRedactor.redact(error.message ?: error::class.java.simpleName).take(200)
+        runCatching {
+            Log.w(TAG, "Startup step '$step' failed (${error::class.java.simpleName}): $redacted")
         }
     }
 
@@ -398,6 +410,7 @@ class AgyntApp : Application() {
     }
 
     companion object {
+        private const val TAG = "AgyntApp"
         const val MCP_RULE_SCOPE = "local_mcp"
         internal const val STEP_PREFERENCES = "preferences"
         internal const val STEP_PERSONAS = "personas"
