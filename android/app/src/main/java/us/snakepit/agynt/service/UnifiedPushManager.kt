@@ -30,6 +30,7 @@ data class UnifiedPushEndpoint(
 data class ParsedPushMessage(
     val title: String,
     val message: String,
+    val messageId: String? = null,
 )
 
 object UnifiedPushEndpointParser {
@@ -69,6 +70,7 @@ object UnifiedPushEndpointParser {
         if (bare.isEmpty()) return false
         if (bare == "localhost" ||
             bare.endsWith(".localhost") ||
+            bare.endsWith(".localhost.localdomain") ||
             bare == "localhost.localdomain" ||
             bare == "ip6-localhost" ||
             bare == "ip6-loopback"
@@ -162,7 +164,11 @@ object UnifiedPushPayloadParser {
         if (trimmed.isEmpty()) return null
 
         NtfyPushParser.parseLine(trimmed)?.let {
-            return ParsedPushMessage(title = it.title, message = it.message)
+            return ParsedPushMessage(
+                title = it.title,
+                message = it.message,
+                messageId = it.id,
+            )
         }
 
         if (trimmed.startsWith("{")) {
@@ -172,7 +178,13 @@ object UnifiedPushPayloadParser {
                 if (message != null) {
                     val title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         ?: DEFAULT_TITLE
-                    return ParsedPushMessage(title = title, message = message)
+                    val msgId = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: obj["message_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    return ParsedPushMessage(
+                        title = title,
+                        message = message,
+                        messageId = msgId,
+                    )
                 }
             }
         }

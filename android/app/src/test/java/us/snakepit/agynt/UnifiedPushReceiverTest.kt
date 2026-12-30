@@ -28,9 +28,11 @@ import us.snakepit.agynt.service.NtfyPushSubscriber
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.service.UnifiedPushReceiver
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -68,11 +70,15 @@ class UnifiedPushReceiverTest {
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
         app.preferences.clearUpRegistration(dismissAutoConfig = true)
+        UnifiedPushReceiver.resetDedupeCacheForTesting(app)
+        UnifiedPushReceiver.clockMs = { System.currentTimeMillis() }
     }
 
     @After
     fun tearDown() {
         app.onInboxChanged = null
+        UnifiedPushReceiver.resetDedupeCacheForTesting(app)
+        UnifiedPushReceiver.clockMs = { System.currentTimeMillis() }
         runBlocking { app.mcpInitJob.join() }
         app.onTerminate()
         app.dbHelper.close()
@@ -269,5 +275,85 @@ class UnifiedPushReceiverTest {
         assertEquals(2, capturedRequests.size)
         assertEquals("https://ntfy.sh/direct-topic", capturedRequests[1].url.toString())
         assertEquals("Bearer secret-ntfy-bearer-token", capturedRequests[1].header("Authorization"))
+    }
+
+    @Test
+    fun deduplicatesRedeliveredMessagesAcrossStringBytesAndSimulatedRestart() {
+        val expectedToken = app.preferences.getOrCreateUpToken()
+        app.preferences.setUpPendingRegistration(UnifiedPushManager.NTFY_PACKAGE)
+        app.preferences.saveUpEndpoint(
+            endpoint = "https://ntfy.sh/dedupeTopic?up=1",
+            serverUrl = "https://ntfy.sh",
+            topic = "dedupeTopic",
+        )
+
+        val inboxEvents = AtomicInteger(0)
+        var firstLatch = CountDownLatch(1)
+        app.onInboxChanged = {
+            inboxEvents.incrementAndGet()
+            firstLatch.countDown()
+        }
+
+        // 1. Ntfy JSON envelope with explicit id delivered twice -> single inbox item
+        val envelope = """{"id":"msg_abc_1","time":1700000000,"event":"message","title":"Deploy","message":"v1.2 live"}"""
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, envelope),
+        )
+        assertTrue(firstLatch.await(5, TimeUnit.SECONDS))
+
+        // Redeliver same message via EXTRA_BYTES_MESSAGE
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, envelope.toByteArray(StandardCharsets.UTF_8)),
+        )
+
+        // Simulate process restart by clearing in-memory cache while preserving persisted prefs
+        UnifiedPushReceiver.resetDedupeCacheForTesting(app, clearPrefs = false)
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, envelope),
+        )
+
+        // 2. Plain JSON without explicit id delivered via string then bytes -> single inbox item
+        val secondLatch = CountDownLatch(1)
+        firstLatch = secondLatch
+        val plainJson = """{"title":"CI","message":"All green"}"""
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, plainJson),
+        )
+        assertTrue(secondLatch.await(5, TimeUnit.SECONDS))
+
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, plainJson.toByteArray(StandardCharsets.UTF_8)),
+        )
+
+        // 3. Distinct third message arrives -> waits for background queue to flush everything prior too
+        val thirdLatch = CountDownLatch(1)
+        firstLatch = thirdLatch
+        receiver.onReceive(
+            app,
+            Intent(UnifiedPushReceiver.ACTION_MESSAGE)
+                .putExtra(UnifiedPushReceiver.EXTRA_TOKEN, expectedToken)
+                .putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, """{"id":"msg_abc_3","time":1700000001,"event":"message","title":"Alert","message":"Disk 80%"}"""),
+        )
+        assertTrue(thirdLatch.await(5, TimeUnit.SECONDS))
+
+        val items = app.routineStore.listInboxItems()
+        assertEquals(3, items.size)
+        assertEquals(3, inboxEvents.get())
+        assertEquals(setOf("Deploy", "CI", "Alert"), items.map { it.title }.toSet())
     }
 }

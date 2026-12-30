@@ -11,6 +11,7 @@ import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.service.RoutineOutputParser
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduleSpec
+import us.snakepit.agynt.service.RoutineScheduler
 import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -196,5 +197,68 @@ class RoutineScheduleTest {
         assertTrue(remoteCmd.contains("'--agent=reviewer'"))
         assertTrue(remoteCmd.contains("--output-format json"))
         assertTrue(remoteCmd.contains("'-p=Check PRs & report '\"'\"'blockers'\"'\"''"))
+    }
+
+    @Test
+    fun computesSpringForwardAndFallBackDstNextTriggersWithoutDriftOrDoubleFire() {
+        val ny = ZoneId.of("America/New_York")
+
+        // Spring-forward: 2026-03-08 02:00 EST -> 03:00 EDT.
+        // 1. Before jump at 01:00 EST, daily@02:30 resolves to 03:30 EDT (first valid instant after gap).
+        val beforeSpringGap = ZonedDateTime.of(2026, 3, 8, 1, 0, 0, 0, ny).toInstant().toEpochMilli()
+        val springTrigger = RoutineScheduler.computeNextTriggerMs("daily@02:30", beforeSpringGap, ny)
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 8, 3, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            springTrigger,
+        )
+
+        // 2. Immediately after firing at 03:30:01 EDT on spring-forward day, next day MUST return to 02:30 EDT (not drift to 03:30!).
+        val afterSpringFire = ZonedDateTime.of(2026, 3, 8, 3, 30, 1, 0, ny).toInstant().toEpochMilli()
+        val nextDayAfterSpring = RoutineScheduler.computeNextTriggerMs("daily@02:30", afterSpringFire, ny)
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 9, 2, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            nextDayAfterSpring,
+        )
+
+        // 3. Normal wall-clock across spring-forward (2026-03-07 08:30 EST -> 2026-03-08 08:00 EDT).
+        val dayBeforeSpring = ZonedDateTime.of(2026, 3, 7, 8, 30, 0, 0, ny).toInstant().toEpochMilli()
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 8, 8, 0, 0, 0, ny).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("daily@08:00", dayBeforeSpring, ny),
+        )
+
+        // 4. Weekdays@02:30 on Saturday 2026-03-07 03:00 EST -> Monday 2026-03-09 02:30 EDT.
+        val satBeforeSpring = ZonedDateTime.of(2026, 3, 7, 3, 0, 0, 0, ny).toInstant().toEpochMilli()
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 9, 2, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("weekdays@02:30", satBeforeSpring, ny),
+        )
+
+        // Fall-back: 2026-11-01 01:59:59 EDT (-04:00) -> 01:00:00 EST (-05:00).
+        // 5. Before overlap at 00:30 EDT, daily@01:30 selects the earlier (-04:00) occurrence.
+        val beforeFallBack = ZonedDateTime.of(2026, 11, 1, 0, 30, 0, 0, ny).toInstant().toEpochMilli()
+        val firstOverlapInstant = RoutineScheduler.computeNextTriggerMs("daily@01:30", beforeFallBack, ny)
+        assertEquals(
+            java.time.OffsetDateTime.of(2026, 11, 1, 1, 30, 0, 0, java.time.ZoneOffset.ofHours(-4)).toInstant().toEpochMilli(),
+            firstOverlapInstant,
+        )
+
+        // 6. During the second 01:15 (-05:00) after the routine already fired at 01:30 EDT (-04:00),
+        // next trigger MUST jump to 2026-11-02 01:30 EST (-05:00) instead of double-firing at 01:30 EST!
+        val duringSecondOverlapHour = java.time.OffsetDateTime
+            .of(2026, 11, 1, 1, 15, 0, 0, java.time.ZoneOffset.ofHours(-5))
+            .toInstant()
+            .toEpochMilli()
+        val nextDayAfterFallBack = RoutineScheduler.computeNextTriggerMs("daily@01:30", duringSecondOverlapHour, ny)
+        assertEquals(
+            ZonedDateTime.of(2026, 11, 2, 1, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            nextDayAfterFallBack,
+        )
+
+        // 7. Interval schedule across spring-forward adds exact elapsed hours.
+        assertEquals(
+            beforeSpringGap + 6 * 3_600_000L,
+            RoutineScheduler.computeNextTriggerMs("every:6h", beforeSpringGap, ny),
+        )
     }
 }

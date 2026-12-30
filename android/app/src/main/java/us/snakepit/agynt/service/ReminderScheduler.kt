@@ -5,15 +5,15 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import us.snakepit.agynt.data.ReminderRecord
 import us.snakepit.agynt.data.ReminderStore
 
 object ReminderScheduler {
+    private const val TAG = "ReminderScheduler"
 
-    fun requestCodeForReminder(reminderId: String): Int {
-        val rawHash = "agynt_rem|$reminderId".hashCode()
-        return 60_000 + ((rawHash and 0x7fffffff) % 1_000_000)
-    }
+    fun requestCodeForReminder(reminderId: String): Int =
+        AgyntNotifications.reminderNotificationId(reminderId)
 
     data class ScheduleOutcome(
         val scheduled: Boolean,
@@ -86,16 +86,25 @@ object ReminderScheduler {
         var count = 0
         for (reminder in store.listReminders(includeFired = false)) {
             if (reminder.triggerAtMs <= nowMs) {
-                store.markFired(reminder.reminderId)
-                AgyntNotifications.safeNotify(
+                val notified = AgyntNotifications.safeNotify(
                     context = context,
-                    id = requestCodeForReminder(reminder.reminderId),
+                    id = AgyntNotifications.reminderNotificationId(reminder.reminderId),
                     notification = AgyntNotifications.buildReminderNotification(
                         context = context,
                         title = reminder.title,
                         notes = reminder.notes,
                     ),
                 )
+                if (notified) {
+                    store.markFired(reminder.reminderId)
+                } else {
+                    runCatching {
+                        Log.w(
+                            TAG,
+                            "Overdue reminder ${reminder.reminderId} notification not posted; keeping pending.",
+                        )
+                    }
+                }
             } else if (scheduleReminder(context, reminder)) {
                 count++
             }

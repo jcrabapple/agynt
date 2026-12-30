@@ -1,11 +1,13 @@
 package us.snakepit.agynt
 
+import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +26,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBroadcastPendingResult
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.service.BroadcastAsyncDiagnostics
 import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.ReminderReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
@@ -49,6 +52,8 @@ class MainThreadOffloadTest {
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
         mainThread = Looper.getMainLooper().thread
+        UnifiedPushReceiver.resetDedupeCacheForTesting(app)
+        BroadcastAsyncDiagnostics.logger = null
     }
 
     @After
@@ -59,6 +64,8 @@ class MainThreadOffloadTest {
         app.onMcpConfigSync = null
         app.onInboxChanged = null
         AgyntWidgets.onRefreshAll = null
+        BroadcastAsyncDiagnostics.logger = null
+        UnifiedPushReceiver.resetDedupeCacheForTesting(app)
         runBlocking { app.mcpInitJob.join() }
         app.mcpServer.stop()
     }
@@ -250,6 +257,7 @@ class MainThreadOffloadTest {
 
     @Test
     fun reminderReceiverUsesGoAsyncAndRunsOffMainThread() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val created = app.reminderStore.createReminder(
             title = "Standup",
             notes = "Daily sync",
@@ -313,5 +321,42 @@ class MainThreadOffloadTest {
         awaitPendingResultFinished(receiver)
         assertEquals(1, ranThread.size)
         assertNotEquals(mainThread, ranThread.first())
+    }
+
+    @Test
+    fun goAsyncOnTimesOutHangingBlockAndLogsDiagnostic() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val logs = CopyOnWriteArrayList<String>()
+        BroadcastAsyncDiagnostics.logger = { tag, msg, _ -> logs.add("$tag: $msg") }
+        val neverCompletes = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent?) {
+                goAsyncOn(scope, timeoutMs = 100L) {
+                    neverCompletes.await()
+                }
+            }
+        }
+        attachPendingResult(receiver)
+        receiver.onReceive(app, Intent("test.HANG"))
+        awaitPendingResultFinished(receiver)
+        assertTrue("Expected timeout warning in logs, got: $logs", logs.any { it.contains("timed out", ignoreCase = true) })
+    }
+
+    @Test
+    fun goAsyncOnFinishesPendingResultEvenWhenOnFinallyThrows() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val logs = CopyOnWriteArrayList<String>()
+        BroadcastAsyncDiagnostics.logger = { tag, msg, _ -> logs.add("$tag: $msg") }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent?) {
+                goAsyncOn(scope, onFinally = { throw IllegalStateException("cleanup boom") }) {
+                    // no-op
+                }
+            }
+        }
+        attachPendingResult(receiver)
+        receiver.onReceive(app, Intent("test.FINALLY_THROW"))
+        awaitPendingResultFinished(receiver)
+        assertTrue("Expected onFinally warning in logs, got: $logs", logs.any { it.contains("onFinally failed", ignoreCase = true) })
     }
 }

@@ -26,8 +26,50 @@ object AgyntNotifications {
     const val CHANNEL_ACTIVE = "agynt_active_session"
     const val CHANNEL_ATTENTION = "agynt_attention"
     const val CHANNEL_REMINDERS = "agynt_reminders"
+
+    // Fixed foreground-service & status notification IDs: [1_000, 1_099]
     const val NOTIF_ID_ONGOING = 1001
     const val NOTIF_ID_ROUTINE = 1002
+    const val NOTIF_ID_BACKUP = 1003
+    const val NOTIF_ID_BACKUP_STATUS = 1004
+    const val NOTIF_ID_SESSION_STATUS = 1005
+    const val NOTIF_ID_ROUTINE_STATUS = 1006
+
+    // Strictly disjoint dynamic notification ID ranges:
+    // - Action Guard:     [1_100, 1_999]
+    // - Routine results:  [10_000, 24_999]
+    // - Routine failures: [25_000, 39_999]
+    // - Ntfy / Agent:     [40_000, 79_999] (reserved for NtfyPushSubscriber & AndroidPhoneToolBackend)
+    // - UnifiedPush:      [80_000, 99_999]
+    // - Reminders:        [100_000, 1_099_999]
+    const val ACTION_GUARD_ID_BASE = 1_100
+    const val ACTION_GUARD_ID_SPAN = 900
+    const val ROUTINE_RESULT_ID_BASE = 10_000
+    const val ROUTINE_RESULT_ID_SPAN = 15_000
+    const val ROUTINE_FAILURE_ID_BASE = 25_000
+    const val ROUTINE_FAILURE_ID_SPAN = 15_000
+    const val UNIFIED_PUSH_ID_BASE = 80_000
+    const val UNIFIED_PUSH_ID_SPAN = 20_000
+    const val REMINDER_ID_BASE = 100_000
+    const val REMINDER_ID_SPAN = 1_000_000
+
+    private fun boundedHashOffset(key: String, span: Int): Int =
+        (key.hashCode() and 0x7fffffff) % span
+
+    fun actionGuardNotificationId(requestId: String): Int =
+        ACTION_GUARD_ID_BASE + boundedHashOffset("guard|$requestId", ACTION_GUARD_ID_SPAN)
+
+    fun routineResultNotificationId(itemId: String): Int =
+        ROUTINE_RESULT_ID_BASE + boundedHashOffset("routine_ok|$itemId", ROUTINE_RESULT_ID_SPAN)
+
+    fun routineFailureNotificationId(routineId: String): Int =
+        ROUTINE_FAILURE_ID_BASE + boundedHashOffset("routine_err|$routineId", ROUTINE_FAILURE_ID_SPAN)
+
+    fun unifiedPushNotificationId(key: String): Int =
+        UNIFIED_PUSH_ID_BASE + boundedHashOffset("up|$key", UNIFIED_PUSH_ID_SPAN)
+
+    fun reminderNotificationId(reminderId: String): Int =
+        REMINDER_ID_BASE + boundedHashOffset("agynt_rem|$reminderId", REMINDER_ID_SPAN)
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

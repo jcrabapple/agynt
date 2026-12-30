@@ -4,14 +4,88 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineStore
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 object RoutineScheduler {
+    private const val TAG = "RoutineScheduler"
+    private const val EARLY_FIRE_GUARD_MS = 60_000L
 
     fun requestCodeForRoutine(routineId: String): Int {
         val rawHash = "agynt_routine|$routineId".hashCode()
         return 1_100_000 + ((rawHash and 0x7fffffff) % 800_000)
+    }
+
+    /**
+     * Computes the next trigger epoch millis for [schedule] strictly after [nowMs] in [zoneId],
+     * preserving target wall-clock time across DST spring-forward gaps and using the earlier
+     * offset on DST fall-back overlaps so wall-clock routines fire once per day without drifting.
+     */
+    fun computeNextTriggerMsOrNull(
+        schedule: String,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long? {
+        val spec = RoutineSchedule.parseOrNull(schedule) ?: return null
+        return when (spec) {
+            is RoutineScheduleSpec.EveryHours -> nowMs + spec.hours * 3_600_000L
+            is RoutineScheduleSpec.Daily -> computeNextWallClockTriggerMs(
+                hour = spec.hour,
+                minute = spec.minute,
+                nowMs = nowMs,
+                zoneId = zoneId,
+                dayAllowed = { true },
+            )
+            is RoutineScheduleSpec.Weekdays -> computeNextWallClockTriggerMs(
+                hour = spec.hour,
+                minute = spec.minute,
+                nowMs = nowMs,
+                zoneId = zoneId,
+                dayAllowed = { day -> day != DayOfWeek.SATURDAY && day != DayOfWeek.SUNDAY },
+            )
+            is RoutineScheduleSpec.CustomDays -> computeNextWallClockTriggerMs(
+                hour = spec.hour,
+                minute = spec.minute,
+                nowMs = nowMs,
+                zoneId = zoneId,
+                dayAllowed = { day -> day in spec.days },
+            )
+        }
+    }
+
+    fun computeNextTriggerMs(
+        schedule: String,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long = computeNextTriggerMsOrNull(schedule, nowMs, zoneId)
+        ?: throw IllegalArgumentException(RoutineSchedule.validate(schedule) ?: "Invalid routine schedule: $schedule")
+
+    private fun computeNextWallClockTriggerMs(
+        hour: Int,
+        minute: Int,
+        nowMs: Long,
+        zoneId: ZoneId,
+        dayAllowed: (DayOfWeek) -> Boolean,
+    ): Long {
+        val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), zoneId)
+        val targetTime = LocalTime.of(hour, minute)
+        var date = nowZdt.toLocalDate()
+        for (step in 0..14) {
+            if (dayAllowed(date.dayOfWeek)) {
+                val candidate = ZonedDateTime.of(date, targetTime, zoneId).withEarlierOffsetAtOverlap()
+                if (candidate.isAfter(nowZdt)) {
+                    return candidate.toInstant().toEpochMilli()
+                }
+            }
+            date = date.plusDays(1)
+        }
+        return ZonedDateTime.of(date, targetTime, zoneId).withEarlierOffsetAtOverlap().toInstant().toEpochMilli()
     }
 
     fun scheduleRoutine(
@@ -34,7 +108,7 @@ object RoutineScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val triggerAtMs = RoutineSchedule.computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs)
+        val triggerAtMs = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs)
             ?: return false
         return try {
             if (ReminderScheduler.canScheduleExactAlarms(context)) {
@@ -43,12 +117,43 @@ object RoutineScheduler {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
             }
             true
-        } catch (_: SecurityException) {
+        } catch (se: SecurityException) {
+            runCatching {
+                Log.w(TAG, "Exact alarm denied for routine ${routine.routineId}; using inexact alarm: ${se.message}")
+            }
             runCatching {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
                 true
             }.getOrDefault(false)
+        } catch (t: Throwable) {
+            runCatching {
+                Log.e(TAG, "Failed to schedule routine ${routine.routineId} (${t::class.java.simpleName})", t)
+            }
+            false
         }
+    }
+
+    /**
+     * Reschedules the next occurrence when a routine alarm fires, guarding against
+     * slightly early alarm delivery (< 60s before target minute) so the same occurrence
+     * cannot re-arm immediately.
+     */
+    fun scheduleNextAfterFire(
+        context: Context,
+        routine: RoutineRecord,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!routine.enabled) {
+            cancelRoutine(context, routine.routineId)
+            return false
+        }
+        val firstNext = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs) ?: return false
+        val effectiveNowMs = if (firstNext - nowMs < EARLY_FIRE_GUARD_MS) {
+            firstNext + 1_000L
+        } else {
+            nowMs
+        }
+        return scheduleRoutine(context, routine, effectiveNowMs)
     }
 
     fun cancelRoutine(context: Context, routineId: String) {

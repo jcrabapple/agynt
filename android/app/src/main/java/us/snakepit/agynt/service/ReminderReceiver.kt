@@ -3,6 +3,7 @@ package us.snakepit.agynt.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import us.snakepit.agynt.AgyntApp
 
 class ReminderReceiver : BroadcastReceiver() {
@@ -12,20 +13,28 @@ class ReminderReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? AgyntApp ?: return
         goAsyncOn(app.appScope) {
             val reminder = app.reminderStore.getReminder(reminderId) ?: return@goAsyncOn
-            app.reminderStore.markFired(reminderId)
-            AgyntNotifications.safeNotify(
+            if (reminder.fired) return@goAsyncOn
+            val notified = AgyntNotifications.safeNotify(
                 context = app,
-                id = ReminderScheduler.requestCodeForReminder(reminderId),
+                id = AgyntNotifications.reminderNotificationId(reminderId),
                 notification = AgyntNotifications.buildReminderNotification(
                     context = app,
                     title = reminder.title,
                     notes = reminder.notes,
                 ),
             )
+            if (notified) {
+                app.reminderStore.markFired(reminderId)
+            } else {
+                runCatching {
+                    Log.w(TAG, "Reminder $reminderId notification was not delivered; keeping reminder pending.")
+                }
+            }
         }
     }
 
     companion object {
+        private const val TAG = "ReminderReceiver"
         const val ACTION_FIRE = "us.snakepit.agynt.action.FIRE_REMINDER"
         const val EXTRA_REMINDER_ID = "reminder_id"
     }

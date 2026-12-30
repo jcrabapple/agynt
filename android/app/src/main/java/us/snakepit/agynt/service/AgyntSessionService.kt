@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.AgyntApp
@@ -16,9 +17,13 @@ import us.snakepit.agynt.AgyntApp
  */
 class AgyntSessionService : Service() {
 
+    @Volatile
+    private var latestStartId: Int = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent?.action == ACTION_STOP) {
             isRunning = false
             (applicationContext as? AgyntApp)?.let { app ->
@@ -68,11 +73,48 @@ class AgyntSessionService : Service() {
                 fgsType,
             )
             isRunning = true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            runCatching {
+                Log.w(TAG, "AgyntSessionService startForeground failed (${t::class.java.simpleName})")
+            }
             isRunning = false
             stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleTimeout(startId, fgsType = null)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout(startId, fgsType = fgsType)
+    }
+
+    private fun handleTimeout(startId: Int, fgsType: Int?) {
+        runCatching {
+            Log.w(TAG, "AgyntSessionService onTimeout startId=$startId fgsType=$fgsType")
+        }
+        isRunning = false
+        (applicationContext as? AgyntApp)?.let { app ->
+            app.isSessionActive = false
+            runCatching { app.onStopActiveSession?.invoke() }
+        }
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        AgyntNotifications.cancel(this, AgyntNotifications.NOTIF_ID_ONGOING)
+        AgyntNotifications.safeNotify(
+            context = this,
+            id = AgyntNotifications.NOTIF_ID_SESSION_STATUS,
+            notification = AgyntNotifications.buildAgentNotification(
+                context = this,
+                title = "Agynt session paused",
+                body = "Background session time limit reached. Reopen Agynt to continue.",
+            ),
+        )
+        stopSelf(startId)
+        if (latestStartId > startId) {
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
@@ -82,6 +124,7 @@ class AgyntSessionService : Service() {
     }
 
     companion object {
+        private const val TAG = "AgyntSessionService"
         const val ACTION_START_OR_UPDATE = "us.snakepit.agynt.action.SESSION_KEEPALIVE"
         const val ACTION_STOP = "us.snakepit.agynt.action.SESSION_STOP"
         private const val EXTRA_TITLE = "title"

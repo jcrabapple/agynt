@@ -9,9 +9,13 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -30,6 +34,7 @@ import us.snakepit.agynt.ssh.SshShellEscaper
 import us.snakepit.agynt.ui.AgyntMarkdownParser
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pure JVM command builder for scheduled local and remote SSH routines so `agy 1.6.5`
@@ -95,7 +100,7 @@ object RoutineCommandBuilder {
     }
 }
 
-private data class RoutineExecOutput(
+internal data class RoutineExecOutput(
     val exitCode: Int,
     val stdout: String,
     val stderr: String,
@@ -108,12 +113,17 @@ private data class RoutineExecOutput(
 )
 
 /**
- * Short-lived dataSync foreground service that runs a scheduled local routine
- * via `agy --agent agynt --dangerously-skip-permissions --output-format json --print-timeout 150s -p=<prompt>`,
- * suppresses explicit `[SILENT]`, writes to the Inbox + notification, and reschedules.
+ * Short-lived dataSync foreground service that runs scheduled local and remote routines,
+ * suppresses explicit `[SILENT]`, writes to the Inbox + notification, and preserves schedules.
  */
 class RoutineRunnerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
+    private val activeRuns = LinkedHashMap<Int, String>()
+    private val activeRoutineIds = LinkedHashMap<Int, String>()
+    private val activeJobs = LinkedHashMap<Int, Job>()
+    private var latestStartId: Int = 0
+    private val timedOut = AtomicBoolean(false)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,36 +131,70 @@ class RoutineRunnerService : Service() {
         val routineId = intent?.getStringExtra(EXTRA_ROUTINE_ID)
         val forceRun = intent?.getBooleanExtra(EXTRA_FORCE_RUN, false) ?: false
 
-        val notif = AgyntNotifications.buildOngoingNotification(
-            context = this,
-            title = "Agynt Routine",
-            subtitle = "Running scheduled check-in...",
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                AgyntNotifications.NOTIF_ID_ROUTINE,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(AgyntNotifications.NOTIF_ID_ROUTINE, notif)
+        val titlesSnapshot: List<String>
+        synchronized(stateLock) {
+            if (activeRuns.isEmpty()) {
+                timedOut.set(false)
+            }
+            latestStartId = startId
+            activeRuns[startId] = "Agynt Routine"
+            if (!routineId.isNullOrBlank()) {
+                activeRoutineIds[startId] = routineId
+            }
+            titlesSnapshot = activeRuns.values.toList()
         }
 
-        if (routineId.isNullOrBlank()) {
-            finishSelf(startId)
+        val notif = buildForegroundNotification(titlesSnapshot)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(
+                this,
+                AgyntNotifications.NOTIF_ID_ROUTINE,
+                notif,
+                fgsType,
+            )
+        } catch (t: Throwable) {
+            runCatching {
+                Log.e(TAG, "RoutineRunnerService startForeground failed (${t::class.java.simpleName})", t)
+            }
+            finishRun(startId)
             return START_NOT_STICKY
         }
 
-        serviceScope.launch {
+        if (routineId.isNullOrBlank()) {
+            finishRun(startId)
+            return START_NOT_STICKY
+        }
+
+        val job = serviceScope.launch {
             val app = applicationContext as? AgyntApp
             var loadedRoutine: RoutineRecord? = null
+            var resultRecorded = false
             try {
                 if (app == null) return@launch
                 val routine = app.routineStore.getRoutine(routineId) ?: return@launch
                 loadedRoutine = routine
-                if (!routine.enabled && !forceRun) return@launch
+                if (!routine.enabled && !forceRun) {
+                    RoutineScheduler.cancelRoutine(app, routineId)
+                    return@launch
+                }
 
-                updateForegroundTitle(routine.title)
+                // Ensure the next occurrence is armed BEFORE executing so process death or
+                // FGS timeout never loses future scheduled runs.
+                if (routine.enabled) {
+                    RoutineScheduler.scheduleNextAfterFire(app, routine)
+                }
+
+                synchronized(stateLock) {
+                    if (activeRuns.containsKey(startId) && !timedOut.get()) {
+                        activeRuns[startId] = routine.title.ifBlank { "Agynt Routine" }
+                        updateForegroundNotificationLocked(activeRuns.values.toList())
+                    }
+                }
 
                 val nowIso = ConversationStore.nowIso()
                 if (!forceRun && !meetsConstraints(routine.requireWifi, routine.requireCharging)) {
@@ -162,7 +206,7 @@ class RoutineRunnerService : Service() {
                         summary = summary,
                         conversationId = null,
                     )
-                    if (routine.enabled) RoutineScheduler.scheduleRoutine(app, routine)
+                    resultRecorded = true
                     app.onRoutineFinished?.invoke(routine.routineId, routine.title, "skipped_constraints", summary)
                     return@launch
                 }
@@ -171,7 +215,8 @@ class RoutineRunnerService : Service() {
                     prompt = routine.prompt,
                     silentUnlessNotable = routine.silentUnlessNotable,
                 )
-                val execOutput = executeRoutine(app, routine, effectivePrompt)
+                val execOutput = executeRoutineOverride?.invoke(app, routine, effectivePrompt)
+                    ?: executeRoutine(app, routine, effectivePrompt)
                 val parsed = RoutineOutputParser.parse(execOutput.stdout)
                 val doneIso = ConversationStore.nowIso()
                 val terminalStatus: String
@@ -269,7 +314,7 @@ class RoutineRunnerService : Service() {
                         )
                         AgyntNotifications.safeNotify(
                             context = app,
-                            id = 20_000 + ((itemId.hashCode() and 0x7fffffff) % 50_000),
+                            id = AgyntNotifications.routineResultNotificationId(itemId),
                             notification = AgyntNotifications.buildInboxNotification(
                                 context = app,
                                 title = routine.title,
@@ -281,8 +326,24 @@ class RoutineRunnerService : Service() {
                         app.onInboxChanged?.invoke()
                     }
                 }
-                if (routine.enabled) RoutineScheduler.scheduleRoutine(app, routine)
+                resultRecorded = true
                 app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
+            } catch (ce: CancellationException) {
+                if (timedOut.get() && app != null && !resultRecorded) {
+                    val title = loadedRoutine?.title ?: "Routine"
+                    val summary = "Routine stopped: foreground service time limit reached."
+                    runCatching {
+                        app.routineStore.recordRunResult(
+                            routineId = routineId,
+                            runAtIso = ConversationStore.nowIso(),
+                            status = "timeout",
+                            summary = summary,
+                            conversationId = null,
+                        )
+                    }
+                    app.onRoutineFinished?.invoke(routineId, title, "timeout", summary)
+                }
+                throw ce
             } catch (t: Throwable) {
                 if (app != null) {
                     val err = SecretRedactor.redact(t.message ?: t::class.java.simpleName).take(240)
@@ -297,33 +358,111 @@ class RoutineRunnerService : Service() {
                     )
                     notifyRoutineFailure(app, routineId, title, err)
                     if (currentRoutine?.enabled == true) {
-                        RoutineScheduler.scheduleRoutine(app, currentRoutine)
+                        RoutineScheduler.scheduleNextAfterFire(app, currentRoutine)
                     }
                     app.onRoutineFinished?.invoke(routineId, title, "error", err)
                 }
             } finally {
-                finishSelf(startId)
+                finishRun(startId)
+            }
+        }
+        synchronized(stateLock) {
+            if (activeRuns.containsKey(startId)) {
+                activeJobs[startId] = job
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun updateForegroundTitle(routineTitle: String) {
-        val displayTitle = routineTitle.ifBlank { "Agynt Routine" }
-        val updatedNotif = AgyntNotifications.buildOngoingNotification(
-            context = this,
-            title = displayTitle,
-            subtitle = "Running scheduled check-in...",
-        )
+    override fun onTimeout(startId: Int) {
+        handleTimeout(startId, fgsType = null)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout(startId, fgsType = fgsType)
+    }
+
+    private fun handleTimeout(startId: Int, fgsType: Int?) {
+        if (!timedOut.compareAndSet(false, true)) {
+            stopSelf(startId)
+            return
+        }
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    AgyntNotifications.NOTIF_ID_ROUTINE,
-                    updatedNotif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
+            Log.w(TAG, "RoutineRunnerService onTimeout startId=$startId fgsType=$fgsType")
+        }
+        val jobsToCancel: List<Job>
+        val lastId: Int
+        synchronized(stateLock) {
+            jobsToCancel = activeJobs.values.toList()
+            activeJobs.clear()
+            activeRuns.clear()
+            activeRoutineIds.clear()
+            lastId = latestStartId
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        jobsToCancel.forEach { it.cancel(CancellationException("FGS dataSync timeout")) }
+
+        AgyntNotifications.safeNotify(
+            context = this,
+            id = AgyntNotifications.NOTIF_ID_ROUTINE_STATUS,
+            notification = AgyntNotifications.buildInboxNotification(
+                context = this,
+                title = "Routine paused by system",
+                body = "Background routine hit the system time limit. Future schedules remain armed.",
+                conversationId = null,
+            ),
+        )
+        stopSelf(startId)
+        if (lastId > startId) {
+            stopSelf()
+        }
+    }
+
+    private fun buildForegroundNotification(activeTitles: List<String>) =
+        if (activeTitles.size <= 1) {
+            val title = activeTitles.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Agynt Routine"
+            AgyntNotifications.buildOngoingNotification(
+                context = this,
+                title = title,
+                subtitle = "Running scheduled check-in...",
+            )
+        } else {
+            AgyntNotifications.buildOngoingNotification(
+                context = this,
+                title = "Agynt Routines (${activeTitles.size} running)",
+                subtitle = activeTitles.joinToString(", ").take(120),
+            )
+        }
+
+    private fun updateForegroundNotificationLocked(activeTitles: List<String>) {
+        val updatedNotif = buildForegroundNotification(activeTitles)
+        runCatching {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             } else {
-                startForeground(AgyntNotifications.NOTIF_ID_ROUTINE, updatedNotif)
+                0
+            }
+            ServiceCompat.startForeground(
+                this,
+                AgyntNotifications.NOTIF_ID_ROUTINE,
+                updatedNotif,
+                fgsType,
+            )
+        }
+    }
+
+    private fun finishRun(startId: Int) {
+        synchronized(stateLock) {
+            activeRuns.remove(startId)
+            activeRoutineIds.remove(startId)
+            activeJobs.remove(startId)
+            if (timedOut.get()) return
+            if (activeRuns.isEmpty()) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf(latestStartId)
+            } else {
+                // Keep foreground protection alive while other concurrent routines finish.
+                updateForegroundNotificationLocked(activeRuns.values.toList())
             }
         }
     }
@@ -436,31 +575,56 @@ class RoutineRunnerService : Service() {
         return true
     }
 
-    private fun finishSelf(startId: Int) {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
-    }
+    internal fun activeRunCountForTesting(): Int = synchronized(stateLock) { activeRuns.size }
 
     override fun onDestroy() {
+        synchronized(stateLock) {
+            activeJobs.clear()
+            activeRuns.clear()
+            activeRoutineIds.clear()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     companion object {
+        private const val TAG = "RoutineRunnerService"
         const val EXTRA_ROUTINE_ID = "routine_id"
         const val EXTRA_FORCE_RUN = "force_run"
 
-        internal fun failureNotificationId(routineId: String): Int =
-            20_000 + (("routine_err_$routineId").hashCode() and 0x7fffffff) % 50_000
+        @Volatile
+        internal var serviceStarter: (Context, Intent) -> Unit = { ctx, intent ->
+            ContextCompat.startForegroundService(ctx, intent)
+        }
 
-        fun triggerNow(context: Context, routineId: String) {
+        @Volatile
+        internal var executeRoutineOverride: (suspend (AgyntApp, RoutineRecord, String) -> RoutineExecOutput)? = null
+
+        internal fun failureNotificationId(routineId: String): Int =
+            AgyntNotifications.routineFailureNotificationId(routineId)
+
+        fun start(
+            context: Context,
+            routineId: String,
+            forceRun: Boolean = false,
+        ): Throwable? {
             val intent = Intent(context, RoutineRunnerService::class.java).apply {
                 putExtra(EXTRA_ROUTINE_ID, routineId)
-                putExtra(EXTRA_FORCE_RUN, true)
+                putExtra(EXTRA_FORCE_RUN, forceRun)
             }
-            runCatching {
-                ContextCompat.startForegroundService(context, intent)
+            return try {
+                serviceStarter(context, intent)
+                null
+            } catch (t: Throwable) {
+                runCatching {
+                    Log.w(TAG, "Failed to start RoutineRunnerService for $routineId (${t::class.java.simpleName})", t)
+                }
+                t
             }
+        }
+
+        fun triggerNow(context: Context, routineId: String) {
+            start(context, routineId, forceRun = true)
         }
     }
 }
