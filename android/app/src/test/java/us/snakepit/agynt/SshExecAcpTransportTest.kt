@@ -129,6 +129,7 @@ class SshExecAcpTransportTest {
     ) : Command {
         private var input: InputStream? = null
         private var output: OutputStream? = null
+        private var errorStream: OutputStream? = null
         private var exitCallback: ExitCallback? = null
         private var worker: Thread? = null
 
@@ -140,7 +141,9 @@ class SshExecAcpTransportTest {
             output = outStream
         }
 
-        override fun setErrorStream(errStream: OutputStream) = Unit
+        override fun setErrorStream(errStream: OutputStream) {
+            errorStream = errStream
+        }
 
         override fun setExitCallback(callback: ExitCallback) {
             exitCallback = callback
@@ -150,9 +153,42 @@ class SshExecAcpTransportTest {
             worker = thread(isDaemon = true, name = "mock-sshd-cmd") {
                 val out = output ?: return@thread
                 val inp = input ?: return@thread
+                val err = errorStream
                 try {
                     if (cmd.contains("acp --stdio")) {
                         runAcpLoop(inp, out)
+                    } else if (cmd.contains("--server") && cmd.contains("detached-stall")) {
+                        out.write("""{"event":"init","conversation_id":"det-stall-1"}""" .toByteArray(StandardCharsets.UTF_8))
+                        out.write('\n'.code)
+                        out.flush()
+                        Thread.sleep(5_000)
+                    } else if (cmd.contains("--server") && cmd.contains("detached-huge-stderr")) {
+                        val chunk = ("E".repeat(1023) + "\n").toByteArray(StandardCharsets.UTF_8)
+                        repeat(700) {
+                            err?.write(chunk)
+                        }
+                        err?.flush()
+                        out.write("""{"event":"init","conversation_id":"det-err-1"}""" .toByteArray(StandardCharsets.UTF_8))
+                        out.write('\n'.code)
+                        out.write("""{"event":"result","result":{"conversation_id":"det-err-1","response":"ok"}}""" .toByteArray(StandardCharsets.UTF_8))
+                        out.write('\n'.code)
+                        out.flush()
+                    } else if (cmd.contains("--server") && cmd.contains("detached-hang-close")) {
+                        out.write("""{"event":"init","conversation_id":"det-close-1"}""" .toByteArray(StandardCharsets.UTF_8))
+                        out.write('\n'.code)
+                        out.write("""{"event":"result","result":{"conversation_id":"det-close-1","response":"done"}}""" .toByteArray(StandardCharsets.UTF_8))
+                        out.write('\n'.code)
+                        out.flush()
+                        out.close()
+                        Thread.sleep(5_000)
+                    } else if (cmd.contains("huge-stderr")) {
+                        val chunk = ("X".repeat(1023) + "\n").toByteArray(StandardCharsets.UTF_8)
+                        repeat(700) {
+                            err?.write(chunk)
+                        }
+                        err?.flush()
+                        out.write("ok\n".toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
                     } else if (cmd.contains("&& pwd")) {
                         out.write("/home/dev/projects/agynt\n".toByteArray(StandardCharsets.UTF_8))
                         out.flush()
@@ -786,5 +822,168 @@ class SshExecAcpTransportTest {
             client.closeAll()
             sshd.stop(true)
         }
+    }
+
+    @Test
+    fun execOnSessionAndDetachedTurnCapVerboseStderrAtBoundedLimit() = runBlocking {
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true)
+        val client = SshClientManager()
+        val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+        val (session, _) = client.openSession(host, SshAuthConfig.TailscaleSsh)
+        try {
+            val execRes = client.execOnSession(session, "huge-stderr", timeoutMs = 5_000L)
+            assertEquals(0, execRes.exitCode)
+            assertEquals("ok\n", execRes.stdout)
+            assertTrue(
+                "Expected stderr to be capped near MAX_EXEC_STDERR_BYTES, got ${execRes.stderr.length}",
+                execRes.stderr.length <= SshClientManager.MAX_EXEC_STDERR_BYTES + 128,
+            )
+            assertTrue(execRes.stderr.contains("[stderr truncated at"))
+
+            val chunks = mutableListOf<String>()
+            val detachedRes = client.runDetachedServerTurn(
+                host = host,
+                auth = SshAuthConfig.TailscaleSsh,
+                workspacePath = "/workspace",
+                acpSessionId = null,
+                prompt = "detached-huge-stderr",
+                onTextDelta = { chunks += it },
+                onSessionId = {},
+            )
+            assertEquals(0, detachedRes.exitCode)
+            assertEquals(listOf("ok"), chunks)
+            assertTrue(
+                "Expected detached stderr to be capped near MAX_EXEC_STDERR_BYTES, got ${detachedRes.stderr.length}",
+                detachedRes.stderr.length <= SshClientManager.MAX_EXEC_STDERR_BYTES + 128,
+            )
+            assertTrue(detachedRes.stderr.contains("[stderr truncated at"))
+        } finally {
+            runCatching { session.disconnect() }
+            client.closeAll()
+            sshd.stop(true)
+        }
+    }
+
+    @Test
+    fun runDetachedServerTurnEnforcesReadTimeoutCooperativeCancelAndBoundedCloseWait() = runBlocking {
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true)
+        val client = SshClientManager()
+        val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+        try {
+            // 1. Read inactivity timeout returns timedOut=true promptly instead of blocking 5s
+            val seenIds = mutableListOf<String>()
+            val timeoutStartNs = System.nanoTime()
+            val timedOutRes = client.runDetachedServerTurn(
+                host = host,
+                auth = SshAuthConfig.TailscaleSsh,
+                workspacePath = "/workspace",
+                acpSessionId = null,
+                prompt = "detached-stall",
+                onTextDelta = {},
+                onSessionId = { seenIds += it },
+                readTimeoutMs = 120L,
+            )
+            val timeoutElapsedMs = (System.nanoTime() - timeoutStartNs) / 1_000_000L
+            assertEquals(listOf("det-stall-1"), seenIds)
+            assertTrue("Expected timedOut=true", timedOutRes.timedOut)
+            assertEquals(-1, timedOutRes.exitCode)
+            assertTrue("Expected prompt timeout (<1500ms), got ${timeoutElapsedMs}ms", timeoutElapsedMs < 1_500L)
+
+            // 2. Cooperative coroutine cancellation interrupts blocking readLine immediately
+            val cancelStarted = java.util.concurrent.CountDownLatch(1)
+            val cancelJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
+                client.runDetachedServerTurn(
+                    host = host,
+                    auth = SshAuthConfig.TailscaleSsh,
+                    workspacePath = "/workspace",
+                    acpSessionId = null,
+                    prompt = "detached-stall",
+                    onTextDelta = {},
+                    onSessionId = { cancelStarted.countDown() },
+                    readTimeoutMs = 10_000L,
+                )
+            }
+            assertTrue(cancelStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val cancelStartNs = System.nanoTime()
+            cancelJob.cancel()
+            val cancelCaught = runCatching { cancelJob.await() }.exceptionOrNull()
+            val cancelElapsedMs = (System.nanoTime() - cancelStartNs) / 1_000_000L
+            assertTrue("Expected CancellationException, got $cancelCaught", cancelCaught is kotlinx.coroutines.CancellationException)
+            assertTrue("Expected fast cancel (<1500ms), got ${cancelElapsedMs}ms", cancelElapsedMs < 1_500L)
+
+            // 3. Bounded close wait when stdout hits EOF (unit test on awaitChannelClose) + post-result hang
+            var disconnectedOnCloseWait = false
+            val closeWaitStartNs = System.nanoTime()
+            SshClientManager.awaitChannelClose(
+                isClosed = { false },
+                disconnect = { disconnectedOnCloseWait = true },
+                timeoutMs = 80L,
+            )
+            val closeWaitElapsedMs = (System.nanoTime() - closeWaitStartNs) / 1_000_000L
+            assertTrue("Expected awaitChannelClose to disconnect stuck channel", disconnectedOnCloseWait)
+            assertTrue("Expected bounded awaitChannelClose (<1000ms), got ${closeWaitElapsedMs}ms", closeWaitElapsedMs < 1_000L)
+
+            val closeStartNs = System.nanoTime()
+            val closeChunks = mutableListOf<String>()
+            val closeRes = client.runDetachedServerTurn(
+                host = host,
+                auth = SshAuthConfig.TailscaleSsh,
+                workspacePath = "/workspace",
+                acpSessionId = null,
+                prompt = "detached-hang-close",
+                onTextDelta = { closeChunks += it },
+                onSessionId = {},
+                readTimeoutMs = 150L,
+                closeWaitTimeoutMs = 80L,
+            )
+            val closeElapsedMs = (System.nanoTime() - closeStartNs) / 1_000_000L
+            assertEquals(listOf("done"), closeChunks)
+            assertTrue(closeRes.timedOut)
+            assertTrue("Expected bounded hang exit (<1500ms), got ${closeElapsedMs}ms", closeElapsedMs < 1_500L)
+        } finally {
+            client.closeAll()
+            sshd.stop(true)
+        }
+    }
+
+    @Test
+    fun reconnectBackoffUsesFiveProgressiveTriesAndCleansUpAfterEachFailure() = runBlocking {
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L), SshExecAcpTransport.RECONNECT_BACKOFF_DELAYS_MS)
+
+        val observedDelays = mutableListOf<Long>()
+        var attempts = 0
+        var cleanups = 0
+
+        val exhausted = SshExecAcpTransport.runReconnectWithBackoff(
+            delayFn = { observedDelays += it },
+            onCleanupFailedAttempt = { cleanups++ },
+        ) {
+            attempts++
+            throw java.io.IOException("attempt $attempts failed")
+        }
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L), observedDelays)
+        assertEquals(5, attempts)
+        assertEquals(5, cleanups)
+        assertTrue(exhausted is SshExecAcpTransport.ReconnectOutcome.Exhausted)
+        assertEquals(
+            "attempt 5 failed",
+            (exhausted as SshExecAcpTransport.ReconnectOutcome.Exhausted).lastError?.message,
+        )
+
+        // Succeeds on 3rd attempt and stops retrying
+        observedDelays.clear()
+        attempts = 0
+        cleanups = 0
+        val reconnected = SshExecAcpTransport.runReconnectWithBackoff(
+            delayFn = { observedDelays += it },
+            onCleanupFailedAttempt = { cleanups++ },
+        ) {
+            attempts++
+            if (attempts < 3) throw java.io.IOException("transient $attempts")
+        }
+        assertEquals(SshExecAcpTransport.ReconnectOutcome.Reconnected, reconnected)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), observedDelays)
+        assertEquals(3, attempts)
+        assertEquals(2, cleanups)
     }
 }

@@ -10,7 +10,13 @@ import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,13 +36,16 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MissingSshCredentialsException(
     message: String = "Host or SSH key unavailable.",
@@ -762,66 +771,151 @@ class SshClientManager(
         prompt: String,
         onTextDelta: (String) -> Unit,
         onSessionId: (String) -> Unit,
+        readTimeoutMs: Long = DEFAULT_DETACHED_READ_TIMEOUT_MS,
+        closeWaitTimeoutMs: Long = DEFAULT_DETACHED_CLOSE_WAIT_MS,
     ): SshExecResult = withContext(Dispatchers.IO) {
         val (session, _) = openSession(host, auth)
         var channel: ChannelExec? = null
+        val timedOut = AtomicBoolean(false)
+        val cancelledByCoroutine = AtomicBoolean(false)
+        val finishedNormally = AtomicBoolean(false)
+        val readWatchdogRef = AtomicReference<ScheduledFuture<*>?>(null)
+        fun armReadWatchdog(ch: ChannelExec) {
+            if (readTimeoutMs <= 0L) return
+            val next = timeoutScheduler.schedule(
+                {
+                    timedOut.set(true)
+                    runCatching { ch.disconnect() }
+                },
+                readTimeoutMs.coerceAtLeast(1L),
+                TimeUnit.MILLISECONDS,
+            )
+            readWatchdogRef.getAndSet(next)?.cancel(false)
+        }
         try {
-            val agyCmd = if (host.agyBinPath.startsWith("~/")) {
-                SshShellEscaper.quoteRemotePath(host.agyBinPath)
-            } else {
-                SshShellEscaper.quote(host.agyBinPath.ifBlank { "agy" })
-            }
-            val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
-            val convFlag = if (!acpSessionId.isNullOrBlank()) {
-                "--conversation ${SshShellEscaper.quote(acpSessionId)} "
-            } else {
-                ""
-            }
-            val cmd = buildString {
-                append(REMOTE_PATH_EXPORT)
-                append("$agyCmd server start >/dev/null 2>&1 || true; ")
-                append("cd $cwdQuoted && ")
-                append("$agyCmd --server --output-format stream-json $convFlag${SshShellEscaper.quote("-p=$prompt")}")
-            }
-            val ch = session.openChannel("exec") as ChannelExec
-            channel = ch
-            ch.setCommand(cmd)
-            val stdout = ch.inputStream
-            val stderrBuf = ByteArrayOutputStream()
-            ch.setErrStream(stderrBuf)
-            ch.connect(15_000)
-
-            val rawOut = StringBuilder()
-            var streamedDelta = false
-            var finalFallback: String? = null
-            BufferedReader(InputStreamReader(stdout, StandardCharsets.UTF_8), 32_768).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    rawOut.appendLine(line)
-                    val ev = CloudStreamJsonParser.parseLine(line) ?: continue
-                    ev.conversationId?.takeIf { it.isNotBlank() }?.let { onSessionId(it) }
-                    if (!ev.textDelta.isNullOrEmpty()) {
-                        streamedDelta = true
-                        onTextDelta(ev.textDelta)
-                    }
-                    if (!ev.finalResponse.isNullOrBlank()) {
-                        finalFallback = ev.finalResponse
+            coroutineScope {
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!finishedNormally.get()) {
+                            cancelledByCoroutine.set(true)
+                            readWatchdogRef.getAndSet(null)?.cancel(false)
+                            runCatching { channel?.disconnect() }
+                            runCatching { session.disconnect() }
+                        }
                     }
                 }
-            }
-            if (!streamedDelta && !finalFallback.isNullOrBlank()) {
-                onTextDelta(finalFallback)
-            }
+                try {
+                    coroutineContext.ensureActive()
+                    val agyCmd = if (host.agyBinPath.startsWith("~/")) {
+                        SshShellEscaper.quoteRemotePath(host.agyBinPath)
+                    } else {
+                        SshShellEscaper.quote(host.agyBinPath.ifBlank { "agy" })
+                    }
+                    val cwdQuoted = SshShellEscaper.quoteRemotePath(workspacePath)
+                    val convFlag = if (!acpSessionId.isNullOrBlank()) {
+                        "--conversation ${SshShellEscaper.quote(acpSessionId)} "
+                    } else {
+                        ""
+                    }
+                    val cmd = buildString {
+                        append(REMOTE_PATH_EXPORT)
+                        append("$agyCmd server start >/dev/null 2>&1 || true; ")
+                        append("cd $cwdQuoted && ")
+                        append("$agyCmd --server --output-format stream-json $convFlag${SshShellEscaper.quote("-p=$prompt")}")
+                    }
+                    val ch = session.openChannel("exec") as ChannelExec
+                    channel = ch
+                    ch.setCommand(cmd)
+                    val stdout = ch.inputStream
+                    val stderrBuf = BoundedByteArrayOutputStream(MAX_EXEC_STDERR_BYTES)
+                    ch.setErrStream(stderrBuf)
+                    ch.connect(15_000)
 
-            while (!ch.isClosed) {
-                Thread.sleep(50)
+                    val rawOut = StringBuilder()
+                    var rawOutTruncated = false
+                    var streamedDelta = false
+                    var finalFallback: String? = null
+                    try {
+                        BufferedReader(InputStreamReader(stdout, StandardCharsets.UTF_8), 32_768).use { reader ->
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                armReadWatchdog(ch)
+                                val line = reader.readLine() ?: break
+                                readWatchdogRef.getAndSet(null)?.cancel(false)
+                                coroutineContext.ensureActive()
+                                if (rawOut.length < MAX_EXEC_STDOUT_BYTES) {
+                                    val remaining = MAX_EXEC_STDOUT_BYTES - rawOut.length
+                                    if (line.length + 1 <= remaining) {
+                                        rawOut.appendLine(line)
+                                    } else {
+                                        rawOut.append(line.take(remaining))
+                                        rawOutTruncated = true
+                                    }
+                                } else if (!rawOutTruncated) {
+                                    rawOutTruncated = true
+                                }
+                                val ev = CloudStreamJsonParser.parseLine(line) ?: continue
+                                ev.conversationId?.takeIf { it.isNotBlank() }?.let { onSessionId(it) }
+                                if (!ev.textDelta.isNullOrEmpty()) {
+                                    streamedDelta = true
+                                    onTextDelta(ev.textDelta)
+                                }
+                                if (!ev.finalResponse.isNullOrBlank()) {
+                                    finalFallback = ev.finalResponse
+                                }
+                            }
+                        }
+                    } catch (ioe: IOException) {
+                        if (cancelledByCoroutine.get()) {
+                            throw CancellationException("Detached SSH turn cancelled", ioe)
+                        }
+                        if (!timedOut.get()) {
+                            throw ioe
+                        }
+                    } finally {
+                        readWatchdogRef.getAndSet(null)?.cancel(false)
+                    }
+
+                    if (cancelledByCoroutine.get()) {
+                        throw CancellationException("Detached SSH turn cancelled")
+                    }
+                    coroutineContext.ensureActive()
+
+                    val fallback = finalFallback
+                    if (!streamedDelta && !fallback.isNullOrBlank()) {
+                        onTextDelta(fallback)
+                    }
+
+                    if (!timedOut.get()) {
+                        awaitChannelClose(
+                            isClosed = { ch.isClosed },
+                            disconnect = { runCatching { ch.disconnect() } },
+                            timeoutMs = closeWaitTimeoutMs,
+                        )
+                    }
+                    val didTimeout = timedOut.get()
+                    val stderrText = if (didTimeout && stderrBuf.sizeBytes() == 0) {
+                        "Detached SSH read timed out after ${readTimeoutMs}ms."
+                    } else {
+                        stderrBuf.toUtf8String()
+                    }
+                    finishedNormally.set(true)
+                    cancelWatcher.cancel()
+                    SshExecResult(
+                        exitCode = if (!didTimeout && ch.isClosed) ch.exitStatus else -1,
+                        stdout = rawOut.toString(),
+                        stderr = SecretRedactor.redact(stderrText),
+                        timedOut = didTimeout,
+                    )
+                } finally {
+                    finishedNormally.set(true)
+                    cancelWatcher.cancel()
+                }
             }
-            SshExecResult(
-                exitCode = ch.exitStatus,
-                stdout = rawOut.toString(),
-                stderr = SecretRedactor.redact(stderrBuf.toString(StandardCharsets.UTF_8.name())),
-            )
         } finally {
+            readWatchdogRef.getAndSet(null)?.cancel(false)
             runCatching { channel?.disconnect() }
             runCatching { session.disconnect() }
         }
@@ -896,7 +990,7 @@ class SshClientManager(
             channel = ch
             ch.setCommand(command)
             val stdout = ch.inputStream
-            val stderrBuf = ByteArrayOutputStream()
+            val stderrBuf = BoundedByteArrayOutputStream(MAX_EXEC_STDERR_BYTES)
             ch.setErrStream(stderrBuf)
             val connectTimeout = timeoutMs.coerceIn(1_000L, 15_000L).toInt()
             ch.connect(connectTimeout)
@@ -939,7 +1033,7 @@ class SshClientManager(
             SshExecResult(
                 exitCode = if (!didTimeout && ch.isClosed) ch.exitStatus else -1,
                 stdout = outBuf.toString(StandardCharsets.UTF_8.name()),
-                stderr = stderrBuf.toString(StandardCharsets.UTF_8.name()),
+                stderr = stderrBuf.toUtf8String(),
                 timedOut = didTimeout,
             )
         } finally {
@@ -948,11 +1042,71 @@ class SshClientManager(
         }
     }
 
+    internal class BoundedByteArrayOutputStream(
+        private val maxBytes: Int,
+    ) : OutputStream() {
+        private val lock = Any()
+        private val buf = ByteArrayOutputStream()
+        private var truncated = false
+
+        override fun write(b: Int) {
+            synchronized(lock) {
+                if (buf.size() < maxBytes) {
+                    buf.write(b)
+                } else {
+                    truncated = true
+                }
+            }
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (off < 0 || len < 0 || off + len > b.size) throw IndexOutOfBoundsException()
+            if (len == 0) return
+            synchronized(lock) {
+                val remaining = maxBytes - buf.size()
+                if (remaining > 0) {
+                    val toWrite = minOf(len, remaining)
+                    buf.write(b, off, toWrite)
+                    if (toWrite < len) truncated = true
+                } else {
+                    truncated = true
+                }
+            }
+        }
+
+        fun sizeBytes(): Int = synchronized(lock) { buf.size() }
+
+        fun wasTruncated(): Boolean = synchronized(lock) { truncated }
+
+        fun toUtf8String(): String = synchronized(lock) {
+            val base = buf.toString(StandardCharsets.UTF_8.name())
+            if (truncated) "$base\n[stderr truncated at $maxBytes bytes]" else base
+        }
+    }
+
     companion object {
         const val DEFAULT_IDLE_TTL_MS = 120_000L
         const val MAX_EXEC_STDOUT_BYTES = 2 * 1024 * 1024
+        const val MAX_EXEC_STDERR_BYTES = 512 * 1024
+        const val DEFAULT_DETACHED_READ_TIMEOUT_MS = 180_000L
+        const val DEFAULT_DETACHED_CLOSE_WAIT_MS = 2_000L
         const val REMOTE_PATH_EXPORT =
             "export PATH=\"\$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH\"; "
+
+        internal suspend fun awaitChannelClose(
+            isClosed: () -> Boolean,
+            disconnect: () -> Unit,
+            timeoutMs: Long,
+        ) {
+            val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1L)
+            while (!isClosed() && System.currentTimeMillis() < deadline) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                delay(10)
+            }
+            if (!isClosed()) {
+                disconnect()
+            }
+        }
 
         private val timeoutScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "agynt-ssh-exec-timeout").apply { isDaemon = true }

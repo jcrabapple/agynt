@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -58,11 +60,24 @@ class AcpSessionController(
         THOUGHT,
     }
 
+    private data class QueuedPermission(
+        val ui: PendingPermission,
+        val options: List<PermissionOption>,
+        val deferred: CompletableDeferred<JsonObject>,
+    )
+
+    private data class QueuedQuestion(
+        val ui: PendingQuestion,
+        val deferred: CompletableDeferred<JsonObject>,
+    )
+
     private val nextRequestId = AtomicInteger(1)
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
-    private val pendingPermissionDeferreds = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
-    private val pendingPermissionOptions = ConcurrentHashMap<String, List<PermissionOption>>()
-    private val pendingQuestionDeferreds = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
+    private val gateLock = Any()
+    private val permissionQueue = ArrayDeque<QueuedPermission>()
+    private val questionQueue = ArrayDeque<QueuedQuestion>()
+    private val promptMutex = Mutex()
+    private val promptGeneration = AtomicInteger(0)
 
     private val _state = MutableStateFlow(SessionUiState(target = target))
     val state: StateFlow<SessionUiState> = _state.asStateFlow()
@@ -133,16 +148,15 @@ class AcpSessionController(
                         put(
                             "fs",
                             buildJsonObject {
-                                put("readTextFile", true)
-                                put("writeTextFile", true)
+                                put("readTextFile", false)
+                                put("writeTextFile", false)
                             },
                         )
-                        put("terminal", true)
+                        put("terminal", false)
                         put(
                             "elicitation",
                             buildJsonObject {
                                 put("form", buildJsonObject {})
-                                put("url", buildJsonObject {})
                             },
                         )
                     },
@@ -185,6 +199,8 @@ class AcpSessionController(
         val sessionId = result["sessionId"]?.jsonPrimitive?.contentOrNull
             ?: throw IOException("session/new did not return a sessionId.")
         val configOptions = parseConfigOptions(result["configOptions"])
+        promptGeneration.incrementAndGet()
+        cancelPendingGates()
         synchronized(timelineLock) {
             resetTimelineLocked(emptyList())
             _state.update {
@@ -208,6 +224,7 @@ class AcpSessionController(
         title: String,
         items: List<TimelineItem>,
     ) {
+        cancelPendingGates()
         synchronized(timelineLock) {
             resetTimelineLocked(items)
             val snapshot = snapshotLocked()
@@ -272,6 +289,7 @@ class AcpSessionController(
 
     suspend fun disconnectPreservingView() {
         val sid = _state.value.sessionId
+        promptGeneration.incrementAndGet()
         flushTimeline()
         cancelPendingGates()
         if (sid != null && _state.value.transportState is TransportState.Connected) {
@@ -383,120 +401,128 @@ class AcpSessionController(
         },
         onDispatched: (() -> Unit)? = null,
     ) {
-        val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
         if (trimmed.isEmpty() && attachments.isEmpty()) return
 
-        val userItemId = nextItemId("u")
-        appendItem(TimelineItem.UserMessage(userItemId, trimmed, attachments))
-        _state.update { it.copy(status = "streaming", errorMessage = null) }
+        val expectedGen = promptGeneration.get()
+        promptMutex.withLock {
+            if (promptGeneration.get() != expectedGen) {
+                throw CancellationException("Prompt cancelled while queued.")
+            }
+            val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
 
-        val structuredBlocks = if (attachments.isEmpty()) {
-            buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
-        } else {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val userItemId = nextItemId("u")
+            appendItem(TimelineItem.UserMessage(userItemId, trimmed, attachments))
+            _state.update { it.copy(status = "streaming", errorMessage = null) }
+
+            val structuredBlocks = if (attachments.isEmpty()) {
                 buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
-            }
-        }
-
-        var dispatched = false
-        val markDispatched: () -> Unit = {
-            if (!dispatched) {
-                dispatched = true
-                onDispatched?.invoke()
-            }
-        }
-        try {
-            val result = try {
-                sendRequest(
-                    method = "session/prompt",
-                    params = buildJsonObject {
-                        put("sessionId", sid)
-                        put("prompt", structuredBlocks)
-                    },
-                    timeoutMs = null,
-                    onSent = markDispatched,
-                ) as? JsonObject
-            } catch (rpc: AcpRpcException) {
-                if (attachments.isEmpty() || !isMultimodalRejection(rpc)) throw rpc
-                // Older agents that reject multimodal content blocks fall back to a
-                // plain text prompt referencing the staged `/root/agynt/incoming/` files.
-                val fallbackPrompt = buildFallbackPromptBlocks(wireTrimmed, attachments)
-                sendRequest(
-                    method = "session/prompt",
-                    params = buildJsonObject {
-                        put("sessionId", sid)
-                        put("prompt", fallbackPrompt)
-                    },
-                    timeoutMs = null,
-                    onSent = markDispatched,
-                ) as? JsonObject
-            }
-            val stopReason = result?.get("stopReason")?.jsonPrimitive?.contentOrNull
-            if (stopReason == "cancelled") {
-                appendItem(TimelineItem.SystemNotice(nextItemId("sys"), "Turn cancelled."))
-            }
-            synchronized(timelineLock) {
-                flushJob?.cancel()
-                flushJob = null
-                timelineDirty = false
-                val snapshot = snapshotLocked()
-                _state.update {
-                    it.copy(
-                        items = snapshot,
-                        status = "idle",
-                        pendingPermission = null,
-                        pendingQuestion = null,
-                    )
+            } else {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
                 }
             }
-        } catch (t: Throwable) {
-            cancelPendingGates()
-            if (t is CancellationException) {
-                flushTimeline()
-                throw t
+
+            var dispatched = false
+            val markDispatched: () -> Unit = {
+                if (!dispatched) {
+                    dispatched = true
+                    onDispatched?.invoke()
+                }
             }
-            if (!dispatched) {
+            try {
+                val result = try {
+                    sendRequest(
+                        method = "session/prompt",
+                        params = buildJsonObject {
+                            put("sessionId", sid)
+                            put("prompt", structuredBlocks)
+                        },
+                        timeoutMs = null,
+                        onSent = markDispatched,
+                    ) as? JsonObject
+                } catch (rpc: AcpRpcException) {
+                    if (attachments.isEmpty() || !isMultimodalRejection(rpc)) throw rpc
+                    // Older agents that reject multimodal content blocks fall back to a
+                    // plain text prompt referencing the staged `/root/agynt/incoming/` files.
+                    val fallbackPrompt = buildFallbackPromptBlocks(wireTrimmed, attachments)
+                    sendRequest(
+                        method = "session/prompt",
+                        params = buildJsonObject {
+                            put("sessionId", sid)
+                            put("prompt", fallbackPrompt)
+                        },
+                        timeoutMs = null,
+                        onSent = markDispatched,
+                    ) as? JsonObject
+                }
+                val stopReason = result?.get("stopReason")?.jsonPrimitive?.contentOrNull
+                if (stopReason == "cancelled") {
+                    appendItem(TimelineItem.SystemNotice(nextItemId("sys"), "Turn cancelled."))
+                }
+                cancelPendingGates()
                 synchronized(timelineLock) {
                     flushJob?.cancel()
                     flushJob = null
-                    finalizeTailLocked()
-                    if (backingItems.removeAll { it.id == userItemId }) {
-                        rebuildToolCallIndexLocked()
-                    }
                     timelineDirty = false
                     val snapshot = snapshotLocked()
-                    _state.update { current ->
-                        current.copy(
+                    _state.update {
+                        it.copy(
                             items = snapshot,
-                            status = "error",
-                            errorMessage = t.message ?: "Prompt failed.",
+                            status = "idle",
+                            pendingPermission = null,
+                            pendingQuestion = null,
                         )
                     }
                 }
-                throw t
-            }
-            val mapped = ChatErrorMapper.mapMidTurnError(t, target)
-            synchronized(timelineLock) {
-                flushPendingLocked()
-                _state.update {
-                    it.copy(
-                        status = "error",
-                        errorMessage = mapped.summary,
-                    )
+            } catch (t: Throwable) {
+                cancelPendingGates()
+                if (t is CancellationException) {
+                    flushTimeline()
+                    throw t
                 }
+                if (!dispatched) {
+                    synchronized(timelineLock) {
+                        flushJob?.cancel()
+                        flushJob = null
+                        finalizeTailLocked()
+                        if (backingItems.removeAll { it.id == userItemId }) {
+                            rebuildToolCallIndexLocked()
+                        }
+                        timelineDirty = false
+                        val snapshot = snapshotLocked()
+                        _state.update { current ->
+                            current.copy(
+                                items = snapshot,
+                                status = "error",
+                                errorMessage = t.message ?: "Prompt failed.",
+                            )
+                        }
+                    }
+                    throw t
+                }
+                val mapped = ChatErrorMapper.mapMidTurnError(t, target)
+                synchronized(timelineLock) {
+                    flushPendingLocked()
+                    _state.update {
+                        it.copy(
+                            status = "error",
+                            errorMessage = mapped.summary,
+                        )
+                    }
+                }
+                appendItem(
+                    TimelineItem.SystemNotice(
+                        id = nextItemId("err"),
+                        message = mapped.summary,
+                        isError = true,
+                        recoveryAction = mapped.recoveryAction,
+                        failedPrompt = trimmed,
+                        technicalDetail = mapped.technicalDetail,
+                    ),
+                )
             }
-            appendItem(
-                TimelineItem.SystemNotice(
-                    id = nextItemId("err"),
-                    message = mapped.summary,
-                    isError = true,
-                    recoveryAction = mapped.recoveryAction,
-                    failedPrompt = trimmed,
-                    technicalDetail = mapped.technicalDetail,
-                ),
-            )
         }
     }
 
@@ -600,6 +626,7 @@ class AcpSessionController(
 
     suspend fun cancelTurn() {
         val sid = _state.value.sessionId ?: return
+        promptGeneration.incrementAndGet()
         cancelPendingGates()
         runCatching {
             transport.send(
@@ -643,20 +670,15 @@ class AcpSessionController(
         decision: PermissionDecision,
         explicitOptionId: String? = null,
     ): Boolean {
-        val deferred = pendingPermissionDeferreds.remove(requestId) ?: return false
-        val options = pendingPermissionOptions.remove(requestId).orEmpty()
-        val payload = buildPermissionOutcome(decision, options, explicitOptionId)
-        _state.update {
-            if (it.pendingPermission?.requestId == requestId) {
-                it.copy(
-                    pendingPermission = null,
-                    status = if (it.pendingQuestion != null) "awaiting_approval" else "streaming",
-                )
-            } else {
-                it
-            }
+        val entry: QueuedPermission
+        synchronized(gateLock) {
+            val idx = permissionQueue.indexOfFirst { it.ui.requestId == requestId }
+            if (idx < 0) return false
+            entry = permissionQueue.removeAt(idx)
+            publishGateStateLocked()
         }
-        return deferred.complete(payload)
+        val payload = buildPermissionOutcome(decision, entry.options, explicitOptionId)
+        return entry.deferred.complete(payload)
     }
 
     fun resolveQuestion(
@@ -664,28 +686,25 @@ class AcpSessionController(
         action: String,
         content: Map<String, JsonElement> = emptyMap(),
     ): Boolean {
-        val deferred = pendingQuestionDeferreds.remove(requestId) ?: return false
+        val entry: QueuedQuestion
+        synchronized(gateLock) {
+            val idx = questionQueue.indexOfFirst { it.ui.requestId == requestId }
+            if (idx < 0) return false
+            entry = questionQueue.removeAt(idx)
+            publishGateStateLocked()
+        }
         val payload = buildJsonObject {
             put("action", action)
             if (action == "accept") {
                 put("content", JsonObject(content))
             }
         }
-        _state.update {
-            if (it.pendingQuestion?.requestId == requestId) {
-                it.copy(
-                    pendingQuestion = null,
-                    status = if (it.pendingPermission != null) "awaiting_approval" else "streaming",
-                )
-            } else {
-                it
-            }
-        }
-        return deferred.complete(payload)
+        return entry.deferred.complete(payload)
     }
 
     suspend fun closeSession() {
         val sid = _state.value.sessionId
+        promptGeneration.incrementAndGet()
         flushTimeline()
         cancelPendingGates()
         if (sid != null) {
@@ -772,6 +791,11 @@ class AcpSessionController(
         val params = frame["params"] as? JsonObject ?: buildJsonObject {}
         if (method != null && scalarId == null) {
             if (method == "session/update") {
+                val incomingSid = params["sessionId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val activeSid = _state.value.sessionId?.takeIf { it.isNotBlank() }
+                if (incomingSid != null && (activeSid == null || incomingSid != activeSid)) {
+                    return
+                }
                 val update = params["update"] as? JsonObject ?: return
                 applySessionUpdate(update)
             }
@@ -793,7 +817,13 @@ class AcpSessionController(
         try {
             val result = when (method) {
                 "session/request_permission" -> awaitPermission(params)
-                "elicitation/create" -> awaitQuestion(params)
+                "elicitation/create" -> {
+                    val mode = params["mode"]?.jsonPrimitive?.contentOrNull
+                    if (mode == "url") {
+                        throw AcpRpcException(-32601, "Unsupported elicitation mode: url")
+                    }
+                    awaitQuestion(params)
+                }
                 else -> throw AcpRpcException(-32601, "Unsupported client method: $method")
             }
             transport.send(
@@ -820,6 +850,7 @@ class AcpSessionController(
                 )
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             runCatching {
                 transport.send(
                     buildJsonObject {
@@ -837,6 +868,23 @@ class AcpSessionController(
         }
     }
 
+    private fun publishGateStateLocked() {
+        val nextPerm = permissionQueue.firstOrNull()?.ui
+        val nextQuestion = questionQueue.firstOrNull()?.ui
+        _state.update { current ->
+            val nextStatus = when {
+                nextPerm != null || nextQuestion != null -> "awaiting_approval"
+                current.status == "awaiting_approval" -> "streaming"
+                else -> current.status
+            }
+            current.copy(
+                status = nextStatus,
+                pendingPermission = nextPerm,
+                pendingQuestion = nextQuestion,
+            )
+        }
+    }
+
     private suspend fun awaitPermission(params: JsonObject): JsonObject {
         val requestId = "perm_${UUID.randomUUID().toString().take(8)}"
         val toolCall = params["toolCall"] as? JsonObject ?: buildJsonObject {}
@@ -850,36 +898,32 @@ class AcpSessionController(
             ?: title
 
         val options = parsePermissionOptions(params["options"])
+        val ui = PendingPermission(
+            requestId = requestId,
+            toolCallId = toolCallId,
+            title = title,
+            kind = kind,
+            summary = summary,
+            rawInputJson = rawInput?.toString(),
+            options = options,
+        )
         val deferred = CompletableDeferred<JsonObject>()
-        pendingPermissionDeferreds[requestId] = deferred
-        pendingPermissionOptions[requestId] = options
+        val entry = QueuedPermission(ui = ui, options = options, deferred = deferred)
 
-        synchronized(timelineLock) {
-            flushJob?.cancel()
-            flushJob = null
-            val snapshot = if (timelineDirty) {
-                timelineDirty = false
-                snapshotLocked()
-            } else {
-                null
-            }
-            _state.update {
-                it.copy(
-                    items = snapshot ?: it.items,
-                    status = "awaiting_approval",
-                    pendingPermission = PendingPermission(
-                        requestId = requestId,
-                        toolCallId = toolCallId,
-                        title = title,
-                        kind = kind,
-                        summary = summary,
-                        rawInputJson = rawInput?.toString(),
-                        options = options,
-                    ),
-                )
+        flushTimeline()
+        synchronized(gateLock) {
+            permissionQueue.addLast(entry)
+            publishGateStateLocked()
+        }
+        return try {
+            deferred.await()
+        } finally {
+            synchronized(gateLock) {
+                if (permissionQueue.remove(entry)) {
+                    publishGateStateLocked()
+                }
             }
         }
-        return deferred.await()
     }
 
     private suspend fun awaitQuestion(params: JsonObject): JsonObject {
@@ -887,32 +931,29 @@ class AcpSessionController(
         val message = params["message"]?.jsonPrimitive?.contentOrNull ?: "Question from Agynt"
         val schema = params["requestedSchema"] as? JsonObject ?: buildJsonObject {}
         val fields = parseQuestionFields(schema)
+        val ui = PendingQuestion(
+            requestId = requestId,
+            message = message,
+            fields = fields,
+            requestedSchema = schema,
+        )
         val deferred = CompletableDeferred<JsonObject>()
-        pendingQuestionDeferreds[requestId] = deferred
+        val entry = QueuedQuestion(ui = ui, deferred = deferred)
 
-        synchronized(timelineLock) {
-            flushJob?.cancel()
-            flushJob = null
-            val snapshot = if (timelineDirty) {
-                timelineDirty = false
-                snapshotLocked()
-            } else {
-                null
-            }
-            _state.update {
-                it.copy(
-                    items = snapshot ?: it.items,
-                    status = "awaiting_approval",
-                    pendingQuestion = PendingQuestion(
-                        requestId = requestId,
-                        message = message,
-                        fields = fields,
-                        requestedSchema = schema,
-                    ),
-                )
+        flushTimeline()
+        synchronized(gateLock) {
+            questionQueue.addLast(entry)
+            publishGateStateLocked()
+        }
+        return try {
+            deferred.await()
+        } finally {
+            synchronized(gateLock) {
+                if (questionQueue.remove(entry)) {
+                    publishGateStateLocked()
+                }
             }
         }
-        return deferred.await()
     }
 
     internal fun applySessionUpdate(update: JsonObject) {
@@ -945,8 +986,46 @@ class AcpSessionController(
             }
             "session_info_update" -> {
                 val title = update["title"]?.jsonPrimitive?.contentOrNull
-                if (!title.isNullOrBlank()) {
-                    _state.update { it.copy(title = title) }
+                val updatedSessionId = update["sessionId"]?.jsonPrimitive?.contentOrNull
+                _state.update { current ->
+                    current.copy(
+                        title = if (!title.isNullOrBlank()) title else current.title,
+                        sessionId = if (!updatedSessionId.isNullOrBlank()) updatedSessionId else current.sessionId,
+                    )
+                }
+            }
+            "config_option_update" -> {
+                val parsed = parseConfigOptions(update["configOptions"])
+                if (parsed.isNotEmpty()) {
+                    _state.update { it.copy(configOptions = parsed) }
+                } else {
+                    val configId = update["configId"]?.jsonPrimitive?.contentOrNull
+                        ?: update["id"]?.jsonPrimitive?.contentOrNull
+                    val value = update["value"]?.jsonPrimitive?.contentOrNull
+                        ?: update["currentValue"]?.jsonPrimitive?.contentOrNull
+                    if (!configId.isNullOrBlank() && value != null) {
+                        _state.update { current ->
+                            current.copy(
+                                configOptions = current.configOptions.map { opt ->
+                                    if (opt.id == configId) opt.copy(currentValue = value) else opt
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            "current_mode_update" -> {
+                val modeId = update["currentModeId"]?.jsonPrimitive?.contentOrNull ?: return
+                _state.update { current ->
+                    current.copy(
+                        configOptions = current.configOptions.map { opt ->
+                            if (opt.id == "mode" || opt.category == "mode") {
+                                opt.copy(currentValue = modeId)
+                            } else {
+                                opt
+                            }
+                        },
+                    )
                 }
             }
             "available_commands_update" -> {
@@ -1182,15 +1261,18 @@ class AcpSessionController(
         val cancelledOutcome = buildJsonObject {
             put("outcome", buildJsonObject { put("outcome", "cancelled") })
         }
-        pendingPermissionDeferreds.keys.toList().forEach { key ->
-            pendingPermissionOptions.remove(key)
-            pendingPermissionDeferreds.remove(key)?.complete(cancelledOutcome)
-        }
         val cancelledQuestion = buildJsonObject { put("action", "cancel") }
-        pendingQuestionDeferreds.keys.toList().forEach { key ->
-            pendingQuestionDeferreds.remove(key)?.complete(cancelledQuestion)
+        val permsToCancel: List<QueuedPermission>
+        val questionsToCancel: List<QueuedQuestion>
+        synchronized(gateLock) {
+            permsToCancel = permissionQueue.toList()
+            permissionQueue.clear()
+            questionsToCancel = questionQueue.toList()
+            questionQueue.clear()
+            _state.update { it.copy(pendingPermission = null, pendingQuestion = null) }
         }
-        _state.update { it.copy(pendingPermission = null, pendingQuestion = null) }
+        permsToCancel.forEach { it.deferred.complete(cancelledOutcome) }
+        questionsToCancel.forEach { it.deferred.complete(cancelledQuestion) }
     }
 
     private fun failAllPending(error: Throwable) {

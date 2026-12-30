@@ -2,11 +2,15 @@ package us.snakepit.agynt.acp
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -16,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -42,6 +47,7 @@ data class CloudStreamEvent(
     val toolTitle: String? = null,
     val toolStatus: String? = null,
     val toolDetail: String? = null,
+    val toolCallId: String? = null,
 )
 
 /**
@@ -128,6 +134,14 @@ object CloudStreamJsonParser {
                     } else {
                         null
                     }
+                    val toolCallId = if (stepType == "tool") {
+                        step["tool_call_id"]?.jsonPrimitive?.contentOrNull
+                            ?: step["call_id"]?.jsonPrimitive?.contentOrNull
+                            ?: step["id"]?.jsonPrimitive?.contentOrNull
+                            ?: step["step_index"]?.jsonPrimitive?.contentOrNull?.let { "step_$it" }
+                    } else {
+                        null
+                    }
                     if (cid == null && delta == null && toolTitle == null) null
                     else CloudStreamEvent(
                         conversationId = cid,
@@ -135,6 +149,7 @@ object CloudStreamJsonParser {
                         toolTitle = toolTitle,
                         toolStatus = toolStatus,
                         toolDetail = toolDetail,
+                        toolCallId = toolCallId,
                     )
                 }
                 "result" -> {
@@ -168,6 +183,13 @@ object CloudStreamJsonParser {
                     ?: tc["output"]?.jsonPrimitive?.contentOrNull
                     ?: tc["detail"]?.jsonPrimitive?.contentOrNull
             }
+        val toolCallId = obj["tool_call_id"]?.jsonPrimitive?.contentOrNull
+            ?: obj["call_id"]?.jsonPrimitive?.contentOrNull
+            ?: (obj["tool_call"] as? JsonObject)?.let { tc ->
+                tc["tool_call_id"]?.jsonPrimitive?.contentOrNull
+                    ?: tc["call_id"]?.jsonPrimitive?.contentOrNull
+                    ?: tc["id"]?.jsonPrimitive?.contentOrNull
+            }
         if (cid == null && delta == null && finalResp == null && toolTitle == null) return null
         return CloudStreamEvent(
             conversationId = cid,
@@ -176,6 +198,7 @@ object CloudStreamJsonParser {
             toolTitle = toolTitle,
             toolStatus = toolStatus,
             toolDetail = toolDetail,
+            toolCallId = toolCallId,
         )
     }
 }
@@ -190,6 +213,7 @@ class CloudRemoteAgentTransport(
     private val projectName: String?,
     private val agyVersion: String,
     private val onBeforeRun: () -> Unit = {},
+    private val processStarter: ((List<String>) -> Process)? = null,
 ) : AcpTransport {
     private val scopeLock = Any()
 
@@ -329,6 +353,23 @@ class CloudRemoteAgentTransport(
                     )
                 }
             }
+            else -> {
+                if (id != null) {
+                    _incomingFrames.emit(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put(
+                                "error",
+                                buildJsonObject {
+                                    put("code", -32601)
+                                    put("message", "Method not found: $method")
+                                },
+                            )
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -338,102 +379,171 @@ class CloudRemoteAgentTransport(
         promptText: String,
     ) = withContext(Dispatchers.IO) {
         onBeforeRun()
-        runtimeManager.syncResolvConf()
         val args = CloudCommandBuilder.buildCommand(
             promptText = promptText,
             projectName = projectName,
             conversationId = remoteConversationId,
         )
-        val pb = ProotCommandBuilder.createProcessBuilder(
-            paths = runtimeManager.paths,
-            config = ProotLaunchConfig(
-                guestCommand = args,
-                guestCwd = AgyCliContract.GUEST_WORKSPACE,
-                disableSeccomp = runtimeManager.disableSeccomp,
-            ),
-        )
         var streamedAnyDelta = false
         var finalFallback: String? = null
-        val stderrLines = mutableListOf<String>()
+        val stderrLines = ArrayDeque<String>(MAX_STDERR_LINES)
+        val stderrLock = Any()
         var toolSeq = 0
+        val seenToolIds = HashSet<String>()
+        val activeToolIdsByTitle = HashMap<String, String>()
+        var activeSessionId = sessionId
+        var finishedNormally = false
 
         try {
-            val proc = pb.start()
+            coroutineContext.ensureActive()
+            val proc = if (processStarter != null) {
+                processStarter.invoke(args)
+            } else {
+                runtimeManager.syncResolvConf()
+                ProotCommandBuilder.createProcessBuilder(
+                    paths = runtimeManager.paths,
+                    config = ProotLaunchConfig(
+                        guestCommand = args,
+                        guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                        disableSeccomp = runtimeManager.disableSeccomp,
+                    ),
+                ).start()
+            }
             activeProcess = proc
 
-            val stderrThread = Thread {
-                runCatching {
-                    BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)).useLines { seq ->
-                        seq.forEach { line ->
-                            val clean = SecretRedactor.redact(line.trimEnd())
-                            if (clean.isNotEmpty()) {
-                                synchronized(stderrLines) {
-                                    stderrLines.add(clean)
-                                    if (stderrLines.size > 50) stderrLines.removeAt(0)
-                                }
-                                _stderrTail.value = (_stderrTail.value + clean).takeLast(50)
-                            }
+            val exitCode = coroutineScope {
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!finishedNormally) {
+                            runCatching { proc.destroyForcibly() }
                         }
                     }
                 }
-            }
-            stderrThread.start()
+                val stderrJob = launch(Dispatchers.IO) {
+                    try {
+                        BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8), 8_192).use { errReader ->
+                            while (isActive) {
+                                val line = errReader.readLine() ?: break
+                                val clean = SecretRedactor.redact(line.trimEnd().take(MAX_STDERR_LINE_CHARS))
+                                if (clean.isNotEmpty()) {
+                                    synchronized(stderrLock) {
+                                        if (stderrLines.size >= MAX_STDERR_LINES) stderrLines.removeFirst()
+                                        stderrLines.addLast(clean)
+                                    }
+                                    _stderrTail.value = (_stderrTail.value + clean).takeLast(MAX_STDERR_LINES)
+                                }
+                            }
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        // Stream closed on process exit/destroy
+                    }
+                }
 
-            BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8), 32_768).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    val ev = CloudStreamJsonParser.parseLine(line) ?: continue
-                    ev.conversationId?.takeIf { it.isNotBlank() }?.let { remoteConversationId = it }
-                    if (ev.toolTitle != null) {
-                        val callId = "cloud_tc_${++toolSeq}"
-                        _incomingFrames.emit(
-                            buildJsonObject {
-                                put("jsonrpc", "2.0")
-                                put("method", "session/update")
-                                put(
-                                    "params",
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8), 32_768).use { reader ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val line = reader.readLine() ?: break
+                            coroutineContext.ensureActive()
+                            val ev = CloudStreamJsonParser.parseLine(line) ?: continue
+                            val realId = ev.conversationId?.trim()?.takeIf { it.isNotEmpty() }
+                            if (realId != null) {
+                                remoteConversationId = realId
+                                if (realId != activeSessionId) {
+                                    emitSessionIdUpdate(activeSessionId, realId)
+                                    activeSessionId = realId
+                                }
+                            }
+                            if (ev.toolTitle != null) {
+                                val status = ev.toolStatus ?: "completed"
+                                val isTerminal = status.lowercase() in TERMINAL_TOOL_STATUSES
+                                val explicitId = ev.toolCallId?.trim()?.takeIf { it.isNotEmpty() }
+                                val (callId, updateType) = if (explicitId != null) {
+                                    val stableId = "cloud_tc_$explicitId"
+                                    val type = if (seenToolIds.add(stableId)) "tool_call" else "tool_call_update"
+                                    if (isTerminal) {
+                                        activeToolIdsByTitle.remove(ev.toolTitle)
+                                    } else {
+                                        activeToolIdsByTitle[ev.toolTitle] = stableId
+                                    }
+                                    stableId to type
+                                } else {
+                                    val existingActive = activeToolIdsByTitle[ev.toolTitle]
+                                    if (existingActive != null) {
+                                        if (isTerminal) activeToolIdsByTitle.remove(ev.toolTitle)
+                                        existingActive to "tool_call_update"
+                                    } else {
+                                        val freshId = "cloud_tc_${++toolSeq}"
+                                        seenToolIds.add(freshId)
+                                        if (!isTerminal) {
+                                            activeToolIdsByTitle[ev.toolTitle] = freshId
+                                        }
+                                        freshId to "tool_call"
+                                    }
+                                }
+                                _incomingFrames.emit(
                                     buildJsonObject {
-                                        put("sessionId", sessionId)
+                                        put("jsonrpc", "2.0")
+                                        put("method", "session/update")
                                         put(
-                                            "update",
+                                            "params",
                                             buildJsonObject {
-                                                put("sessionUpdate", "tool_call")
-                                                put("toolCallId", callId)
-                                                put("title", ev.toolTitle)
-                                                put("kind", "other")
-                                                put("status", ev.toolStatus ?: "completed")
-                                                if (!ev.toolDetail.isNullOrBlank()) {
-                                                    put("diff", ev.toolDetail)
-                                                }
+                                                put("sessionId", activeSessionId)
+                                                put(
+                                                    "update",
+                                                    buildJsonObject {
+                                                        put("sessionUpdate", updateType)
+                                                        put("toolCallId", callId)
+                                                        put("title", ev.toolTitle)
+                                                        put("kind", "other")
+                                                        put("status", status)
+                                                        if (!ev.toolDetail.isNullOrBlank()) {
+                                                            put("diff", ev.toolDetail)
+                                                        }
+                                                    },
+                                                )
                                             },
                                         )
                                     },
                                 )
-                            },
-                        )
+                            }
+                            if (!ev.textDelta.isNullOrEmpty()) {
+                                streamedAnyDelta = true
+                                emitAssistantChunk(activeSessionId, ev.textDelta)
+                            }
+                            if (!ev.finalResponse.isNullOrBlank()) {
+                                finalFallback = ev.finalResponse
+                            }
+                        }
                     }
-                    if (!ev.textDelta.isNullOrEmpty()) {
-                        streamedAnyDelta = true
-                        emitAssistantChunk(sessionId, ev.textDelta)
-                    }
-                    if (!ev.finalResponse.isNullOrBlank()) {
-                        finalFallback = ev.finalResponse
-                    }
+
+                    coroutineContext.ensureActive()
+                    val rc = proc.waitFor()
+                    withTimeoutOrNull(1_500L) { stderrJob.join() }
+                    finishedNormally = true
+                    cancelWatcher.cancel()
+                    rc
+                } finally {
+                    finishedNormally = true
+                    cancelWatcher.cancel()
+                    stderrJob.cancel()
                 }
             }
-
-            val exitCode = proc.waitFor()
-            stderrThread.join(1_500L)
             activeProcess = null
+            coroutineContext.ensureActive()
 
             if (!streamedAnyDelta && !finalFallback.isNullOrBlank()) {
-                emitAssistantChunk(sessionId, finalFallback)
+                emitAssistantChunk(activeSessionId, finalFallback)
             }
 
             if (cancelled) {
                 emitPromptResult(rpcId, "cancelled")
             } else if (exitCode != 0 && !streamedAnyDelta && finalFallback.isNullOrBlank()) {
-                val errDetail = synchronized(stderrLines) { stderrLines.lastOrNull() }
+                val errDetail = synchronized(stderrLock) { stderrLines.lastOrNull() }
                     ?: "Cloud agent exited with code $exitCode"
                 _incomingFrames.emit(
                     buildJsonObject {
@@ -456,6 +566,7 @@ class CloudRemoteAgentTransport(
             activeProcess = null
             throw c
         } catch (t: Throwable) {
+            coroutineContext.ensureActive()
             activeProcess = null
             if (cancelled) {
                 emitPromptResult(rpcId, "cancelled")
@@ -475,6 +586,28 @@ class CloudRemoteAgentTransport(
                 )
             }
         }
+    }
+
+    private suspend fun emitSessionIdUpdate(currentSessionId: String, realConversationId: String) {
+        _incomingFrames.emit(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sessionId", currentSessionId)
+                        put(
+                            "update",
+                            buildJsonObject {
+                                put("sessionUpdate", "session_info_update")
+                                put("sessionId", realConversationId)
+                            },
+                        )
+                    },
+                )
+            },
+        )
     }
 
     private suspend fun emitAssistantChunk(sessionId: String, text: String) {
@@ -527,5 +660,11 @@ class CloudRemoteAgentTransport(
         promptJob = null
         cancelScope()
         _state.value = TransportState.Disconnected
+    }
+
+    companion object {
+        private const val MAX_STDERR_LINES = 50
+        private const val MAX_STDERR_LINE_CHARS = 4_096
+        private val TERMINAL_TOOL_STATUSES = setOf("completed", "done", "failed", "error", "cancelled")
     }
 }

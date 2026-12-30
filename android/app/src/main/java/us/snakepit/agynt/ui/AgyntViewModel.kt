@@ -2181,10 +2181,20 @@ class AgyntViewModel internal constructor(
                 assembledPrompt
             }
             try {
-                val sid = ctrl.attachOrResume(
-                    acpSessionId = existingSessionId ?: ctrl.state.value.sessionId,
-                    cwd = AgyCliContract.GUEST_WORKSPACE,
-                )
+                val targetSid = existingSessionId ?: ctrl.state.value.sessionId
+                val currentSid = ctrl.state.value.sessionId
+                val sid = if (
+                    ctrl.state.value.transportState is TransportState.Connected &&
+                    !currentSid.isNullOrBlank() &&
+                    (targetSid == null || targetSid == currentSid)
+                ) {
+                    currentSid
+                } else {
+                    ctrl.attachOrResume(
+                        acpSessionId = targetSid,
+                        cwd = AgyCliContract.GUEST_WORKSPACE,
+                    )
+                }
                 val isFreshSession = existingSessionId.isNullOrBlank() || existingSessionId != sid
                 if (isFreshSession) {
                     applyPersonaDefaults(ctrl, resolvedSlug)
@@ -2394,7 +2404,22 @@ class AgyntViewModel internal constructor(
                             )
                         }
                     }
-                    ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                    try {
+                        ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                    } finally {
+                        val updatedSid = ctrl.state.value.sessionId
+                        if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
+                            withContext(Dispatchers.IO + NonCancellable) {
+                                conversationStore.getConversation(activeId)?.let { existing ->
+                                    if (existing.acpSessionId != updatedSid) {
+                                        conversationStore.upsertConversation(
+                                            existing.copy(acpSessionId = updatedSid, updatedAt = ConversationStore.nowIso()),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } catch (t: Throwable) {
                     _statusMessage.value = t.message ?: "Cloud session reset failed."
                 }
@@ -2602,7 +2627,17 @@ class AgyntViewModel internal constructor(
                     ctrl.initialize()
                 }
                 val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
-                val sid = ctrl.attachOrResume(record?.acpSessionId ?: ctrl.state.value.sessionId, resolvedCwd)
+                val targetSid = record?.acpSessionId ?: ctrl.state.value.sessionId
+                val currentSid = ctrl.state.value.sessionId
+                val sid = if (
+                    ctrl.state.value.transportState is TransportState.Connected &&
+                    !currentSid.isNullOrBlank() &&
+                    (targetSid == null || targetSid == currentSid)
+                ) {
+                    currentSid
+                } else {
+                    ctrl.attachOrResume(targetSid, resolvedCwd)
+                }
                 withContext(Dispatchers.IO) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
                         if (existing.acpSessionId != sid || existing.workspacePath != resolvedCwd) {
@@ -2837,41 +2872,45 @@ class AgyntViewModel internal constructor(
         remoteReconnectJob?.cancel()
         remoteReconnectJob = viewModelScope.launch {
             _isReconnecting.value = true
-            val delays = listOf(1_500L, 3_000L, 6_000L)
-            var reconnected = false
-            var lastError: Throwable? = null
-            for (waitMs in delays) {
-                delay(waitMs)
-                if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH) {
-                    _isReconnecting.value = false
-                    return@launch
-                }
-                val workspace = _activeWorkspacePath.value ?: break
-                val ctrl = remoteController ?: break
-                val attempt = runCatching {
+            try {
+                val outcome = SshExecAcpTransport.runReconnectWithBackoff(
+                    delaysMs = SshExecAcpTransport.RECONNECT_BACKOFF_DELAYS_MS,
+                    shouldContinue = {
+                        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
+                            _activeWorkspacePath.value != null &&
+                            remoteController != null
+                    },
+                    onCleanupFailedAttempt = {
+                        remoteTransport?.disconnect(graceful = false)
+                    },
+                ) {
+                    val workspace = _activeWorkspacePath.value ?: return@runReconnectWithBackoff
+                    val ctrl = remoteController ?: return@runReconnectWithBackoff
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
                         ctrl.initialize()
                     }
                     val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                     ctrl.attachOrResume(ctrl.state.value.sessionId, resolvedCwd)
                 }
-                if (attempt.isSuccess) {
-                    reconnected = true
-                    _chatRecoveryState.value = null
-                    break
-                } else {
-                    lastError = attempt.exceptionOrNull()
+                when (outcome) {
+                    SshExecAcpTransport.ReconnectOutcome.Reconnected -> {
+                        _chatRecoveryState.value = null
+                    }
+                    SshExecAcpTransport.ReconnectOutcome.Aborted -> Unit
+                    is SshExecAcpTransport.ReconnectOutcome.Exhausted -> {
+                        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
+                            val transportErr = (remoteController?.state?.value?.transportState as? TransportState.Error)?.message
+                            _chatRecoveryState.value = ChatErrorMapper.forSshReconnectExhausted(
+                                lastError = outcome.lastError,
+                                rawMessage = transportErr,
+                                hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
+                                canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                            )
+                        }
+                    }
                 }
-            }
-            _isReconnecting.value = false
-            if (!reconnected && _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-                val transportErr = (remoteController?.state?.value?.transportState as? TransportState.Error)?.message
-                _chatRecoveryState.value = ChatErrorMapper.forSshReconnectExhausted(
-                    lastError = lastError,
-                    rawMessage = transportErr,
-                    hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
-                    canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
-                )
+            } finally {
+                _isReconnecting.value = false
             }
         }
     }
@@ -4486,7 +4525,17 @@ class AgyntViewModel internal constructor(
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             try {
                 val ctrl = ensureCloudController(conversationId, projectName, agyVer, record?.acpSessionId)
-                val sid = ctrl.attachOrResume(record?.acpSessionId ?: ctrl.state.value.sessionId, projectName ?: "default")
+                val targetSid = record?.acpSessionId ?: ctrl.state.value.sessionId
+                val currentSid = ctrl.state.value.sessionId
+                val sid = if (
+                    ctrl.state.value.transportState is TransportState.Connected &&
+                    !currentSid.isNullOrBlank() &&
+                    (targetSid == null || targetSid == currentSid)
+                ) {
+                    currentSid
+                } else {
+                    ctrl.attachOrResume(targetSid, projectName ?: "default")
+                }
                 withContext(Dispatchers.IO) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
                         if (existing.acpSessionId != sid) {
@@ -4494,8 +4543,23 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }
-                ctrl.sendPrompt(prompt, wirePrompt) {
-                    clearDraftAfterDispatch(conversationId, prompt)
+                try {
+                    ctrl.sendPrompt(prompt, wirePrompt) {
+                        clearDraftAfterDispatch(conversationId, prompt)
+                    }
+                } finally {
+                    val updatedSid = ctrl.state.value.sessionId
+                    if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
+                        withContext(Dispatchers.IO + NonCancellable) {
+                            conversationStore.getConversation(conversationId)?.let { existing ->
+                                if (existing.acpSessionId != updatedSid) {
+                                    conversationStore.upsertConversation(
+                                        existing.copy(acpSessionId = updatedSid, updatedAt = ConversationStore.nowIso()),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
                     distillActiveSessionToDailyLog(silent = true)

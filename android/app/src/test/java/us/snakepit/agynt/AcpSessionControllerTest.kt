@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -26,6 +27,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -1169,5 +1171,382 @@ class AcpSessionControllerTest {
             "Expected max < 100.0 ms (no GC spike), got $maxMs ms",
             maxMs < 100.0,
         )
+    }
+
+    @Test
+    fun initializeAdvertisesTruthfulCapabilitiesAndRejectsUnimplementedClientMethodsWith32601() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        var initFrame: JsonObject? = null
+        val clientResponses = mutableMapOf<Int, JsonObject>()
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> {
+                    initFrame = frame
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id!!)
+                            put("result", buildJsonObject { put("protocolVersion", 1) })
+                        },
+                    )
+                }
+                null -> if (id != null) clientResponses[id] = frame
+            }
+        }
+
+        controller.initialize()
+
+        val caps = initFrame?.get("params")?.jsonObject?.get("clientCapabilities")?.jsonObject
+        assertNotNull(caps)
+        val fsCaps = caps!!["fs"]?.jsonObject
+        assertEquals(false, fsCaps?.get("readTextFile")?.jsonPrimitive?.booleanOrNull)
+        assertEquals(false, fsCaps?.get("writeTextFile")?.jsonPrimitive?.booleanOrNull)
+        assertEquals(false, caps["terminal"]?.jsonPrimitive?.booleanOrNull)
+        val elicitationCaps = caps["elicitation"]?.jsonObject
+        assertNotNull(elicitationCaps?.get("form"))
+        assertNull("Must not advertise unimplemented elicitation.url", elicitationCaps?.get("url"))
+
+        // Server invokes unimplemented methods -> controller responds with -32601
+        val unsupported = listOf(
+            801 to ("fs/read_text_file" to buildJsonObject { put("path", "/etc/passwd") }),
+            802 to ("fs/write_text_file" to buildJsonObject { put("path", "/tmp/x"); put("content", "hi") }),
+            803 to ("terminal/create" to buildJsonObject { put("command", "ls") }),
+            804 to ("elicitation/create" to buildJsonObject { put("mode", "url"); put("url", "https://example.com") }),
+        )
+        for ((rpcId, pair) in unsupported) {
+            transport.emitFromServer(
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", rpcId)
+                    put("method", pair.first)
+                    put("params", pair.second)
+                },
+            )
+            val errCode = clientResponses[rpcId]?.get("error")?.jsonObject?.get("code")?.jsonPrimitive?.int
+            assertEquals("Expected -32601 for ${pair.first}", -32601, errCode)
+        }
+    }
+
+    @Test
+    fun concurrentPermissionAndQuestionRequestsQueueInFifoOrderWithoutOrphaning() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        val responses = mutableMapOf<Int, JsonObject>()
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-fifo") })
+                    },
+                )
+                null -> if (id != null) responses[id] = frame
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/root/agynt")
+
+        fun permReq(rpcId: Int, toolId: String, title: String) = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", rpcId)
+            put("method", "session/request_permission")
+            put(
+                "params",
+                buildJsonObject {
+                    put("sessionId", "sess-fifo")
+                    put("toolCall", buildJsonObject { put("toolCallId", toolId); put("title", title) })
+                    put(
+                        "options",
+                        buildJsonArray {
+                            add(buildJsonObject { put("optionId", "allow_$toolId"); put("name", "Allow"); put("kind", "allow_once") })
+                            add(buildJsonObject { put("optionId", "deny_$toolId"); put("name", "Deny"); put("kind", "reject_once") })
+                        },
+                    )
+                },
+            )
+        }
+
+        fun questionReq(rpcId: Int, message: String) = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", rpcId)
+            put("method", "elicitation/create")
+            put(
+                "params",
+                buildJsonObject {
+                    put("sessionId", "sess-fifo")
+                    put("message", message)
+                    put("requestedSchema", buildJsonObject { put("type", "object"); put("properties", buildJsonObject {}) })
+                },
+            )
+        }
+
+        // Send two concurrent permission requests and two concurrent question requests
+        transport.emitFromServer(permReq(1001, "tc_1", "First tool"))
+        transport.emitFromServer(permReq(1002, "tc_2", "Second tool"))
+        transport.emitFromServer(questionReq(2001, "First question"))
+        transport.emitFromServer(questionReq(2002, "Second question"))
+
+        // First permission and first question must remain at head (never overwritten!)
+        val p1 = controller.state.value.pendingPermission
+        val q1 = controller.state.value.pendingQuestion
+        assertEquals("First tool", p1?.title)
+        assertEquals("First question", q1?.message)
+        assertEquals("awaiting_approval", controller.state.value.status)
+
+        // Resolve first permission -> second permission promotes immediately; status stays awaiting_approval
+        assertTrue(controller.resolvePermission(p1!!.requestId, PermissionDecision.ALLOW_ONCE))
+        assertEquals("allow_tc_1", responses[1001]?.get("result")?.jsonObject?.get("outcome")?.jsonObject?.get("optionId")?.jsonPrimitive?.contentOrNull)
+        val p2 = controller.state.value.pendingPermission
+        assertEquals("Second tool", p2?.title)
+        assertEquals("awaiting_approval", controller.state.value.status)
+
+        // Resolve second permission -> permission slot clears, question 1 still awaits
+        assertTrue(controller.resolvePermission(p2!!.requestId, PermissionDecision.DENY))
+        assertEquals("deny_tc_2", responses[1002]?.get("result")?.jsonObject?.get("outcome")?.jsonObject?.get("optionId")?.jsonPrimitive?.contentOrNull)
+        assertNull(controller.state.value.pendingPermission)
+        assertEquals("awaiting_approval", controller.state.value.status)
+
+        // Resolve first question -> second question promotes
+        assertTrue(controller.resolveQuestion(q1!!.requestId, "accept", mapOf("k" to JsonPrimitive("v1"))))
+        assertEquals("accept", responses[2001]?.get("result")?.jsonObject?.get("action")?.jsonPrimitive?.contentOrNull)
+        val q2 = controller.state.value.pendingQuestion
+        assertEquals("Second question", q2?.message)
+
+        // Cancel turn while second question is still queued -> must cancel without orphaning
+        controller.cancelTurn()
+        assertEquals("cancel", responses[2002]?.get("result")?.jsonObject?.get("action")?.jsonPrimitive?.contentOrNull)
+        assertNull(controller.state.value.pendingQuestion)
+    }
+
+    @Test
+    fun filtersSessionUpdatesBySessionIdAndHandlesConfigOptionUpdates() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-active") })
+                    },
+                )
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/root/agynt")
+
+        // Stale update from another session must be ignored
+        transport.emitFromServer(textChunkFrame("sess-stale", "agent_message_chunk", "LEAKED FROM OLD CHAT"))
+        assertTrue(controller.state.value.items.isEmpty())
+
+        // Matching session update applies
+        transport.emitFromServer(textChunkFrame("sess-active", "agent_message_chunk", "Clean reply"))
+        val assistant = controller.state.value.items.filterIsInstance<TimelineItem.AssistantMessage>().single()
+        assertEquals("Clean reply", assistant.text)
+
+        // config_option_update with full array
+        transport.emitFromServer(
+            sessionUpdateFrame(
+                "sess-active",
+                buildJsonObject {
+                    put("sessionUpdate", "config_option_update")
+                    put(
+                        "configOptions",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("id", "model")
+                                    put("name", "Model")
+                                    put("category", "model")
+                                    put("currentValue", "gemini-4-hydrogen")
+                                    put("options", buildJsonArray {})
+                                },
+                            )
+                        },
+                    )
+                },
+            ),
+        )
+        assertEquals("gemini-4-hydrogen", controller.state.value.configOptions.single().currentValue)
+
+        // config_option_update for wrong session is ignored
+        transport.emitFromServer(
+            sessionUpdateFrame(
+                "sess-stale",
+                buildJsonObject {
+                    put("sessionUpdate", "config_option_update")
+                    put("configId", "model")
+                    put("value", "wrong-model")
+                },
+            ),
+        )
+        assertEquals("gemini-4-hydrogen", controller.state.value.configOptions.single().currentValue)
+
+        // config_option_update with single configId/value on active session applies
+        transport.emitFromServer(
+            sessionUpdateFrame(
+                "sess-active",
+                buildJsonObject {
+                    put("sessionUpdate", "config_option_update")
+                    put("configId", "model")
+                    put("value", "gemini-4-neon")
+                },
+            ),
+        )
+        assertEquals("gemini-4-neon", controller.state.value.configOptions.single().currentValue)
+    }
+
+    @Test
+    fun concurrentSendPromptCallsSerializeInStrictFifoOrder() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        val promptOrder = mutableListOf<Pair<Int, String>>()
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        var maxConcurrent = 0
+        val promptGate = mutableListOf<Pair<Int, CompletableDeferred<Unit>>>()
+
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("protocolVersion", 1) })
+                    },
+                )
+                "session/new" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("result", buildJsonObject { put("sessionId", "sess-q") })
+                    },
+                )
+                "session/prompt" -> {
+                    val active = inFlight.incrementAndGet()
+                    if (active > maxConcurrent) maxConcurrent = active
+                    val text = frame["params"]?.jsonObject
+                        ?.get("prompt")?.jsonArray
+                        ?.firstOrNull()?.jsonObject
+                        ?.get("text")?.jsonPrimitive?.contentOrNull
+                        .orEmpty()
+                    promptOrder += id!! to text
+                    val release = CompletableDeferred<Unit>()
+                    promptGate += id to release
+                }
+            }
+        }
+
+        controller.initialize()
+        controller.newSession("/root/agynt")
+
+        val j1 = controllerScope.launch { controller.sendPrompt("First") }
+        val j2 = controllerScope.launch { controller.sendPrompt("Second") }
+        val j3 = controllerScope.launch { controller.sendPrompt("Third") }
+
+        // Only the 1st prompt should have been sent so far
+        assertEquals(1, promptOrder.size)
+        assertEquals("First", promptOrder[0].second)
+        assertEquals(1, maxConcurrent)
+
+        // Complete prompt 1 -> prompt 2 dispatches
+        inFlight.decrementAndGet()
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", promptOrder[0].first)
+                put("result", buildJsonObject { put("stopReason", "end_turn") })
+            },
+        )
+        j1.join()
+
+        assertEquals(2, promptOrder.size)
+        assertEquals("Second", promptOrder[1].second)
+        assertEquals(1, maxConcurrent)
+
+        // Complete prompt 2 -> prompt 3 dispatches
+        inFlight.decrementAndGet()
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", promptOrder[1].first)
+                put("result", buildJsonObject { put("stopReason", "end_turn") })
+            },
+        )
+        j2.join()
+
+        assertEquals(3, promptOrder.size)
+        assertEquals("Third", promptOrder[2].second)
+        assertEquals(1, maxConcurrent)
+
+        // Complete prompt 3
+        inFlight.decrementAndGet()
+        transport.emitFromServer(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", promptOrder[2].first)
+                put("result", buildJsonObject { put("stopReason", "end_turn") })
+            },
+        )
+        j3.join()
+
+        val userTexts = controller.state.value.items
+            .filterIsInstance<TimelineItem.UserMessage>()
+            .map { it.text }
+        assertEquals(listOf("First", "Second", "Third"), userTexts)
     }
 }

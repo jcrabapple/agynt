@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -20,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -204,7 +206,7 @@ class SshExecAcpTransport(
         if (graceful && ch != null) {
             val deadline = System.currentTimeMillis() + 1_200L
             while (!ch.isClosed && System.currentTimeMillis() < deadline) {
-                Thread.sleep(40)
+                delay(40)
             }
         }
         runCatching { ch?.disconnect() }
@@ -234,13 +236,25 @@ class SshExecAcpTransport(
                 }
             }
             if (!closing) {
+                withTimeoutOrNull(200L) { stderrJob?.join() }
                 val exit = runCatching { channel?.exitStatus }.getOrNull()
                 val tail = _stderrTail.value.lastOrNull()?.let { ": $it" }.orEmpty()
                 _state.value = TransportState.Error("Remote agy acp disconnected (exit ${exit ?: "?"})$tail")
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             if (!closing) {
+                withTimeoutOrNull(200L) { stderrJob?.join() }
                 _state.value = TransportState.Error(SecretRedactor.redact(t.message ?: "SSH stream error"))
+            }
+        } finally {
+            if (!closing) {
+                runCatching { stdinWriter?.close() }
+                runCatching { channel?.disconnect() }
+                runCatching { session?.disconnect() }
+                stdinWriter = null
+                channel = null
+                session = null
             }
         }
     }
@@ -260,5 +274,41 @@ class SshExecAcpTransport(
         val clean = SecretRedactor.redact(line.trimEnd())
         if (clean.isEmpty()) return
         _stderrTail.value = (_stderrTail.value + clean).takeLast(50)
+    }
+
+    sealed interface ReconnectOutcome {
+        data object Reconnected : ReconnectOutcome
+        data object Aborted : ReconnectOutcome
+        data class Exhausted(val lastError: Throwable?) : ReconnectOutcome
+    }
+
+    companion object {
+        /** Progressive 5-try mobile reconnect backoff schedule (1..15s) per SPEC.md D8/D14. */
+        val RECONNECT_BACKOFF_DELAYS_MS: List<Long> = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
+        suspend fun runReconnectWithBackoff(
+            delaysMs: List<Long> = RECONNECT_BACKOFF_DELAYS_MS,
+            shouldContinue: () -> Boolean = { true },
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+            onCleanupFailedAttempt: suspend () -> Unit = {},
+            attemptConnect: suspend () -> Unit,
+        ): ReconnectOutcome {
+            var lastError: Throwable? = null
+            for (waitMs in delaysMs) {
+                delayFn(waitMs)
+                if (!shouldContinue()) {
+                    return ReconnectOutcome.Aborted
+                }
+                val attempt = runCatching { attemptConnect() }
+                if (attempt.isSuccess) {
+                    return ReconnectOutcome.Reconnected
+                }
+                val err = attempt.exceptionOrNull()!!
+                if (err is CancellationException) throw err
+                lastError = err
+                runCatching { onCleanupFailedAttempt() }
+            }
+            return ReconnectOutcome.Exhausted(lastError)
+        }
     }
 }
