@@ -4060,6 +4060,7 @@ class AgyntViewModel internal constructor(
                     mode = mode,
                     addedAllowRules = diff.addedAllowRules,
                     addedToolGroups = diff.addedToolGroups,
+                    addedMcpServers = diff.addedMcpServers,
                     onConfirmKeepLocal = {
                         _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
                         viewModelScope.launch {
@@ -4190,6 +4191,9 @@ class AgyntViewModel internal constructor(
                     }
                     if (securityDiff.skippedToolGroups.isNotEmpty()) {
                         parts.add("${securityDiff.skippedToolGroups.size} tool group(s)")
+                    }
+                    if (securityDiff.skippedMcpServers.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedMcpServers.size} external MCP server(s)")
                     }
                     append(parts.joinToString(", "))
                     append(").")

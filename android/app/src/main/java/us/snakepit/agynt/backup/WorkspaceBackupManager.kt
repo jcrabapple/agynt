@@ -34,21 +34,23 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Security diff detected between a backup archive and current local security settings
- * (`permission_rules` allow entries and `enabledToolGroups`).
+ * (`permission_rules` allow entries, `enabledToolGroups`, and widening `mcp_servers` entries).
  */
 data class BackupSecurityDiff(
     val isLegacyMemoryZip: Boolean = false,
     val addedAllowRules: List<String> = emptyList(),
     val addedToolGroups: List<PhoneToolGroup> = emptyList(),
+    val addedMcpServers: List<String> = emptyList(),
     val skippedAllowRules: List<String> = emptyList(),
     val skippedToolGroups: List<PhoneToolGroup> = emptyList(),
+    val skippedMcpServers: List<String> = emptyList(),
     val appliedSecurityWidening: Boolean = false,
 ) {
     val hasWidening: Boolean
-        get() = addedAllowRules.isNotEmpty() || addedToolGroups.isNotEmpty()
+        get() = addedAllowRules.isNotEmpty() || addedToolGroups.isNotEmpty() || addedMcpServers.isNotEmpty()
 
     val hasSkippedWidening: Boolean
-        get() = skippedAllowRules.isNotEmpty() || skippedToolGroups.isNotEmpty()
+        get() = skippedAllowRules.isNotEmpty() || skippedToolGroups.isNotEmpty() || skippedMcpServers.isNotEmpty()
 }
 
 data class RestoreWithSecurityReport(
@@ -202,13 +204,15 @@ class WorkspaceBackupManager(
         try {
             val validated = extractAndValidateStagingLocked(zipBytes, stagingDir)
             val localAllowRules = readAllLocalPermissionRuleRowsLocked()
+            val localMcpServers = readAllLocalMcpServerRowsLocked()
             val localGroups = preferences.enabledToolGroups.value
             computeSecurityDiffLocked(
                 stagedDbFile = validated.stagedDbFile,
                 portablePrefs = validated.portablePrefs,
                 localAllowRuleRows = localAllowRules,
+                localMcpServers = localMcpServers,
                 localToolGroups = localGroups,
-            )
+            ).diff
         } finally {
             stagingDir.deleteRecursively()
         }
@@ -515,28 +519,39 @@ class WorkspaceBackupManager(
             val portablePrefs = validated.portablePrefs
 
             val localAllowRuleRows = readAllLocalPermissionRuleRowsLocked()
+            val localMcpServers = readAllLocalMcpServerRowsLocked()
             val localToolGroups = preferences.enabledToolGroups.value
-            val securityDiff = computeSecurityDiffLocked(
+            val computedDiff = computeSecurityDiffLocked(
                 stagedDbFile = stagedDbFile,
                 portablePrefs = portablePrefs,
                 localAllowRuleRows = localAllowRuleRows,
+                localMcpServers = localMcpServers,
                 localToolGroups = localToolGroups,
             )
+            val securityDiff = computedDiff.diff
 
             // 5. All validation passed — now take a pre-restore safety snapshot before modifying live state!
             val snapshot = if (createSnapshot) createPreRestoreSnapshot(snapshotReason) else null
 
-            // 6. Apply database restore (never silently arm backup-only allow rules unless opted in)
+            // 6. Apply database restore (never silently arm backup-only allow rules or widening MCP servers unless opted in)
             when (mode) {
                 RestoreMode.OVERWRITE -> {
                     replaceLiveDatabaseLocked(stagedDbFile)
                     if (!applySecurityWidening) {
                         replacePermissionRulesLocked(dbHelper.writableDatabase, localAllowRuleRows)
+                        skipWideningMcpServersAfterOverwriteLocked(
+                            liveDb = dbHelper.writableDatabase,
+                            flaggedServerIds = computedDiff.flaggedMcpServerIds,
+                            flaggedLowerNames = computedDiff.flaggedMcpServerLowerNames,
+                            localServers = localMcpServers,
+                        )
                     }
                 }
                 RestoreMode.MERGE -> mergeDatabaseLocked(
                     stagedDbFile = stagedDbFile,
                     skipWideningPermissionRules = !applySecurityWidening,
+                    skipWideningMcpServerIds = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerIds,
+                    skipWideningMcpLowerNames = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerLowerNames,
                 )
             }
 
@@ -566,12 +581,14 @@ class WorkspaceBackupManager(
                 securityDiff.copy(
                     skippedAllowRules = emptyList(),
                     skippedToolGroups = emptyList(),
+                    skippedMcpServers = emptyList(),
                     appliedSecurityWidening = securityDiff.hasWidening,
                 )
             } else {
                 securityDiff.copy(
                     skippedAllowRules = securityDiff.addedAllowRules,
                     skippedToolGroups = securityDiff.addedToolGroups,
+                    skippedMcpServers = securityDiff.addedMcpServers,
                     appliedSecurityWidening = false,
                 )
             }
@@ -678,6 +695,8 @@ class WorkspaceBackupManager(
     private fun mergeDatabaseLocked(
         stagedDbFile: File,
         skipWideningPermissionRules: Boolean = true,
+        skipWideningMcpServerIds: Set<String> = emptySet(),
+        skipWideningMcpLowerNames: Set<String> = emptySet(),
     ) {
         val liveDb = dbHelper.writableDatabase
         var committed = false
@@ -771,7 +790,12 @@ class WorkspaceBackupManager(
                 }
                 // 12. mcp_servers (v3, UNIQUE name COLLATE NOCASE)
                 if (tableExists(backupDb, "mcp_servers")) {
-                    mergeMcpServers(liveDb, backupDb)
+                    mergeMcpServers(
+                        liveDb = liveDb,
+                        backupDb = backupDb,
+                        skipServerIds = skipWideningMcpServerIds,
+                        skipLowerNames = skipWideningMcpLowerNames,
+                    )
                 }
                 liveDb.setTransactionSuccessful()
                 committed = true
@@ -858,7 +882,12 @@ class WorkspaceBackupManager(
         }
     }
 
-    private fun mergeMcpServers(liveDb: SQLiteDatabase, backupDb: SQLiteDatabase) {
+    private fun mergeMcpServers(
+        liveDb: SQLiteDatabase,
+        backupDb: SQLiteDatabase,
+        skipServerIds: Set<String> = emptySet(),
+        skipLowerNames: Set<String> = emptySet(),
+    ) {
         data class LocalServer(val id: String, val lowerName: String, val ts: String, val vaultKeyRef: String?)
         val byId = mutableMapOf<String, LocalServer>()
         val byName = mutableMapOf<String, LocalServer>()
@@ -867,7 +896,7 @@ class WorkspaceBackupManager(
                 val keyIdx = c.getColumnIndex("vault_key_ref")
                 val entry = LocalServer(
                     id = c.getString(0),
-                    lowerName = c.getString(1).lowercase(),
+                    lowerName = c.getString(1).trim().lowercase(),
                     ts = bestTimestamp(c, listOf("updated_at", "created_at")),
                     vaultKeyRef = if (keyIdx >= 0 && !c.isNull(keyIdx)) c.getString(keyIdx) else null,
                 )
@@ -879,7 +908,8 @@ class WorkspaceBackupManager(
             while (c.moveToNext()) {
                 val id = c.getString(c.getColumnIndexOrThrow("server_id"))
                 val name = c.getString(c.getColumnIndexOrThrow("name"))
-                val lowerName = name.lowercase()
+                val lowerName = name.trim().lowercase()
+                if (id in skipServerIds || lowerName in skipLowerNames) continue
                 val backupTs = bestTimestamp(c, listOf("updated_at", "created_at"))
                 val existing = byId[id] ?: byName[lowerName]
                 if (existing == null) {
@@ -983,12 +1013,104 @@ class WorkspaceBackupManager(
         }
     }
 
+    private data class LocalMcpServerSnapshot(
+        val serverId: String,
+        val lowerName: String,
+        val transport: String,
+        val endpointUrl: String?,
+        val command: String?,
+        val argsJson: String,
+        val enabled: Boolean,
+        val row: ContentValues,
+    )
+
+    private data class ComputedSecurityDiff(
+        val diff: BackupSecurityDiff,
+        val flaggedMcpServerIds: Set<String>,
+        val flaggedMcpServerLowerNames: Set<String>,
+    )
+
+    private fun readAllLocalMcpServerRowsLocked(): List<LocalMcpServerSnapshot> {
+        val db = dbHelper.readableDatabase
+        if (!tableExists(db, "mcp_servers")) return emptyList()
+        val rows = mutableListOf<LocalMcpServerSnapshot>()
+        db.rawQuery("SELECT * FROM mcp_servers", emptyArray()).use { c ->
+            while (c.moveToNext()) {
+                val values = cursorRowToContentValues(c)
+                val serverId = values.getAsString("server_id").orEmpty()
+                val name = values.getAsString("name").orEmpty()
+                val transport = values.getAsString("transport").orEmpty()
+                val endpointUrl = values.getAsString("endpoint_url")
+                val command = values.getAsString("command")
+                val argsJson = values.getAsString("args_json") ?: "[]"
+                val enabled = (values.getAsLong("enabled") ?: 0L) != 0L
+                rows.add(
+                    LocalMcpServerSnapshot(
+                        serverId = serverId,
+                        lowerName = name.trim().lowercase(),
+                        transport = transport.trim().lowercase(),
+                        endpointUrl = endpointUrl?.trim()?.ifEmpty { null },
+                        command = command?.trim()?.ifEmpty { null },
+                        argsJson = argsJson.trim().ifEmpty { "[]" },
+                        enabled = enabled,
+                        row = values,
+                    ),
+                )
+            }
+        }
+        return rows
+    }
+
+    private fun skipWideningMcpServersAfterOverwriteLocked(
+        liveDb: SQLiteDatabase,
+        flaggedServerIds: Set<String>,
+        flaggedLowerNames: Set<String>,
+        localServers: List<LocalMcpServerSnapshot>,
+    ) {
+        if ((flaggedServerIds.isEmpty() && flaggedLowerNames.isEmpty()) || !tableExists(liveDb, "mcp_servers")) {
+            return
+        }
+        val localById = localServers.associateBy { it.serverId }
+        val localByLowerName = localServers.associateBy { it.lowerName }
+        liveDb.transaction {
+            for (id in flaggedServerIds) {
+                delete("mcp_servers", "server_id = ?", arrayOf(id))
+            }
+            for (lowerName in flaggedLowerNames) {
+                delete("mcp_servers", "LOWER(name) = ?", arrayOf(lowerName))
+            }
+            val restoredIds = mutableSetOf<String>()
+            val candidates = buildList {
+                flaggedServerIds.forEach { id -> localById[id]?.let { add(it) } }
+                flaggedLowerNames.forEach { ln -> localByLowerName[ln]?.let { add(it) } }
+            }
+            for (local in candidates) {
+                if (!restoredIds.add(local.serverId)) continue
+                val conflict = rawQuery(
+                    "SELECT 1 FROM mcp_servers WHERE server_id = ? OR LOWER(name) = ? LIMIT 1",
+                    arrayOf(local.serverId, local.lowerName),
+                ).use { it.moveToFirst() }
+                if (!conflict) {
+                    insert("mcp_servers", null, local.row)
+                }
+            }
+        }
+    }
+
+    private fun hasNonEmptyJsonStringList(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "[]") return false
+        return runCatching { json.decodeFromString<List<String>>(trimmed).isNotEmpty() }
+            .getOrDefault(true)
+    }
+
     private fun computeSecurityDiffLocked(
         stagedDbFile: File,
         portablePrefs: PortablePreferences,
         localAllowRuleRows: List<ContentValues>,
+        localMcpServers: List<LocalMcpServerSnapshot>,
         localToolGroups: Set<PhoneToolGroup>,
-    ): BackupSecurityDiff {
+    ): ComputedSecurityDiff {
         val localAllowSet = localAllowRuleRows
             .filter { it.getAsString("decision") == "allow" }
             .mapNotNull { row ->
@@ -998,7 +1120,14 @@ class WorkspaceBackupManager(
             }
             .toSet()
 
+        val localMcpById = localMcpServers.associateBy { it.serverId }
+        val localMcpByLowerName = localMcpServers.associateBy { it.lowerName }
+
         val addedAllowRules = linkedSetOf<String>()
+        val addedMcpServers = linkedSetOf<String>()
+        val flaggedMcpServerIds = linkedSetOf<String>()
+        val flaggedMcpServerLowerNames = linkedSetOf<String>()
+
         SQLiteDatabase.openDatabase(
             stagedDbFile.absolutePath,
             null,
@@ -1018,6 +1147,51 @@ class WorkspaceBackupManager(
                     }
                 }
             }
+            if (tableExists(backupDb, "mcp_servers")) {
+                backupDb.rawQuery(
+                    """
+                    SELECT server_id, name, transport, endpoint_url, command, args_json,
+                           header_keys_json, env_keys_json, vault_key_ref, enabled
+                    FROM mcp_servers
+                    ORDER BY name COLLATE NOCASE ASC
+                    """.trimIndent(),
+                    emptyArray(),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val serverId = c.getString(0).orEmpty()
+                        val name = c.getString(1)?.trim().orEmpty()
+                        val lowerName = name.lowercase()
+                        val transport = c.getString(2)?.trim()?.lowercase().orEmpty()
+                        val endpointUrl = if (c.isNull(3)) null else c.getString(3)?.trim()?.ifEmpty { null }
+                        val command = if (c.isNull(4)) null else c.getString(4)?.trim()?.ifEmpty { null }
+                        val argsJson = if (c.isNull(5)) "[]" else c.getString(5)?.trim()?.ifEmpty { "[]" } ?: "[]"
+                        val headerKeysJson = if (c.isNull(6)) null else c.getString(6)
+                        val envKeysJson = if (c.isNull(7)) null else c.getString(7)
+                        val vaultKeyRef = if (c.isNull(8)) null else c.getString(8)
+                        val enabled = c.getInt(9) != 0
+
+                        if (!enabled) continue
+                        val isStdio = transport == "stdio"
+                        val isCredentialBearing = !vaultKeyRef.isNullOrBlank() ||
+                            hasNonEmptyJsonStringList(headerKeysJson) ||
+                            hasNonEmptyJsonStringList(envKeysJson)
+                        if (!isStdio && !isCredentialBearing) continue
+
+                        val localMatch = localMcpById[serverId] ?: localMcpByLowerName[lowerName]
+                        val alreadyArmedIdentically = localMatch != null &&
+                            localMatch.enabled &&
+                            localMatch.transport == transport &&
+                            localMatch.command == command &&
+                            localMatch.argsJson == argsJson &&
+                            localMatch.endpointUrl == endpointUrl
+                        if (!alreadyArmedIdentically) {
+                            addedMcpServers.add(name.ifEmpty { serverId })
+                            if (serverId.isNotEmpty()) flaggedMcpServerIds.add(serverId)
+                            if (lowerName.isNotEmpty()) flaggedMcpServerLowerNames.add(lowerName)
+                        }
+                    }
+                }
+            }
         }
 
         val backupGroups = portablePrefs.enabledToolGroups
@@ -1025,10 +1199,15 @@ class WorkspaceBackupManager(
             .toSet()
         val addedToolGroups = (backupGroups - localToolGroups).sortedBy { it.ordinal }
 
-        return BackupSecurityDiff(
-            isLegacyMemoryZip = false,
-            addedAllowRules = addedAllowRules.toList().sorted(),
-            addedToolGroups = addedToolGroups,
+        return ComputedSecurityDiff(
+            diff = BackupSecurityDiff(
+                isLegacyMemoryZip = false,
+                addedAllowRules = addedAllowRules.toList().sorted(),
+                addedToolGroups = addedToolGroups,
+                addedMcpServers = addedMcpServers.toList(),
+            ),
+            flaggedMcpServerIds = flaggedMcpServerIds,
+            flaggedMcpServerLowerNames = flaggedMcpServerLowerNames,
         )
     }
 

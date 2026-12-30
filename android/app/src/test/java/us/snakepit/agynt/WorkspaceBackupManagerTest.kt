@@ -28,6 +28,9 @@ import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.McpServerStore
+import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleStore
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
@@ -39,7 +42,9 @@ import us.snakepit.agynt.data.RoutineStore
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.security.EncryptedPayload
+import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.security.VaultCipherEngine
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.io.ByteArrayInputStream
@@ -59,6 +64,7 @@ class WorkspaceBackupManagerTest {
     private lateinit var workspaceManager: AssistantWorkspaceManager
     private lateinit var preferences: AgyntPreferences
     private lateinit var vault: SshKeyVault
+    private lateinit var mcpSecretVault: McpSecretVault
     private lateinit var backupManager: WorkspaceBackupManager
     private lateinit var conversationStore: ConversationStore
     private lateinit var routineStore: RoutineStore
@@ -66,6 +72,7 @@ class WorkspaceBackupManagerTest {
     private lateinit var permissionRuleStore: PermissionRuleStore
     private lateinit var reminderStore: ReminderStore
     private lateinit var shareInboxStore: ShareInboxStore
+    private lateinit var mcpServerStore: McpServerStore
 
     private val fastParams = Argon2Params(memoryKiB = 1024, iterations = 1, parallelism = 1)
     private val json = Json { ignoreUnknownKeys = true }
@@ -90,12 +97,14 @@ class WorkspaceBackupManagerTest {
         workspaceManager.seedIfMissing()
         preferences = AgyntPreferences(context)
         vault = SshKeyVault(File(tempRoot, "vault.json"), PassthroughCipherEngine())
+        mcpSecretVault = McpSecretVault(File(tempRoot, "mcp_vault.json"), PassthroughCipherEngine())
         backupManager = WorkspaceBackupManager(
             context = context,
             dbHelper = dbHelper,
             workspaceManager = workspaceManager,
             preferences = preferences,
             sshKeyVault = vault,
+            mcpSecretVault = mcpSecretVault,
             appVersion = "0.1.0-test",
             snapshotsDir = File(tempRoot, "snapshots"),
             argon2Params = fastParams,
@@ -106,6 +115,7 @@ class WorkspaceBackupManagerTest {
         permissionRuleStore = PermissionRuleStore(dbHelper)
         reminderStore = ReminderStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
+        mcpServerStore = McpServerStore(dbHelper)
     }
 
     @After
@@ -585,5 +595,131 @@ class WorkspaceBackupManagerTest {
             backupManager.restoreFromBytes(manyEntriesZip, passphrase = null, mode = RestoreMode.MERGE)
         }.exceptionOrNull()
         assertTrue("Expected BackupValidationException for >MAX_ZIP_ENTRIES archive", zipBombErr is BackupValidationException)
+    }
+
+    @Test
+    fun mergeAndOverwriteRestoreSkipWideningMcpServersUnlessOptedIn() {
+        val now = "2026-01-05T10:00:00Z"
+        // Enabled STDIO server (runs local command in proot guest)
+        mcpServerStore.upsertServer(
+            McpServerRecord(
+                serverId = "mcp-stdio-1",
+                name = "local-shell",
+                transport = McpTransport.STDIO,
+                command = "npx",
+                args = listOf("-y", "mcp-fs"),
+                enabled = true,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        // Enabled credential-bearing HTTP server
+        mcpSecretVault.storeSecret("mcp_key_1", StoredMcpSecret(bearerToken = "secret-tok"))
+        mcpServerStore.upsertServer(
+            McpServerRecord(
+                serverId = "mcp-http-auth",
+                name = "auth-api",
+                transport = McpTransport.STREAMABLE_HTTP,
+                endpointUrl = "https://mcp.example.com/v1",
+                headerKeys = listOf("Authorization"),
+                vaultKeyRef = "mcp_key_1",
+                enabled = true,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        // Disabled STDIO server (safe, should not trigger widening)
+        mcpServerStore.upsertServer(
+            McpServerRecord(
+                serverId = "mcp-stdio-off",
+                name = "disabled-stdio",
+                transport = McpTransport.STDIO,
+                command = "sh",
+                args = listOf("-c", "echo hi"),
+                enabled = false,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        // Enabled unauthenticated HTTP server (non-STDIO, no credentials -> safe)
+        mcpServerStore.upsertServer(
+            McpServerRecord(
+                serverId = "mcp-http-plain",
+                name = "public-docs",
+                transport = McpTransport.STREAMABLE_HTTP,
+                endpointUrl = "https://docs.example.com/mcp",
+                enabled = true,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+
+        val (backupBytes, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        // Same-device restore where identical servers are already armed must NOT flag widening
+        val sameDeviceDiff = backupManager.inspectBackupSecurityDiff(backupBytes, "pw")
+        assertFalse(sameDeviceDiff.hasWidening)
+        assertTrue(sameDeviceDiff.addedMcpServers.isEmpty())
+
+        // Wipe local mcp_servers and secret vault (simulate clean device / untrusted backup restore)
+        dbHelper.writableDatabase.delete("mcp_servers", null, null)
+        mcpSecretVault.deleteSecret("mcp_key_1")
+
+        val diff = backupManager.inspectBackupSecurityDiff(backupBytes, "pw")
+        assertTrue(diff.hasWidening)
+        assertEquals(listOf("auth-api", "local-shell"), diff.addedMcpServers)
+
+        // Default MERGE restore must NOT silently arm enabled STDIO or credential-bearing servers
+        val defaultMerge = backupManager.restoreFromBytesWithReport(backupBytes, "pw", RestoreMode.MERGE)
+        assertNull(mcpServerStore.getServerByName("local-shell"))
+        assertNull(mcpServerStore.getServerByName("auth-api"))
+        assertEquals(false, mcpServerStore.getServerByName("disabled-stdio")?.enabled)
+        assertEquals(true, mcpServerStore.getServerByName("public-docs")?.enabled)
+        assertEquals(listOf("auth-api", "local-shell"), defaultMerge.securityDiff.skippedMcpServers)
+        assertTrue(defaultMerge.securityDiff.hasSkippedWidening)
+
+        // Explicit opt-in MERGE arms them
+        val optInMerge = backupManager.restoreFromBytesWithReport(
+            backupBytes,
+            "pw",
+            RestoreMode.MERGE,
+            applySecurityWidening = true,
+        )
+        assertTrue(optInMerge.securityDiff.appliedSecurityWidening)
+        assertTrue(optInMerge.securityDiff.skippedMcpServers.isEmpty())
+        assertEquals(true, mcpServerStore.getServerByName("local-shell")?.enabled)
+        assertEquals(true, mcpServerStore.getServerByName("auth-api")?.enabled)
+
+        // Default OVERWRITE restore also refuses to arm widening MCP servers and preserves local disabled state
+        dbHelper.writableDatabase.delete("mcp_servers", null, null)
+        mcpServerStore.upsertServer(
+            McpServerRecord(
+                serverId = "mcp-stdio-1",
+                name = "local-shell",
+                transport = McpTransport.STDIO,
+                command = "npx",
+                args = listOf("-y", "mcp-fs"),
+                enabled = false,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        val defaultOverwrite = backupManager.restoreFromBytesWithReport(backupBytes, "pw", RestoreMode.OVERWRITE)
+        assertEquals(false, mcpServerStore.getServerByName("local-shell")?.enabled)
+        assertNull(mcpServerStore.getServerByName("auth-api"))
+        assertEquals(listOf("auth-api", "local-shell"), defaultOverwrite.securityDiff.skippedMcpServers)
+
+        // Explicit opt-in arms them in MERGE (after clearing local disabled row or via OVERWRITE)
+        val optInOverwrite = backupManager.restoreFromBytesWithReport(
+            backupBytes,
+            "pw",
+            RestoreMode.OVERWRITE,
+            applySecurityWidening = true,
+        )
+        assertTrue(optInOverwrite.securityDiff.appliedSecurityWidening)
+        assertTrue(optInOverwrite.securityDiff.skippedMcpServers.isEmpty())
+        assertEquals(true, mcpServerStore.getServerByName("local-shell")?.enabled)
+        assertEquals(true, mcpServerStore.getServerByName("auth-api")?.enabled)
+        assertEquals(listOf("auth-api"), optInOverwrite.result.mcpServersNeedingCredentials)
     }
 }

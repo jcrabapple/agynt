@@ -373,6 +373,7 @@ class Wave3SecurityRegressionTest {
                     isLegacyMemoryZip = false,
                     addedAllowRules = listOf("clipboard_write"),
                     addedToolGroups = listOf(PhoneToolGroup.ACCESSIBILITY),
+                    addedMcpServers = listOf("local-shell"),
                 ),
             )
             val review = vm.backupUiState.value.pendingSecurityReview
@@ -380,6 +381,7 @@ class Wave3SecurityRegressionTest {
             assertEquals("remote-backup.agyntbak", review!!.sourceLabel)
             assertEquals(listOf("clipboard_write"), review.addedAllowRules)
             assertEquals(listOf(PhoneToolGroup.ACCESSIBILITY), review.addedToolGroups)
+            assertEquals(listOf("local-shell"), review.addedMcpServers)
 
             review.onCancel()
             assertNull(vm.backupUiState.value.pendingSecurityReview)
@@ -419,6 +421,7 @@ class Wave3SecurityRegressionTest {
                             mode = RestoreMode.MERGE,
                             addedAllowRules = listOf("clipboard_write"),
                             addedToolGroups = listOf(PhoneToolGroup.ACCESSIBILITY),
+                            addedMcpServers = listOf("local-shell"),
                             onConfirmKeepLocal = {},
                             onConfirmApplySecurity = {},
                             onCancel = {},

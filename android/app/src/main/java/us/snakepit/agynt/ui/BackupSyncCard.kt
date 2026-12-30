@@ -85,6 +85,7 @@ data class RestoreSecurityReview(
     val mode: RestoreMode,
     val addedAllowRules: List<String>,
     val addedToolGroups: List<PhoneToolGroup>,
+    val addedMcpServers: List<String> = emptyList(),
     val onConfirmKeepLocal: () -> Unit,
     val onConfirmApplySecurity: () -> Unit,
     val onCancel: () -> Unit,
@@ -1170,6 +1171,13 @@ private fun RestoreSecurityReviewDialog(review: RestoreSecurityReview) {
                     }
                     Text(
                         text = "• Auto-allow rules to add (${review.addedAllowRules.size}): $ruleLabels",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+                if (review.addedMcpServers.isNotEmpty()) {
+                    Text(
+                        text = "• External MCP servers to enable (${review.addedMcpServers.size}): ${review.addedMcpServers.joinToString(", ")}",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.signalAmber,
                     )
