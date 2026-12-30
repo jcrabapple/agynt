@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 class AssistantWorkspaceManagerTest {
@@ -212,5 +213,103 @@ class AssistantWorkspaceManagerTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun exportZipSkipsExternalDirectoryAndFileSymlinks() {
+        val base = Files.createTempDirectory("agynt-zip-symlink").toFile()
+        try {
+            val outsideDir = Files.createDirectories(base.toPath().resolve("outside"))
+            Files.write(outsideDir.resolve("canary.txt"), "AGYNT_SYMLINK_CANARY".toByteArray(Charsets.UTF_8))
+            val outsideFile = outsideDir.resolve("secret.txt")
+            Files.write(outsideFile, "AGYNT_FILE_SYMLINK_CANARY".toByteArray(Charsets.UTF_8))
+
+            val workspaceDir = base.toPath().resolve("agynt")
+            val mgr = AssistantWorkspaceManager(workspaceDir.toFile(), File(base, "agents/agynt.md"))
+            mgr.seedIfMissing()
+            mgr.createNote("Legit", "Safe note content.")
+
+            val linkDir = workspaceDir.resolve("notes").resolve("linkdir")
+            Files.createSymbolicLink(linkDir, linkDir.parent.relativize(outsideDir))
+            val linkFile = workspaceDir.resolve("notes").resolve("secret-link.md")
+            Files.createSymbolicLink(linkFile, linkFile.parent.relativize(outsideFile))
+
+            val zipBytes = ByteArrayOutputStream().also { mgr.exportZip(it) }.toByteArray()
+            val entries = readZipEntries(zipBytes)
+
+            assertTrue(entries.containsKey("SOUL.md"))
+            assertTrue(entries.containsKey("notes/legit.md"))
+            assertEquals("Safe note content.", entries["notes/legit.md"])
+            assertFalse(entries.keys.any { it.contains("linkdir") || it.contains("canary.txt") })
+            assertFalse(entries.keys.any { it.contains("secret-link.md") || it.contains("secret.txt") })
+            assertFalse(entries.values.any { it.contains("AGYNT_SYMLINK_CANARY") })
+            assertFalse(entries.values.any { it.contains("AGYNT_FILE_SYMLINK_CANARY") })
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportZipHandlesDanglingAndCyclicSymlinksSafely() {
+        val base = Files.createTempDirectory("agynt-zip-cyclic").toFile()
+        try {
+            val workspaceDir = base.toPath().resolve("agynt")
+            val mgr = AssistantWorkspaceManager(workspaceDir.toFile(), File(base, "agents/agynt.md"))
+            mgr.seedIfMissing()
+            mgr.createNote("Normal", "Normal body.")
+
+            val notesDir = workspaceDir.resolve("notes")
+            Files.createSymbolicLink(notesDir.resolve("dangling.md"), base.toPath().resolve("does-not-exist.md"))
+            Files.createSymbolicLink(notesDir.resolve("loop-parent"), notesDir.fileSystem.getPath(".."))
+            Files.createSymbolicLink(notesDir.resolve("loop-root"), workspaceDir)
+
+            val zipBytes = ByteArrayOutputStream().also { mgr.exportZip(it) }.toByteArray()
+            val entries = readZipEntries(zipBytes)
+
+            assertTrue(entries.containsKey("SOUL.md"))
+            assertTrue(entries.containsKey("notes/normal.md"))
+            assertFalse(entries.keys.any { it.contains("dangling.md") })
+            assertFalse(entries.keys.any { it.contains("loop-parent") || it.contains("loop-root") })
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportZipSucceedsWhenWorkspaceAccessedThroughSymlinkedParent() {
+        val base = Files.createTempDirectory("agynt-zip-sym-parent").toFile()
+        try {
+            val realParent = Files.createDirectories(base.toPath().resolve("user0"))
+            val symlinkParent = base.toPath().resolve("data")
+            Files.createSymbolicLink(symlinkParent, realParent)
+
+            val mgr = AssistantWorkspaceManager(
+                workspaceDir = symlinkParent.resolve("agynt").toFile(),
+                agentFile = symlinkParent.resolve("agents/agynt.md").toFile(),
+            )
+            mgr.seedIfMissing()
+            mgr.createNote("Android Path", "Works through symlinked parent.")
+
+            val zipBytes = ByteArrayOutputStream().also { mgr.exportZip(it) }.toByteArray()
+            val entries = readZipEntries(zipBytes)
+
+            assertTrue(entries.containsKey("SOUL.md"))
+            assertTrue(entries.containsKey("notes/android-path.md"))
+            assertEquals("Works through symlinked parent.", entries["notes/android-path.md"])
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    private fun readZipEntries(zipBytes: ByteArray): Map<String, String> {
+        val entries = linkedMapOf<String, String>()
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+                zis.closeEntry()
+            }
+        }
+        return entries
     }
 }
