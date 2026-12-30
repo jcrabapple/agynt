@@ -299,14 +299,14 @@ class SshExecAcpTransport(
                 if (!shouldContinue()) {
                     return ReconnectOutcome.Aborted
                 }
-                val attempt = runCatching { attemptConnect() }
-                if (attempt.isSuccess) {
+                try {
+                    attemptConnect()
                     return ReconnectOutcome.Reconnected
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    lastError = err
+                    runCatching { onCleanupFailedAttempt() }
                 }
-                val err = attempt.exceptionOrNull()!!
-                if (err is CancellationException) throw err
-                lastError = err
-                runCatching { onCleanupFailedAttempt() }
             }
             return ReconnectOutcome.Exhausted(lastError)
         }

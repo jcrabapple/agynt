@@ -88,7 +88,7 @@ interface AcpTransport {
 
 Three concrete implementations share the exact same `AcpSessionController` (JSON-RPC 2.0 request/response correlation, streaming text/thought deltas, tool call cards, permission broker, elicitation broker, FIFO follow-up queue):
 1. **`LocalProotAcpTransport`**: Spawns `libproot.so ... /root/.local/bin/agy acp --stdio --agent agynt` via `ProcessBuilder` with an allowlisted environment.
-2. **`SshExecAcpTransport`**: Opens an SSH `exec` channel via `sshj` running `cd <shell-quoted-cwd> && agy acp --stdio` (with optional `--add-dir` / `--agent`).
+2. **`SshExecAcpTransport`**: Opens an SSH `exec` channel via `JSch` (`com.github.mwiede:jsch`) running `cd <shell-quoted-cwd> && agy acp --stdio` (with optional `--add-dir` / `--agent`). (`DetachedSshAcpTransport` adapts detached `agy server` turns onto the same `AcpTransport` contract.)
 3. **`CloudRemoteAgentTransport`** *(Wave 5)*: Runs local `proot` `agy -p --remote-agent --input-format stream-json --output-format stream-json` (or `agy acp` if Google adds `--remote-agent` support to ACP), adapting stream-json events into the same session timeline model.
 
 ### D4 — Dual Modes & Conversational Handoff
@@ -133,12 +133,12 @@ To give local `agy` true personal-assistant powers without root or custom `agy` 
 
 | Tier | Tools | Android Permission | Execution Policy |
 |---|---|---|---|
-| **Tier 1 — Read & Personal Context** | `device_status` (battery, network, time/tz)<br>`clipboard_read`<br>`notes_search` / `notes_append`<br>`reminders_list` / `reminders_create`<br>`calendar_list_events`<br>`share_inbox_list` (items shared into Agynt)<br>`contacts_lookup` (opt-in) | Minimal / standard runtime permissions requested lazily on enable | Auto-allowed once tool group is enabled in Settings |
-| **Tier 2 — External & State-Changing Actions** | `calendar_create_event` / `calendar_update_event`<br>`clipboard_write`<br>`intent_open_url` / `intent_compose_email` / `intent_compose_sms`<br>`notification_post`<br>`dispatch_remote_task` (hands off to Project Mode)<br>`remote_hosts_list` (lists configured host labels/workspaces — never keys) | Runtime permissions + explicit Android Intent chooser where applicable | **Mandatory docked Approval Card** (cannot be bypassed by `auto` mode for send/create/dispatch actions unless user explicitly adds a scoped allow-rule) |
-| **Tier 3 — Phone UI Automation (Opt-In, Off by Default)** | `screen_read_tree` (Accessibility UI hierarchy summary)<br>`screen_tap(node_id)`<br>`screen_type(node_id, text)`<br>`screen_scroll(direction)`<br>`app_launch(package)` | Android `AccessibilityService` (explicitly enabled by user with clear privacy disclosure) | Read allowed when enabled; **any tap/type/send on messaging, payment, browser checkout, or delete controls triggers a Buddy-style mandatory Approval Card** |
+| **Tier 1 — Read & Personal Context** | `device_status` (battery, network, time/tz)<br>`clipboard_read`<br>`notes_search` / `notes_append`<br>`reminders_list` / `reminders_create`<br>`calendar_list_events`<br>`share_inbox_list` (items shared into Agynt)<br>`remote_hosts_list` (configured host labels/workspaces — never keys)<br>*(Note: `contacts_lookup` is deferred past v1)* | Minimal / standard runtime permissions requested lazily on enable | Auto-allowed once tool group is enabled in Settings |
+| **Tier 2 — External & State-Changing Actions** | `calendar_create_event` *(Note: `calendar_update_event` is deferred past v1)*<br>`clipboard_write`<br>`intent_open_url` / `intent_compose_email` / `intent_compose_sms`<br>`notification_post`<br>`dispatch_remote_task` (hands off to Project Mode) | Runtime permissions + explicit Android Intent chooser where applicable | **Mandatory docked Approval Card** (cannot be bypassed by `auto` mode for send/create/dispatch actions unless user explicitly adds a scoped allow-rule) |
+| **Tier 3 — Phone UI Automation (Opt-In, Off by Default)** | `screen_read_tree` (Accessibility UI hierarchy summary)<br>`screen_tap(node_id)`<br>`screen_type(node_id, text)`<br>`screen_scroll(direction)`<br>`app_launch(package)` | Android `AccessibilityService` (explicitly enabled by user with clear privacy disclosure) | Read allowed when enabled; **any tap, type, scroll, or app launch enforces mandatory one-time approval (no saved allow rules)** |
 
 ### D7 — Zero-Gateway Remote Project Mode via Embedded SSH
-- **SSH Library:** `sshj` (`com.hierynomus:sshj`) with BouncyCastle / EdDSA (`ed25519`) support (pure JVM/Android, no native OpenSSH JNI complications).
+- **SSH Library:** `JSch` (`com.github.mwiede:jsch`) with BouncyCastle (`bcprov-jdk18on`) EdDSA (`ed25519`) support (pure JVM/Android, no native OpenSSH JNI complications).
 - **Supported Auth Methods:**
   1. **Agynt-generated Ed25519 keypair** (1-tap generate inside Agynt → copy `ssh-ed25519 ...` public key or display QR to paste into remote `~/.ssh/authorized_keys`).
   2. **Imported private key** (Ed25519 / RSA / ECDSA, optional passphrase, immediately encrypted into `AndroidKeyStore`).
@@ -193,10 +193,10 @@ Because mobile networks switch between Wi-Fi and 5G—and Android backgrounds id
   - Encrypts all SSH private keys, SSH key passphrases, and optional UnifiedPush/ntfy auth tokens in `filesDir/vault.json` (never in SQLite, never in Android Auto Backup `android:allowBackup="false"`).
   - Uses KeyStore-generated random 12-byte IVs (`setRandomizedEncryptionRequired(true)`).
 - **Log Redaction:** All in-app diagnostic logs run through a redaction filter masking Bearer headers, SSH key PEM blocks, `AIza*`, `ya29.*`, `sk-*`, and `*_TOKEN`/`*_KEY`/`*_SECRET`.
-- **Child Environment Scrub:** Local `proot` `agy` receives only an explicit minimal env (`HOME`, `PATH`, `LANG`, `TERM`, `TMPDIR`, `AGYNT_MCP_URL`, `AGYNT_MCP_TOKEN`).
+- **Child Environment Scrub & Loopback MCP Config:** Local `proot` `agy` receives only an explicit minimal env (`HOME`, `PATH`, `LANG`, `TERM`, `TMPDIR`). Loopback `agynt-android-mcp` URL and per-launch Bearer token are written with `0600` permissions into `/root/.gemini/config/mcp_config.json`.
 
 ### D13 — Android `SQLiteOpenHelper` (`WAL`) Cache & State Schema
-Database: `agynt.db` (`SCHEMA_VERSION = 1`), `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`. **Zero private keys, passphrases, or OAuth tokens ever touch SQLite.**
+Database: `agynt.db` (`SCHEMA_VERSION = 6`; additive migrations v1–v6 add `reminders`, `share_inbox`, `routine_runs`, `mcp_servers`, `personas`, `search_index` FTS5/FTS4, `remote_hosts.share_memory_by_default`, and secondary indexes), `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`. **Zero private keys, passphrases, or OAuth tokens ever touch SQLite.**
 
 ```sql
 CREATE TABLE IF NOT EXISTS remote_hosts (
@@ -323,7 +323,7 @@ Because Agynt shares the same Kotlin + Jetpack Compose + Material 3 Expressive t
 - `AndroidKeyStore` AES-GCM vault helper and `NotificationManager` Android 13+ permission-safe wrapper.
 
 ### D16 — Testing & F-Droid / Distribution Readiness
-- **Zero proprietary blobs in repo or APK:** Enables distribution on F-Droid / IzzyOnDroid, GitHub Releases, or personal sideloading cleanly.
+- **Zero proprietary `agy` blobs in repo or APK:** Enables distribution via GitHub Releases or personal sideloading cleanly. Note that `android/app/src/main/jniLibs/` tracks 8 prebuilt Termux `.so` files (`proot`, `talloc`, `libandroid-shmem`) for W^X execution; official F-Droid inclusion requires replacing those prebuilt `.so` binaries with an Android NDK source-build recipe in `metadata/us.snakepit.agynt.yml`.
 - **Test Pyramid:**
   1. **JVM Unit Tests:** `AcpSessionController`, `SshExecAcpTransport` (against an embedded Apache MINA SSHD mock server in tests!), `AgyntAndroidMcpServer` (Tier 1/2/3 gating & bearer token auth), `VaultManager`, SQLite migrations, and routine scheduler.
   2. **Compose UI Tests:** Onboarding wizard, Assistant/Project mode switch, docked approval cards, Memory editor, SSH host key TOFU dialog.

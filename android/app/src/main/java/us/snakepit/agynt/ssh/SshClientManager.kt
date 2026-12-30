@@ -27,6 +27,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.acp.CloudStreamEvent
 import us.snakepit.agynt.acp.CloudStreamJsonParser
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.runtime.SecretRedactor
@@ -87,6 +88,31 @@ class SshClientManager(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val sessionPool = ConcurrentHashMap<SessionPoolKey, PoolSlot>()
+    private val lastProbeLatenciesMs = ConcurrentHashMap<String, Long>()
+
+    private fun recordHostLatency(host: RemoteHostRecord, latencyMs: Long) {
+        val clamped = latencyMs.coerceAtLeast(1L)
+        if (host.hostId.isNotBlank()) {
+            lastProbeLatenciesMs["id:${host.hostId}"] = clamped
+        }
+        if (host.hostname.isNotBlank()) {
+            lastProbeLatenciesMs["ep:${host.hostname}:${host.port}"] = clamped
+        }
+    }
+
+    fun getHostLatencyMs(hostId: String): Long? = lastProbeLatenciesMs["id:$hostId"]
+
+    fun getEndpointLatencyMs(hostname: String, port: Int): Long? =
+        lastProbeLatenciesMs["ep:$hostname:$port"]
+
+    fun clearHostLatency(hostId: String) {
+        lastProbeLatenciesMs.remove("id:$hostId")
+    }
+
+    fun snapshotHostLatencies(): Map<String, Long> =
+        lastProbeLatenciesMs.entries
+            .filter { it.key.startsWith("id:") }
+            .associate { it.key.removePrefix("id:") to it.value }
 
     private fun poolKeyFor(host: RemoteHostRecord): SessionPoolKey = SessionPoolKey(
         hostId = host.hostId,
@@ -371,6 +397,7 @@ class SshClientManager(
         onProgress: ((SshProbeProgress) -> Unit)? = null,
     ): SshProbeResult = withContext(Dispatchers.IO) {
         onProgress?.invoke(SshProbeProgress(leg1 = ProbeLegState.RUNNING))
+        val connectStartNs = System.nanoTime()
         val (session, fp) = try {
             openSession(host, auth, acceptUnknownFingerprint)
         } catch (unverified: HostKeyUnverifiedException) {
@@ -402,6 +429,8 @@ class SshClientManager(
                 technicalDetails = raw,
             )
         }
+        val connectLatencyMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(1L)
+        recordHostLatency(host, connectLatencyMs)
 
         try {
             // Leg 2: Probe agy path, version, and sign-in status
@@ -778,6 +807,7 @@ class SshClientManager(
         onSessionId: (String) -> Unit,
         readTimeoutMs: Long = DEFAULT_DETACHED_READ_TIMEOUT_MS,
         closeWaitTimeoutMs: Long = DEFAULT_DETACHED_CLOSE_WAIT_MS,
+        onToolEvent: ((CloudStreamEvent) -> Unit)? = null,
     ): SshExecResult = withContext(Dispatchers.IO) {
         val (session, _) = openSession(host, auth)
         var channel: ChannelExec? = null
@@ -863,6 +893,9 @@ class SshClientManager(
                                 }
                                 val ev = CloudStreamJsonParser.parseLine(line) ?: continue
                                 ev.conversationId?.takeIf { it.isNotBlank() }?.let { onSessionId(it) }
+                                if (ev.toolTitle != null) {
+                                    onToolEvent?.invoke(ev)
+                                }
                                 if (!ev.textDelta.isNullOrEmpty()) {
                                     streamedDelta = true
                                     onTextDelta(ev.textDelta)
@@ -1087,6 +1120,39 @@ class SshClientManager(
             val base = buf.toString(StandardCharsets.UTF_8.name())
             if (truncated) "$base\n[stderr truncated at $maxBytes bytes]" else base
         }
+    }
+
+    internal class DetachedTextCoalescer {
+        private val lock = Any()
+        private val buffer = StringBuilder()
+        private var dirty = false
+
+        fun append(delta: String): Boolean {
+            if (delta.isEmpty()) return false
+            synchronized(lock) {
+                buffer.append(delta)
+                dirty = true
+            }
+            return true
+        }
+
+        fun flushIfDirty(): String? = synchronized(lock) {
+            if (!dirty) return null
+            dirty = false
+            buffer.toString()
+        }
+
+        fun snapshot(): String = synchronized(lock) { buffer.toString() }
+
+        fun isBlank(): Boolean = synchronized(lock) {
+            if (buffer.isEmpty()) return@synchronized true
+            for (i in 0 until buffer.length) {
+                if (!buffer[i].isWhitespace()) return@synchronized false
+            }
+            true
+        }
+
+        fun length(): Int = synchronized(lock) { buffer.length }
     }
 
     companion object {

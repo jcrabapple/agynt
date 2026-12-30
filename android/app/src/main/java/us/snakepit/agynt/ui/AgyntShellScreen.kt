@@ -7,20 +7,30 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -30,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -219,6 +230,11 @@ fun ExportChatRoute(
     }
 }
 
+internal val TABLET_RAIL_MIN_WIDTH_DP = 600.dp
+internal val TABLET_CONTENT_MAX_WIDTH_DP = 840.dp
+
+internal fun shouldUseNavigationRail(maxWidthDp: Float): Boolean = maxWidthDp >= 600f
+
 @Composable
 fun AgyntShellRoute(
     bootstrapState: BootstrapState.Ready,
@@ -227,21 +243,37 @@ fun AgyntShellRoute(
     onStartDictation: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
+    val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
+    val resolvedConversationId = activeConversationId
 
-    BackHandler(enabled = activeConversationId != null) {
+    BackHandler(enabled = resolvedConversationId != null) {
         vm.backToHub()
     }
 
-    if (activeConversationId != null) {
-        ChatConsoleRoute(
-            bootstrapState = bootstrapState,
-            activeConversationId = activeConversationId!!,
-            vm = vm,
-            onStartVoiceMode = onStartVoiceMode,
-            onStartDictation = onStartDictation,
-            onVoiceRecoveryAction = onVoiceRecoveryAction,
-        )
+    if (resolvedConversationId != null) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.chassisVoid),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            val contentModifier = if (shouldUseNavigationRail(maxWidth.value)) {
+                Modifier.fillMaxHeight().widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP)
+            } else {
+                Modifier.fillMaxSize()
+            }
+            Box(modifier = contentModifier) {
+                ChatConsoleRoute(
+                    bootstrapState = bootstrapState,
+                    activeConversationId = resolvedConversationId,
+                    vm = vm,
+                    onStartVoiceMode = onStartVoiceMode,
+                    onStartDictation = onStartDictation,
+                    onVoiceRecoveryAction = onVoiceRecoveryAction,
+                )
+            }
+        }
         return
     }
 
@@ -260,7 +292,6 @@ private fun AgyntTabsRoute(
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
-    val colors = AgyntTheme.colors
     val currentTab by vm.currentTab.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
 
@@ -268,10 +299,10 @@ private fun AgyntTabsRoute(
         vm.selectTab(AgyntTab.CHAT)
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.chassisVoid),
+    AgyntAdaptiveTabsScaffold(
+        currentTab = currentTab,
+        unreadInboxCount = unreadInboxCount,
+        onSelectTab = vm::selectTab,
     ) {
         when (currentTab) {
             AgyntTab.CHAT -> ChatsHubRoute(
@@ -285,41 +316,188 @@ private fun AgyntTabsRoute(
                 vm = vm,
             )
         }
+    }
+}
 
-        // Detached 3-tab floating pill bottom navigation bar
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 14.dp)
-                .clip(AgyntShapes.dock)
-                .background(colors.stratumBase)
-                .border(1.dp, colors.hairline, AgyntShapes.dock)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FloatingNavPillItem(
-                icon = Icons.Rounded.ChatBubbleOutline,
-                label = AgyntTab.CHAT.label,
-                selected = currentTab == AgyntTab.CHAT,
-                onClick = { vm.selectTab(AgyntTab.CHAT) },
-            )
-            FloatingNavPillItem(
-                icon = Icons.Rounded.Terminal,
-                label = AgyntTab.PROJECTS.label,
-                selected = currentTab == AgyntTab.PROJECTS,
-                onClick = { vm.selectTab(AgyntTab.PROJECTS) },
-            )
-            FloatingNavPillItem(
-                icon = Icons.Rounded.AutoAwesome,
-                label = AgyntTab.MIND.label,
-                selected = currentTab == AgyntTab.MIND,
-                badgeCount = unreadInboxCount,
-                onClick = { vm.selectTab(AgyntTab.MIND) },
-            )
+@Composable
+internal fun AgyntAdaptiveTabsScaffold(
+    currentTab: AgyntTab,
+    unreadInboxCount: Int,
+    onSelectTab: (AgyntTab) -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid),
+    ) {
+        val useRail = shouldUseNavigationRail(maxWidth.value)
+        if (useRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail(
+                    containerColor = colors.stratumBase,
+                    contentColor = colors.inkPrimary,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .testTag("tablet_navigation_rail"),
+                ) {
+                    AgyntTabRailItem(
+                        icon = Icons.Rounded.ChatBubbleOutline,
+                        label = AgyntTab.CHAT.label,
+                        selected = currentTab == AgyntTab.CHAT,
+                        onClick = { onSelectTab(AgyntTab.CHAT) },
+                    )
+                    AgyntTabRailItem(
+                        icon = Icons.Rounded.Terminal,
+                        label = AgyntTab.PROJECTS.label,
+                        selected = currentTab == AgyntTab.PROJECTS,
+                        onClick = { onSelectTab(AgyntTab.PROJECTS) },
+                    )
+                    AgyntTabRailItem(
+                        icon = Icons.Rounded.AutoAwesome,
+                        label = AgyntTab.MIND.label,
+                        selected = currentTab == AgyntTab.MIND,
+                        badgeCount = unreadInboxCount,
+                        onClick = { onSelectTab(AgyntTab.MIND) },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(colors.hairline),
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP),
+                    ) {
+                        content()
+                    }
+                }
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxSize()) {
+                content()
+
+                // Detached 3-tab floating pill bottom navigation bar
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 14.dp)
+                        .clip(AgyntShapes.dock)
+                        .background(colors.stratumBase)
+                        .border(1.dp, colors.hairline, AgyntShapes.dock)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("phone_bottom_nav_bar"),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FloatingNavPillItem(
+                        icon = Icons.Rounded.ChatBubbleOutline,
+                        label = AgyntTab.CHAT.label,
+                        selected = currentTab == AgyntTab.CHAT,
+                        onClick = { onSelectTab(AgyntTab.CHAT) },
+                    )
+                    FloatingNavPillItem(
+                        icon = Icons.Rounded.Terminal,
+                        label = AgyntTab.PROJECTS.label,
+                        selected = currentTab == AgyntTab.PROJECTS,
+                        onClick = { onSelectTab(AgyntTab.PROJECTS) },
+                    )
+                    FloatingNavPillItem(
+                        icon = Icons.Rounded.AutoAwesome,
+                        label = AgyntTab.MIND.label,
+                        selected = currentTab == AgyntTab.MIND,
+                        badgeCount = unreadInboxCount,
+                        onClick = { onSelectTab(AgyntTab.MIND) },
+                    )
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun AgyntTabRailItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    badgeCount: Int = 0,
+    onClick: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val badgeText = formatUnreadBadgeText(badgeCount)
+    val itemDescription = navItemContentDescription(label, badgeCount)
+    NavigationRailItem(
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier.semantics(mergeDescendants = true) {
+            contentDescription = itemDescription
+        },
+        icon = {
+            if (badgeText != null) {
+                BadgedBox(
+                    badge = {
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                                .clip(CircleShape)
+                                .background(colors.signalAmber)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = AgyntTextStyles.monoMicro.copy(fontWeight = FontWeight.Bold),
+                                color = colors.inkInverse,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        },
+        label = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                softWrap = false,
+            )
+        },
+        colors = NavigationRailItemDefaults.colors(
+            selectedIconColor = colors.signalSky,
+            selectedTextColor = colors.signalSky,
+            indicatorColor = colors.signalSkyDim,
+            unselectedIconColor = colors.inkSecondary,
+            unselectedTextColor = colors.inkSecondary,
+        ),
+    )
 }
 
 @Composable
@@ -348,7 +526,8 @@ private fun ChatConsoleRoute(
     val chatRecoveryState by vm.chatRecoveryState.collectAsState()
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
-    val statusMessage by vm.statusMessage.collectAsState()
+    val chatNotice by vm.chatNotice.collectAsState()
+    val statusMessage = chatNotice?.message
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
     val storageMetrics by vm.storageMetrics.collectAsState()
@@ -364,12 +543,20 @@ private fun ChatConsoleRoute(
     val autoDistillProjectSessions by vm.autoDistillProjectSessions.collectAsState()
     val isDistillingSession by vm.isDistillingSession.collectAsState()
     val pendingMemoryFacts by vm.pendingMemoryFacts.collectAsState()
+    val remoteHosts by vm.remoteHosts.collectAsState()
+    val pinnedProjects by vm.pinnedProjects.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
         {
             vm.backToHub()
             vm.selectTab(AgyntTab.MIND)
+        }
+    }
+    val onOpenProjects = remember(vm) {
+        {
+            vm.backToHub()
+            vm.selectTab(AgyntTab.PROJECTS)
         }
     }
     val onOpenConversation: (String) -> Unit = remember(vm) { { id -> vm.openConversation(id) } }
@@ -432,7 +619,7 @@ private fun ChatConsoleRoute(
         onSaveAsNote = vm::saveMessageAsNote,
         onReadAloudMessage = vm::readAloudMessage,
         onStopReadAloud = vm::stopReadAloud,
-        onClearStatusMessage = vm::clearStatusMessage,
+        onClearStatusMessage = vm::clearChatNotice,
         onNewChat = onNewChat,
         onOpenConversation = onOpenConversation,
         onReconnectRemote = vm::reconnectRemote,
@@ -482,6 +669,15 @@ private fun ChatConsoleRoute(
         onApprovePendingMemoryFact = vm::approvePendingMemoryFact,
         onDismissPendingMemoryFact = vm::dismissPendingMemoryFact,
         onDismissAllPendingMemoryFacts = vm::dismissAllPendingMemoryFacts,
+        remoteHosts = remoteHosts,
+        pinnedProjects = pinnedProjects,
+        onHandOffToProject = vm::handOffActiveChatToProject,
+        onHandOffToCloud = vm::handOffActiveChatToCloud,
+        onSwitchWorkspace = vm::openPinnedProject,
+        onSwitchToHostWorkspace = remember(vm) {
+            { host, path -> vm.startHostChat(host, path, RemoteAttachMode.ACP_DIRECT) }
+        },
+        onOpenProjects = onOpenProjects,
         composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
@@ -571,7 +767,8 @@ private fun ChatsHubRoute(
     val chatSearchQuery by vm.chatSearchQuery.collectAsState()
     val chatSearchResults by vm.chatSearchResults.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
-    val statusMessage by vm.statusMessage.collectAsState()
+    val chatNotice by vm.chatNotice.collectAsState()
+    val statusMessage = chatNotice?.message
     val voiceState by vm.voiceState.collectAsState()
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
 
@@ -615,7 +812,7 @@ private fun ChatsHubRoute(
         onRenameConversation = vm::renameConversation,
         onExportConversation = vm::requestExportConversation,
         onDeleteConversation = vm::deleteConversation,
-        onClearStatusMessage = vm::clearStatusMessage,
+        onClearStatusMessage = vm::clearChatNotice,
     )
 }
 
@@ -637,8 +834,10 @@ private fun ProjectsRoute(
     val browsingEntries by vm.browsingEntries.collectAsState()
     val browsingLoading by vm.browsingLoading.collectAsState()
     val browsingError by vm.browsingError.collectAsState()
-    val statusMessage by vm.statusMessage.collectAsState()
+    val projectsNotice by vm.projectsNotice.collectAsState()
+    val statusMessage = projectsNotice?.message
     val cloudShareMemoryByDefault by vm.cloudShareMemoryByDefault.collectAsState()
+    val hostLatenciesMs by vm.hostLatenciesMs.collectAsState()
 
     val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit = remember(vm) {
         { h, p, m -> vm.startHostChat(h, p, m) }
@@ -680,10 +879,11 @@ private fun ProjectsRoute(
         onNavigateFolder = vm::navigateFolder,
         onCloseFolderBrowser = vm::closeFolderBrowser,
         onPinAndOpenFolder = vm::pinAndOpenFolder,
-        onClearStatusMessage = vm::clearStatusMessage,
+        onClearStatusMessage = vm::clearProjectsNotice,
         cloudShareMemoryByDefault = cloudShareMemoryByDefault,
         onSetHostShareMemoryDefault = vm::setHostShareMemoryDefault,
         onSetCloudShareMemoryDefault = vm::setCloudShareMemoryDefault,
+        hostLatenciesMs = hostLatenciesMs,
     )
 }
 
@@ -703,7 +903,8 @@ private fun MindRoute(
     val skillImporting by vm.skillImporting.collectAsState()
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
-    val statusMessage by vm.statusMessage.collectAsState()
+    val mindNotice by vm.mindNotice.collectAsState()
+    val statusMessage = mindNotice?.message
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
@@ -859,7 +1060,7 @@ private fun MindRoute(
         onPruneBackups = vm::pruneOldBackups,
         onCompactConversations = vm::compactConversations,
         onSignOut = vm::signOut,
-        onClearStatusMessage = vm::clearStatusMessage,
+        onClearStatusMessage = vm::clearMindNotice,
     )
 }
 

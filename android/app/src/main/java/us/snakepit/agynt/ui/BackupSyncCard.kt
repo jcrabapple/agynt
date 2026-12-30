@@ -871,9 +871,9 @@ private fun WebDavConfigSheet(
                 )
             }
 
-            if (!configError.isNullOrBlank()) {
+            configError?.takeIf { it.isNotBlank() }?.let { errText ->
                 Text(
-                    text = configError!!,
+                    text = errText,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.signalCrimson,
                 )
