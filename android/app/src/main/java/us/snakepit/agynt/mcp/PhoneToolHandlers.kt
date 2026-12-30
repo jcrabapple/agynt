@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import us.snakepit.agynt.accessibility.AndroidPackageNameValidator
+import us.snakepit.agynt.accessibility.ScreenBounds
 import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.SensitiveUiActionDetector
 import us.snakepit.agynt.accessibility.UiNodeSummary
@@ -438,7 +439,16 @@ class PhoneToolRegistry(
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve("screen_tap", "Tap on screen", summary, args, allowSavedRule = !check.isSensitive)) {
+                    if (!approve(
+                            toolName = "screen_tap",
+                            headline = "Tap on screen",
+                            summary = summary,
+                            args = args,
+                            allowSavedRule = !check.isSensitive,
+                            targetBounds = ScreenBounds.parse(node?.bounds),
+                            targetPackageName = node?.packageName?.ifBlank { null },
+                        )
+                    ) {
                         return denied()
                     }
                     val liveNodeAfterApproval = backend.screenDescribeNode(nodeId)
@@ -492,6 +502,8 @@ class PhoneToolRegistry(
                             summary = summary,
                             rawArgsJson = safeRawArgs,
                             allowSavedRule = !check.isSensitive,
+                            targetBounds = ScreenBounds.parse(node?.bounds),
+                            targetPackageName = node?.packageName?.ifBlank { null },
                         )
                     ) {
                         return denied()
@@ -548,12 +560,16 @@ class PhoneToolRegistry(
         summary: String,
         args: JsonObject,
         allowSavedRule: Boolean = true,
+        targetBounds: ScreenBounds? = null,
+        targetPackageName: String? = null,
     ): Boolean = approve(
         toolName = toolName,
         headline = headline,
         summary = summary,
         rawArgsJson = args.toString(),
         allowSavedRule = allowSavedRule,
+        targetBounds = targetBounds,
+        targetPackageName = targetPackageName,
     )
 
     private suspend fun approve(
@@ -562,6 +578,8 @@ class PhoneToolRegistry(
         summary: String,
         rawArgsJson: String,
         allowSavedRule: Boolean = true,
+        targetBounds: ScreenBounds? = null,
+        targetPackageName: String? = null,
     ): Boolean {
         val decision = actionGuardBroker.requestApproval(
             toolName = toolName,
@@ -569,6 +587,8 @@ class PhoneToolRegistry(
             summary = summary,
             rawArgsJson = rawArgsJson,
             allowSavedRule = allowSavedRule,
+            targetBounds = targetBounds,
+            targetPackageName = targetPackageName,
         )
         return decision != ActionGuardDecision.DENY
     }

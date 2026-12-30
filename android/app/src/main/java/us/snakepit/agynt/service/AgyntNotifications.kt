@@ -13,6 +13,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.R
+import us.snakepit.agynt.mcp.ActionGuardDecision
+
+data class InlineActionGuardPrompt(
+    val requestId: String,
+    val headline: String,
+    val summary: String,
+    val isSensitive: Boolean,
+)
 
 object AgyntNotifications {
     const val CHANNEL_ACTIVE = "agynt_active_session"
@@ -138,6 +146,7 @@ object AgyntNotifications {
         title: String,
         subtitle: String,
         needsAttention: Boolean = false,
+        inlineGuard: InlineActionGuardPrompt? = null,
     ): Notification {
         ensureChannels(context)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -149,16 +158,55 @@ object AgyntNotifications {
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val channelId = if (needsAttention) CHANNEL_ATTENTION else CHANNEL_ACTIVE
-        return NotificationCompat.Builder(context, channelId)
+        val channelId = if (needsAttention || inlineGuard != null) CHANNEL_ATTENTION else CHANNEL_ACTIVE
+        val effectiveTitle = inlineGuard?.headline?.takeIf { it.isNotBlank() } ?: title
+        val effectiveBody = inlineGuard?.summary?.takeIf { it.isNotBlank() } ?: subtitle
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_splash)
-            .setContentTitle(title)
-            .setContentText(subtitle)
+            .setContentTitle(effectiveTitle)
+            .setContentText(effectiveBody)
             .setOngoing(true)
-            .setOnlyAlertOnce(!needsAttention)
+            .setOnlyAlertOnce(!needsAttention && inlineGuard == null)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(contentIntent)
-            .build()
+
+        if (inlineGuard != null) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(effectiveBody))
+            builder.addAction(
+                0,
+                "Deny",
+                ActionGuardNotificationReceiver.createPendingIntent(
+                    context = context,
+                    requestId = inlineGuard.requestId,
+                    decision = ActionGuardDecision.DENY,
+                    requestCodeOffset = 1,
+                ),
+            )
+            if (!inlineGuard.isSensitive) {
+                builder.addAction(
+                    0,
+                    "Always",
+                    ActionGuardNotificationReceiver.createPendingIntent(
+                        context = context,
+                        requestId = inlineGuard.requestId,
+                        decision = ActionGuardDecision.ALLOW_ALWAYS,
+                        requestCodeOffset = 2,
+                    ),
+                )
+            }
+            builder.addAction(
+                0,
+                "Allow once",
+                ActionGuardNotificationReceiver.createPendingIntent(
+                    context = context,
+                    requestId = inlineGuard.requestId,
+                    decision = ActionGuardDecision.ALLOW_ONCE,
+                    requestCodeOffset = 3,
+                ),
+            )
+        }
+
+        return builder.build()
     }
 
     fun hasNotificationPermission(context: Context): Boolean {

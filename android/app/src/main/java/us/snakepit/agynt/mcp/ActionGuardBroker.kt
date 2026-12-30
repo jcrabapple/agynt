@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import us.snakepit.agynt.accessibility.ScreenBounds
 import java.util.UUID
 
 enum class ActionGuardDecision {
@@ -21,11 +22,14 @@ data class PendingActionGuard(
     val summary: String,
     val rawArgsJson: String,
     val isSensitive: Boolean = false,
+    val targetBounds: ScreenBounds? = null,
+    val targetPackageName: String? = null,
 )
 
 /**
  * Suspends Tier 2 Android MCP tool calls until the user approves or denies them
- * through the docked plain-English Action Guard card (or an existing saved rule).
+ * through the docked plain-English Action Guard card, the accessibility overlay,
+ * or an existing saved rule.
  */
 class ActionGuardBroker(
     private val hasAllowRule: (toolName: String) -> Boolean,
@@ -45,6 +49,8 @@ class ActionGuardBroker(
         summary: String,
         rawArgsJson: String,
         allowSavedRule: Boolean = true,
+        targetBounds: ScreenBounds? = null,
+        targetPackageName: String? = null,
     ): ActionGuardDecision {
         if (allowSavedRule && hasAllowRule(toolName)) {
             return ActionGuardDecision.ALLOW_ALWAYS
@@ -68,6 +74,8 @@ class ActionGuardBroker(
                 summary = summary,
                 rawArgsJson = rawArgsJson,
                 isSensitive = !allowSavedRule,
+                targetBounds = targetBounds,
+                targetPackageName = targetPackageName,
             )
             try {
                 val decision = deferred.await()
