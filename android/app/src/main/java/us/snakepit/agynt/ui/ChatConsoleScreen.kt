@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -560,6 +561,10 @@ internal fun ChatConsoleScreenContent(
     var pendingTruncateAction by remember(conversationId) { mutableStateOf<PendingTruncateAction?>(null) }
     val findFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
+
+    BackHandler(enabled = voiceState.isActive && !voiceState.minimized) {
+        onSetVoiceMinimized(true)
+    }
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
     val lastAssistantId = remember(sessionState.items) {

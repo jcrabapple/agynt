@@ -1,17 +1,20 @@
 package us.snakepit.agynt.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -27,6 +30,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -65,6 +71,7 @@ import us.snakepit.agynt.ssh.RemoteDirEntry
 import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.voice.VoiceModeUiState
@@ -218,6 +225,10 @@ fun AgyntShellRoute(
 ) {
     val activeConversationId by vm.activeConversationId.collectAsState()
 
+    BackHandler(enabled = activeConversationId != null) {
+        vm.backToHub()
+    }
+
     if (activeConversationId != null) {
         ChatConsoleRoute(
             bootstrapState = bootstrapState,
@@ -247,6 +258,11 @@ private fun AgyntTabsRoute(
 ) {
     val colors = AgyntTheme.colors
     val currentTab by vm.currentTab.collectAsState()
+    val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+
+    BackHandler(enabled = currentTab != AgyntTab.CHAT) {
+        vm.selectTab(AgyntTab.CHAT)
+    }
 
     Box(
         modifier = Modifier
@@ -295,6 +311,7 @@ private fun AgyntTabsRoute(
                 icon = Icons.Rounded.AutoAwesome,
                 label = AgyntTab.MIND.label,
                 selected = currentTab == AgyntTab.MIND,
+                badgeCount = unreadInboxCount,
                 onClick = { vm.selectTab(AgyntTab.MIND) },
             )
         }
@@ -513,6 +530,7 @@ private fun ChatsHubRoute(
 ) {
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val conversations by vm.conversations.collectAsState()
+    val projectConversations by vm.projectConversations.collectAsState()
     val personas by vm.personas.collectAsState()
     val chatModeFilter by vm.chatModeFilter.collectAsState()
     val chatSearchQuery by vm.chatSearchQuery.collectAsState()
@@ -539,6 +557,7 @@ private fun ChatsHubRoute(
     ChatsHubScreen(
         runtimeAwake = runtimeAwake,
         conversations = conversations,
+        projectConversations = projectConversations,
         personas = personas,
         modeFilter = chatModeFilter,
         searchQuery = chatSearchQuery,
@@ -789,27 +808,48 @@ private fun MindRoute(
     )
 }
 
+internal fun formatUnreadBadgeText(unreadCount: Int): String? = when {
+    unreadCount <= 0 -> null
+    unreadCount > 99 -> "99+"
+    else -> unreadCount.toString()
+}
+
+internal fun navItemContentDescription(label: String, badgeCount: Int): String {
+    val badgeText = formatUnreadBadgeText(badgeCount) ?: return label
+    return if (badgeCount == 1) {
+        "$label, 1 unread alert"
+    } else {
+        "$label, $badgeText unread alerts"
+    }
+}
+
 @Composable
 private fun FloatingNavPillItem(
     icon: ImageVector,
     label: String,
     selected: Boolean,
+    badgeCount: Int = 0,
     onClick: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val badgeText = formatUnreadBadgeText(badgeCount)
+    val itemDescription = navItemContentDescription(label, badgeCount)
     Row(
         modifier = Modifier
             .heightIn(min = 48.dp)
             .clip(AgyntShapes.pill)
             .background(if (selected) colors.signalSkyDim else colors.stratumBase)
+            .semantics(mergeDescendants = true) {
+                contentDescription = itemDescription
+            }
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = label,
+            contentDescription = null,
             tint = if (selected) colors.signalSky else colors.inkSecondary,
             modifier = Modifier.size(18.dp),
         )
@@ -817,6 +857,26 @@ private fun FloatingNavPillItem(
             text = label,
             style = MaterialTheme.typography.labelLarge,
             color = if (selected) colors.signalSky else colors.inkSecondary,
+            maxLines = 1,
+            softWrap = false,
         )
+        if (badgeText != null) {
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                    .clip(CircleShape)
+                    .background(colors.signalAmber)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = badgeText,
+                    style = AgyntTextStyles.monoMicro.copy(fontWeight = FontWeight.Bold),
+                    color = colors.inkInverse,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }

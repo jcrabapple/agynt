@@ -69,10 +69,45 @@ import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
+internal fun mergeHubConversations(
+    conversations: List<ConversationRecord>,
+    projectConversations: List<ConversationRecord>,
+    modeFilter: ChatModeFilter,
+): List<ConversationRecord> {
+    val byId = LinkedHashMap<String, ConversationRecord>(conversations.size + projectConversations.size)
+    conversations.forEach { byId[it.conversationId] = it }
+    projectConversations.forEach { byId.putIfAbsent(it.conversationId, it) }
+    return byId.values
+        .filter { modeFilter.matchesMode(it.mode) }
+        .sortedWith(
+            compareByDescending<ConversationRecord> { it.isPinned }
+                .thenByDescending { it.updatedAt },
+        )
+}
+
+internal fun formatProjectModeTag(conversation: ConversationRecord): String? = when (conversation.mode) {
+    ConversationRecord.MODE_PROJECT_SSH -> {
+        val folder = conversation.workspacePath
+            .trimEnd('/')
+            .substringAfterLast('/')
+            .trim()
+            .takeIf { it.isNotEmpty() && it != "~" }
+        if (folder != null) "SSH · $folder" else "SSH"
+    }
+    ConversationRecord.MODE_PROJECT_CLOUD -> {
+        val workspace = conversation.workspacePath
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+        if (workspace != null) "Cloud · $workspace" else "Cloud"
+    }
+    else -> null
+}
+
 @Composable
 fun ChatsHubScreen(
     runtimeAwake: Boolean,
     conversations: List<ConversationRecord>,
+    projectConversations: List<ConversationRecord> = emptyList(),
     personas: List<PersonaRecord> = emptyList(),
     modeFilter: ChatModeFilter,
     searchQuery: String,
@@ -103,8 +138,12 @@ fun ChatsHubScreen(
     var deleteTarget by remember { mutableStateOf<ConversationRecord?>(null) }
 
     val isSearching = searchQuery.isNotBlank()
-    val filteredConversations = remember(conversations, modeFilter) {
-        conversations.filter { modeFilter.matchesMode(it.mode) }
+    val filteredConversations = remember(conversations, projectConversations, modeFilter) {
+        mergeHubConversations(
+            conversations = conversations,
+            projectConversations = projectConversations,
+            modeFilter = modeFilter,
+        )
     }
 
     Column(
@@ -119,13 +158,18 @@ fun ChatsHubScreen(
                 .fillMaxWidth()
                 .padding(top = 14.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = "Agynt",
                     style = MaterialTheme.typography.headlineMedium,
                     color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -145,6 +189,8 @@ fun ChatsHubScreen(
                         },
                         style = AgyntTextStyles.monoMicro,
                         color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -180,7 +226,12 @@ fun ChatsHubScreen(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("New Chat", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "New Chat",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
@@ -559,10 +610,9 @@ private fun ConversationRowCard(
 
     val isProject = conversation.mode == ConversationRecord.MODE_PROJECT_SSH ||
         conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
-    val modeBadgeLabel = when (conversation.mode) {
-        ConversationRecord.MODE_PROJECT_SSH -> "Project"
-        ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud"
-        else -> "Assistant"
+    val isCloud = conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
+    val projectModeTag = remember(conversation.mode, conversation.workspacePath) {
+        formatProjectModeTag(conversation)
     }
 
     Row(
@@ -626,28 +676,34 @@ private fun ConversationRowCard(
                     PersonaBadgePill(persona = persona)
                 }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(AgyntShapes.iconBox)
-                        .background(colors.stratumRaised)
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
+            if (projectModeTag != null || searchHit != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = modeBadgeLabel,
-                        style = AgyntTextStyles.monoMicro,
-                        color = colors.inkSecondary,
-                    )
-                }
-                if (searchHit != null) {
-                    Text(
-                        text = if (searchHit.matchCount == 1) "1 match" else "${searchHit.matchCount} matches",
-                        style = AgyntTextStyles.monoMicro,
-                        color = colors.inkMuted,
-                    )
+                    if (projectModeTag != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(if (isCloud) colors.signalVioletDim else colors.signalEmeraldDim)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = projectModeTag,
+                                style = AgyntTextStyles.monoMicro,
+                                color = if (isCloud) colors.signalViolet else colors.signalEmerald,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (searchHit != null) {
+                        Text(
+                            text = if (searchHit.matchCount == 1) "1 match" else "${searchHit.matchCount} matches",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                        )
+                    }
                 }
             }
 
