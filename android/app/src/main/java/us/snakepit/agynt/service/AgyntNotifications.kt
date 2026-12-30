@@ -147,10 +147,15 @@ object AgyntNotifications {
         subtitle: String,
         needsAttention: Boolean = false,
         inlineGuard: InlineActionGuardPrompt? = null,
+        conversationId: String? = null,
+        showStopAction: Boolean = false,
     ): Notification {
         ensureChannels(context)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!conversationId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
+            }
         }
         val contentIntent = PendingIntent.getActivity(
             context,
@@ -204,10 +209,22 @@ object AgyntNotifications {
                     requestCodeOffset = 3,
                 ),
             )
+        } else if (showStopAction) {
+            val stopIntent = Intent(context, AgyntSessionService::class.java).apply {
+                action = AgyntSessionService.ACTION_STOP
+            }
+            val stopPendingIntent = PendingIntent.getService(
+                context,
+                STOP_ACTION_REQUEST_CODE,
+                stopIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(0, "Stop", stopPendingIntent)
         }
-
         return builder.build()
     }
+
+    private const val STOP_ACTION_REQUEST_CODE = 1009
 
     fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true

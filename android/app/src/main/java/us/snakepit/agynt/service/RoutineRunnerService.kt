@@ -150,6 +150,8 @@ class RoutineRunnerService : Service() {
                 loadedRoutine = routine
                 if (!routine.enabled && !forceRun) return@launch
 
+                updateForegroundTitle(routine.title)
+
                 val nowIso = ConversationStore.nowIso()
                 if (!forceRun && !meetsConstraints(routine.requireWifi, routine.requireCharging)) {
                     val summary = "Skipped: waiting for required Wi-Fi/charging constraint."
@@ -180,6 +182,7 @@ class RoutineRunnerService : Service() {
                         terminalStatus = "error"
                         terminalSummary = "Routine timed out before finishing."
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
+                        notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
                     }
                     !parsed.cliStatus.isNullOrBlank() &&
                         !parsed.cliStatus.equals("SUCCESS", ignoreCase = true) &&
@@ -187,6 +190,7 @@ class RoutineRunnerService : Service() {
                         terminalStatus = "error"
                         terminalSummary = "Routine stopped (${parsed.cliStatus})."
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
+                        notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
                     }
                     execOutput.exitCode != 0 && parsed.text.isBlank() -> {
                         terminalStatus = "error"
@@ -196,6 +200,7 @@ class RoutineRunnerService : Service() {
                                 .ifBlank { "Routine exited with code ${execOutput.exitCode}" },
                         ).take(300)
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
+                        notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
                     }
                     parsed.isSilent -> {
                         terminalStatus = "silent"
@@ -214,6 +219,7 @@ class RoutineRunnerService : Service() {
                             execOutput.stderr.trim().ifBlank { "Routine finished with an empty response." },
                         ).take(300)
                         app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
+                        notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
                     }
                     else -> {
                         terminalStatus = "ok"
@@ -267,7 +273,7 @@ class RoutineRunnerService : Service() {
                             notification = AgyntNotifications.buildInboxNotification(
                                 context = app,
                                 title = routine.title,
-                                body = parsed.text.take(400),
+                                body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
                                 conversationId = convId,
                             ),
                         )
@@ -289,6 +295,7 @@ class RoutineRunnerService : Service() {
                         summary = err,
                         conversationId = null,
                     )
+                    notifyRoutineFailure(app, routineId, title, err)
                     if (currentRoutine?.enabled == true) {
                         RoutineScheduler.scheduleRoutine(app, currentRoutine)
                     }
@@ -299,6 +306,46 @@ class RoutineRunnerService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun updateForegroundTitle(routineTitle: String) {
+        val displayTitle = routineTitle.ifBlank { "Agynt Routine" }
+        val updatedNotif = AgyntNotifications.buildOngoingNotification(
+            context = this,
+            title = displayTitle,
+            subtitle = "Running scheduled check-in...",
+        )
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    AgyntNotifications.NOTIF_ID_ROUTINE,
+                    updatedNotif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(AgyntNotifications.NOTIF_ID_ROUTINE, updatedNotif)
+            }
+        }
+    }
+
+    private fun notifyRoutineFailure(
+        app: AgyntApp,
+        routineId: String,
+        routineTitle: String,
+        summary: String,
+    ) {
+        val safeTitle = routineTitle.ifBlank { "Routine" }
+        val safeBody = SecretRedactor.redact(summary).ifBlank { "Routine failed." }.take(300)
+        AgyntNotifications.safeNotify(
+            context = app,
+            id = failureNotificationId(routineId),
+            notification = AgyntNotifications.buildInboxNotification(
+                context = app,
+                title = "$safeTitle failed",
+                body = safeBody,
+                conversationId = null,
+            ),
+        )
     }
 
     private suspend fun executeRoutine(
@@ -402,6 +449,9 @@ class RoutineRunnerService : Service() {
     companion object {
         const val EXTRA_ROUTINE_ID = "routine_id"
         const val EXTRA_FORCE_RUN = "force_run"
+
+        internal fun failureNotificationId(routineId: String): Int =
+            20_000 + (("routine_err_$routineId").hashCode() and 0x7fffffff) % 50_000
 
         fun triggerNow(context: Context, routineId: String) {
             val intent = Intent(context, RoutineRunnerService::class.java).apply {

@@ -623,6 +623,9 @@ class AgyntViewModel internal constructor(
         app.onBackupSyncFinished = {
             viewModelScope.launch(Dispatchers.IO) { refreshBackupState() }
         }
+        app.onStopActiveSession = {
+            cancelTurn()
+        }
         app.onRoutineFinished = { routineId, title, status, summary ->
             _runningRoutineIds.value = _runningRoutineIds.value - routineId
             viewModelScope.launch(Dispatchers.IO) {
@@ -725,6 +728,7 @@ class AgyntViewModel internal constructor(
                         wasStreamingForVoice = false
                     }
 
+                    app.isSessionActive = busy
                     if (busy && preferences.keepaliveEnabled.value) {
                         idleReaper.markBusy()
                         AgyntSessionService.startOrUpdate(
@@ -733,6 +737,7 @@ class AgyntViewModel internal constructor(
                             subtitle = if (needsApproval) "Waiting for your approval" else "Working...",
                             needsAttention = needsApproval,
                             inlineGuard = inlineFallback,
+                            conversationId = activeId,
                         )
                     } else if (inlineFallback != null) {
                         idleReaper.markBusy()
@@ -742,6 +747,7 @@ class AgyntViewModel internal constructor(
                             subtitle = "Waiting for your approval",
                             needsAttention = true,
                             inlineGuard = inlineFallback,
+                            conversationId = activeId,
                         )
                         us.snakepit.agynt.service.AgyntNotifications.safeNotify(
                             app,
@@ -4970,6 +4976,8 @@ class AgyntViewModel internal constructor(
         app.onPushStateChanged = null
         app.onBackupSyncFinished = null
         app.onRoutineFinished = null
+        app.onStopActiveSession = null
+        app.isSessionActive = false
         app.isInteractiveChatActive = false
         voiceEngine.release()
         idleReaper.cancel()

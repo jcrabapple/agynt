@@ -14,12 +14,25 @@ data class QuickAskWidgetState(
     val runtimeStatusLabel: String,
 )
 
+enum class ActiveTaskStatus {
+    APPROVAL,
+    RUNNING,
+    ERROR,
+    IDLE,
+}
+
+enum class QuotaSyncStatus {
+    IDLE,
+    SYNCING,
+    FAILED,
+}
+
 data class ActiveTaskRow(
     val conversationId: String,
     val title: String,
     val subtitle: String,
     val isRemoteOrCloud: Boolean,
-    val isActive: Boolean,
+    val status: ActiveTaskStatus,
 )
 
 data class ActiveTasksWidgetState(
@@ -36,8 +49,10 @@ data class QuotaGaugeWidgetState(
     val gemini5hTier: QuotaTier,
     val geminiWeeklyPct: String,
     val geminiWeeklyProgress: Int,
+    val geminiWeeklyTier: QuotaTier,
     val thirdParty5hPct: String,
     val thirdParty5hProgress: Int,
+    val thirdParty5hTier: QuotaTier,
     val hasData: Boolean,
 )
 
@@ -124,24 +139,29 @@ object AgyntWidgetModels {
     ): ActiveTasksWidgetState {
         val rows = summary.topRows.take(maxRows.coerceAtLeast(0)).map { convo ->
             val isRemoteOrCloud = convo.mode != ConversationRecord.MODE_ASSISTANT_LOCAL
-            val isActive = convo.status == "awaiting_approval" || convo.status == "streaming" || convo.status == "connecting"
+            val status = when (convo.status) {
+                "awaiting_approval" -> ActiveTaskStatus.APPROVAL
+                "streaming", "connecting" -> ActiveTaskStatus.RUNNING
+                "error" -> ActiveTaskStatus.ERROR
+                else -> ActiveTaskStatus.IDLE
+            }
             val modeTag = when (convo.mode) {
                 ConversationRecord.MODE_PROJECT_SSH -> "SSH"
                 ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud"
                 else -> "Local"
             }
-            val stateTag = when (convo.status) {
-                "awaiting_approval" -> "Approval"
-                "streaming", "connecting" -> "Running"
-                "error" -> "Error"
-                else -> convo.preview.ifBlank { "Idle" }.take(38)
+            val stateTag = when (status) {
+                ActiveTaskStatus.APPROVAL -> "Approval"
+                ActiveTaskStatus.RUNNING -> "Running"
+                ActiveTaskStatus.ERROR -> "Error"
+                ActiveTaskStatus.IDLE -> convo.preview.ifBlank { "Idle" }.take(38)
             }
             ActiveTaskRow(
                 conversationId = convo.conversationId,
                 title = convo.title.ifBlank { "New Chat" },
                 subtitle = "$modeTag · $stateTag",
                 isRemoteOrCloud = isRemoteOrCloud,
-                isActive = isActive,
+                status = status,
             )
         }
         val running = summary.runningCount
@@ -162,18 +182,26 @@ object AgyntWidgetModels {
     fun buildQuotaGaugeState(
         snapshot: AgyQuotaSnapshot?,
         nowEpochMillis: Long = System.currentTimeMillis(),
+        syncStatus: QuotaSyncStatus = QuotaSyncStatus.IDLE,
     ): QuotaGaugeWidgetState {
+        val statusSubtitleOverride = when (syncStatus) {
+            QuotaSyncStatus.SYNCING -> "Syncing..."
+            QuotaSyncStatus.FAILED -> "Sync failed · Tap to retry"
+            QuotaSyncStatus.IDLE -> null
+        }
         if (snapshot == null) {
             return QuotaGaugeWidgetState(
-                subtitle = "Tap refresh to sync",
+                subtitle = statusSubtitleOverride ?: "Tap refresh to sync",
                 gemini5hPct = "—",
                 gemini5hProgress = 0,
                 gemini5hReset = "No cached snapshot",
                 gemini5hTier = QuotaTier.HEALTHY,
                 geminiWeeklyPct = "—",
                 geminiWeeklyProgress = 0,
+                geminiWeeklyTier = QuotaTier.HEALTHY,
                 thirdParty5hPct = "—",
                 thirdParty5hProgress = 0,
+                thirdParty5hTier = QuotaTier.HEALTHY,
                 hasData = false,
             )
         }
@@ -182,15 +210,17 @@ object AgyntWidgetModels {
         val gw = snapshot.geminiWeekly
         val tp5 = snapshot.thirdPartyFiveHour
         return QuotaGaugeWidgetState(
-            subtitle = "Synced · $age",
+            subtitle = statusSubtitleOverride ?: "Synced · $age",
             gemini5hPct = g5?.let { AgyQuotaParser.formatPercent(it.remainingPercent) } ?: "—",
             gemini5hProgress = g5?.remainingPercent?.roundToInt()?.coerceIn(0, 100) ?: 0,
             gemini5hReset = g5?.let { AgyQuotaParser.formatFriendlyReset(it.resetTimeIso, nowEpochMillis) } ?: "No 5h window",
             gemini5hTier = g5?.tier ?: QuotaTier.HEALTHY,
             geminiWeeklyPct = gw?.let { AgyQuotaParser.formatPercent(it.remainingPercent) } ?: "—",
             geminiWeeklyProgress = gw?.remainingPercent?.roundToInt()?.coerceIn(0, 100) ?: 0,
+            geminiWeeklyTier = gw?.tier ?: QuotaTier.HEALTHY,
             thirdParty5hPct = tp5?.let { AgyQuotaParser.formatPercent(it.remainingPercent) } ?: "—",
             thirdParty5hProgress = tp5?.remainingPercent?.roundToInt()?.coerceIn(0, 100) ?: 0,
+            thirdParty5hTier = tp5?.tier ?: QuotaTier.HEALTHY,
             hasData = true,
         )
     }
