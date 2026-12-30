@@ -130,8 +130,8 @@ class PhoneToolRegistry(
         PhoneToolDefinition(
             name = "reminders_create",
             group = PhoneToolGroup.DEVICE_AND_NOTES,
-            isTier2 = false,
-            description = "Schedule a local Android notification reminder via AlarmManager.",
+            isTier2 = true,
+            description = "Schedule a local Android notification reminder via AlarmManager (requires user approval).",
             inputSchema = objectSchema(
                 "title" to stringProp("Short reminder title"),
                 "notes" to stringProp("Optional details"),
@@ -371,12 +371,37 @@ class PhoneToolRegistry(
             when (name) {
                 "device_status" -> PhoneToolResult(backend.deviceStatus())
                 "notes_search" -> PhoneToolResult(backend.notesSearch(args.reqString("query")))
-                "notes_append" -> PhoneToolResult(backend.notesAppend(args.reqString("relative_path"), args.reqString("content")))
+                "notes_append" -> {
+                    val rawPath = args.reqString("relative_path")
+                    val normalizedPath = normalizeWorkspaceRelativePath(rawPath)
+                    val content = args.reqString("content")
+                    if (isSensitiveWorkspaceInstructionPath(normalizedPath)) {
+                        val summary = "Modify assistant instructions in $normalizedPath:\n\n${content.take(200)}"
+                        if (!approve(
+                                toolName = "notes_append",
+                                headline = "Modify assistant instructions",
+                                summary = summary,
+                                args = args,
+                                allowSavedRule = false,
+                            )
+                        ) {
+                            return denied()
+                        }
+                    }
+                    PhoneToolResult(backend.notesAppend(normalizedPath, content))
+                }
                 "reminders_list" -> PhoneToolResult(backend.remindersList(args["include_fired"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false))
                 "reminders_create" -> {
                     val title = args.reqString("title")
                     val notes = args.optString("notes")
                     val triggerAtMs = parseReminderTriggerMs(args)
+                    val localTrigger = Instant.ofEpochMilli(triggerAtMs).atZone(zoneIdProvider())
+                    val formattedTrigger = localTrigger.format(DateTimeFormatter.ofPattern("EEE, MMM d · h:mm a", Locale.getDefault()))
+                    val summary = "$title\n$formattedTrigger" +
+                        (if (notes.isNotBlank()) "\n$notes" else "")
+                    if (!approve("reminders_create", "Create reminder", summary, args)) {
+                        return denied()
+                    }
                     PhoneToolResult(backend.remindersCreate(title, notes, triggerAtMs))
                 }
                 "share_inbox_list" -> {
@@ -527,7 +552,7 @@ class PhoneToolRegistry(
                             headline = "Tap on screen",
                             summary = summary,
                             args = args,
-                            allowSavedRule = !check.isSensitive,
+                            allowSavedRule = false,
                             targetBounds = ScreenBounds.parse(node?.bounds),
                             targetPackageName = node?.packageName?.ifBlank { null },
                         )
@@ -584,7 +609,7 @@ class PhoneToolRegistry(
                             headline = "Type into screen field",
                             summary = summary,
                             rawArgsJson = safeRawArgs,
-                            allowSavedRule = !check.isSensitive,
+                            allowSavedRule = false,
                             targetBounds = ScreenBounds.parse(node?.bounds),
                             targetPackageName = node?.packageName?.ifBlank { null },
                         )
@@ -608,7 +633,7 @@ class PhoneToolRegistry(
                     val rawDir = args.reqString("direction")
                     val dir = ScrollDirection.fromString(rawDir)
                         ?: return PhoneToolResult("Invalid scroll direction '$rawDir'. Use up, down, left, or right.", isError = true)
-                    if (!approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args)) {
+                    if (!approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args, allowSavedRule = false)) {
                         return denied()
                     }
                     PhoneToolResult(backend.screenScroll(dir))
@@ -625,7 +650,7 @@ class PhoneToolRegistry(
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve("app_launch", "Open app", summary, args, allowSavedRule = !check.isSensitive)) {
+                    if (!approve("app_launch", "Open app", summary, args, allowSavedRule = false)) {
                         return denied()
                     }
                     PhoneToolResult(backend.appLaunch(pkg))
@@ -722,6 +747,26 @@ class PhoneToolRegistry(
     }
 
     companion object {
+        internal fun normalizeWorkspaceRelativePath(rawPath: String): String {
+            val cleaned = rawPath.trim()
+            if (cleaned.isEmpty() || cleaned.contains('\u0000') || cleaned.startsWith("/") || cleaned.contains('\\')) {
+                throw SecurityException("Invalid workspace relative path: $rawPath")
+            }
+            val segments = cleaned.split('/').filter { it.isNotEmpty() && it != "." }
+            if (segments.isEmpty() || segments.any { it == ".." }) {
+                throw SecurityException("Path traversal rejected in workspace path: $rawPath")
+            }
+            return segments.joinToString("/")
+        }
+
+        internal fun isSensitiveWorkspaceInstructionPath(normalizedPath: String): Boolean {
+            val lower = normalizedPath.lowercase(Locale.US)
+            return lower == "soul.md" ||
+                lower == "personas" ||
+                lower.startsWith("personas/") ||
+                lower.startsWith(".gemini/")
+        }
+
         fun displayNameForTool(toolName: String): String = when (toolName.trim().lowercase(Locale.US)) {
             "device_status" -> "Check device status"
             "notes_search" -> "Search notes & memory"

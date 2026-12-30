@@ -39,6 +39,7 @@ class AccessibilityLiveNodeIdentityTest {
     private lateinit var controller: ServiceController<AgyntAccessibilityService>
     private lateinit var service: AgyntAccessibilityService
     private lateinit var shadowService: ShadowAccessibilityService
+    private lateinit var broker: ActionGuardBroker
     private lateinit var registry: PhoneToolRegistry
     private var promptShown: Boolean = false
 
@@ -85,12 +86,12 @@ class AccessibilityLiveNodeIdentityTest {
         shadowService.setCanDispatchGestures(true)
 
         val savedAllowRules = mutableSetOf("screen_tap", "screen_type")
-        val broker = ActionGuardBroker(
+        broker = ActionGuardBroker(
             hasAllowRule = { it in savedAllowRules },
             saveAllowRule = { savedAllowRules.add(it) },
             isInteractiveUiAvailable = {
                 promptShown = true
-                false
+                true
             },
         )
         registry = PhoneToolRegistry(
@@ -98,6 +99,26 @@ class AccessibilityLiveNodeIdentityTest {
             enabledGroupsProvider = { setOf(PhoneToolGroup.ACCESSIBILITY) },
             actionGuardBroker = broker,
         )
+    }
+
+    private suspend fun callToolApproving(
+        toolName: String,
+        args: kotlinx.serialization.json.JsonObject,
+        targetRegistry: PhoneToolRegistry = registry,
+        targetBroker: ActionGuardBroker = broker,
+    ): us.snakepit.agynt.mcp.PhoneToolResult = kotlinx.coroutines.coroutineScope {
+        val job = async(Dispatchers.Default) {
+            targetRegistry.callTool(toolName, args)
+        }
+        var pending = targetBroker.pendingGuard.value
+        repeat(50) {
+            if (pending != null) return@repeat
+            delay(10)
+            pending = targetBroker.pendingGuard.value
+        }
+        val guard = requireNotNull(pending) { "Expected ActionGuard prompt for $toolName" }
+        targetBroker.resolve(guard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        job.await()
     }
 
     @After
@@ -131,7 +152,7 @@ class AccessibilityLiveNodeIdentityTest {
         )
         shadowService.setRootInActiveWindow(sensitiveNode)
 
-        val tapResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected screen_tap to fail closed on stale node, got: ${tapResult.text}", tapResult.isError)
         assertTrue(tapResult.text.contains("screen_read_tree"))
         assertTrue(
@@ -169,7 +190,7 @@ class AccessibilityLiveNodeIdentityTest {
         )
         shadowService.setRootInActiveWindow(settingsIcon)
 
-        val tapResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected cross-package blank-text button tap to fail closed", tapResult.isError)
         assertTrue(Shadows.shadowOf(settingsIcon).performedActions.isEmpty())
         assertTrue(shadowService.gesturesDispatched.isEmpty())
@@ -198,7 +219,7 @@ class AccessibilityLiveNodeIdentityTest {
             clickable = true,
         )
         shadowService.setRootInActiveWindow(mutatedTextNode)
-        val tapTextMutated = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapTextMutated = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected blank->non-blank text change to fail closed", tapTextMutated.isError)
         assertTrue(Shadows.shadowOf(mutatedTextNode).performedActions.isEmpty())
         assertTrue(shadowService.gesturesDispatched.isEmpty())
@@ -213,7 +234,7 @@ class AccessibilityLiveNodeIdentityTest {
             clickable = true,
         )
         shadowService.setRootInActiveWindow(mutatedDescNode)
-        val tapDescMutated = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapDescMutated = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected contentDescription change to fail closed", tapDescMutated.isError)
         assertTrue(Shadows.shadowOf(mutatedDescNode).performedActions.isEmpty())
         assertTrue(shadowService.gesturesDispatched.isEmpty())
@@ -246,9 +267,9 @@ class AccessibilityLiveNodeIdentityTest {
         )
         shadowService.setRootInActiveWindow(passwordField)
 
-        val tapResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected password state mismatch on screen_tap to fail closed", tapResult.isError)
-        val typeResult = registry.callTool("screen_type", buildJsonObject { put("node_id", "n1"); put("text", "hello") })
+        val typeResult = callToolApproving("screen_type", buildJsonObject { put("node_id", "n1"); put("text", "hello") })
         assertTrue("Expected password state mismatch on screen_type to fail closed", typeResult.isError)
         assertTrue(Shadows.shadowOf(passwordField).performedActions.isEmpty())
         assertTrue(shadowService.gesturesDispatched.isEmpty())
@@ -268,7 +289,7 @@ class AccessibilityLiveNodeIdentityTest {
         assertFalse(registry.callTool("screen_read_tree", buildJsonObject {}).isError)
 
         shadowService.setRootInActiveWindow(null)
-        val tapResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue("Expected null rootInActiveWindow to fail closed", tapResult.isError)
         assertTrue(shadowService.gesturesDispatched.isEmpty())
     }
@@ -293,7 +314,7 @@ class AccessibilityLiveNodeIdentityTest {
         }
         service.onAccessibilityEvent(windowChanged)
         assertNull(service.describeNode("n1"))
-        val tapAfterWindowChange = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val tapAfterWindowChange = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertTrue(tapAfterWindowChange.isError)
         assertTrue(tapAfterWindowChange.text.contains("Unknown node_id"))
 
@@ -374,7 +395,7 @@ class AccessibilityLiveNodeIdentityTest {
         shadowService.setRootInActiveWindow(clickableNode)
         assertFalse(registry.callTool("screen_read_tree", buildJsonObject {}).isError)
 
-        val clickResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val clickResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertFalse("Expected benign clickable tap to succeed: ${clickResult.text}", clickResult.isError)
         assertTrue(AccessibilityNodeInfo.ACTION_CLICK in Shadows.shadowOf(clickableNode).performedActions)
         assertTrue(shadowService.gesturesDispatched.isEmpty())
@@ -391,7 +412,7 @@ class AccessibilityLiveNodeIdentityTest {
         shadowService.setRootInActiveWindow(visualNode)
         assertFalse(registry.callTool("screen_read_tree", buildJsonObject {}).isError)
 
-        val gestureResult = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        val gestureResult = callToolApproving("screen_tap", buildJsonObject { put("node_id", "n1") })
         assertFalse("Expected benign non-clickable verified tap to succeed: ${gestureResult.text}", gestureResult.isError)
         assertEquals("Expected dispatchTapGesture fallback for verified non-clickable node", 1, shadowService.gesturesDispatched.size)
 
@@ -408,7 +429,7 @@ class AccessibilityLiveNodeIdentityTest {
         shadowService.setRootInActiveWindow(editableNode)
         assertFalse(registry.callTool("screen_read_tree", buildJsonObject {}).isError)
 
-        val typeResult = registry.callTool("screen_type", buildJsonObject { put("node_id", "n1"); put("text", "hello") })
+        val typeResult = callToolApproving("screen_type", buildJsonObject { put("node_id", "n1"); put("text", "hello") })
         assertFalse("Expected benign screen_type to succeed: ${typeResult.text}", typeResult.isError)
         assertTrue(AccessibilityNodeInfo.ACTION_SET_TEXT in Shadows.shadowOf(editableNode).performedActions)
     }

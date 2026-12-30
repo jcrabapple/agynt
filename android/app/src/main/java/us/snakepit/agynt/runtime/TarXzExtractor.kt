@@ -57,12 +57,20 @@ object TarXzExtractor {
         stripTopLevelDir: Boolean = true,
         symlinkOps: SymlinkOps = SymlinkOps.JVM_DEFAULT,
         onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        maxUncompressedBytes: Long = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        maxSingleFileBytes: Long = DEFAULT_MAX_SINGLE_FILE_BYTES,
     ): ExtractStats {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+        require(maxUncompressedBytes > 0L) { "maxUncompressedBytes must be positive" }
+        require(maxSingleFileBytes > 0L) { "maxSingleFileBytes must be positive" }
+
         val totalBytes = archiveFile.length().coerceAtLeast(1L)
         destDir.mkdirs()
         val destRoot = destDir.canonicalFile
 
         val countingStream = CountingInputStream(BufferedInputStream(FileInputStream(archiveFile), 64 * 1024))
+        var entryCount = 0
         var files = 0
         var dirs = 0
         var symlinks = 0
@@ -77,6 +85,10 @@ object TarXzExtractor {
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val entry: TarArchiveEntry = tarIn.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > maxEntries) {
+                        throw SecurityException("Archive exceeds maximum entry count ($maxEntries)")
+                    }
                     val relPath = normalizeEntryPath(entry.name, stripTopLevelDir) ?: continue
                     val outFile = resolveContainedFile(destRoot, relPath)
 
@@ -103,13 +115,20 @@ object TarXzExtractor {
                                 ?: throw SecurityException("Unsafe hard link target: ${entry.linkName}")
                             ensureSafeParentDirs(destRoot, outFile)
                             val targetFile = resolveContainedFile(destRoot, targetRel)
+                            assertNoSymlinkParentSegments(destRoot, targetFile)
                             val targetPath = targetFile.toPath()
                             if (
                                 Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
                                 !Files.isSymbolicLink(targetPath) &&
                                 !Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)
                             ) {
-                                linkOrCopy(outFile, targetFile, destRoot, symlinkOps)
+                                bytesWritten += linkOrCopy(
+                                    outFile = outFile,
+                                    targetFile = targetFile,
+                                    destRoot = destRoot,
+                                    symlinkOps = symlinkOps,
+                                    remainingBytes = maxUncompressedBytes - bytesWritten,
+                                )
                                 hardLinks++
                             } else {
                                 deferredHardLinks.add(DeferredHardLink(outFile, targetRel))
@@ -117,16 +136,27 @@ object TarXzExtractor {
                         }
 
                         entry.isFile -> {
+                            if (entry.size > maxSingleFileBytes) {
+                                throw SecurityException("Archive entry exceeds maximum file size ($maxSingleFileBytes bytes): $relPath")
+                            }
                             ensureSafeParentDirs(destRoot, outFile)
                             if (Files.exists(outFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                                 Files.delete(outFile.toPath())
                             }
+                            var fileBytes = 0L
                             FileOutputStream(outFile).use { fos ->
                                 while (true) {
                                     val read = tarIn.read(buffer)
                                     if (read <= 0) break
-                                    fos.write(buffer, 0, read)
+                                    fileBytes += read
                                     bytesWritten += read
+                                    if (fileBytes > maxSingleFileBytes) {
+                                        throw SecurityException("Archive entry exceeds maximum file size ($maxSingleFileBytes bytes): $relPath")
+                                    }
+                                    if (bytesWritten > maxUncompressedBytes) {
+                                        throw SecurityException("Archive exceeds maximum uncompressed size ($maxUncompressedBytes bytes)")
+                                    }
+                                    fos.write(buffer, 0, read)
                                 }
                             }
                             applyMode(outFile, entry.mode, isDir = false)
@@ -153,6 +183,7 @@ object TarXzExtractor {
             while (iter.hasNext()) {
                 val deferred = iter.next()
                 val targetFile = resolveContainedFile(destRoot, deferred.targetRel)
+                assertNoSymlinkParentSegments(destRoot, targetFile)
                 val targetPath = targetFile.toPath()
                 if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                     continue
@@ -162,9 +193,15 @@ object TarXzExtractor {
                 }
                 ensureSafeParentDirs(destRoot, deferred.outFile)
                 if (Files.isSymbolicLink(targetPath)) {
-                    linkToSymlinkOrCopy(deferred.outFile, targetFile, symlinkOps)
+                    linkToSymlinkOrCopy(deferred.outFile, targetFile, destRoot, symlinkOps)
                 } else {
-                    linkOrCopy(deferred.outFile, targetFile, destRoot, symlinkOps)
+                    bytesWritten += linkOrCopy(
+                        outFile = deferred.outFile,
+                        targetFile = targetFile,
+                        destRoot = destRoot,
+                        symlinkOps = symlinkOps,
+                        remainingBytes = maxUncompressedBytes - bytesWritten,
+                    )
                 }
                 hardLinks++
                 iter.remove()
@@ -228,7 +265,66 @@ object TarXzExtractor {
         }
     }
 
-    private fun linkToSymlinkOrCopy(outFile: File, targetSymlink: File, symlinkOps: SymlinkOps) {
+    private fun assertNoSymlinkParentSegments(destRoot: File, targetFile: File) {
+        val rootPath = destRoot.canonicalFile.toPath().normalize()
+        val normTarget = targetFile.toPath().normalize()
+        if (!normTarget.startsWith(rootPath)) {
+            throw SecurityException("Archive entry escapes destination root: $targetFile")
+        }
+        val relParent = rootPath.relativize(normTarget).parent ?: return
+        var current = rootPath
+        for (segment in relParent) {
+            current = current.resolve(segment)
+            if (Files.isSymbolicLink(current)) {
+                throw SecurityException("Refusing to traverse symlink parent during extract: $current")
+            }
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw SecurityException("Non-directory parent segment during extract: $current")
+            }
+        }
+    }
+
+    private fun verifyHardlinkPaths(
+        outFile: File,
+        targetFile: File,
+        destRoot: File,
+        targetMayBeSymlink: Boolean,
+    ) {
+        assertNoSymlinkParentSegments(destRoot, outFile)
+        assertNoSymlinkParentSegments(destRoot, targetFile)
+        val rootCanonical = destRoot.canonicalFile.toPath().normalize()
+        val outParentCanonical = outFile.parentFile?.canonicalFile?.toPath()?.normalize()
+            ?: throw SecurityException("Missing parent directory for link output: $outFile")
+        if (!outParentCanonical.startsWith(rootCanonical)) {
+            throw SecurityException("Hard link output escapes destination root: $outFile")
+        }
+        val targetParentCanonical = targetFile.parentFile?.canonicalFile?.toPath()?.normalize()
+            ?: throw SecurityException("Missing parent directory for link target: $targetFile")
+        if (!targetParentCanonical.startsWith(rootCanonical)) {
+            throw SecurityException("Hard link target parent escapes destination root: $targetFile")
+        }
+        if (!targetMayBeSymlink) {
+            val targetCanonical = targetFile.canonicalFile.toPath().normalize()
+            if (!targetCanonical.startsWith(rootCanonical)) {
+                throw SecurityException("Hard link target escapes destination root: $targetFile")
+            }
+        }
+    }
+
+    private fun linkToSymlinkOrCopy(
+        outFile: File,
+        targetSymlink: File,
+        destRoot: File,
+        symlinkOps: SymlinkOps,
+    ) {
+        verifyHardlinkPaths(
+            outFile = outFile,
+            targetFile = targetSymlink,
+            destRoot = destRoot,
+            targetMayBeSymlink = true,
+        )
         val outPath = outFile.toPath()
         if (Files.exists(outPath, LinkOption.NOFOLLOW_LINKS)) {
             Files.delete(outPath)
@@ -241,24 +337,46 @@ object TarXzExtractor {
         }
     }
 
-    private fun linkOrCopy(outFile: File, targetFile: File, destRoot: File, symlinkOps: SymlinkOps) {
+    private fun linkOrCopy(
+        outFile: File,
+        targetFile: File,
+        destRoot: File,
+        symlinkOps: SymlinkOps,
+        remainingBytes: Long,
+    ): Long {
+        verifyHardlinkPaths(
+            outFile = outFile,
+            targetFile = targetFile,
+            destRoot = destRoot,
+            targetMayBeSymlink = false,
+        )
         val outPath = outFile.toPath()
         if (Files.exists(outPath, LinkOption.NOFOLLOW_LINKS)) {
             Files.delete(outPath)
         }
         try {
             Files.createLink(outPath, targetFile.toPath())
+            return 0L
         } catch (_: Throwable) {
             // Android filesystems / proot environments may disallow hard links;
             // copy regular file contents cleanly inside the rootfs.
-            val targetCanonical = targetFile.canonicalFile.toPath()
-            val rootCanonical = destRoot.canonicalFile.toPath()
-            if (targetFile.isFile && targetCanonical.startsWith(rootCanonical)) {
+            val targetCanonical = targetFile.canonicalFile.toPath().normalize()
+            val rootCanonical = destRoot.canonicalFile.toPath().normalize()
+            if (!Files.isSymbolicLink(targetFile.toPath()) &&
+                targetFile.isFile &&
+                targetCanonical.startsWith(rootCanonical)
+            ) {
+                val len = targetFile.length()
+                if (len > remainingBytes) {
+                    throw SecurityException("Archive exceeds maximum uncompressed size during hard link fallback")
+                }
                 targetFile.copyTo(outFile, overwrite = true)
                 outFile.setExecutable(targetFile.canExecute(), false)
+                return len
             } else {
                 val rel = outPath.parent.relativize(targetFile.toPath()).toString()
                 symlinkOps.createSymlink(outFile, rel)
+                return 0L
             }
         }
     }
@@ -311,4 +429,8 @@ object TarXzExtractor {
 
         override fun close() = delegate.close()
     }
+
+    const val DEFAULT_MAX_ENTRIES = 100_000
+    const val DEFAULT_MAX_UNCOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
+    const val DEFAULT_MAX_SINGLE_FILE_BYTES = 512L * 1024L * 1024L
 }

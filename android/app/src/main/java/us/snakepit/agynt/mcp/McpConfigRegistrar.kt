@@ -9,6 +9,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import us.snakepit.agynt.data.McpTransport
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 
 /**
  * Resolved runtime representation of a managed external MCP server ready to be
@@ -30,6 +32,16 @@ data class ManagedMcpServerConfig(
  * Atomically registers Agynt's loopback Streamable-HTTP MCP server and any enabled
  * managed external MCP servers inside `filesDir/home/.gemini/config/mcp_config.json`
  * while preserving any unrelated unmanaged user entries.
+ *
+ * Security model (`SEC-03`):
+ * - `agy` CLI runs inside the proot guest (`HOME=/root`) and does not support `${ENV}`
+ *   substitution in `mcp_config.json`, so enabled server credentials must be mirrored
+ *   in `mcp_config.json` while the server is enabled.
+ * - Disabled or deleted servers and their secrets are omitted/removed from `mcp_config.json`.
+ * - File permissions are hardened to owner-only (`0600` on `mcp_config.json` before writing
+ *   and after atomic move, `0700` on `.gemini/config`).
+ * - Because all proot guest processes share the app's Linux UID and `/root` bind mount,
+ *   any enabled STDIO MCP server runs in the same guest trust boundary.
  */
 object McpConfigRegistrar {
     const val SERVER_NAME = "agynt-android"
@@ -73,6 +85,7 @@ object McpConfigRegistrar {
     ) {
         val parent = configFile.parentFile ?: throw IllegalArgumentException("Invalid mcp_config path")
         parent.mkdirs()
+        hardenOwnerOnlyPermissions(parent, isDir = true)
 
         val rootMap = mutableMapOf<String, JsonElement>()
         val existingServers = mutableMapOf<String, JsonElement>()
@@ -136,14 +149,45 @@ object McpConfigRegistrar {
         val encoded = json.encodeToString(JsonObject.serializer(), JsonObject(rootMap)) + "\n"
         val temp = File.createTempFile(".mcp_config_", ".tmp", parent)
         try {
+            hardenOwnerOnlyPermissions(temp, isDir = false)
             temp.writeText(encoded, Charsets.UTF_8)
             if (!temp.renameTo(configFile)) {
                 temp.copyTo(configFile, overwrite = true)
                 temp.delete()
             }
+            hardenOwnerOnlyPermissions(configFile, isDir = false)
         } catch (t: Throwable) {
             temp.delete()
             throw t
+        }
+    }
+
+    internal fun hardenOwnerOnlyPermissions(file: File, isDir: Boolean) {
+        val posixPerms = if (isDir) {
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE,
+            )
+        } else {
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+            )
+        }
+        val appliedPosix = runCatching {
+            Files.setPosixFilePermissions(file.toPath(), posixPerms)
+            true
+        }.getOrDefault(false)
+        if (!appliedPosix) {
+            file.setReadable(false, false)
+            file.setWritable(false, false)
+            file.setExecutable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(true, true)
+            if (isDir) {
+                file.setExecutable(true, true)
+            }
         }
     }
 
