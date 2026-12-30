@@ -3239,6 +3239,7 @@ internal fun ChatComposerBar(
     }
 
     if (showQuickNoteDialog) {
+        val quickNoteSaveFailedText = stringResource(R.string.quick_note_save_failed)
         AlertDialog(
             onDismissRequest = { if (!quickNoteSaving) showQuickNoteDialog = false },
             containerColor = colors.stratumBase,
@@ -3290,7 +3291,7 @@ internal fun ChatComposerBar(
                                 quickNoteError = null
                                 showQuickNoteDialog = false
                             } else {
-                                quickNoteError = err ?: context.getString(R.string.quick_note_save_failed)
+                                quickNoteError = err ?: quickNoteSaveFailedText
                             }
                         }
                     },

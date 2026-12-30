@@ -777,6 +777,7 @@ class Wave4AUxTrustTest {
             )
 
             // Render AddRemoteHostSheet with hoisted generatedKeypair: displays public key without regeneration.
+            val hoistedKeypair = vm.generatedHostKeypair.value
             val activity1 = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
             activity1.setContent {
                 AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
@@ -784,7 +785,7 @@ class Wave4AUxTrustTest {
                         probeInProgress = false,
                         probeProgress = SshProbeProgress(),
                         lastProbeResult = null,
-                        generatedKeypair = vm.generatedHostKeypair.value,
+                        generatedKeypair = hoistedKeypair,
                         onGenerateEd25519Key = vm::generateEd25519Keypair,
                         onVerifyAndSave = {},
                         onDismiss = {},
@@ -801,6 +802,7 @@ class Wave4AUxTrustTest {
             // Recreate Activity (simulating rotation) with ViewModel-hoisted pendingHostDraft & TOFU state.
             var confirmedDraft: HostDraftRequest? = null
             var confirmedFp: String? = null
+            val recreatedKeypair = vm.generatedHostKeypair.value
             val activity2 = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
             activity2.setContent {
                 AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
@@ -813,7 +815,7 @@ class Wave4AUxTrustTest {
                         lastProbeResult = null,
                         pendingTofuFingerprint = "SHA256:test-host-fp" to "ssh-ed25519",
                         pendingHostDraft = draft,
-                        generatedHostKeypair = vm.generatedHostKeypair.value,
+                        generatedHostKeypair = recreatedKeypair,
                         browsingHost = null,
                         browsingPath = "~",
                         browsingEntries = emptyList(),
