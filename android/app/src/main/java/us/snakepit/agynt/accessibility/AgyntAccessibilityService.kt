@@ -25,12 +25,22 @@ class AgyntAccessibilityService : AccessibilityService() {
 
     private data class CachedNodeLocator(
         val summary: UiNodeSummary,
+        val windowPackageName: String,
         val bounds: Rect,
         val centerX: Float,
         val centerY: Float,
     )
 
+    private data class LiveNodeMatch(
+        val node: AccessibilityNodeInfo,
+        val liveSummary: UiNodeSummary,
+        val rootPackageName: String,
+    )
+
     private val cachedNodes = ConcurrentHashMap<String, CachedNodeLocator>()
+
+    @Volatile
+    private var cachedSnapshotPackage: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -39,13 +49,22 @@ class AgyntAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand only: screen trees are read strictly when the user-enabled MCP tool calls readScreenTree().
+        if (event == null) return
+        val snapshotPkg = cachedSnapshotPackage
+        val eventPkg = event.packageName?.toString().orEmpty()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            (snapshotPkg != null && eventPkg.isNotBlank() && eventPkg != snapshotPkg)
+        ) {
+            cachedNodes.clear()
+            cachedSnapshotPackage = null
+        }
     }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         cachedNodes.clear()
+        cachedSnapshotPackage = null
         if (instance === this) {
             instance = null
         }
@@ -97,6 +116,7 @@ class AgyntAccessibilityService : AccessibilityService() {
                 summaries.add(summary)
                 nextCache[id] = CachedNodeLocator(
                     summary = summary,
+                    windowPackageName = pkgName,
                     bounds = Rect(rect),
                     centerX = rect.exactCenterX(),
                     centerY = rect.exactCenterY(),
@@ -121,6 +141,7 @@ class AgyntAccessibilityService : AccessibilityService() {
 
         cachedNodes.clear()
         cachedNodes.putAll(nextCache)
+        cachedSnapshotPackage = pkgName.ifBlank { null }
         val formatted = AccessibilityTreeFormatter.format(pkgName, summaries, maxNodes = safeMax)
         return ScreenTreeSnapshot(
             packageName = pkgName,
@@ -129,50 +150,74 @@ class AgyntAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun describeNode(nodeId: String): UiNodeSummary? = cachedNodes[nodeId]?.summary
+    fun describeNode(nodeId: String): UiNodeSummary? {
+        val locator = cachedNodes[nodeId] ?: return null
+        val match = findMatchingLiveNode(locator, requireEditable = false) ?: return null
+        try {
+            return match.liveSummary
+        } finally {
+            safeRecycle(match.node)
+        }
+    }
 
     fun tapNode(nodeId: String): String {
         val locator = cachedNodes[nodeId]
             ?: throw IllegalArgumentException("Unknown node_id '$nodeId'. Call screen_read_tree first.")
-        val matched = findMatchingLiveNode(locator, requireEditable = false)
-        if (matched != null) {
-            try {
-                var target: AccessibilityNodeInfo? = matched
-                var clicked = false
-                var depth = 0
-                while (target != null && depth < 4) {
-                    if (target.isClickable) {
-                        clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        break
-                    }
-                    val parent = target.parent
-                    if (target !== matched) safeRecycle(target)
-                    target = parent
-                    depth++
+        val match = findMatchingLiveNode(locator, requireEditable = false)
+            ?: throw IllegalStateException("Node '${locator.summary.nodeId}' is no longer on screen. Call screen_read_tree again.")
+        val matched = match.node
+        try {
+            ensureNotNewlySensitive(
+                action = "screen_tap",
+                cached = locator.summary,
+                live = match.liveSummary,
+                rootPackageName = match.rootPackageName,
+            )
+            var target: AccessibilityNodeInfo? = matched
+            var clicked = false
+            var depth = 0
+            while (target != null && depth < 4) {
+                if (target.isClickable) {
+                    clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    break
                 }
-                if (target != null && target !== matched) safeRecycle(target)
-                if (clicked) {
-                    return "Tapped ${locator.summary.nodeId} (${locator.summary.className.substringAfterLast('.')})."
-                }
-            } finally {
-                safeRecycle(matched)
+                val parent = target.parent
+                if (target !== matched) safeRecycle(target)
+                target = parent
+                depth++
             }
-        }
+            if (target != null && target !== matched) safeRecycle(target)
+            if (clicked) {
+                return "Tapped ${locator.summary.nodeId} (${locator.summary.className.substringAfterLast('.')})."
+            }
 
-        val ok = dispatchTapGesture(locator.centerX, locator.centerY)
-        return if (ok) {
-            "Tapped ${locator.summary.nodeId} at (${locator.centerX.toInt()}, ${locator.centerY.toInt()})."
-        } else {
-            throw IllegalStateException("Failed to tap ${locator.summary.nodeId}.")
+            // Only fall back to a coordinate tap gesture when the live node was verified
+            // on screen and ACTION_CLICK did not succeed (e.g. non-clickable visual target).
+            val ok = dispatchTapGesture(locator.centerX, locator.centerY)
+            return if (ok) {
+                "Tapped ${locator.summary.nodeId} at (${locator.centerX.toInt()}, ${locator.centerY.toInt()})."
+            } else {
+                throw IllegalStateException("Failed to tap ${locator.summary.nodeId}.")
+            }
+        } finally {
+            safeRecycle(matched)
         }
     }
 
     fun typeIntoNode(nodeId: String, text: String): String {
         val locator = cachedNodes[nodeId]
             ?: throw IllegalArgumentException("Unknown node_id '$nodeId'. Call screen_read_tree first.")
-        val matched = findMatchingLiveNode(locator, requireEditable = true)
+        val match = findMatchingLiveNode(locator, requireEditable = true)
             ?: throw IllegalStateException("Editable node '${locator.summary.nodeId}' is no longer on screen. Call screen_read_tree again.")
+        val matched = match.node
         try {
+            ensureNotNewlySensitive(
+                action = "screen_type",
+                cached = locator.summary,
+                live = match.liveSummary,
+                rootPackageName = match.rootPackageName,
+                typedText = text,
+            )
             matched.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -181,7 +226,7 @@ class AgyntAccessibilityService : AccessibilityService() {
             if (!ok) {
                 throw IllegalStateException("Failed to set text on ${locator.summary.nodeId}.")
             }
-            val label = if (locator.summary.password) "[PASSWORD]" else "${text.length} character(s)"
+            val label = if (match.liveSummary.password) "[PASSWORD]" else "${text.length} character(s)"
             return "Entered $label into ${locator.summary.nodeId}."
         } finally {
             safeRecycle(matched)
@@ -215,31 +260,79 @@ class AgyntAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun ensureNotNewlySensitive(
+        action: String,
+        cached: UiNodeSummary,
+        live: UiNodeSummary,
+        rootPackageName: String,
+        typedText: String? = null,
+    ) {
+        val cachedCheck = SensitiveUiActionDetector.inspect(action, cached, typedText = typedText)
+        val liveNodeCheck = SensitiveUiActionDetector.inspect(action, live, typedText = typedText)
+        val liveWindowCheck = if (rootPackageName.isNotBlank()) {
+            SensitiveUiActionDetector.inspect(action, live, typedText = typedText, targetPackage = rootPackageName)
+        } else {
+            liveNodeCheck
+        }
+        val effectiveLiveCheck = if (liveNodeCheck.isSensitive) liveNodeCheck else liveWindowCheck
+        if (!cachedCheck.isSensitive && effectiveLiveCheck.isSensitive) {
+            throw IllegalStateException(
+                "Target node '${cached.nodeId}' is now sensitive (${effectiveLiveCheck.reason ?: "sensitive UI"}). Call screen_read_tree again.",
+            )
+        }
+    }
+
     private fun findMatchingLiveNode(
         locator: CachedNodeLocator,
         requireEditable: Boolean,
-    ): AccessibilityNodeInfo? {
+    ): LiveNodeMatch? {
         val root = rootInActiveWindow ?: return null
+        val rootPkg = root.packageName?.toString().orEmpty()
+        val expectedWindowPkg = locator.windowPackageName.ifBlank { locator.summary.packageName }
+        if (rootPkg != expectedWindowPkg) {
+            safeRecycle(root)
+            return null
+        }
+
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         val rect = Rect()
-        var found: AccessibilityNodeInfo? = null
+        var found: LiveNodeMatch? = null
         var visited = 0
 
         while (queue.isNotEmpty() && visited < 400) {
             val node = queue.removeFirst()
             visited++
             node.getBoundsInScreen(rect)
-            val classMatches = locator.summary.className.isBlank() ||
-                node.className?.toString() == locator.summary.className
+            val nodePkg = node.packageName?.toString().orEmpty().ifBlank { rootPkg }
+            val packageMatches = nodePkg == locator.summary.packageName
+            val classMatches = node.className?.toString().orEmpty() == locator.summary.className
             val boundsMatch = rect == locator.bounds
             val editableOk = !requireEditable || node.isEditable
-            val textOk = locator.summary.password ||
-                locator.summary.text.isBlank() ||
-                node.text?.toString() == locator.summary.text
+            val passwordMatches = node.isPassword == locator.summary.password
+            val liveDesc = node.contentDescription?.toString().orEmpty()
+            val descMatches = liveDesc == locator.summary.contentDescription
+            val liveText = if (node.isPassword) "" else node.text?.toString().orEmpty()
+            val textMatches = liveText == locator.summary.text
 
-            if (classMatches && boundsMatch && editableOk && textOk) {
-                found = node
+            if (packageMatches && classMatches && boundsMatch && editableOk && passwordMatches && descMatches && textMatches) {
+                val liveSummary = UiNodeSummary(
+                    nodeId = locator.summary.nodeId,
+                    className = node.className?.toString().orEmpty(),
+                    text = liveText,
+                    contentDescription = liveDesc,
+                    packageName = nodePkg,
+                    clickable = node.isClickable,
+                    editable = node.isEditable,
+                    scrollable = node.isScrollable,
+                    password = node.isPassword,
+                    bounds = "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]",
+                )
+                found = LiveNodeMatch(
+                    node = node,
+                    liveSummary = liveSummary,
+                    rootPackageName = rootPkg,
+                )
                 break
             }
 

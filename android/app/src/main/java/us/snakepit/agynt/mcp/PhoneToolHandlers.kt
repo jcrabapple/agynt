@@ -441,6 +441,17 @@ class PhoneToolRegistry(
                     if (!approve("screen_tap", "Tap on screen", summary, args, allowSavedRule = !check.isSensitive)) {
                         return denied()
                     }
+                    val liveNodeAfterApproval = backend.screenDescribeNode(nodeId)
+                    if (node != null && liveNodeAfterApproval == null) {
+                        return PhoneToolResult("Node '$nodeId' is no longer on screen. Call screen_read_tree again.", isError = true)
+                    }
+                    val liveCheck = SensitiveUiActionDetector.inspect("screen_tap", liveNodeAfterApproval)
+                    if (!check.isSensitive && liveCheck.isSensitive) {
+                        return PhoneToolResult(
+                            "Target node '$nodeId' is now sensitive (${liveCheck.reason ?: "sensitive UI"}). Call screen_read_tree again.",
+                            isError = true,
+                        )
+                    }
                     PhoneToolResult(backend.screenTap(nodeId))
                 }
                 "screen_type" -> {
@@ -484,6 +495,17 @@ class PhoneToolRegistry(
                         )
                     ) {
                         return denied()
+                    }
+                    val liveNodeAfterApproval = backend.screenDescribeNode(nodeId)
+                    if (node != null && liveNodeAfterApproval == null) {
+                        return PhoneToolResult("Editable node '$nodeId' is no longer on screen. Call screen_read_tree again.", isError = true)
+                    }
+                    val liveCheck = SensitiveUiActionDetector.inspect("screen_type", liveNodeAfterApproval, typedText = text)
+                    if (!check.isSensitive && liveCheck.isSensitive) {
+                        return PhoneToolResult(
+                            "Target node '$nodeId' is now sensitive (${liveCheck.reason ?: "sensitive UI"}). Call screen_read_tree again.",
+                            isError = true,
+                        )
                     }
                     PhoneToolResult(backend.screenType(nodeId, text))
                 }
