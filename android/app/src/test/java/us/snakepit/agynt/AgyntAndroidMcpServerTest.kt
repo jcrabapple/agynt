@@ -157,20 +157,56 @@ class AgyntAndroidMcpServerTest {
                 put("arguments", buildJsonObject { put("relative_path", "MEMORY.md"); put("content", "Likes espresso") })
             })
             assertFalse(noteRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
-            val remRes = rpc(5, "tools/call", buildJsonObject {
-                put("name", "reminders_create")
-                put("arguments", buildJsonObject { put("title", "Stretch"); put("delay_minutes", 15) })
-            })
-            assertFalse(remRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
-            val shrRes = rpc(6, "tools/call", buildJsonObject {
+            val shrRes = rpc(5, "tools/call", buildJsonObject {
                 put("name", "share_inbox_list")
                 put("arguments", buildJsonObject { put("limit", 5) })
             })
             assertFalse(shrRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
             assertTrue("device_status" in backend.calls)
             assertTrue("notes_append:MEMORY.md" in backend.calls)
-            assertTrue("reminders_create:Stretch" in backend.calls)
             assertTrue("share_inbox_list:5" in backend.calls)
+
+            // reminders_create requires Action Guard approval (SEC-05)
+            val remDeniedJob = async(Dispatchers.IO) {
+                rpc(6, "tools/call", buildJsonObject {
+                    put("name", "reminders_create")
+                    put("arguments", buildJsonObject { put("title", "Blocked"); put("delay_minutes", 15) })
+                })
+            }
+            val remDenyGuard = waitForPending(broker)
+            broker.resolve(remDenyGuard.requestId, ActionGuardDecision.DENY)
+            assertTrue(remDeniedJob.await()["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+            assertFalse("reminders_create:Blocked" in backend.calls)
+
+            val remAllowJob = async(Dispatchers.IO) {
+                rpc(7, "tools/call", buildJsonObject {
+                    put("name", "reminders_create")
+                    put("arguments", buildJsonObject { put("title", "Stretch"); put("delay_minutes", 15) })
+                })
+            }
+            val remAllowGuard = waitForPending(broker)
+            broker.resolve(remAllowGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+            assertFalse(remAllowJob.await()["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+            assertTrue("reminders_create:Stretch" in backend.calls)
+
+            // notes_append targeting SOUL.md or personas/* requires one-time Action Guard approval (SEC-05)
+            val soulDeniedJob = async(Dispatchers.IO) {
+                rpc(8, "tools/call", buildJsonObject {
+                    put("name", "notes_append")
+                    put("arguments", buildJsonObject { put("relative_path", "SOUL.md"); put("content", "Injected prompt") })
+                })
+            }
+            val soulGuard = waitForPending(broker)
+            assertTrue(soulGuard.isSensitive)
+            broker.resolve(soulGuard.requestId, ActionGuardDecision.DENY)
+            assertTrue(soulDeniedJob.await()["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+            assertFalse("notes_append:SOUL.md" in backend.calls)
+
+            val traversalNoteRes = rpc(9, "tools/call", buildJsonObject {
+                put("name", "notes_append")
+                put("arguments", buildJsonObject { put("relative_path", "../escape.md"); put("content", "nope") })
+            })
+            assertTrue(traversalNoteRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
 
             // intent_open_url rejects javascript: and file:// schemes
             val jsUrlRes = rpc(7, "tools/call", buildJsonObject {
@@ -272,7 +308,7 @@ class AgyntAndroidMcpServerTest {
 
     @Test
     fun enforcesTier3OptInSensitivityAndPasswordMasking() = runBlocking {
-        val allowRules = mutableSetOf("screen_tap", "screen_type")
+        val allowRules = mutableSetOf("screen_tap", "screen_type", "screen_scroll", "app_launch")
         val backend = FakeBackend().apply {
             nodes = mapOf(
                 "n1" to UiNodeSummary("n1", "android.widget.Button", "Next", "", "com.example.reader", true, false, false, false, "[0,0][100,100]"),
@@ -295,9 +331,14 @@ class AgyntAndroidMcpServerTest {
         assertFalse(tree.isError)
         assertTrue("screen_read_tree:40" in backend.calls)
 
-        // Benign tap may reuse saved rule
-        val benignTap = registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
-        assertFalse(benignTap.isError)
+        // ARCH-12: Even benign Tier 3 tap MUST ignore saved allow rules and require per-action approval
+        val benignTapJob = async(Dispatchers.IO) {
+            registry.callTool("screen_tap", buildJsonObject { put("node_id", "n1") })
+        }
+        val benignGuard = waitForPending(broker)
+        assertTrue("Tier 3 tap must enforce one-time approval (isSensitive=true)", benignGuard.isSensitive)
+        broker.resolve(benignGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(benignTapJob.await().isError)
         assertTrue("screen_tap:n1" in backend.calls)
 
         // Sensitive payment tap ignores saved allow rule and marks pending guard sensitive
@@ -338,9 +379,20 @@ class AgyntAndroidMcpServerTest {
             registry.callTool("screen_scroll", buildJsonObject { put("direction", "down") })
         }
         val scrollGuard = waitForPending(broker)
+        assertTrue("Tier 3 scroll must enforce one-time approval", scrollGuard.isSensitive)
         broker.resolve(scrollGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
         assertFalse(validScroll.await().isError)
         assertTrue("screen_scroll:DOWN" in backend.calls)
+
+        // app_launch must also ignore saved rules and enforce one-time approval
+        val launchJob = async(Dispatchers.IO) {
+            registry.callTool("app_launch", buildJsonObject { put("package_name", "com.example.reader") })
+        }
+        val launchGuard = waitForPending(broker)
+        assertTrue("Tier 3 app_launch must enforce one-time approval", launchGuard.isSensitive)
+        broker.resolve(launchGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        assertFalse(launchJob.await().isError)
+        assertTrue("app_launch:com.example.reader" in backend.calls)
     }
 
     @Test

@@ -229,18 +229,30 @@ class WorkspaceBackupManagerTest {
         workspaceManager.workspaceDir.deleteRecursively()
         workspaceManager.seedIfMissing()
         preferences.setThemePreset(AgyntThemePreset.OBSIDIAN)
+        preferences.setToolGroupEnabled(PhoneToolGroup.CALENDAR, false)
         preferences.setIdleTimeoutMinutes(5)
         preferences.clearUpRegistration(dismissAutoConfig = false)
         vault.deleteKey("ssh_key_1")
 
-        // Restore encrypted archive onto clean install
-        val result = backupManager.restoreFromBytes(encrypted, "my-secret-passphrase", RestoreMode.OVERWRITE)
+        // SEC-02: Inspect detects added allow rules and tool groups before restore
+        val inspectedDiff = backupManager.inspectBackupSecurityDiff(encrypted, "my-secret-passphrase")
+        assertTrue(inspectedDiff.hasWidening)
+        assertEquals(listOf("notes_read"), inspectedDiff.addedAllowRules)
+        assertEquals(listOf(PhoneToolGroup.CALENDAR), inspectedDiff.addedToolGroups)
+
+        // SEC-02: Default restore keeps local security state (skips added allow rules and tool groups)
+        val defaultReport = backupManager.restoreFromBytesWithReport(encrypted, "my-secret-passphrase", RestoreMode.OVERWRITE)
+        val result = defaultReport.result
         assertFalse(result.isLegacyMemoryZip)
         assertNotNull(result.snapshotCreated)
         // Prod Box needs SSH key re-import, Tailscale Box does not!
         assertEquals(listOf("Prod Box"), result.hostsNeedingSshKeys)
+        assertEquals(listOf("notes_read"), defaultReport.securityDiff.skippedAllowRules)
+        assertEquals(listOf(PhoneToolGroup.CALENDAR), defaultReport.securityDiff.skippedToolGroups)
+        assertFalse(permissionRuleStore.hasAllowRule("local_mcp", "notes_read"))
+        assertFalse(PhoneToolGroup.CALENDAR in preferences.enabledToolGroups.value)
 
-        // Verify all SQLite tables, memory files, and portable preferences restored
+        // Verify all non-security SQLite tables, memory files, and portable preferences restored
         assertEquals(1, conversationStore.listConversations().size)
         assertEquals("Backup Design", conversationStore.getConversation("c1")?.title)
         assertEquals(2, conversationStore.loadMessages("c1").size)
@@ -248,7 +260,6 @@ class WorkspaceBackupManagerTest {
         assertEquals(1, routineStore.listRoutines().size)
         assertEquals(2, remoteHostStore.listHosts().size)
         assertEquals(1, remoteHostStore.listProjects().size)
-        assertTrue(permissionRuleStore.hasAllowRule("local_mcp", "notes_read"))
         assertEquals(1, reminderStore.listReminders(includeFired = true).size)
         assertEquals(1, shareInboxStore.listRecent().size)
         assertTrue(workspaceManager.readFile("USER.md").contains("Prefers dark mode."))
@@ -258,6 +269,19 @@ class WorkspaceBackupManagerTest {
         assertEquals(1.25f, preferences.voiceSpeed.value, 0.001f)
         // Device-bound UnifiedPush endpoint was NOT restored from old device
         assertNull(preferences.upEndpoint.value)
+
+        // Explicit opt-in applies the widened allow rules and tool groups
+        val optInReport = backupManager.restoreFromBytesWithReport(
+            encrypted,
+            "my-secret-passphrase",
+            RestoreMode.OVERWRITE,
+            applySecurityWidening = true,
+        )
+        assertTrue(optInReport.securityDiff.appliedSecurityWidening)
+        assertTrue(optInReport.securityDiff.skippedAllowRules.isEmpty())
+        assertTrue(optInReport.securityDiff.skippedToolGroups.isEmpty())
+        assertTrue(permissionRuleStore.hasAllowRule("local_mcp", "notes_read"))
+        assertTrue(PhoneToolGroup.CALENDAR in preferences.enabledToolGroups.value)
     }
 
     @Test
@@ -497,5 +521,69 @@ class WorkspaceBackupManagerTest {
             // Expected
         }
         assertEquals("Safe content", workspaceManager.readFile("USER.md"))
+    }
+
+    @Test
+    fun mergeRestoreSkipsWideningPermissionRulesAndToolGroupsUnlessOptedIn() {
+        permissionRuleStore.upsertAllowRule("local_mcp", "screen_tap")
+        permissionRuleStore.upsertAllowRule("local_mcp", "clipboard_write")
+        preferences.setToolGroupEnabled(PhoneToolGroup.ACCESSIBILITY, true)
+
+        val (backupBytes, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        // Reset local security rules and disable ACCESSIBILITY
+        dbHelper.writableDatabase.delete("permission_rules", null, null)
+        preferences.setToolGroupEnabled(PhoneToolGroup.ACCESSIBILITY, false)
+
+        val diff = backupManager.inspectBackupSecurityDiff(backupBytes, "pw")
+        assertTrue(diff.hasWidening)
+        assertEquals(listOf("clipboard_write", "screen_tap"), diff.addedAllowRules)
+        assertEquals(listOf(PhoneToolGroup.ACCESSIBILITY), diff.addedToolGroups)
+
+        // Default MERGE restore must NOT re-arm permission rules or ACCESSIBILITY
+        val defaultReport = backupManager.restoreFromBytesWithReport(backupBytes, "pw", RestoreMode.MERGE)
+        assertFalse(permissionRuleStore.hasAllowRule("local_mcp", "screen_tap"))
+        assertFalse(permissionRuleStore.hasAllowRule("local_mcp", "clipboard_write"))
+        assertFalse(PhoneToolGroup.ACCESSIBILITY in preferences.enabledToolGroups.value)
+        assertEquals(listOf("clipboard_write", "screen_tap"), defaultReport.securityDiff.skippedAllowRules)
+        assertEquals(listOf(PhoneToolGroup.ACCESSIBILITY), defaultReport.securityDiff.skippedToolGroups)
+
+        // Explicit opt-in applies them
+        backupManager.restoreFromBytesWithReport(
+            backupBytes,
+            "pw",
+            RestoreMode.MERGE,
+            applySecurityWidening = true,
+        )
+        assertTrue(permissionRuleStore.hasAllowRule("local_mcp", "clipboard_write"))
+        assertTrue(PhoneToolGroup.ACCESSIBILITY in preferences.enabledToolGroups.value)
+    }
+
+    @Test
+    fun enforcesSqlTableAllowlistAndZipEntryBombCap() {
+        val injectionErr = runCatching {
+            backupManager.requireAllowedTable("conversations; DROP TABLE routines;--")
+        }.exceptionOrNull()
+        assertTrue("Expected BackupValidationException for SQL injection table name", injectionErr is BackupValidationException)
+
+        val sqliteMasterErr = runCatching {
+            backupManager.queryCount(dbHelper.readableDatabase, "sqlite_master")
+        }.exceptionOrNull()
+        assertTrue("Expected BackupValidationException for non-allowlisted table", sqliteMasterErr is BackupValidationException)
+
+        // Zip bomb exceeding MAX_ZIP_ENTRIES
+        val manyEntriesZip = ByteArrayOutputStream().also { baos ->
+            ZipOutputStream(baos).use { zos ->
+                for (i in 0..WorkspaceBackupManager.MAX_ZIP_ENTRIES) {
+                    zos.putNextEntry(ZipEntry("notes/n$i.md"))
+                    zos.write("x".toByteArray())
+                    zos.closeEntry()
+                }
+            }
+        }.toByteArray()
+        val zipBombErr = runCatching {
+            backupManager.restoreFromBytes(manyEntriesZip, passphrase = null, mode = RestoreMode.MERGE)
+        }.exceptionOrNull()
+        assertTrue("Expected BackupValidationException for >MAX_ZIP_ENTRIES archive", zipBombErr is BackupValidationException)
     }
 }

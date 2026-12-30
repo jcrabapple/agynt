@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +70,8 @@ import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.backup.SnapshotMetadata
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupSummary
+import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -76,6 +79,16 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+data class RestoreSecurityReview(
+    val sourceLabel: String,
+    val mode: RestoreMode,
+    val addedAllowRules: List<String>,
+    val addedToolGroups: List<PhoneToolGroup>,
+    val onConfirmKeepLocal: () -> Unit,
+    val onConfirmApplySecurity: () -> Unit,
+    val onCancel: () -> Unit,
+)
 
 data class BackupUiState(
     val summary: WorkspaceBackupSummary = WorkspaceBackupSummary(),
@@ -94,6 +107,8 @@ data class BackupUiState(
     val busy: Boolean = false,
     val busyLabel: String? = null,
     val hostsNeedingSshKeys: List<String> = emptyList(),
+    val pendingSecurityReview: RestoreSecurityReview? = null,
+    val lastSkippedSecurityNotice: String? = null,
 ) {
     val isWebDavConfigured: Boolean
         get() = webdavServerUrl.isNotBlank() && webdavUsername.isNotBlank() && hasWebdavPassword
@@ -364,6 +379,30 @@ fun BackupSyncCard(
             }
         }
 
+        if (!state.lastSkippedSecurityNotice.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.signalAmberDim)
+                    .padding(12.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = colors.signalAmber,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = state.lastSkippedSecurityNotice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalAmber,
+                )
+            }
+        }
+
         // 5. Subtle Raised Pre-restore Snapshot Row
         val latestSnapshot = state.snapshots.firstOrNull()
         Row(
@@ -503,6 +542,11 @@ fun BackupSyncCard(
             },
             onDismiss = { showRollbackDialog = false },
         )
+    }
+
+    // ── Backup Security Diff Review Dialog (SEC-02) ─────────────────────────
+    state.pendingSecurityReview?.let { review ->
+        RestoreSecurityReviewDialog(review = review)
     }
 
     // ── Post-Restore SSH Keys Notice ────────────────────────────────────────
@@ -1094,6 +1138,72 @@ private fun RollbackSnapshotDialog(
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun RestoreSecurityReviewDialog(review: RestoreSecurityReview) {
+    val colors = AgyntTheme.colors
+    val modeLabel = if (review.mode == RestoreMode.OVERWRITE) "Overwrite" else "Merge"
+    AlertDialog(
+        onDismissRequest = review.onCancel,
+        title = { Text("Review Security Changes") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Backup \"${review.sourceLabel}\" ($modeLabel) includes permission changes that widen tool access:",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+                if (review.addedToolGroups.isNotEmpty()) {
+                    Text(
+                        text = "• Tool groups to enable (${review.addedToolGroups.size}): ${review.addedToolGroups.joinToString(", ") { it.label }}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+                if (review.addedAllowRules.isNotEmpty()) {
+                    val ruleLabels = review.addedAllowRules.joinToString(", ") {
+                        PhoneToolRegistry.displayNameForTool(it)
+                    }
+                    Text(
+                        text = "• Auto-allow rules to add (${review.addedAllowRules.size}): $ruleLabels",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+                Text(
+                    text = "Keep your current local security settings unless you trust the source of this backup.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkMuted,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = review.onConfirmKeepLocal,
+                shape = AgyntShapes.pill,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Keep Local Rules")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = review.onCancel,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+                TextButton(
+                    onClick = review.onConfirmApplySecurity,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Apply Rules", color = colors.signalAmber)
+                }
             }
         },
     )
