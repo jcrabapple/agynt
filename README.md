@@ -151,7 +151,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - **Wave 2 (Runtime, Voice & ACP):** Background voice teardown + audio focus management, `AgyAuthFlow` generation/timeout guards, single-flight `ProotRuntimeManager` bootstrap mutex, host-keyed SSH pool with bounded stderr, cancellable `NtfyPushSubscriber` OkHttp calls, `CloudRemoteAgentTransport` real `conversation_id` continuity, and `AcpSessionController` FIFO prompt queue + truthful client capabilities + `sessionId` filtering.
 - **Wave 3 (Security & Isolation):** Persona-scoped loopback MCP routing, unconditional mandatory one-time approval for Tier 3 Accessibility tools, backup restore security-widening review diff, and hardened archive containment + `SecretRedactor`.
 - **Wave 4 (UX & Accessibility):** Honest OS Accessibility status, Merge-default confirmed remote restore, Undo/confirm deletes, credential forget controls, `rememberSaveable` form drafts, 320dp two-row composer, WCAG `>= 3:1` `controlOutline`, and 48dp weekday targets.
-- **Wave 5 (Architecture & Release Hygiene):** `AgyntViewModel` split into 7 domain coordinators (`ui/controllers/`), `SavedStateHandle` process-death restoration, `DetachedSshAcpTransport`, `>= 600.dp` `NavigationRail` + two-pane adaptive layout, shared `SharedClients` (`OkHttpClient` + `Json`), memoized `PersonaStore` seeding, dead-code/non-null-assertion cleanup, hardened release/fetch scripts, and SQLite `SCHEMA_VERSION = 6`.
+- **Wave 5 (Architecture & Release Hygiene):** `AgyntViewModel` split into 7 domain coordinators (`ui/controllers/`), `SavedStateHandle` process-death restoration, `DetachedSshTurnCoordinator` (coordinator for detached `agy server` turns, distinct from `AcpTransport` adapters), `>= 600.dp` `NavigationRail` + two-pane adaptive layout, shared `SharedClients` (`OkHttpClient` + `Json`), memoized `PersonaStore` seeding, dead-code/non-null-assertion cleanup, hardened release/fetch scripts, and SQLite `SCHEMA_VERSION = 6`.
 
 ---
 
@@ -164,7 +164,7 @@ All application code lives under `android/app/src/main/java/us/snakepit/agynt/`:
 | `acp/` | Unified `AcpTransport` interface, `AcpSessionController` JSON-RPC 2.0 state machine, `LocalProotAcpTransport`, `CloudRemoteAgentTransport` (`stream-json` parser) |
 | `accessibility/` | Opt-in Tier 3 `AgyntAccessibilityService`, `AccessibilityTreeFormatter`, `SensitiveUiActionDetector`, `AndroidPackageNameValidator` |
 | `backup/` | `WorkspaceBackupManager` (Argon2id + ChaCha20-Poly1305 encrypted `.agyntbak` snapshots & security diff), `WebDavClient`, `BackupSyncService` / `BackupSyncScheduler` |
-| `data/` | `AgyntDbHelper` (SQLite WAL `SCHEMA_VERSION = 6`), `ConversationStore`, `PersonaStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `McpServerStore`, `AgyntPreferences`, `SharedClients` |
+| `data/` | `AgyntDbHelper` (SQLite WAL `SCHEMA_VERSION = 7`), `ConversationStore`, `PersonaStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `McpServerStore`, `AgyntPreferences`, `SharedClients` |
 | `mcp/` | Loopback `AgyntAndroidMcpServer` (`127.0.0.1:0`, 256-bit Bearer token), `McpConfigRegistrar`, `ActionGuardBroker`, `PhoneToolRegistry`, `AndroidPhoneToolBackend` |
 | `memory/` | `AssistantWorkspaceManager` (`/root/agynt/` seeding, search, symlink-safe editing, zip export/import) |
 | `runtime/` | `ProotRuntimeManager`, `ProotCommandBuilder`, `TarXzExtractor`, `AgyAuthFlow`, `AgyCliContract`, `SecretRedactor`, `AgyQuotaParser`, `IdleProcessReaper` |

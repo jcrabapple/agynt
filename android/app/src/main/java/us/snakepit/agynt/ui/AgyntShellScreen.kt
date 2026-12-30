@@ -234,7 +234,8 @@ fun ExportChatRoute(
 internal val TABLET_RAIL_MIN_WIDTH_DP = 600.dp
 internal val TABLET_CONTENT_MAX_WIDTH_DP = 840.dp
 
-internal fun shouldUseNavigationRail(maxWidthDp: Float): Boolean = maxWidthDp >= 600f
+internal fun shouldUseNavigationRail(maxWidthDp: Float): Boolean =
+    maxWidthDp >= TABLET_RAIL_MIN_WIDTH_DP.value
 
 @Composable
 fun AgyntShellRoute(

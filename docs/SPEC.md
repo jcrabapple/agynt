@@ -88,7 +88,7 @@ interface AcpTransport {
 
 Three concrete implementations share the exact same `AcpSessionController` (JSON-RPC 2.0 request/response correlation, streaming text/thought deltas, tool call cards, permission broker, elicitation broker, FIFO follow-up queue):
 1. **`LocalProotAcpTransport`**: Spawns `libproot.so ... /root/.local/bin/agy acp --stdio --agent agynt` via `ProcessBuilder` with an allowlisted environment.
-2. **`SshExecAcpTransport`**: Opens an SSH `exec` channel via `JSch` (`com.github.mwiede:jsch`) running `cd <shell-quoted-cwd> && agy acp --stdio` (with optional `--add-dir` / `--agent`). (`DetachedSshAcpTransport` adapts detached `agy server` turns onto the same `AcpTransport` contract.)
+2. **`SshExecAcpTransport`**: Opens an SSH `exec` channel via `JSch` (`com.github.mwiede:jsch`) running `cd <shell-quoted-cwd> && agy acp --stdio` (with optional `--add-dir` / `--agent`). (`DetachedSshTurnCoordinator` is a dedicated coordinator, not an `AcpTransport` adapter, that manages detached `agy server` turns alongside the SSH transport.)
 3. **`CloudRemoteAgentTransport`** *(Wave 5)*: Runs local `proot` `agy -p --remote-agent --input-format stream-json --output-format stream-json` (or `agy acp` if Google adds `--remote-agent` support to ACP), adapting stream-json events into the same session timeline model.
 
 ### D4 — Dual Modes & Conversational Handoff

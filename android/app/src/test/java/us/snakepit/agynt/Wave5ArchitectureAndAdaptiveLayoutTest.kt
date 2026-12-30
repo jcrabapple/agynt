@@ -295,6 +295,30 @@ class Wave5ArchitectureAndAdaptiveLayoutTest {
 
         // Simulate process death recreation: serialize SavedStateHandle keys into a fresh SavedStateHandle.
         val snapshotMap = firstHandle.keys().associateWith { key -> firstHandle.get<Any?>(key) }
+        val allowedSafeKeys = setOf(
+            AgyntViewModel.STATE_SELECTED_TAB,
+            AgyntViewModel.STATE_SELECTED_MIND_SECTION,
+            AgyntViewModel.STATE_ACTIVE_CONVERSATION_ID,
+            AgyntViewModel.STATE_ACTIVE_CONVERSATION_MODE,
+            AgyntViewModel.STATE_ACTIVE_HOST_ID,
+            AgyntViewModel.STATE_ACTIVE_HOST_LABEL,
+            AgyntViewModel.STATE_ACTIVE_WORKSPACE_PATH,
+            AgyntViewModel.STATE_ACTIVE_ATTACH_MODE,
+            AgyntViewModel.STATE_ACTIVE_PERSONA_SLUG,
+            AgyntViewModel.STATE_ACTIVE_DRAFT,
+            AgyntViewModel.STATE_CHAT_MODE_FILTER,
+            AgyntViewModel.STATE_CHAT_SEARCH_QUERY,
+            AgyntViewModel.STATE_PENDING_SHARE_ID,
+        )
+        assertTrue("Expected non-empty SavedStateHandle keys", snapshotMap.keys.isNotEmpty())
+        assertTrue(
+            "SavedStateHandle keys must be strictly a subset of known-safe non-secret agynt_* allowlist; unexpected=${snapshotMap.keys - allowedSafeKeys}",
+            allowedSafeKeys.containsAll(snapshotMap.keys),
+        )
+        assertTrue(
+            "Every SavedStateHandle key must start with agynt_; found=${snapshotMap.keys}",
+            snapshotMap.keys.all { it.startsWith("agynt_") },
+        )
         val recreatedHandle = SavedStateHandle(snapshotMap)
         val init2Done = CountDownLatch(1)
         AgyntWidgets.onRefreshAll = { init2Done.countDown() }
