@@ -2,7 +2,7 @@
 
 A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** `v0.1.0` — Waves 0–6 complete (61/61 JVM & Robolectric unit tests passing, R8 release build verified)  
+> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening complete (418/418 JVM & Robolectric unit tests passing across 74 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
 > **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
 > **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
@@ -120,7 +120,7 @@ Agynt is built to stay strictly within Section 6 of the Google Antigravity Addit
 - **JDK 21** (`JAVA_HOME` pointing to your JDK 21 install)
 - **Android SDK** (`ANDROID_HOME` configured; `compileSdk 37.2`, `targetSdk 36`, `minSdk 26`)
 - **`adb`** and an `arm64-v8a` Android device (or `x86_64` emulator) for on-device smoke testing
-- Optional: `curl`, `ar`, `tar`, and `readelf` if re-running `scripts/fetch_proot_libs.sh`
+- Optional: `curl`, `ar`, `tar`, `readelf`, and `sha256sum` if re-running `scripts/fetch_proot_libs.sh` (or `--verify-local` to verify the committed `jniLibs` checksums offline)
 
 ### Build, Test & Verify from a Clean Checkout
 
@@ -137,13 +137,21 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Expected Verification Output
-- Gradle builds cleanly with **0 Kotlin compiler warnings** and `testDebugUnitTest` passing all 24 suites (`61/61` tests).
-- `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 Termux `proot` libs + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
+- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **74 suites (`418/418` tests)** with **0** background `OutOfMemoryError` failures.
+- `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 required Termux `proot` libs for `arm64-v8a` & `x86_64` + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
 - R8-shrunk `app-release.apk` is `~4.9 MB` (debug APK is `~27 MB`).
 
-### Native `proot` Libraries & Release Signing
-- Pre-fetched Termux native libraries (`libproot.so`, `libproot-loader.so`, `libtalloc.so`, `libandroid-shmem.so` for `arm64-v8a` and `x86_64`) live in `android/app/src/main/jniLibs/` and can be reproduced anytime via `./scripts/fetch_proot_libs.sh`.
+### Native `proot` Libraries, F-Droid Status & Release Signing
+- Pre-fetched Termux native libraries (`libproot.so`, `libproot-loader.so`, `libtalloc.so`, `libandroid-shmem.so` for `arm64-v8a` and `x86_64`) are tracked in `android/app/src/main/jniLibs/` and SHA-256 verified via `./scripts/fetch_proot_libs.sh` (`--verify-local` verifies the committed binaries offline).
+- **F-Droid inclusion blocker:** Official F-Droid builds forbid prebuilt `.so` binaries committed in git. Submitting Agynt to F-Droid requires removing the tracked `android/app/src/main/jniLibs/*.so` blobs (or stripping them in `prebuild:`) and adding an Android NDK `srclibs:` + `build:` recipe in `metadata/us.snakepit.agynt.yml` to compile `libtalloc`, `proot` (`+ loader`), and `libandroid-shmem` from upstream source. Until then, GitHub Releases / sideload APKs are the primary distribution channel.
 - Release signing config is loaded **outside** the repository from `~/.config/agynt-signing/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). When absent, `assembleRelease` falls back to the local debug key for R8 build verification.
+
+### Hardening & Architecture Summary (Waves 1–5)
+- **Wave 1 (Data & Lifecycle):** Update-first SQLite transactions (`RemoteHostStore`), `appScope` teardown on `onCleared()`, Android 15+ `Service.onTimeout()` across all 3 FGS services, `MY_PACKAGE_REPLACED`/`TIMEZONE_CHANGED` alarm recovery, background `StrictMode`-clean startup initialization, and `:app:lintDebug` 0 errors.
+- **Wave 2 (Runtime, Voice & ACP):** Background voice teardown + audio focus management, `AgyAuthFlow` generation/timeout guards, single-flight `ProotRuntimeManager` bootstrap mutex, host-keyed SSH pool with bounded stderr, cancellable `NtfyPushSubscriber` OkHttp calls, `CloudRemoteAgentTransport` real `conversation_id` continuity, and `AcpSessionController` FIFO prompt queue + truthful client capabilities + `sessionId` filtering.
+- **Wave 3 (Security & Isolation):** Persona-scoped loopback MCP routing, unconditional mandatory one-time approval for Tier 3 Accessibility tools, backup restore security-widening review diff, and hardened archive containment + `SecretRedactor`.
+- **Wave 4 (UX & Accessibility):** Honest OS Accessibility status, Merge-default confirmed remote restore, Undo/confirm deletes, credential forget controls, `rememberSaveable` form drafts, 320dp two-row composer, WCAG `>= 3:1` `controlOutline`, and 48dp weekday targets.
+- **Wave 5 (Architecture & Release Hygiene):** `AgyntViewModel` split into 7 domain coordinators (`ui/controllers/`), `SavedStateHandle` process-death restoration, `DetachedSshAcpTransport`, `>= 600.dp` `NavigationRail` + two-pane adaptive layout, shared `SharedClients` (`OkHttpClient` + `Json`), memoized `PersonaStore` seeding, dead-code/non-null-assertion cleanup, hardened release/fetch scripts, and SQLite `SCHEMA_VERSION = 6`.
 
 ---
 
@@ -155,7 +163,8 @@ All application code lives under `android/app/src/main/java/us/snakepit/agynt/`:
 |---|---|
 | `acp/` | Unified `AcpTransport` interface, `AcpSessionController` JSON-RPC 2.0 state machine, `LocalProotAcpTransport`, `CloudRemoteAgentTransport` (`stream-json` parser) |
 | `accessibility/` | Opt-in Tier 3 `AgyntAccessibilityService`, `AccessibilityTreeFormatter`, `SensitiveUiActionDetector`, `AndroidPackageNameValidator` |
-| `data/` | `AgyntDbHelper` (SQLite WAL schema), `ConversationStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `AgyntPreferences` |
+| `backup/` | `WorkspaceBackupManager` (Argon2id + ChaCha20-Poly1305 encrypted `.agyntbak` snapshots & security diff), `WebDavClient`, `BackupSyncService` / `BackupSyncScheduler` |
+| `data/` | `AgyntDbHelper` (SQLite WAL `SCHEMA_VERSION = 6`), `ConversationStore`, `PersonaStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `McpServerStore`, `AgyntPreferences`, `SharedClients` |
 | `mcp/` | Loopback `AgyntAndroidMcpServer` (`127.0.0.1:0`, 256-bit Bearer token), `McpConfigRegistrar`, `ActionGuardBroker`, `PhoneToolRegistry`, `AndroidPhoneToolBackend` |
 | `memory/` | `AssistantWorkspaceManager` (`/root/agynt/` seeding, search, symlink-safe editing, zip export/import) |
 | `runtime/` | `ProotRuntimeManager`, `ProotCommandBuilder`, `TarXzExtractor`, `AgyAuthFlow`, `AgyCliContract`, `SecretRedactor`, `AgyQuotaParser`, `IdleProcessReaper` |
@@ -163,7 +172,7 @@ All application code lives under `android/app/src/main/java/us/snakepit/agynt/`:
 | `service/` | `AgyntSessionService`, `RoutineRunnerService` / `RoutineScheduler` / `RoutineSchedule`, `ReminderScheduler`, `NtfyPushSubscriber`, `UnifiedPushManager` / `UnifiedPushReceiver`, `AskAgyntTileService`, `ShareIntentParser`, `AgyntNotifications` |
 | `ssh/` | `SshClientManager` (JSch + TOFU pinning + 3-leg onboarding probe + SFTP + git diff + detached `agy server`), `SshExecAcpTransport`, `SshModels` |
 | `theme/` | Material 3 Expressive design tokens (`Color.kt`, `Type.kt`, `Shape.kt`, `Theme.kt`; `dynamicColor = false`) |
-| `ui/` | `OnboardingScreen`, `AgyntShellScreen`, `ChatsHubScreen`, `ChatConsoleScreen`, `ProjectsScreen`, `MindScreen`, `MarkdownContent`, `DiffViewer`, `VoiceModePanel`, `ShareIntakeSheet`, `AgyntViewModel` |
+| `ui/` | `OnboardingScreen`, `AgyntShellScreen` (`>=600.dp` `NavigationRail` + two-pane), `ChatsHubScreen`, `ChatConsoleScreen`, `ProjectsScreen`, `MindScreen`, `MarkdownContent`, `DiffViewer`, `VoiceModePanel`, `ShareIntakeSheet`, `AgyntViewModel` + `ui/controllers/` |
 | `voice/` | Two-way STT + streaming TTS engine with voice commands and barge-in |
 | `widget/` | `QuickAskWidgetProvider`, `ActiveTasksWidgetProvider`, `QuotaGaugeWidgetProvider` |
 
@@ -199,7 +208,7 @@ PRs and issues are welcome! Please keep these invariants intact:
 | [`DESIGN.md`](DESIGN.md) | Material 3 Expressive visual design system, Assistant vs. Project mode UX, onboarding flow, approval cards, and typography/color tokens. |
 | [`docs/PLAN.md`](docs/PLAN.md) | Phased delivery roadmap (`Wave 0` through `Wave 6`). |
 | [`fastlane/metadata/android/en-US/`](fastlane/metadata/android/en-US/) | F-Droid / store listing metadata. |
-| [`metadata/us.snakepit.agynt.yml`](metadata/us.snakepit.agynt.yml) | F-Droid build recipe draft. |
+| [`metadata/us.snakepit.agynt.yml`](metadata/us.snakepit.agynt.yml) | F-Droid metadata draft (documents prebuilt `jniLibs` source-build blocker). |
 
 ### Upstream Credits
 - `proot`, `libtalloc`, and `libandroid-shmem` binaries in `jniLibs/` are fetched from official [Termux](https://termux.dev/) packages via [`scripts/fetch_proot_libs.sh`](scripts/fetch_proot_libs.sh).

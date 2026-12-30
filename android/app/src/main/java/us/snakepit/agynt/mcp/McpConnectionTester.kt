@@ -1,6 +1,5 @@
 package us.snakepit.agynt.mcp
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -15,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import us.snakepit.agynt.data.McpTransport
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.ProcessResult
 import us.snakepit.agynt.runtime.SecretRedactor
 import java.io.BufferedReader
@@ -44,7 +44,7 @@ class McpConnectionTester(
     private val allowInsecureHttpForTest: Boolean = false,
     private val prootExecutableChecker: (executable: String) -> ProcessResult,
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = SharedClients.json
 
     fun test(config: ManagedMcpServerConfig): McpTestResult = when (config.transport) {
         McpTransport.STREAMABLE_HTTP -> testStreamableHttp(config)
@@ -477,7 +477,7 @@ class McpConnectionTester(
         private const val MAX_RESPONSE_BYTES = 1024 * 1024
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        fun defaultHttpClient(): OkHttpClient = SharedClients.okHttp.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)

@@ -21,7 +21,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -31,6 +30,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.ProotCommandBuilder
 import us.snakepit.agynt.runtime.ProotLaunchConfig
@@ -84,7 +84,7 @@ object CloudCommandBuilder {
  * supporting both `agy 1.6.5` nested envelopes and flat event objects.
  */
 object CloudStreamJsonParser {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = SharedClients.json
 
     fun parseLine(line: String): CloudStreamEvent? {
         val trimmed = line.trim()

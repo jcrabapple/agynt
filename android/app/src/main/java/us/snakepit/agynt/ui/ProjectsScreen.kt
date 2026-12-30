@@ -238,6 +238,7 @@ fun ProjectsScreen(
     onSetHostShareMemoryDefault: (String, Boolean) -> Unit = { _, _ -> },
     onSetCloudShareMemoryDefault: (Boolean) -> Unit = {},
     runningCloudConversationId: String? = null,
+    hostLatenciesMs: Map<String, Long> = emptyMap(),
 ) {
     val colors = AgyntTheme.colors
     var showAddHostSheet by rememberSaveable { mutableStateOf(false) }
@@ -360,6 +361,7 @@ fun ProjectsScreen(
                     hosts.forEach { host ->
                         RemoteHostCard(
                             host = host,
+                            latencyMs = hostLatenciesMs[host.hostId],
                             onBrowse = { onOpenFolderBrowser(host, host.defaultWorkspace) },
                             onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
                             onEdit = {
@@ -533,15 +535,26 @@ fun ProjectsScreen(
         }
 
         // Recent Project Chats
-        if (projectConversations.isNotEmpty()) {
+        if (projectConversations.isNotEmpty() || hosts.isNotEmpty()) {
             item(key = "recent_header") {
-                Text(
-                    text = "Recent Project Chats",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
+                Column(
                     modifier = Modifier.padding(horizontal = 4.dp),
-                )
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Recent Project Chats",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.projects_remote_history_honest_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted,
+                    )
+                }
             }
+        }
+        if (projectConversations.isNotEmpty()) {
             items(projectConversations, key = { it.conversationId }) { convo ->
                 Surface(
                     onClick = { onOpenConversation(convo.conversationId) },
@@ -696,6 +709,7 @@ fun ProjectsScreen(
             probeInProgress = probeInProgress,
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
+            probeLatencyMs = editingHost?.hostId?.let { hostLatenciesMs[it] },
             generatedKeypair = generatedHostKeypair,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->
@@ -842,6 +856,7 @@ fun ProjectsScreen(
 @Composable
 private fun RemoteHostCard(
     host: RemoteHostRecord,
+    latencyMs: Long? = null,
     onBrowse: () -> Unit,
     onNewChat: () -> Unit,
     onEdit: () -> Unit,
@@ -886,7 +901,35 @@ private fun RemoteHostCard(
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(host.label, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = host.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (latencyMs != null) {
+                        val lowLatency = latencyMs <= 120L
+                        Box(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(if (lowLatency) colors.signalEmeraldDim else colors.signalAmberDim)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.projects_latency_ms, latencyMs),
+                                style = AgyntTextStyles.monoMicro,
+                                color = if (lowLatency) colors.signalEmerald else colors.signalAmber,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 Text(
                     "${host.username}@${host.hostname}:${host.port} · $authLabel",
                     style = AgyntTextStyles.monoMicro,
@@ -992,6 +1035,7 @@ internal fun AddRemoteHostSheet(
     probeInProgress: Boolean,
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
+    probeLatencyMs: Long? = null,
     generatedKeypair: GeneratedSshKeypair? = null,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSave: (HostDraftRequest) -> Unit,
@@ -1323,6 +1367,13 @@ internal fun AddRemoteHostSheet(
                     ProbeLegRow("1. SSH connection & host verification", probeProgress.leg1)
                     ProbeLegRow("2. Check remote assistant & sign-in", probeProgress.leg2)
                     ProbeLegRow("3. Start session handshake", probeProgress.leg3)
+                    if (probeLatencyMs != null && lastProbeResult?.leg1Ok == true) {
+                        Text(
+                            text = stringResource(R.string.projects_probe_rtt_label, probeLatencyMs),
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.signalEmerald,
+                        )
+                    }
                     if (!lastProbeResult?.errorMessage.isNullOrBlank()) {
                         Text(lastProbeResult.errorMessage, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
                     }
