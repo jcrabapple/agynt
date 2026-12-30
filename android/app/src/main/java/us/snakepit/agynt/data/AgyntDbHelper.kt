@@ -74,6 +74,13 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
         db.execSQL(
             """
+            CREATE INDEX IF NOT EXISTS idx_pinned_projects_host_used
+                ON pinned_projects(host_id, last_used_at DESC)
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
             CREATE TABLE IF NOT EXISTS conversations (
                 conversation_id      TEXT PRIMARY KEY,
                 mode                 TEXT NOT NULL,
@@ -404,6 +411,17 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
             }
         }
 
+    private fun upgradeToV4(db: SQLiteDatabase) {
+        if (tableExists(db, "pinned_projects")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pinned_projects_host_used
+                    ON pinned_projects(host_id, last_used_at DESC)
+                """.trimIndent(),
+            )
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -411,10 +429,13 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 3) {
             upgradeToV3(db)
         }
+        if (oldVersion < 4) {
+            upgradeToV4(db)
+        }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 3
+        const val SCHEMA_VERSION = 4
     }
 }

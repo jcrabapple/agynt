@@ -1,6 +1,8 @@
 package us.snakepit.agynt.widget
 
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationWidgetRow
+import us.snakepit.agynt.data.ConversationWidgetSummary
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
@@ -46,10 +48,25 @@ object AgyntWidgetModels {
         conversations: List<ConversationRecord>,
         activeLabel: String? = null,
     ): QuickAskWidgetState {
-        val activeCount = conversations.count {
-            it.status == "streaming" || it.status == "connecting" || it.status == "awaiting_approval"
-        }
         val waitingApproval = conversations.count { it.status == "awaiting_approval" }
+        val running = conversations.count { it.status == "streaming" || it.status == "connecting" }
+        return buildQuickAskState(
+            unreadInboxCount = unreadInboxCount,
+            summary = ConversationWidgetSummary(
+                awaitingApprovalCount = waitingApproval,
+                runningCount = running,
+            ),
+            activeLabel = activeLabel,
+        )
+    }
+
+    fun buildQuickAskState(
+        unreadInboxCount: Int,
+        summary: ConversationWidgetSummary,
+        activeLabel: String? = null,
+    ): QuickAskWidgetState {
+        val waitingApproval = summary.awaitingApprovalCount
+        val activeCount = summary.activeCount
         val statusLabel = when {
             waitingApproval > 0 -> "$waitingApproval awaiting approval"
             activeCount > 0 -> "$activeCount active"
@@ -78,7 +95,34 @@ object AgyntWidgetModels {
                 it.status == "awaiting_approval" || it.status == "streaming" || it.status == "connecting"
             }.thenByDescending { it.updatedAt },
         )
-        val rows = sorted.take(maxRows).map { convo ->
+        val topRows = sorted.take(maxRows.coerceAtLeast(0)).map { convo ->
+            ConversationWidgetRow(
+                conversationId = convo.conversationId,
+                mode = convo.mode,
+                title = convo.title,
+                preview = convo.preview,
+                status = convo.status,
+                updatedAt = convo.updatedAt,
+            )
+        }
+        val summary = ConversationWidgetSummary(
+            awaitingApprovalCount = conversations.count { it.status == "awaiting_approval" },
+            runningCount = conversations.count { it.status == "streaming" || it.status == "connecting" },
+            topRows = topRows,
+        )
+        return buildActiveTasksState(
+            summary = summary,
+            unreadInboxCount = unreadInboxCount,
+            maxRows = maxRows,
+        )
+    }
+
+    fun buildActiveTasksState(
+        summary: ConversationWidgetSummary,
+        unreadInboxCount: Int = 0,
+        maxRows: Int = 3,
+    ): ActiveTasksWidgetState {
+        val rows = summary.topRows.take(maxRows.coerceAtLeast(0)).map { convo ->
             val isRemoteOrCloud = convo.mode != ConversationRecord.MODE_ASSISTANT_LOCAL
             val isActive = convo.status == "awaiting_approval" || convo.status == "streaming" || convo.status == "connecting"
             val modeTag = when (convo.mode) {
@@ -100,9 +144,9 @@ object AgyntWidgetModels {
                 isActive = isActive,
             )
         }
-        val running = conversations.count { it.status == "streaming" || it.status == "connecting" }
-        val approval = conversations.count { it.status == "awaiting_approval" }
-        val summary = when {
+        val running = summary.runningCount
+        val approval = summary.awaitingApprovalCount
+        val summaryLine = when {
             approval > 0 -> "$approval awaiting approval"
             running > 0 -> "$running running"
             rows.isEmpty() -> "No recent chats"
@@ -111,7 +155,7 @@ object AgyntWidgetModels {
         return ActiveTasksWidgetState(
             rows = rows,
             unreadInboxCount = unreadInboxCount.coerceAtLeast(0),
-            summaryLine = summary,
+            summaryLine = summaryLine,
         )
     }
 

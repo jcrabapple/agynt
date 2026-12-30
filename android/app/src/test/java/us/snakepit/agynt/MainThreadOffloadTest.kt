@@ -179,8 +179,43 @@ class MainThreadOffloadTest {
 
         AgyntWidgets.refreshAll(app)
 
-        // One listConversations() + one unreadCount() shared between QuickAsk and ActiveTasks
+        // One getWidgetSummary() + one unreadCount() shared between QuickAsk and ActiveTasks
         assertEquals(2, dbReads.get())
+    }
+
+    @Test
+    fun widgetsRefreshAllSkipsUnreadCountWhenOnlyActiveTasksInstalled() {
+        runBlocking { app.mcpInitJob.join() }
+        val manager = AppWidgetManager.getInstance(app)
+        // Zero widgets installed -> zero DB reads
+        val zeroReads = AtomicInteger(0)
+        app.dbHelper.onDbAccess = { zeroReads.incrementAndGet() }
+        AgyntWidgets.refreshAll(app)
+        assertEquals(0, zeroReads.get())
+
+        // Install only ActiveTasksWidgetProvider
+        app.dbHelper.onDbAccess = null
+        shadowOf(manager).createWidgets(ActiveTasksWidgetProvider::class.java, R.layout.widget_active_tasks, 1)
+        Thread.sleep(200)
+
+        app.conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "conv_active_only",
+                workspacePath = "/root/agynt",
+                title = "Active Only",
+                status = "streaming",
+                updatedAt = "2026-12-29T01:00:00Z",
+                createdAt = "2026-12-29T01:00:00Z",
+            ),
+        )
+
+        val dbReads = AtomicInteger(0)
+        app.dbHelper.onDbAccess = { dbReads.incrementAndGet() }
+
+        AgyntWidgets.refreshAll(app)
+
+        // Only one ConversationStore.getWidgetSummary() read; routineStore.unreadCount() is skipped.
+        assertEquals(1, dbReads.get())
     }
 
     @Test

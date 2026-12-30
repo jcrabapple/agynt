@@ -2773,7 +2773,7 @@ class AgyntViewModel internal constructor(
 
     fun renameConversation(conversationId: String, title: String) {
         val clean = title.trim().ifEmpty { return }
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.updateTitle(conversationId, clean)
             if (_activeConversationId.value == conversationId) {
                 currentController().restoreCachedView(
@@ -2782,28 +2782,31 @@ class AgyntViewModel internal constructor(
                     items = _sessionState.value.items,
                 )
             }
-            refreshAllData()
+            refreshConversationLists()
+            AgyntWidgets.refreshAll(app)
         }
     }
 
     fun togglePinConversation(conversationId: String, pinned: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.setPinned(conversationId, pinned)
-            refreshAllData()
+            refreshConversationLists()
+            AgyntWidgets.refreshAll(app)
         }
     }
 
     fun deleteConversation(conversationId: String) {
         persistenceScheduler.cancel(conversationId)
         keystrokeCoordinator.cancelDraft(conversationId)
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.deleteConversation(conversationId)
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
             if (_activeConversationId.value == conversationId) {
                 _activeConversationId.value = null
                 _activeAttachments.value = emptyList()
             }
-            refreshAllData()
+            refreshConversationLists()
+            AgyntWidgets.refreshAll(app)
         }
     }
 
@@ -4417,6 +4420,15 @@ class AgyntViewModel internal constructor(
 
     private suspend fun refreshPermissionRules() = withContext(ioDispatcher) {
         _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
+    }
+
+    private suspend fun refreshConversationLists() = withContext(ioDispatcher) {
+        val allConvos = conversationStore.listConversations(null)
+        _conversations.value = allConvos
+        _projectConversations.value = allConvos.filter {
+            it.mode == ConversationRecord.MODE_PROJECT_SSH || it.mode == ConversationRecord.MODE_PROJECT_CLOUD
+        }
+        rerunActiveChatSearch()
     }
 
     private fun refreshConversationListsForMode(mode: String) {

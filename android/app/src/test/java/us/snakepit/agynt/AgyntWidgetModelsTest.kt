@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationWidgetRow
+import us.snakepit.agynt.data.ConversationWidgetSummary
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.QuotaBucketSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
@@ -76,5 +78,96 @@ class AgyntWidgetModelsTest {
         assertEquals(83, quotaState.gemini5hProgress)
         assertEquals("84%", quotaState.geminiWeeklyPct)
         assertEquals("100%", quotaState.thirdParty5hPct)
+    }
+
+    @Test
+    fun summaryBuildersMatchListBuildersAcrossAllStatusAndModeDatasets() {
+        fun toSummary(convos: List<ConversationRecord>, maxRows: Int = 3): ConversationWidgetSummary {
+            val sorted = convos.sortedWith(
+                compareByDescending<ConversationRecord> {
+                    it.status == "awaiting_approval" || it.status == "streaming" || it.status == "connecting"
+                }.thenByDescending { it.updatedAt },
+            )
+            return ConversationWidgetSummary(
+                awaitingApprovalCount = convos.count { it.status == "awaiting_approval" },
+                runningCount = convos.count { it.status == "streaming" || it.status == "connecting" },
+                topRows = sorted.take(maxRows).map {
+                    ConversationWidgetRow(
+                        conversationId = it.conversationId,
+                        mode = it.mode,
+                        title = it.title,
+                        preview = it.preview,
+                        status = it.status,
+                        updatedAt = it.updatedAt,
+                    )
+                },
+            )
+        }
+
+        fun convo(
+            id: String,
+            mode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
+            title: String = "Chat $id",
+            preview: String = "Preview $id",
+            status: String = "idle",
+            updatedAt: String = "2026-12-29T10:00:00Z",
+        ) = ConversationRecord(
+            conversationId = id,
+            mode = mode,
+            workspacePath = "/root/agynt",
+            title = title,
+            preview = preview,
+            status = status,
+            updatedAt = updatedAt,
+            createdAt = "2026-12-29T08:00:00Z",
+        )
+
+        val datasets = listOf(
+            // Empty
+            emptyList(),
+            // Idle only (including blank title & blank preview)
+            listOf(
+                convo("i1", title = "", preview = "", status = "idle", updatedAt = "2026-12-29T10:00:00Z"),
+                convo("i2", mode = ConversationRecord.MODE_PROJECT_SSH, preview = "A".repeat(60), status = "idle", updatedAt = "2026-12-29T11:00:00Z"),
+            ),
+            // Streaming only
+            listOf(
+                convo("s1", mode = ConversationRecord.MODE_PROJECT_SSH, status = "streaming", updatedAt = "2026-12-29T10:01:00Z"),
+            ),
+            // Connecting only
+            listOf(
+                convo("c1", mode = ConversationRecord.MODE_PROJECT_CLOUD, status = "connecting", updatedAt = "2026-12-29T10:02:00Z"),
+            ),
+            // Awaiting approval only
+            listOf(
+                convo("a1", mode = ConversationRecord.MODE_ASSISTANT_LOCAL, status = "awaiting_approval", updatedAt = "2026-12-29T10:03:00Z"),
+            ),
+            // Mixed modes & statuses (>3 rows)
+            listOf(
+                convo("m1", mode = ConversationRecord.MODE_ASSISTANT_LOCAL, status = "idle", updatedAt = "2026-12-29T12:00:00Z"),
+                convo("m2", mode = ConversationRecord.MODE_PROJECT_SSH, status = "streaming", updatedAt = "2026-12-29T10:00:00Z"),
+                convo("m3", mode = ConversationRecord.MODE_PROJECT_CLOUD, status = "connecting", updatedAt = "2026-12-29T11:00:00Z"),
+                convo("m4", mode = ConversationRecord.MODE_PROJECT_SSH, status = "awaiting_approval", updatedAt = "2026-12-29T09:00:00Z"),
+                convo("m5", mode = ConversationRecord.MODE_ASSISTANT_LOCAL, status = "error", updatedAt = "2026-12-29T11:30:00Z"),
+            ),
+        )
+
+        for (dataset in datasets) {
+            val summary = toSummary(dataset, maxRows = 3)
+            for (unread in listOf(-1, 0, 3, 12)) {
+                assertEquals(
+                    AgyntWidgetModels.buildQuickAskState(unread, dataset),
+                    AgyntWidgetModels.buildQuickAskState(unread, summary),
+                )
+                assertEquals(
+                    AgyntWidgetModels.buildQuickAskState(unread, dataset, activeLabel = "Custom"),
+                    AgyntWidgetModels.buildQuickAskState(unread, summary, activeLabel = "Custom"),
+                )
+                assertEquals(
+                    AgyntWidgetModels.buildActiveTasksState(dataset, unread),
+                    AgyntWidgetModels.buildActiveTasksState(summary, unread),
+                )
+            }
+        }
     }
 }
