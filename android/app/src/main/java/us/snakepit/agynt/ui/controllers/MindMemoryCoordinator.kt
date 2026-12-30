@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +34,10 @@ import us.snakepit.agynt.memory.SkillGitHubImporter
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.ui.KeystrokeIoCoordinator
+import us.snakepit.agynt.ui.MemoryEditorState
+import us.snakepit.agynt.ui.PendingUndoAction
 import us.snakepit.agynt.ui.SlashPromptBuilder
+import us.snakepit.agynt.ui.ZipImportPreviewState
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -65,6 +69,7 @@ class MindMemoryCoordinator(
     private val activeConversationIdProvider: () -> String?,
     private val activeHostLabelProvider: () -> String?,
     private val activeWorkspacePathProvider: () -> String?,
+    private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
 ) {
     private val _memoryFiles = MutableStateFlow<List<MemoryFileEntry>>(emptyList())
@@ -106,6 +111,16 @@ class MindMemoryCoordinator(
 
     private val _memoryZipImporting = MutableStateFlow(false)
     val memoryZipImporting: StateFlow<Boolean> = _memoryZipImporting.asStateFlow()
+
+    private val _memoryEditorState = MutableStateFlow<MemoryEditorState>(MemoryEditorState.Closed)
+    val memoryEditorState: StateFlow<MemoryEditorState> = _memoryEditorState.asStateFlow()
+    private var memoryEditorLoadJob: Job? = null
+    private var memoryEditorLoadSeq: Long = 0L
+
+    private val _zipImportPreviewState = MutableStateFlow<ZipImportPreviewState>(ZipImportPreviewState.Closed)
+    val zipImportPreviewState: StateFlow<ZipImportPreviewState> = _zipImportPreviewState.asStateFlow()
+    private var zipInspectJob: Job? = null
+    private var zipInspectSeq: Long = 0L
 
     private val _skills = MutableStateFlow<List<SkillEntry>>(emptyList())
     val skills: StateFlow<List<SkillEntry>> = _skills.asStateFlow()
@@ -298,6 +313,50 @@ class MindMemoryCoordinator(
         runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
     }
 
+    fun openMemoryEditor(entry: MemoryFileEntry) {
+        memoryEditorLoadJob?.cancel()
+        val seq = ++memoryEditorLoadSeq
+        _memoryEditorState.value = MemoryEditorState.Loading(entry)
+        memoryEditorLoadJob = scope.launch(ioDispatcher) {
+            try {
+                val content = workspaceManager.readFile(entry.relativePath)
+                if (memoryEditorLoadSeq == seq) {
+                    _memoryEditorState.value = MemoryEditorState.Ready(
+                        entry = entry,
+                        originalContent = content,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (memoryEditorLoadSeq == seq) {
+                    _memoryEditorState.value = MemoryEditorState.Error(
+                        entry = entry,
+                        message = t.message?.takeIf { it.isNotBlank() }
+                            ?: "Could not load ${entry.relativePath}.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryMemoryEditor() {
+        val entry = when (val current = _memoryEditorState.value) {
+            is MemoryEditorState.Loading -> current.entry
+            is MemoryEditorState.Ready -> current.entry
+            is MemoryEditorState.Error -> current.entry
+            MemoryEditorState.Closed -> return
+        }
+        openMemoryEditor(entry)
+    }
+
+    fun closeMemoryEditor() {
+        memoryEditorLoadJob?.cancel()
+        memoryEditorLoadJob = null
+        memoryEditorLoadSeq++
+        _memoryEditorState.value = MemoryEditorState.Closed
+    }
+
     fun saveMemoryFile(relativePath: String, content: String) {
         scope.launch(ioDispatcher) {
             runCatching {
@@ -321,11 +380,67 @@ class MindMemoryCoordinator(
     fun deleteMemoryFile(relativePath: String) {
         scope.launch(ioDispatcher) {
             runCatching {
+                val previousContent = runCatching { workspaceManager.readFile(relativePath) }.getOrNull()
                 workspaceManager.deleteFile(relativePath)
                 _memoryFiles.value = workspaceManager.listFiles()
-                emitNotice(NoticeScope.MIND, "Deleted $relativePath", NoticeSeverity.SUCCESS)
+                if (previousContent != null) {
+                    onPendingUndoAction(
+                        PendingUndoAction.MemoryFile(
+                            relativePath = relativePath,
+                            content = previousContent,
+                        ),
+                    )
+                } else {
+                    emitNotice(NoticeScope.MIND, "Deleted $relativePath", NoticeSeverity.SUCCESS)
+                }
             }.onFailure { emitNotice(NoticeScope.MIND, it.message ?: "Could not delete file.", NoticeSeverity.ERROR) }
         }
+    }
+
+    fun restoreDeletedMemoryFile(relativePath: String, content: String) {
+        workspaceManager.writeFile(relativePath, content)
+        _memoryFiles.value = workspaceManager.listFiles()
+        emitNotice(NoticeScope.MIND, "Restored $relativePath", NoticeSeverity.SUCCESS)
+    }
+
+    fun inspectMemoryZip(uri: Uri) {
+        zipInspectJob?.cancel()
+        val seq = ++zipInspectSeq
+        _zipImportPreviewState.value = ZipImportPreviewState.Inspecting(uri)
+        zipInspectJob = scope.launch(ioDispatcher) {
+            try {
+                val preview = app.contentResolver.openInputStream(uri)?.use { workspaceManager.inspectZip(it) }
+                    ?: throw IllegalStateException("Could not open selected zip file.")
+                if (zipInspectSeq == seq) {
+                    _zipImportPreviewState.value = ZipImportPreviewState.Ready(
+                        uri = uri,
+                        preview = preview,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (zipInspectSeq == seq) {
+                    _zipImportPreviewState.value = ZipImportPreviewState.Error(
+                        uri = uri,
+                        message = t.message?.takeIf { it.isNotBlank() } ?: "Could not inspect zip archive.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmMemoryZipImport() {
+        val ready = _zipImportPreviewState.value as? ZipImportPreviewState.Ready ?: return
+        _zipImportPreviewState.value = ZipImportPreviewState.Closed
+        importMemoryZip(ready.uri)
+    }
+
+    fun dismissMemoryZipPreview() {
+        zipInspectJob?.cancel()
+        zipInspectJob = null
+        zipInspectSeq++
+        _zipImportPreviewState.value = ZipImportPreviewState.Closed
     }
 
     fun searchMemory(query: String) {

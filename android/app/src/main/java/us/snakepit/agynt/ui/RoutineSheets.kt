@@ -46,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
@@ -59,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -203,84 +205,106 @@ fun RoutineEditorSheet(
             ?: RoutineScheduleSpec.Daily(7, 30)
     }
 
-    var title by rememberSaveable(draftKey) { mutableStateOf(editingRoutine?.title.orEmpty()) }
-    var prompt by rememberSaveable(draftKey) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
-    var frequencyName by rememberSaveable(draftKey) {
-        mutableStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY.name
-                is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS.name
-                is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS.name
-                is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS.name
-            },
-        )
+    val initialTitle = remember(editingRoutine) { editingRoutine?.title.orEmpty() }
+    val initialPrompt = remember(editingRoutine) { editingRoutine?.prompt.orEmpty() }
+    val initialFrequency = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
+            is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
+            is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS
+            is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS
+        }
     }
-    val frequency = ScheduleFrequencyTab.entries.firstOrNull { it.name == frequencyName }
-        ?: ScheduleFrequencyTab.DAILY
-    var selectedHour by rememberSaveable(draftKey) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> initialSpec.hour
-                is RoutineScheduleSpec.Weekdays -> initialSpec.hour
-                is RoutineScheduleSpec.CustomDays -> initialSpec.hour
-                is RoutineScheduleSpec.EveryHours -> 8
-            },
-        )
+    val initialHour = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> initialSpec.hour
+            is RoutineScheduleSpec.Weekdays -> initialSpec.hour
+            is RoutineScheduleSpec.CustomDays -> initialSpec.hour
+            is RoutineScheduleSpec.EveryHours -> 8
+        }
     }
-    var selectedMinute by rememberSaveable(draftKey) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> initialSpec.minute
-                is RoutineScheduleSpec.Weekdays -> initialSpec.minute
-                is RoutineScheduleSpec.CustomDays -> initialSpec.minute
-                is RoutineScheduleSpec.EveryHours -> 30
-            },
-        )
+    val initialMinute = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> initialSpec.minute
+            is RoutineScheduleSpec.Weekdays -> initialSpec.minute
+            is RoutineScheduleSpec.CustomDays -> initialSpec.minute
+            is RoutineScheduleSpec.EveryHours -> 30
+        }
     }
-    val defaultDays = remember(editingRoutine) {
+    val initialDays = remember(editingRoutine, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.CustomDays -> initialSpec.days
             else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
         }
     }
+    val initialIntervalHours = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.EveryHours -> initialSpec.hours
+            else -> 6
+        }
+    }
+    val initialTargetMode = remember(editingRoutine) {
+        editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL
+    }
+    val initialProjectId = remember(editingRoutine) { editingRoutine?.projectId }
+    val initialRequireWifi = remember(editingRoutine) { editingRoutine?.requireWifi ?: false }
+    val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
+    val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
+    val initialProtectQuota = remember(editingRoutine) { editingRoutine?.protectsQuota ?: true }
+
+    var title by rememberSaveable(draftKey) { mutableStateOf(initialTitle) }
+    var prompt by rememberSaveable(draftKey) { mutableStateOf(initialPrompt) }
+    var frequencyName by rememberSaveable(draftKey) { mutableStateOf(initialFrequency.name) }
+    val frequency = ScheduleFrequencyTab.entries.firstOrNull { it.name == frequencyName }
+        ?: ScheduleFrequencyTab.DAILY
+    var selectedHour by rememberSaveable(draftKey) { mutableIntStateOf(initialHour) }
+    var selectedMinute by rememberSaveable(draftKey) { mutableIntStateOf(initialMinute) }
     var selectedDaysRaw by rememberSaveable(draftKey) {
-        mutableStateOf(defaultDays.joinToString(",") { it.name })
+        mutableStateOf(initialDays.joinToString(",") { it.name })
     }
     val selectedDays = remember(selectedDaysRaw) {
         selectedDaysRaw.split(",")
             .mapNotNull { token -> DayOfWeek.entries.firstOrNull { it.name == token } }
             .toSet()
     }
-    var intervalHours by rememberSaveable(draftKey) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.EveryHours -> initialSpec.hours
-                else -> 6
-            },
-        )
-    }
-    var targetMode by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL)
-    }
-    var selectedProjectId by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.projectId)
-    }
-    var requireWifi by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.requireWifi ?: false)
-    }
-    var requireCharging by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.requireCharging ?: false)
-    }
-    var silentUnlessNotable by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.silentUnlessNotable ?: false)
-    }
-    var protectQuota by rememberSaveable(draftKey) {
-        mutableStateOf(editingRoutine?.protectsQuota ?: true)
-    }
+    var intervalHours by rememberSaveable(draftKey) { mutableIntStateOf(initialIntervalHours) }
+    var targetMode by rememberSaveable(draftKey) { mutableStateOf(initialTargetMode) }
+    var selectedProjectId by rememberSaveable(draftKey) { mutableStateOf(initialProjectId) }
+    var requireWifi by rememberSaveable(draftKey) { mutableStateOf(initialRequireWifi) }
+    var requireCharging by rememberSaveable(draftKey) { mutableStateOf(initialRequireCharging) }
+    var silentUnlessNotable by rememberSaveable(draftKey) { mutableStateOf(initialSilentUnlessNotable) }
+    var protectQuota by rememberSaveable(draftKey) { mutableStateOf(initialProtectQuota) }
     var showTimePicker by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var showDiscardDialog by rememberSaveable(draftKey) { mutableStateOf(false) }
     var attemptedSave by rememberSaveable(draftKey) { mutableStateOf(false) }
     var titleTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
     var promptTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+
+    val isDirty = title != initialTitle ||
+        prompt != initialPrompt ||
+        frequency != initialFrequency ||
+        selectedHour != initialHour ||
+        selectedMinute != initialMinute ||
+        selectedDays != initialDays ||
+        intervalHours != initialIntervalHours ||
+        targetMode != initialTargetMode ||
+        selectedProjectId != initialProjectId ||
+        requireWifi != initialRequireWifi ||
+        requireCharging != initialRequireCharging ||
+        silentUnlessNotable != initialSilentUnlessNotable ||
+        protectQuota != initialProtectQuota
+    val latestIsDirty by rememberUpdatedState(isDirty)
+    val latestIsSaving by rememberUpdatedState(isSaving)
+
+    val requestDismiss: () -> Unit = {
+        if (!latestIsSaving) {
+            if (latestIsDirty) {
+                showDiscardDialog = true
+            } else {
+                onDismiss()
+            }
+        }
+    }
 
     val builtSchedule: String? = remember(frequency, selectedHour, selectedMinute, selectedDays, intervalHours) {
         when (frequency) {
@@ -315,10 +339,24 @@ fun RoutineEditorSheet(
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        confirmValueChange = { target ->
+            if (target == SheetValue.Hidden) {
+                when {
+                    latestIsSaving -> false
+                    latestIsDirty -> {
+                        showDiscardDialog = true
+                        false
+                    }
+                    else -> true
+                }
+            } else {
+                true
+            }
+        },
     )
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = requestDismiss,
         sheetState = sheetState,
         containerColor = colors.stratumBase,
         shape = AgyntShapes.sheetTop,
@@ -783,43 +821,68 @@ fun RoutineEditorSheet(
                         color = colors.signalCrimson,
                     )
                 }
-                Button(
-                    onClick = {
-                        attemptedSave = true
-                        if (!validation.isValid) return@Button
-                        val finalSchedule = builtSchedule ?: return@Button
-                        onSave(
-                            RoutineDraft(
-                                routineId = editingRoutine?.routineId,
-                                title = title.trim(),
-                                prompt = prompt.trim(),
-                                schedule = finalSchedule,
-                                targetMode = targetMode,
-                                projectId = if (targetMode == ConversationRecord.MODE_PROJECT_SSH) {
-                                    selectedProjectId
-                                } else {
-                                    null
-                                },
-                                requireWifi = requireWifi,
-                                requireCharging = requireCharging,
-                                silentUnlessNotable = silentUnlessNotable,
-                                protectQuota = protectQuota,
-                            ),
-                        )
-                    },
-                    enabled = !isSaving,
-                    shape = AgyntShapes.pill,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        if (isSaving) stringResource(R.string.action_saving)
-                        else stringResource(R.string.routine_save_action),
-                    )
+                    OutlinedButton(
+                        onClick = requestDismiss,
+                        enabled = !isSaving,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                    Button(
+                        onClick = {
+                            attemptedSave = true
+                            if (!validation.isValid) return@Button
+                            val finalSchedule = builtSchedule ?: return@Button
+                            onSave(
+                                RoutineDraft(
+                                    routineId = editingRoutine?.routineId,
+                                    title = title.trim(),
+                                    prompt = prompt.trim(),
+                                    schedule = finalSchedule,
+                                    targetMode = targetMode,
+                                    projectId = if (targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                                        selectedProjectId
+                                    } else {
+                                        null
+                                    },
+                                    requireWifi = requireWifi,
+                                    requireCharging = requireCharging,
+                                    silentUnlessNotable = silentUnlessNotable,
+                                    protectQuota = protectQuota,
+                                ),
+                            )
+                        },
+                        enabled = !isSaving,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            if (isSaving) stringResource(R.string.action_saving)
+                            else stringResource(R.string.routine_save_action),
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showDiscardDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardDialog = false },
+            onDiscard = {
+                showDiscardDialog = false
+                onDismiss()
+            },
+        )
     }
 
     if (showTimePicker) {

@@ -326,6 +326,9 @@ class AgyntViewModel internal constructor(
     private val _preFlightQuotaGuard = MutableStateFlow<PreFlightQuotaGuardState?>(null)
     val preFlightQuotaGuard: StateFlow<PreFlightQuotaGuardState?> = _preFlightQuotaGuard.asStateFlow()
 
+    private val _pendingUndoAction = MutableStateFlow<PendingUndoAction?>(null)
+    val pendingUndoAction: StateFlow<PendingUndoAction?> = _pendingUndoAction.asStateFlow()
+
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
@@ -522,6 +525,7 @@ class AgyntViewModel internal constructor(
         activeConversationIdProvider = { _activeConversationId.value },
         activeHostLabelProvider = { _activeHostLabel.value },
         activeWorkspacePathProvider = { _activeWorkspacePath.value },
+        onPendingUndoAction = { action -> _pendingUndoAction.value = action },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
     )
 
@@ -587,6 +591,7 @@ class AgyntViewModel internal constructor(
             setCurrentTabState(AgyntTab.CHAT)
             startNewConversation(prompt)
         },
+        onPendingUndoAction = { action -> _pendingUndoAction.value = action },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
     )
 
@@ -665,6 +670,8 @@ class AgyntViewModel internal constructor(
     val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = mindMemoryCoordinator.pendingMemoryFacts
     val memoryZipExporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipExporting
     val memoryZipImporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipImporting
+    val memoryEditorState: StateFlow<MemoryEditorState> = mindMemoryCoordinator.memoryEditorState
+    val zipImportPreviewState: StateFlow<ZipImportPreviewState> = mindMemoryCoordinator.zipImportPreviewState
     val skills: StateFlow<List<SkillEntry>> = mindMemoryCoordinator.skills
     val stackedSkills: StateFlow<List<SkillEntry>> = mindMemoryCoordinator.stackedSkills
     val skillImporting: StateFlow<Boolean> = mindMemoryCoordinator.skillImporting
@@ -4101,9 +4108,47 @@ class AgyntViewModel internal constructor(
     fun dismissPendingMemoryFact(factId: String) = mindMemoryCoordinator.dismissPendingMemoryFact(factId)
     fun dismissAllPendingMemoryFacts() = mindMemoryCoordinator.dismissAllPendingMemoryFacts()
     suspend fun readMemoryFile(relativePath: String): String = mindMemoryCoordinator.readMemoryFile(relativePath)
+    fun openMemoryEditor(entry: MemoryFileEntry) = mindMemoryCoordinator.openMemoryEditor(entry)
+    fun retryMemoryEditor() = mindMemoryCoordinator.retryMemoryEditor()
+    fun closeMemoryEditor() = mindMemoryCoordinator.closeMemoryEditor()
     fun saveMemoryFile(relativePath: String, content: String) = mindMemoryCoordinator.saveMemoryFile(relativePath, content)
     fun createNote(title: String, content: String) = mindMemoryCoordinator.createNote(title, content)
     fun deleteMemoryFile(relativePath: String) = mindMemoryCoordinator.deleteMemoryFile(relativePath)
+    fun inspectMemoryZip(uri: Uri) = mindMemoryCoordinator.inspectMemoryZip(uri)
+    fun confirmMemoryZipImport() = mindMemoryCoordinator.confirmMemoryZipImport()
+    fun dismissMemoryZipPreview() = mindMemoryCoordinator.dismissMemoryZipPreview()
+    fun undoPendingDeletion(actionId: String? = null) {
+        val current = _pendingUndoAction.value ?: return
+        if (actionId != null && current.id != actionId) return
+        _pendingUndoAction.value = null
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                when (current) {
+                    is PendingUndoAction.MemoryFile -> {
+                        mindMemoryCoordinator.restoreDeletedMemoryFile(current.relativePath, current.content)
+                    }
+                    is PendingUndoAction.Routine -> {
+                        routinePushCoordinator.restoreDeletedRoutine(current.record)
+                    }
+                    is PendingUndoAction.InboxItem -> {
+                        routinePushCoordinator.restoreDeletedInboxItem(current.record)
+                    }
+                }
+            }.onFailure { err ->
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    err.message ?: "Could not restore deleted item.",
+                    NoticeSeverity.ERROR,
+                )
+            }
+        }
+    }
+    fun clearPendingUndo(actionId: String? = null) {
+        val current = _pendingUndoAction.value ?: return
+        if (actionId == null || current.id == actionId) {
+            _pendingUndoAction.value = null
+        }
+    }
     fun searchMemory(query: String) = mindMemoryCoordinator.searchMemory(query)
     fun exportMemoryZip(uri: Uri) = mindMemoryCoordinator.exportMemoryZip(uri)
     fun importMemoryZip(uri: Uri) = mindMemoryCoordinator.importMemoryZip(uri)

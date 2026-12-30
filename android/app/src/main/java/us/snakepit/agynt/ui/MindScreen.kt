@@ -3,6 +3,7 @@ package us.snakepit.agynt.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,6 +81,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -90,12 +92,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -299,6 +303,11 @@ fun MindScreen(
     runtimeAwake: Boolean,
     memoryFiles: List<MemoryFileEntry>,
     memorySearchResults: List<MemorySearchHit>,
+    memoryEditorState: MemoryEditorState = MemoryEditorState.Closed,
+    zipImportPreviewState: ZipImportPreviewState = ZipImportPreviewState.Closed,
+    memoryZipExporting: Boolean = false,
+    memoryZipImporting: Boolean = false,
+    pendingUndoAction: PendingUndoAction? = null,
     skills: List<SkillEntry>,
     skillImporting: Boolean,
     personas: List<PersonaRecord> = emptyList(),
@@ -341,10 +350,19 @@ fun MindScreen(
     detectedPushDistributor: UnifiedPushDistributor?,
     backupUiState: BackupUiState,
     onSearchMemory: (String) -> Unit,
-    onReadMemoryFile: suspend (String) -> String,
+    onReadMemoryFile: suspend (String) -> String = { "" },
+    onOpenMemoryEditor: (MemoryFileEntry) -> Unit = {},
+    onRetryMemoryEditor: () -> Unit = {},
+    onCloseMemoryEditor: () -> Unit = {},
     onSaveMemoryFile: (String, String) -> Unit,
     onCreateNote: (String, String) -> Unit,
     onDeleteMemoryFile: (String) -> Unit,
+    onExportMemoryZip: (Uri) -> Unit = {},
+    onInspectMemoryZip: (Uri) -> Unit = {},
+    onConfirmMemoryZipImport: () -> Unit = {},
+    onDismissMemoryZipPreview: () -> Unit = {},
+    onUndoPendingDeletion: (String) -> Unit = {},
+    onClearPendingUndo: (String) -> Unit = {},
     onReadPersonaInstructions: suspend (String) -> String = { "" },
     onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     onDuplicatePersona: (String) -> Unit = {},
@@ -465,24 +483,34 @@ fun MindScreen(
         }
     }
     val scope = rememberCoroutineScope()
-    var openMemoryJob by remember { mutableStateOf<Job?>(null) }
     var openSkillJob by remember { mutableStateOf<Job?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var skillSearchQuery by rememberSaveable { mutableStateOf("") }
-    var editingMemoryPath by rememberSaveable { mutableStateOf<String?>(null) }
-    val editingEntry = editingMemoryPath?.let { p -> memoryFiles.firstOrNull { it.relativePath == p } }
     var editorText by rememberSaveable { mutableStateOf("") }
     var pendingMindSaveName by rememberSaveable { mutableStateOf<String?>(null) }
     val pendingMindSave = pendingMindSaveName?.let { name -> PendingMindSave.entries.firstOrNull { it.name == name } }
     var sheetInlineError by rememberSaveable { mutableStateOf<String?>(null) }
-
+    var showDiscardMemoryDialog by rememberSaveable { mutableStateOf(false) }
+    var showDiscardNewNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
     val openMemoryEntry: (MemoryFileEntry) -> Unit = { entry ->
-        openMemoryJob?.cancel()
-        openMemoryJob = scope.launch {
-            val content = onReadMemoryFile(entry.relativePath)
-            editorText = content
-            sheetInlineError = null
-            editingMemoryPath = entry.relativePath
+        showDiscardMemoryDialog = false
+        sheetInlineError = null
+        onOpenMemoryEditor(entry)
+    }
+    LaunchedEffect(memoryEditorState) {
+        when (memoryEditorState) {
+            is MemoryEditorState.Ready -> {
+                editorText = memoryEditorState.originalContent
+            }
+            is MemoryEditorState.Loading, is MemoryEditorState.Error -> {
+                editorText = ""
+            }
+            MemoryEditorState.Closed -> {
+                editorText = ""
+                showDiscardMemoryDialog = false
+                sheetInlineError = null
+            }
         }
     }
     var editingSkillSlug by rememberSaveable { mutableStateOf<String?>(null) }
@@ -530,6 +558,28 @@ fun MindScreen(
     val pendingDeleteInboxItem = pendingDeleteInboxItemId?.let { id -> inboxItems.firstOrNull { it.itemId == id } }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(pendingUndoAction?.id) {
+        val action = pendingUndoAction ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        val timeoutJob = launch {
+            delay(5_000L)
+            snackbarHostState.currentSnackbarData?.dismiss()
+        }
+        val result = try {
+            snackbarHostState.showSnackbar(
+                message = action.message,
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Indefinite,
+            )
+        } finally {
+            timeoutJob.cancel()
+        }
+        if (result == SnackbarResult.ActionPerformed) {
+            onUndoPendingDeletion(action.id)
+        } else {
+            onClearPendingUndo(action.id)
+        }
+    }
     LaunchedEffect(statusMessage) {
         val message = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         val pendingKind = pendingMindSave
@@ -538,8 +588,12 @@ fun MindScreen(
                 pendingMindSaveName = null
                 sheetInlineError = null
                 when (pendingKind) {
-                    PendingMindSave.MEMORY_EDIT -> editingMemoryPath = null
-                    PendingMindSave.NEW_NOTE -> showNewNoteDialog = false
+                    PendingMindSave.MEMORY_EDIT -> onCloseMemoryEditor()
+                    PendingMindSave.NEW_NOTE -> {
+                        newNoteTitle = ""
+                        newNoteBody = ""
+                        showNewNoteDialog = false
+                    }
                     PendingMindSave.SKILL_EDIT -> editingSkillSlug = null
                     PendingMindSave.NEW_SKILL -> showNewSkillDialog = false
                     PendingMindSave.SKILL_IMPORT -> showImportSkillSheet = false
@@ -570,6 +624,20 @@ fun MindScreen(
             sheetInlineError = null
             pendingMindSaveName = PendingMindSave.SKILL_IMPORT.name
             onImportSkillFile(uri)
+        }
+    }
+    val exportMemoryZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri != null) {
+            onExportMemoryZip(uri)
+        }
+    }
+    val importMemoryZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onInspectMemoryZip(uri)
         }
     }
     val calendarPermLauncher = rememberLauncherForActivityResult(
@@ -762,6 +830,54 @@ fun MindScreen(
                                                 }
                                             }
                                         }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { exportMemoryZipLauncher.launch("agynt-memory.zip") },
+                                        enabled = !memoryZipExporting && !memoryZipImporting,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = AgyntShapes.pill,
+                                    ) {
+                                        if (memoryZipExporting) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        Text("Export zip", style = MaterialTheme.typography.labelLarge)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            importMemoryZipLauncher.launch(
+                                                arrayOf(
+                                                    "application/zip",
+                                                    "application/x-zip-compressed",
+                                                    "application/octet-stream",
+                                                ),
+                                            )
+                                        },
+                                        enabled = !memoryZipExporting && !memoryZipImporting,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = AgyntShapes.pill,
+                                    ) {
+                                        if (memoryZipImporting) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        Text("Import zip", style = MaterialTheme.typography.labelLarge)
                                     }
                                 }
                             }
@@ -2533,7 +2649,7 @@ fun MindScreen(
                                         }
                                     }
                                     OutlinedButton(
-                                        onClick = onSignOut,
+                                        onClick = { showSignOutConfirm = true },
                                         modifier = Modifier
                                             .weight(1f)
                                             .heightIn(min = 48.dp),
@@ -2610,19 +2726,29 @@ fun MindScreen(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 84.dp),
         ) { data ->
+            val isUndoSnackbar = data.visuals.actionLabel == "Undo"
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.compactRow)
-                    .background(colors.signalSky)
+                    .background(if (isUndoSnackbar) colors.stratumElevated else colors.signalSky)
+                    .then(
+                        if (isUndoSnackbar) {
+                            Modifier.border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = data.visuals.message,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.inkInverse,
+                    style = if (isUndoSnackbar) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
+                    color = if (isUndoSnackbar) colors.inkPrimary else colors.inkInverse,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 data.visuals.actionLabel?.let { label ->
@@ -2633,7 +2759,7 @@ fun MindScreen(
                         Text(
                             text = label,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = colors.inkInverse,
+                            color = if (isUndoSnackbar) colors.signalSky else colors.inkInverse,
                         )
                     }
                 }
@@ -3011,25 +3137,54 @@ fun MindScreen(
                 },
                 onSignOut = {
                     showDoctorSheet = false
-                    onSignOut()
+                    showSignOutConfirm = true
                 },
             )
         }
     }
 
-    editingEntry?.let { entry ->
+    val activeMemoryEntry = when (memoryEditorState) {
+        is MemoryEditorState.Loading -> memoryEditorState.entry
+        is MemoryEditorState.Ready -> memoryEditorState.entry
+        is MemoryEditorState.Error -> memoryEditorState.entry
+        MemoryEditorState.Closed -> null
+    }
+    if (activeMemoryEntry != null) {
+        val isMemoryEditorDirty = memoryEditorState is MemoryEditorState.Ready &&
+            editorText != memoryEditorState.originalContent
+        val latestMemoryDirty by rememberUpdatedState(isMemoryEditorDirty)
+        val isSavingMemory = pendingMindSave == PendingMindSave.MEMORY_EDIT
+        val latestSavingMemory by rememberUpdatedState(isSavingMemory)
+        val requestCloseMemoryEditor: () -> Unit = {
+            if (!latestSavingMemory) {
+                if (latestMemoryDirty) {
+                    showDiscardMemoryDialog = true
+                } else {
+                    sheetInlineError = null
+                    onCloseMemoryEditor()
+                }
+            }
+        }
         val sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-        )
-        val isSavingMemory = pendingMindSave == PendingMindSave.MEMORY_EDIT
-        ModalBottomSheet(
-            onDismissRequest = {
-                if (!isSavingMemory) {
-                    editingMemoryPath = null
-                    sheetInlineError = null
+            confirmValueChange = { target ->
+                if (target == SheetValue.Hidden) {
+                    when {
+                        latestSavingMemory -> false
+                        latestMemoryDirty -> {
+                            showDiscardMemoryDialog = true
+                            false
+                        }
+                        else -> true
+                    }
+                } else {
+                    true
                 }
             },
+        )
+        ModalBottomSheet(
+            onDismissRequest = requestCloseMemoryEditor,
             sheetState = sheetState,
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
@@ -3049,14 +3204,17 @@ fun MindScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = entry.relativePath,
+                        text = activeMemoryEntry.relativePath,
                         style = MaterialTheme.typography.titleLarge,
                         color = colors.inkPrimary,
                         modifier = Modifier.weight(1f).semantics { heading() },
                     )
-                    if (!entry.isCore) {
+                    if (!activeMemoryEntry.isCore) {
                         TextButton(
-                            onClick = { pendingDeleteMemoryPath = entry.relativePath },
+                            onClick = {
+                                onDeleteMemoryFile(activeMemoryEntry.relativePath)
+                                onCloseMemoryEditor()
+                            },
                             enabled = !isSavingMemory,
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
@@ -3066,16 +3224,80 @@ fun MindScreen(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = editorText,
-                    onValueChange = {
-                        editorText = it
-                        sheetInlineError = null
-                    },
-                    textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
-                    minLines = 10,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                when (memoryEditorState) {
+                    is MemoryEditorState.Loading -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumRaised)
+                                .padding(horizontal = 16.dp, vertical = 24.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.signalSky,
+                            )
+                            Text(
+                                text = "Loading ${activeMemoryEntry.relativePath}...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                    is MemoryEditorState.Error -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.signalCrimsonDim)
+                                .border(1.dp, colors.signalCrimson.copy(alpha = 0.4f), AgyntShapes.compactRow)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Unable to load file",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.signalCrimson,
+                            )
+                            Text(
+                                text = memoryEditorState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                            )
+                            OutlinedButton(
+                                onClick = onRetryMemoryEditor,
+                                shape = AgyntShapes.pill,
+                                border = BorderStroke(1.dp, colors.signalCrimson.copy(alpha = 0.5f)),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = colors.signalCrimson,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Retry", color = colors.signalCrimson)
+                            }
+                        }
+                    }
+                    is MemoryEditorState.Ready -> {
+                        OutlinedTextField(
+                            value = editorText,
+                            onValueChange = {
+                                editorText = it
+                                sheetInlineError = null
+                            },
+                            textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
+                            minLines = 10,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    MemoryEditorState.Closed -> Unit
+                }
                 sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
                     Text(
                         text = errText,
@@ -3083,27 +3305,61 @@ fun MindScreen(
                         color = colors.signalCrimson,
                     )
                 }
-                Button(
-                    onClick = {
-                        sheetInlineError = null
-                        pendingMindSaveName = PendingMindSave.MEMORY_EDIT.name
-                        onSaveMemoryFile(entry.relativePath, editorText)
-                    },
-                    enabled = !isSavingMemory,
-                    shape = AgyntShapes.pill,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalSky,
-                        contentColor = colors.inkInverse,
-                    ),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(stringResource(if (isSavingMemory) R.string.action_saving else R.string.action_save))
+                    OutlinedButton(
+                        onClick = requestCloseMemoryEditor,
+                        enabled = !isSavingMemory,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                    Button(
+                        onClick = {
+                            sheetInlineError = null
+                            pendingMindSaveName = PendingMindSave.MEMORY_EDIT.name
+                            onSaveMemoryFile(activeMemoryEntry.relativePath, editorText)
+                        },
+                        enabled = !isSavingMemory && memoryEditorState is MemoryEditorState.Ready,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalSky,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text(stringResource(if (isSavingMemory) R.string.action_saving else R.string.action_save))
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showDiscardMemoryDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardMemoryDialog = false },
+            onDiscard = {
+                showDiscardMemoryDialog = false
+                onCloseMemoryEditor()
+            },
+        )
+    }
+
+    if (zipImportPreviewState !is ZipImportPreviewState.Closed) {
+        ZipImportPreviewSheet(
+            state = zipImportPreviewState,
+            importing = memoryZipImporting,
+            onDismiss = onDismissMemoryZipPreview,
+            onConfirmImport = onConfirmMemoryZipImport,
+        )
     }
 
     if (showAccessibilityExplainer) {
@@ -3146,14 +3402,20 @@ fun MindScreen(
     }
 
     if (showNewNoteDialog) {
+        val isNewNoteDirty = newNoteTitle.isNotBlank() || newNoteBody.isNotBlank()
         val isSavingNote = pendingMindSave == PendingMindSave.NEW_NOTE
-        AlertDialog(
-            onDismissRequest = {
-                if (!isSavingNote) {
+        val requestDismissNewNote: () -> Unit = {
+            if (!isSavingNote) {
+                if (isNewNoteDirty) {
+                    showDiscardNewNoteDialog = true
+                } else {
                     showNewNoteDialog = false
                     sheetInlineError = null
                 }
-            },
+            }
+        }
+        AlertDialog(
+            onDismissRequest = requestDismissNewNote,
             containerColor = colors.stratumRaised,
             title = { Text("New Note", color = colors.inkPrimary) },
             text = {
@@ -3202,15 +3464,24 @@ fun MindScreen(
             },
             dismissButton = {
                 TextButton(
-                    onClick = {
-                        showNewNoteDialog = false
-                        sheetInlineError = null
-                    },
+                    onClick = requestDismissNewNote,
                     enabled = !isSavingNote,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Cancel", color = colors.inkSecondary)
                 }
+            },
+        )
+    }
+
+    if (showDiscardNewNoteDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardNewNoteDialog = false },
+            onDiscard = {
+                showDiscardNewNoteDialog = false
+                showNewNoteDialog = false
+                newNoteTitle = ""
+                newNoteBody = ""
             },
         )
     }
@@ -3366,7 +3637,7 @@ fun MindScreen(
                 TextButton(
                     onClick = {
                         pendingDeleteMemoryPath = null
-                        editingMemoryPath = null
+                        onCloseMemoryEditor()
                         onDeleteMemoryFile(path)
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -3571,16 +3842,251 @@ fun MindScreen(
                         showUpdateConfirm = false
                         onUpdateAgy()
                     },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Update", color = colors.signalSky)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUpdateConfirm = false }) {
+                TextButton(
+                    onClick = { showUpdateConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel", color = colors.inkSecondary)
                 }
             },
         )
+    }
+
+    if (showSignOutConfirm) {
+        SignOutConfirmDialog(
+            onDismiss = { showSignOutConfirm = false },
+            onConfirmSignOut = {
+                showSignOutConfirm = false
+                onSignOut()
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ZipImportPreviewSheet(
+    state: ZipImportPreviewState,
+    importing: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmImport: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Import Memory Archive",
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.inkPrimary,
+            )
+            when (state) {
+                is ZipImportPreviewState.Inspecting -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.signalSky,
+                        )
+                        Text(
+                            text = "Inspecting archive contents...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkSecondary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+                is ZipImportPreviewState.Error -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.signalCrimsonDim)
+                            .border(1.dp, colors.signalCrimson.copy(alpha = 0.4f), AgyntShapes.compactRow)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Archive could not be inspected",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.signalCrimson,
+                        )
+                        Text(
+                            text = state.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Close")
+                    }
+                }
+                is ZipImportPreviewState.Ready -> {
+                    val preview = state.preview
+                    Text(
+                        text = "${preview.entries.size} file(s) · ${formatBytes(preview.totalBytes)}",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                    )
+                    if (preview.entries.isEmpty()) {
+                        Text(
+                            text = "This archive contains no importable files.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkMuted,
+                        )
+                    } else {
+                        if (preview.toOverwrite.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .border(1.dp, colors.signalAmber.copy(alpha = 0.35f), AgyntShapes.compactRow)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Will overwrite (${preview.toOverwrite.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalAmber,
+                                )
+                                preview.toOverwrite.forEach { entry ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = entry.relativePath,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = if (entry.isCore) "Core · ${formatBytes(entry.sizeBytes)}" else formatBytes(entry.sizeBytes),
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = if (entry.isCore) colors.signalAmber else colors.inkSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (preview.toAdd.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Files to add (${preview.toAdd.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalEmerald,
+                                )
+                                preview.toAdd.forEach { entry ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = entry.relativePath,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = formatBytes(entry.sizeBytes),
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.inkMuted,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text("Cancel")
+                        }
+                        Button(
+                            onClick = onConfirmImport,
+                            enabled = preview.entries.isNotEmpty() && !importing,
+                            shape = AgyntShapes.pill,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text(if (importing) "Importing..." else "Import")
+                        }
+                    }
+                }
+                ZipImportPreviewState.Closed -> Unit
+            }
+            Spacer(Modifier.height(12.dp))
+        }
     }
 }
 

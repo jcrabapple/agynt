@@ -28,6 +28,7 @@ import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
+import us.snakepit.agynt.ui.PendingUndoAction
 import us.snakepit.agynt.ui.RoutineDraft
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.UUID
@@ -52,6 +53,7 @@ class RoutineAndPushCoordinator(
         if (enabled) RoutineScheduler.scheduleRoutine(app, rec) else RoutineScheduler.cancelRoutine(app, rec.routineId)
     },
     private val onRoutineTriggerNow: (String) -> Unit = { routineId -> RoutineRunnerService.triggerNow(app, routineId) },
+    private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
 ) {
     private val _routines = MutableStateFlow<List<RoutineRecord>>(emptyList())
@@ -207,10 +209,23 @@ class RoutineAndPushCoordinator(
 
     fun deleteRoutine(routineId: String) {
         scope.launch(ioDispatcher) {
+            val existing = routineStore.getRoutine(routineId)
             RoutineScheduler.cancelRoutine(app, routineId)
-            routineStore.deleteRoutine(routineId)
+            val deleted = routineStore.deleteRoutine(routineId)
             refreshRoutineDataSync()
+            if (deleted && existing != null) {
+                onPendingUndoAction(PendingUndoAction.Routine(existing))
+            }
         }
+    }
+
+    fun restoreDeletedRoutine(record: RoutineRecord) {
+        routineStore.upsertRoutine(record)
+        if (record.enabled) {
+            onRoutineScheduleSync(record, true)
+        }
+        refreshRoutineDataSync()
+        emitNotice(NoticeScope.MIND, "Restored ${record.title}", NoticeSeverity.SUCCESS)
     }
 
     fun runRoutineNow(routineId: String) {
@@ -236,9 +251,19 @@ class RoutineAndPushCoordinator(
 
     fun deleteInboxItem(itemId: String) {
         scope.launch(ioDispatcher) {
-            routineStore.deleteInboxItem(itemId)
+            val existing = routineStore.getInboxItem(itemId)
+            val deleted = routineStore.deleteInboxItem(itemId)
             refreshRoutineDataSync()
+            if (deleted && existing != null) {
+                onPendingUndoAction(PendingUndoAction.InboxItem(existing))
+            }
         }
+    }
+
+    fun restoreDeletedInboxItem(record: InboxItemRecord) {
+        routineStore.addInboxItem(record)
+        refreshRoutineDataSync()
+        emitNotice(NoticeScope.MIND, "Restored ${record.title}", NoticeSeverity.SUCCESS)
     }
 
     fun openInboxItem(item: InboxItemRecord) {

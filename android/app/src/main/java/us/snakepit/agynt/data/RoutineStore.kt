@@ -281,6 +281,16 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.update("inbox_items", values, "is_read = 0", emptyArray())
     }
 
+    fun getInboxItem(itemId: String): InboxItemRecord? = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        db.rawQuery(
+            "SELECT * FROM inbox_items WHERE item_id = ? LIMIT 1",
+            arrayOf(itemId),
+        ).use { c ->
+            if (c.moveToFirst()) c.toInboxItemRecord() else null
+        }
+    }
+
     fun deleteInboxItem(itemId: String): Boolean = synchronized(lock) {
         val db = dbHelper.writableDatabase
         db.delete("inbox_items", "item_id = ?", arrayOf(itemId)) > 0
