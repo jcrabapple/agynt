@@ -16,9 +16,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.ConversationRecord
@@ -891,12 +893,26 @@ class RoutineRunnerService : Service() {
             )
         }
 
-        app.syncMcpConfig()
-        val res = app.runtimeManager.runProotOneShot(
-            command = RoutineCommandBuilder.buildCommand(effectivePrompt),
-            guestCwd = AgyCliContract.GUEST_WORKSPACE,
-            timeoutMs = 180_000L,
+        val routineAgentSlug = AgyCliContract.GUEST_AGENT_NAME
+        app.mcpInitJob.join()
+        val routineMcpServer = app.createPersonaScopedMcpServer(
+            personaSlug = routineAgentSlug,
+            allowInteractiveUi = false,
         )
+        routineMcpServer.start()
+        val res = try {
+            app.syncMcpConfig(loopbackServerOverride = routineMcpServer)
+            app.runtimeManager.runProotOneShot(
+                command = RoutineCommandBuilder.buildCommand(effectivePrompt, agentName = routineAgentSlug),
+                guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                timeoutMs = 180_000L,
+            )
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { routineMcpServer.stop() }
+                runCatching { app.syncMcpConfig() }
+            }
+        }
         return RoutineExecOutput(
             exitCode = res.exitCode,
             stdout = res.stdout,
@@ -906,7 +922,7 @@ class RoutineRunnerService : Service() {
             hostId = null,
             projectId = null,
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
-            agentId = AgyCliContract.GUEST_AGENT_NAME,
+            agentId = routineAgentSlug,
         )
     }
 

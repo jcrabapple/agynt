@@ -6,6 +6,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import kotlin.math.pow
 
 enum class AgyntThemePreset(
     val storageValue: String,
@@ -41,7 +42,8 @@ object ObsidianPalette {
     val InlineCodeBg = Color(0xFF141925)
     val InlineCodeInk = Color(0xFF93B4E8)
     val Hairline = Color(0xFF232631)
-    val HairlineStrong = Color(0xFF343846)
+    val ControlOutline = Color(0xFF757B91)
+    val HairlineStrong = ControlOutline
 
     val InkPrimary = Color(0xFFF3F4F8)
     val InkSecondary = Color(0xFFA6ADBE)
@@ -73,7 +75,8 @@ object WarmDaylightPalette {
     val InlineCodeBg = Color(0xFFE5E2DA)
     val InlineCodeInk = Color(0xFF0B57D0)
     val Hairline = Color(0xFFD9D4CA)
-    val HairlineStrong = Color(0xFFC2BCB0)
+    val ControlOutline = Color(0xFF757067)
+    val HairlineStrong = ControlOutline
 
     val InkPrimary = Color(0xFF1C1B19)
     val InkSecondary = Color(0xFF524F4A)
@@ -104,6 +107,7 @@ data class AgyntColors(
     val inlineCodeInk: Color,
     val hairline: Color,
     val hairlineStrong: Color,
+    val controlOutline: Color,
     val inkPrimary: Color,
     val inkSecondary: Color,
     val inkMuted: Color,
@@ -132,6 +136,7 @@ val ObsidianAgyntColors = AgyntColors(
     inlineCodeInk = ObsidianPalette.InlineCodeInk,
     hairline = ObsidianPalette.Hairline,
     hairlineStrong = ObsidianPalette.HairlineStrong,
+    controlOutline = ObsidianPalette.ControlOutline,
     inkPrimary = ObsidianPalette.InkPrimary,
     inkSecondary = ObsidianPalette.InkSecondary,
     inkMuted = ObsidianPalette.InkMuted,
@@ -160,6 +165,7 @@ val WarmDaylightAgyntColors = AgyntColors(
     inlineCodeInk = WarmDaylightPalette.InlineCodeInk,
     hairline = WarmDaylightPalette.Hairline,
     hairlineStrong = WarmDaylightPalette.HairlineStrong,
+    controlOutline = WarmDaylightPalette.ControlOutline,
     inkPrimary = WarmDaylightPalette.InkPrimary,
     inkSecondary = WarmDaylightPalette.InkSecondary,
     inkMuted = WarmDaylightPalette.InkMuted,
@@ -201,7 +207,7 @@ val ObsidianDarkColorScheme: ColorScheme = darkColorScheme(
     surfaceContainer = ObsidianPalette.StratumBase,
     surfaceContainerHigh = ObsidianPalette.StratumRaised,
     surfaceContainerHighest = ObsidianPalette.StratumElevated,
-    outline = ObsidianPalette.HairlineStrong,
+    outline = ObsidianPalette.ControlOutline,
     outlineVariant = ObsidianPalette.Hairline,
     error = ObsidianPalette.SignalCrimson,
     onError = ObsidianPalette.InkInverse,
@@ -233,7 +239,7 @@ val WarmDaylightColorScheme: ColorScheme = lightColorScheme(
     surfaceContainer = WarmDaylightPalette.Surface,
     surfaceContainerHigh = WarmDaylightPalette.Raised,
     surfaceContainerHighest = WarmDaylightPalette.Elevated,
-    outline = WarmDaylightPalette.HairlineStrong,
+    outline = WarmDaylightPalette.ControlOutline,
     outlineVariant = WarmDaylightPalette.Hairline,
     error = WarmDaylightPalette.SignalCrimson,
     onError = WarmDaylightPalette.InkInverse,
@@ -242,3 +248,21 @@ val WarmDaylightColorScheme: ColorScheme = lightColorScheme(
 )
 
 val LocalAgyntColors = staticCompositionLocalOf { ObsidianAgyntColors }
+
+private fun srgbChannelToLinear(channel: Float): Double {
+    val c = channel.toDouble()
+    return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+}
+
+internal fun relativeLuminance(color: Color): Double =
+    0.2126 * srgbChannelToLinear(color.red) +
+        0.7152 * srgbChannelToLinear(color.green) +
+        0.0722 * srgbChannelToLinear(color.blue)
+
+internal fun wcagContrastRatio(foreground: Color, background: Color): Double {
+    val l1 = relativeLuminance(foreground)
+    val l2 = relativeLuminance(background)
+    val lighter = maxOf(l1, l2)
+    val darker = minOf(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+}

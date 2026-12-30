@@ -141,6 +141,96 @@ class TarXzExtractorTest {
         }
     }
 
+    @Test
+    fun rejectsImmediateAndDeferredHardlinkThroughSymlinkParentDirectory() {
+        val workDir = Files.createTempDirectory("agynt-tarxz-hl-symparent").toFile()
+        try {
+            val outsideDir = File(workDir, "outside").apply { mkdirs() }
+            File(outsideDir, "secret.txt").writeText("host-secret")
+
+            // Case 1: symlink parent created BEFORE hardlink (immediate path)
+            val immediateArchive = File(workDir, "immediate-hl-symparent.tar.xz")
+            createTarXz(immediateArchive) { tar ->
+                putDir(tar, "root/")
+                putSymlink(tar, "root/etc", outsideDir.absolutePath)
+                putHardLink(tar, "root/pwned", "root/etc/secret.txt")
+            }
+            val destImmediate = File(workDir, "out-immediate")
+            val immediateErr = runCatching {
+                TarXzExtractor.extract(immediateArchive, destImmediate, stripTopLevelDir = true)
+            }.exceptionOrNull()
+            assertTrue("Expected SecurityException for immediate hardlink through symlink parent", immediateErr is SecurityException)
+            assertTrue(!Files.exists(File(destImmediate, "pwned").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+
+            // Case 2: hardlink appears BEFORE symlink parent (deferred path)
+            val deferredArchive = File(workDir, "deferred-hl-symparent.tar.xz")
+            createTarXz(deferredArchive) { tar ->
+                putDir(tar, "root/")
+                putHardLink(tar, "root/pwned", "root/etc/secret.txt")
+                putSymlink(tar, "root/etc", outsideDir.absolutePath)
+            }
+            val destDeferred = File(workDir, "out-deferred")
+            val deferredErr = runCatching {
+                TarXzExtractor.extract(deferredArchive, destDeferred, stripTopLevelDir = true)
+            }.exceptionOrNull()
+            assertTrue("Expected SecurityException for deferred hardlink through symlink parent", deferredErr is SecurityException)
+            assertTrue(!Files.exists(File(destDeferred, "pwned").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun enforcesEntryCountAndUncompressedByteLimits() {
+        val workDir = Files.createTempDirectory("agynt-tarxz-caps").toFile()
+        try {
+            val manyEntriesArchive = File(workDir, "many.tar.xz")
+            createTarXz(manyEntriesArchive) { tar ->
+                putDir(tar, "root/")
+                putFile(tar, "root/a.txt", "a", 0b110_100_100)
+                putFile(tar, "root/b.txt", "b", 0b110_100_100)
+                putFile(tar, "root/c.txt", "c", 0b110_100_100)
+            }
+            val entryCapErr = runCatching {
+                TarXzExtractor.extract(
+                    archiveFile = manyEntriesArchive,
+                    destDir = File(workDir, "out-entries"),
+                    stripTopLevelDir = true,
+                    maxEntries = 3,
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected SecurityException when entry count exceeds maxEntries", entryCapErr is SecurityException)
+
+            val bombArchive = File(workDir, "bomb.tar.xz")
+            createTarXz(bombArchive) { tar ->
+                putDir(tar, "root/")
+                putFile(tar, "root/big1.txt", "A".repeat(60), 0b110_100_100)
+                putFile(tar, "root/big2.txt", "B".repeat(60), 0b110_100_100)
+            }
+            val totalCapErr = runCatching {
+                TarXzExtractor.extract(
+                    archiveFile = bombArchive,
+                    destDir = File(workDir, "out-bytes"),
+                    stripTopLevelDir = true,
+                    maxUncompressedBytes = 100L,
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected SecurityException when total bytes exceed maxUncompressedBytes", totalCapErr is SecurityException)
+
+            val singleCapErr = runCatching {
+                TarXzExtractor.extract(
+                    archiveFile = bombArchive,
+                    destDir = File(workDir, "out-single"),
+                    stripTopLevelDir = true,
+                    maxSingleFileBytes = 50L,
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected SecurityException when single file exceeds maxSingleFileBytes", singleCapErr is SecurityException)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     private fun createTarXz(dest: File, block: (TarArchiveOutputStream) -> Unit) {
         FileOutputStream(dest).use { fos ->
             XZCompressorOutputStream(fos).use { xz ->

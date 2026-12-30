@@ -288,6 +288,23 @@ class AgyntPreferences internal constructor(
         _webdavSyncIntervalHours.value = cleanInterval
     }
 
+    fun clearWebDavConfig() {
+        val defaultPath = PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH
+        val defaultInterval = PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS
+        prefs.edit()
+            .remove(KEY_WEBDAV_SERVER_URL)
+            .remove(KEY_WEBDAV_REMOTE_PATH)
+            .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
+            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
+            .remove(KEY_LAST_BACKUP_SYNCED_MS)
+            .apply()
+        _webdavServerUrl.value = ""
+        _webdavRemotePath.value = defaultPath
+        _webdavAutoSyncEnabled.value = false
+        _webdavSyncIntervalHours.value = defaultInterval
+        _lastBackupSyncedAtMs.value = 0L
+    }
+
     fun markBackupSynced(timestampMs: Long) {
         prefs.edit().putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs).apply()
         _lastBackupSyncedAtMs.value = timestampMs
