@@ -76,7 +76,10 @@ object SecretRedactor {
     private val patterns = listOf(
         Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----""") to "[REDACTED_PRIVATE_KEY]",
         Regex("""(?i)(Authorization:\s*Bearer\s+)[A-Za-z0-9._\-~+/]+=*""") to "$1[REDACTED]",
+        Regex("""(?i)(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+""") to "$1[REDACTED]",
         Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-~+/]{16,}=*""") to "$1[REDACTED]",
+        Regex("""(https?://)([^:/\s@]+):([^@/\s]+)@""") to "$1[REDACTED]:[REDACTED]@",
+        Regex("""([?&](?:token|auth|password|passphrase|secret|api_key|apikey)=)[^&\s"']+""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
         Regex("""AIza[0-9A-Za-z\-_]{20,}""") to "[REDACTED_API_KEY]",
         Regex("""ya29\.[0-9A-Za-z\-_]+""") to "[REDACTED_OAUTH_TOKEN]",
         Regex("""sk-[0-9A-Za-z\-_]{16,}""") to "[REDACTED_KEY]",

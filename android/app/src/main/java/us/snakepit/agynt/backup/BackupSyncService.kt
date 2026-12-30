@@ -16,12 +16,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.SecretRedactor
+import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.text.SimpleDateFormat
@@ -91,10 +92,11 @@ class BackupSyncService : Service() {
                 // Ensure the next backup alarm is armed BEFORE starting upload work.
                 BackupSyncScheduler.syncSchedule(app, prefs)
 
-                val json = Json { ignoreUnknownKeys = true }
-                val credRaw = app.sshKeyVault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem
+                val json = SharedClients.json
+                val vault = vaultOverride ?: app.sshKeyVault
+                val credRaw = vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem
                 val creds = credRaw?.let { runCatching { json.decodeFromString<WebDavCredentials>(it) }.getOrNull() }
-                val passphrase = app.sshKeyVault.loadKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)?.privateKeyPem
+                val passphrase = vault.loadKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)?.privateKeyPem
                 if (creds != null && !passphrase.isNullOrBlank()) {
                     val (encrypted, _) = app.workspaceBackupManager.createEncryptedBackupBytes(passphrase)
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
@@ -116,7 +118,7 @@ class BackupSyncService : Service() {
             } catch (t: Throwable) {
                 val redacted = SecretRedactor.redact(t.message ?: t::class.java.simpleName).take(240)
                 runCatching {
-                    Log.w(TAG, "Scheduled WebDAV backup failed: $redacted", t)
+                    Log.w(TAG, "Scheduled WebDAV backup failed (${t::class.java.simpleName}): $redacted")
                 }
                 if (app != null) {
                     val title = "Scheduled backup failed"
@@ -229,6 +231,9 @@ class BackupSyncService : Service() {
 
     companion object {
         private const val TAG = "BackupSyncService"
+
+        @Volatile
+        internal var vaultOverride: SshKeyVault? = null
 
         internal var serviceStarter: (Context, Intent) -> Unit = { ctx, intent ->
             ContextCompat.startForegroundService(ctx, intent)

@@ -299,6 +299,7 @@ class SystemDoctor(
         freeSpaceBytes: Long,
     ): DoctorCheckResult {
         val usedBytes = storage?.totalBytes ?: 0L
+        val oldBackupsBytes = storage?.oldBackupsBytes ?: 0L
         val summary = "${formatBytesCompact(usedBytes)} used · ${formatBytesCompact(freeSpaceBytes)} free"
         return when {
             freeSpaceBytes < STORAGE_FAIL_FREE_BYTES -> DoctorCheckResult(
@@ -315,12 +316,12 @@ class SystemDoctor(
                 summary = summary,
                 detail = "Free space is below ${formatBytesCompact(STORAGE_WARN_FREE_BYTES)}.",
             )
-            (storage?.oldBackupsBytes ?: 0L) >= OLD_BACKUPS_WARN_BYTES -> DoctorCheckResult(
+            oldBackupsBytes >= OLD_BACKUPS_WARN_BYTES -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,
                 title = "Storage & free space",
                 status = DoctorCheckStatus.WARN,
                 summary = summary,
-                detail = "Old agy backups occupy ${formatBytesCompact(storage!!.oldBackupsBytes)}; prune backups to reclaim space.",
+                detail = "Old agy backups occupy ${formatBytesCompact(oldBackupsBytes)}; prune backups to reclaim space.",
             )
             else -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,

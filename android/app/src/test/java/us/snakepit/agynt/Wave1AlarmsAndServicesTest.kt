@@ -44,6 +44,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(application = AgyntApp::class)
@@ -511,7 +512,7 @@ class Wave1AlarmsAndServicesTest {
         // Give finishRun a brief moment to execute after onRoutineFinished callback.
         val deadline = System.currentTimeMillis() + 2_000L
         while (service.activeRunCountForTesting() > 1 && System.currentTimeMillis() < deadline) {
-            Thread.sleep(10)
+            LockSupport.parkNanos(2_000_000L)
         }
         assertEquals(1, service.activeRunCountForTesting())
         assertFalse(
@@ -528,7 +529,7 @@ class Wave1AlarmsAndServicesTest {
         assertTrue(finishedA.await(5, TimeUnit.SECONDS))
         val stopDeadline = System.currentTimeMillis() + 2_000L
         while (!shadowOf(service).isStoppedBySelf && System.currentTimeMillis() < stopDeadline) {
-            Thread.sleep(10)
+            LockSupport.parkNanos(2_000_000L)
         }
         assertEquals(0, service.activeRunCountForTesting())
         assertTrue(shadowOf(service).isForegroundStopped)

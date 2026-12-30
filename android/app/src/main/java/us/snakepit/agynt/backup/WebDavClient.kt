@@ -9,6 +9,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
+import us.snakepit.agynt.data.SharedClients
+import us.snakepit.agynt.runtime.SecretRedactor
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.StringReader
@@ -25,7 +27,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  * Lightweight WebDAV sync client built on OkHttp supporting MKCOL, PROPFIND, PUT, and GET.
  */
 class WebDavClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = SharedClients.okHttp.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -112,7 +114,7 @@ class WebDavClient(
                     if (resp.code == 401 || resp.code == 403) {
                         throw IOException("WebDAV authentication failed (HTTP ${resp.code}).")
                     }
-                    throw IOException("WebDAV MKCOL failed for $targetUrl (HTTP ${resp.code}).")
+                    throw IOException("WebDAV MKCOL failed for ${SecretRedactor.redact(targetUrl.toString())} (HTTP ${resp.code}).")
                 }
             }
         }
