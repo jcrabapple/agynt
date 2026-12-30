@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import us.snakepit.agynt.accessibility.ScreenBounds
+import java.util.Locale
 import java.util.UUID
 
 enum class ActionGuardDecision {
@@ -52,7 +53,8 @@ class ActionGuardBroker(
         targetBounds: ScreenBounds? = null,
         targetPackageName: String? = null,
     ): ActionGuardDecision {
-        if (allowSavedRule && hasAllowRule(toolName)) {
+        val effectiveAllowSavedRule = allowSavedRule && !isMandatoryOneTimeTool(toolName)
+        if (effectiveAllowSavedRule && hasAllowRule(toolName)) {
             return ActionGuardDecision.ALLOW_ALWAYS
         }
         if (!isInteractiveUiAvailable()) {
@@ -61,7 +63,7 @@ class ActionGuardBroker(
 
         // Serialize approval cards so two concurrent Tier 2 calls never overwrite each other.
         return mutex.withLock {
-            if (allowSavedRule && hasAllowRule(toolName)) {
+            if (effectiveAllowSavedRule && hasAllowRule(toolName)) {
                 return@withLock ActionGuardDecision.ALLOW_ALWAYS
             }
             val requestId = "guard_${UUID.randomUUID().toString().take(8)}"
@@ -73,16 +75,16 @@ class ActionGuardBroker(
                 headline = headline,
                 summary = summary,
                 rawArgsJson = rawArgsJson,
-                isSensitive = !allowSavedRule,
+                isSensitive = !effectiveAllowSavedRule,
                 targetBounds = targetBounds,
                 targetPackageName = targetPackageName,
             )
             try {
                 val decision = deferred.await()
-                if (decision == ActionGuardDecision.ALLOW_ALWAYS && allowSavedRule) {
+                if (decision == ActionGuardDecision.ALLOW_ALWAYS && effectiveAllowSavedRule) {
                     saveAllowRule(toolName)
                 }
-                if (!allowSavedRule && decision == ActionGuardDecision.ALLOW_ALWAYS) {
+                if (!effectiveAllowSavedRule && decision == ActionGuardDecision.ALLOW_ALWAYS) {
                     ActionGuardDecision.ALLOW_ONCE
                 } else {
                     decision
@@ -108,5 +110,17 @@ class ActionGuardBroker(
         activeDeferred?.second?.complete(ActionGuardDecision.DENY)
         activeDeferred = null
         _pendingGuard.value = null
+    }
+
+    companion object {
+        private val MANDATORY_ONE_TIME_TOOLS = setOf(
+            "screen_tap",
+            "screen_type",
+            "screen_scroll",
+            "app_launch",
+        )
+
+        fun isMandatoryOneTimeTool(toolName: String): Boolean =
+            toolName.trim().lowercase(Locale.US) in MANDATORY_ONE_TIME_TOOLS
     }
 }

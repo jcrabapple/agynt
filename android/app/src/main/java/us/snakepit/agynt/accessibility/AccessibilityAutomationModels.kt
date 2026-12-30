@@ -105,7 +105,11 @@ object SensitiveUiActionDetector {
         "wipe",
         "reset",
     )
-    private val sensitivePackageTokens = listOf(
+    private val sendKeywordRegexes = compileKeywordRegexes(sendKeywords)
+    private val paymentKeywordRegexes = compileKeywordRegexes(paymentKeywords)
+    private val destructiveKeywordRegexes = compileKeywordRegexes(destructiveKeywords)
+
+    private val sensitivePackageTokens = setOf(
         "bank",
         "wallet",
         "venmo",
@@ -116,6 +120,7 @@ object SensitiveUiActionDetector {
         "banking",
         "mms",
         "sms",
+        "securesms",
         "messaging",
         "messages",
         "whatsapp",
@@ -124,13 +129,26 @@ object SensitiveUiActionDetector {
         "gmail",
         "email",
         "mail",
+        "outlook",
+        "protonmail",
+        "fastmail",
+        "webmail",
+        "k9mail",
         "packageinstaller",
     )
     private val exactSensitivePackages = setOf(
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
         "com.android.settings",
+        "org.thoughtcrime.securesms",
+        "com.google.android.apps.walletnfcrel",
+        "com.google.android.apps.messaging",
+        "com.google.android.gm",
+        "com.whatsapp",
+        "org.telegram.messenger",
     )
+    private val camelBoundaryRegex = Regex("""([a-z0-9])([A-Z])""")
+    private val separatorRegex = Regex("""[_\-/.]+""")
 
     fun inspect(
         action: String,
@@ -145,27 +163,28 @@ object SensitiveUiActionDetector {
         val pkg = (targetPackage ?: node?.packageName).orEmpty().trim().lowercase(Locale.US)
         if (pkg.isNotEmpty()) {
             if (pkg in exactSensitivePackages) {
-                return SensitiveActionCheck(true, "System settings or installer app ($pkg)")
+                return SensitiveActionCheck(true, "System settings or sensitive app ($pkg)")
             }
-            if (sensitivePackageTokens.any { token -> matchesPackageToken(pkg, token) }) {
+            if (matchesSensitivePackage(pkg)) {
                 return SensitiveActionCheck(true, "Messaging, email, banking, or payment app ($pkg)")
             }
         }
 
-        val labelBlob = buildString {
+        val rawLabel = buildString {
             append(node?.text.orEmpty())
             append(' ')
             append(node?.contentDescription.orEmpty())
-        }.lowercase(Locale.US)
+        }
+        val normalizedLabel = normalizeLabelForKeywordMatch(rawLabel)
 
         if (action == "screen_tap" || action == "screen_type") {
-            matchKeyword(labelBlob, paymentKeywords)?.let { kw ->
+            matchKeyword(normalizedLabel, paymentKeywordRegexes)?.let { kw ->
                 return SensitiveActionCheck(true, "Payment or checkout control (\"$kw\")")
             }
-            matchKeyword(labelBlob, destructiveKeywords)?.let { kw ->
+            matchKeyword(normalizedLabel, destructiveKeywordRegexes)?.let { kw ->
                 return SensitiveActionCheck(true, "Destructive action control (\"$kw\")")
             }
-            matchKeyword(labelBlob, sendKeywords)?.let { kw ->
+            matchKeyword(normalizedLabel, sendKeywordRegexes)?.let { kw ->
                 return SensitiveActionCheck(true, "Message send or submit control (\"$kw\")")
             }
         }
@@ -177,16 +196,25 @@ object SensitiveUiActionDetector {
         return SensitiveActionCheck(false, null)
     }
 
-    private fun matchKeyword(text: String, keywords: List<String>): String? {
-        for (kw in keywords) {
-            val regex = Regex("""\b${Regex.escape(kw)}\b""")
-            if (regex.containsMatchIn(text)) return kw
+    private fun compileKeywordRegexes(keywords: List<String>): List<Pair<String, Regex>> =
+        keywords.map { kw -> kw to Regex("""\b${Regex.escape(kw)}\b""") }
+
+    private fun normalizeLabelForKeywordMatch(raw: String): String {
+        val withCamelSpaces = camelBoundaryRegex.replace(raw, "$1 $2")
+        return separatorRegex.replace(withCamelSpaces, " ").lowercase(Locale.US)
+    }
+
+    private fun matchKeyword(normalizedText: String, patterns: List<Pair<String, Regex>>): String? {
+        for ((kw, regex) in patterns) {
+            if (regex.containsMatchIn(normalizedText)) return kw
         }
         return null
     }
 
-    private fun matchesPackageToken(pkg: String, token: String): Boolean =
-        pkg.split('.', '_', '-').any { segment -> segment == token || segment.contains(token) }
+    private fun matchesSensitivePackage(pkg: String): Boolean {
+        val segments = pkg.split('.', '_', '-').filter { it.isNotEmpty() }
+        return segments.any { segment -> segment in sensitivePackageTokens }
+    }
 }
 
 data class ScreenBounds(

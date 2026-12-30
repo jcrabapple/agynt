@@ -27,6 +27,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
@@ -49,6 +53,8 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +69,7 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -76,14 +83,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
 import kotlinx.coroutines.delay
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -112,6 +123,81 @@ data class HostDraftRequest(
     val acceptFingerprint: String? = null,
 )
 
+internal data class HostDraftValidation(
+    val hostnameError: String? = null,
+    val portError: String? = null,
+    val usernameError: String? = null,
+    val authError: String? = null,
+    val parsedPort: Int? = null,
+) {
+    val isValid: Boolean
+        get() = hostnameError == null &&
+            portError == null &&
+            usernameError == null &&
+            authError == null &&
+            parsedPort != null
+
+    val firstError: String?
+        get() = hostnameError ?: portError ?: usernameError ?: authError
+}
+
+internal fun validateHostDraft(
+    hostname: String,
+    portStr: String,
+    username: String,
+    authType: String,
+    hasGeneratedKey: Boolean,
+    hasImportedPem: Boolean,
+    hasReusableVaultKey: Boolean,
+): HostDraftValidation {
+    val cleanHost = hostname.trim()
+    val hostnameError = when {
+        cleanHost.isEmpty() -> "Hostname or IP address is required."
+        cleanHost.any { it.isWhitespace() } -> "Hostname cannot contain spaces."
+        else -> null
+    }
+    val cleanPort = portStr.trim()
+    val parsedPortNum = cleanPort.toIntOrNull()
+    val portError = when {
+        cleanPort.isEmpty() -> "Port is required (1–65535)."
+        parsedPortNum == null || parsedPortNum !in 1..65535 -> "Enter a port between 1 and 65535."
+        else -> null
+    }
+    val cleanUser = username.trim()
+    val usernameError = when {
+        cleanUser.isEmpty() -> "SSH username is required."
+        cleanUser.any { it.isWhitespace() } -> "Username cannot contain spaces."
+        else -> null
+    }
+    val authError = when (authType) {
+        RemoteHostRecord.AUTH_ED25519_GENERATED ->
+            if (!hasGeneratedKey && !hasReusableVaultKey) "Generate an Ed25519 keypair first." else null
+        RemoteHostRecord.AUTH_IMPORTED_KEY ->
+            if (!hasImportedPem && !hasReusableVaultKey) "Paste a private key PEM first." else null
+        else -> null
+    }
+    return HostDraftValidation(
+        hostnameError = hostnameError,
+        portError = portError,
+        usernameError = usernameError,
+        authError = authError,
+        parsedPort = if (portError == null) parsedPortNum else null,
+    )
+}
+
+internal fun validateCloudProjectDraft(label: String, projectName: String): String? =
+    if (label.trim().isEmpty() && projectName.trim().isEmpty()) {
+        "Enter a display label or remote project ID."
+    } else {
+        null
+    }
+
+private fun formatHostVerificationAge(iso: String?, nowMs: Long = System.currentTimeMillis()): String {
+    if (iso.isNullOrBlank()) return ""
+    val ms = runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull() ?: return ""
+    return formatRelativeSyncAge(ms, nowMs)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ProjectsScreen(
@@ -122,6 +208,8 @@ fun ProjectsScreen(
     probeProgress: SshProbeProgress,
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?, // (sha256, keyType)
+    pendingHostDraft: HostDraftRequest? = null,
+    generatedHostKeypair: GeneratedSshKeypair? = null,
     browsingHost: RemoteHostRecord?,
     browsingPath: String,
     browsingEntries: List<RemoteDirEntry>,
@@ -151,13 +239,31 @@ fun ProjectsScreen(
     onSetCloudShareMemoryDefault: (Boolean) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
-    var showAddHostSheet by remember { mutableStateOf(false) }
-    var editingHost by remember { mutableStateOf<RemoteHostRecord?>(null) }
-    var showPinCloudSheet by remember { mutableStateOf(false) }
-    var cloudLabelDraft by remember { mutableStateOf("") }
-    var cloudProjectDraft by remember { mutableStateOf("") }
-    var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
-    var deleteHostTarget by remember { mutableStateOf<RemoteHostRecord?>(null) }
+    var showAddHostSheet by rememberSaveable { mutableStateOf(false) }
+    var editingHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingHost = editingHostId?.let { id -> hosts.firstOrNull { it.hostId == id } }
+    var showPinCloudSheet by rememberSaveable { mutableStateOf(false) }
+    var cloudLabelDraft by rememberSaveable { mutableStateOf("") }
+    var cloudProjectDraft by rememberSaveable { mutableStateOf("") }
+    var cloudPinError by rememberSaveable { mutableStateOf<String?>(null) }
+    var awaitingCloudPin by remember { mutableStateOf(false) }
+    var deleteHostTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    val deleteHostTarget = deleteHostTargetId?.let { id -> hosts.firstOrNull { it.hostId == id } }
+    var pendingUnpinProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingUnpinProject = pendingUnpinProjectId?.let { id -> pinnedProjects.firstOrNull { it.projectId == id } }
+
+    LaunchedEffect(statusMessage, awaitingCloudPin) {
+        val msg = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!awaitingCloudPin) return@LaunchedEffect
+        awaitingCloudPin = false
+        if (msg.startsWith("Pinned cloud project ")) {
+            cloudPinError = null
+            showPinCloudSheet = false
+        } else {
+            cloudPinError = msg
+            onClearStatusMessage()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -188,7 +294,7 @@ fun ProjectsScreen(
                 Button(
                     onClick = {
                         onClearProbeState()
-                        editingHost = null
+                        editingHostId = null
                         showAddHostSheet = true
                     },
                     shape = AgyntShapes.pill,
@@ -257,11 +363,11 @@ fun ProjectsScreen(
                             onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
                             onEdit = {
                                 onClearProbeState()
-                                editingHost = host
+                                editingHostId = host.hostId
                                 showAddHostSheet = true
                             },
                             onReverify = { onReverifyHost(host) },
-                            onDelete = { deleteHostTarget = host },
+                            onDelete = { deleteHostTargetId = host.hostId },
                             onToggleShareMemory = { enabled ->
                                 onSetHostShareMemoryDefault(host.hostId, enabled)
                             },
@@ -336,6 +442,7 @@ fun ProjectsScreen(
                         onClick = {
                             cloudLabelDraft = ""
                             cloudProjectDraft = ""
+                            cloudPinError = null
                             showPinCloudSheet = true
                         },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
@@ -413,7 +520,7 @@ fun ProjectsScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { onDeletePinnedProject(proj.projectId) },
+                                onClick = { pendingUnpinProjectId = proj.projectId },
                                 modifier = Modifier.size(48.dp),
                             ) {
                                 Icon(Icons.Rounded.Delete, contentDescription = "Unpin", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
@@ -488,7 +595,7 @@ fun ProjectsScreen(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
         ModalBottomSheet(
-            onDismissRequest = { showPinCloudSheet = false },
+            onDismissRequest = { if (!awaitingCloudPin) showPinCloudSheet = false },
             sheetState = cloudSheetState,
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
@@ -504,23 +611,41 @@ fun ProjectsScreen(
                 Text("Pin Cloud Project", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
                 OutlinedTextField(
                     value = cloudLabelDraft,
-                    onValueChange = { cloudLabelDraft = it },
+                    onValueChange = {
+                        cloudLabelDraft = it
+                        cloudPinError = null
+                    },
                     label = { Text("Display label") },
+                    isError = cloudPinError != null && cloudLabelDraft.isBlank() && cloudProjectDraft.isBlank(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = cloudProjectDraft,
-                    onValueChange = { cloudProjectDraft = it },
+                    onValueChange = {
+                        cloudProjectDraft = it
+                        cloudPinError = null
+                    },
                     label = { Text("Remote project ID or name (optional)") },
+                    isError = cloudPinError != null,
+                    supportingText = cloudPinError?.let { err ->
+                        { Text(err, color = colors.signalCrimson) }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Button(
                     onClick = {
+                        val err = validateCloudProjectDraft(cloudLabelDraft, cloudProjectDraft)
+                        if (err != null) {
+                            cloudPinError = err
+                            return@Button
+                        }
+                        cloudPinError = null
+                        awaitingCloudPin = true
                         onPinCloudProject(cloudLabelDraft, cloudProjectDraft)
-                        showPinCloudSheet = false
                     },
+                    enabled = !awaitingCloudPin,
                     shape = AgyntShapes.pill,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -528,7 +653,11 @@ fun ProjectsScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text("Save Cloud Project")
+                    Text(
+                        stringResource(
+                            if (awaitingCloudPin) R.string.action_saving else R.string.projects_save_cloud_action,
+                        ),
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -541,14 +670,14 @@ fun ProjectsScreen(
             probeInProgress = probeInProgress,
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
+            generatedKeypair = generatedHostKeypair,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->
-                pendingDraft = draft
                 onVerifyAndSaveHost(draft)
             },
             onDismiss = {
                 showAddHostSheet = false
-                editingHost = null
+                editingHostId = null
                 onClearProbeState()
             },
         )
@@ -558,15 +687,14 @@ fun ProjectsScreen(
     LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
         if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
             showAddHostSheet = false
-            editingHost = null
-            pendingDraft = null
+            editingHostId = null
             onClearProbeState()
         }
     }
 
-    if (pendingTofuFingerprint != null && pendingDraft != null) {
+    if (pendingTofuFingerprint != null && pendingHostDraft != null) {
         val (fp, keyType) = pendingTofuFingerprint
-        val draft = pendingDraft!!
+        val draft = pendingHostDraft
         AlertDialog(
             onDismissRequest = onDismissTofu,
             containerColor = colors.stratumRaised,
@@ -620,7 +748,7 @@ fun ProjectsScreen(
 
     deleteHostTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { deleteHostTarget = null },
+            onDismissRequest = { deleteHostTargetId = null },
             containerColor = colors.stratumRaised,
             title = { Text("Remove ${target.label}?", color = colors.inkPrimary) },
             text = {
@@ -633,15 +761,52 @@ fun ProjectsScreen(
                 TextButton(
                     onClick = {
                         onDeleteHost(target)
-                        deleteHostTarget = null
+                        deleteHostTargetId = null
                     },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Remove", color = colors.signalCrimson)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteHostTarget = null }) {
+                TextButton(
+                    onClick = { deleteHostTargetId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingUnpinProject?.let { proj ->
+        AlertDialog(
+            onDismissRequest = { pendingUnpinProjectId = null },
+            containerColor = colors.stratumRaised,
+            title = { Text(stringResource(R.string.projects_unpin_title, proj.label), color = colors.inkPrimary) },
+            text = {
+                Text(
+                    stringResource(R.string.projects_unpin_body),
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeletePinnedProject(proj.projectId)
+                        pendingUnpinProjectId = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.projects_unpin_action), color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingUnpinProjectId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -674,6 +839,8 @@ private fun RemoteHostCard(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val isVerified = !host.lastVerifiedAt.isNullOrBlank()
+        val verifiedAge = formatHostVerificationAge(host.lastVerifiedAt)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -682,10 +849,15 @@ private fun RemoteHostCard(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(AgyntShapes.iconBox)
-                    .background(colors.signalEmeraldDim),
+                    .background(if (isVerified) colors.signalEmeraldDim else colors.signalAmberDim),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.Computer, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Rounded.Computer,
+                    contentDescription = null,
+                    tint = if (isVerified) colors.signalEmerald else colors.signalAmber,
+                    modifier = Modifier.size(18.dp),
+                )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(host.label, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
@@ -696,8 +868,18 @@ private fun RemoteHostCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                host.agyVersion?.let {
-                    Text("Assistant $it", style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
+                if (isVerified) {
+                    val verLabel = host.agyVersion?.let {
+                        stringResource(R.string.projects_assistant_version, it)
+                    } ?: stringResource(R.string.projects_ssh_verified)
+                    val verifiedText = if (verifiedAge.isNotBlank()) {
+                        stringResource(R.string.projects_ssh_verified_with_age, verLabel, verifiedAge)
+                    } else {
+                        stringResource(R.string.projects_ssh_verified_no_age, verLabel)
+                    }
+                    Text(verifiedText, style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
+                } else {
+                    Text(stringResource(R.string.projects_ssh_not_verified), style = AgyntTextStyles.monoMicro, color = colors.signalAmber)
                 }
             }
             Box {
@@ -784,29 +966,40 @@ internal fun AddRemoteHostSheet(
     probeInProgress: Boolean,
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
+    generatedKeypair: GeneratedSshKeypair? = null,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSave: (HostDraftRequest) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
-    var label by remember(editingHost?.hostId) { mutableStateOf(editingHost?.label ?: "") }
-    var hostname by remember(editingHost?.hostId) { mutableStateOf(editingHost?.hostname ?: "") }
-    var portStr by remember(editingHost?.hostId) { mutableStateOf((editingHost?.port ?: 22).toString()) }
-    var username by remember(editingHost?.hostId) { mutableStateOf(editingHost?.username ?: "") }
-    var defaultWorkspace by remember(editingHost?.hostId) { mutableStateOf(editingHost?.defaultWorkspace ?: "~") }
-    var authType by remember(editingHost?.hostId) {
+    val draftKey = editingHost?.hostId ?: "__new__"
+    var label by rememberSaveable(draftKey) { mutableStateOf(editingHost?.label ?: "") }
+    var hostname by rememberSaveable(draftKey) { mutableStateOf(editingHost?.hostname ?: "") }
+    var portStr by rememberSaveable(draftKey) { mutableStateOf((editingHost?.port ?: 22).toString()) }
+    var username by rememberSaveable(draftKey) { mutableStateOf(editingHost?.username ?: "") }
+    var defaultWorkspace by rememberSaveable(draftKey) { mutableStateOf(editingHost?.defaultWorkspace ?: "~") }
+    var authType by rememberSaveable(draftKey) {
         mutableStateOf(editingHost?.authType ?: RemoteHostRecord.AUTH_ED25519_GENERATED)
     }
-    var shareMemoryByDefault by remember(editingHost?.hostId) {
+    var shareMemoryByDefault by rememberSaveable(draftKey) {
         mutableStateOf(editingHost?.shareMemoryByDefault ?: true)
     }
-    var generatedKp by remember(editingHost?.hostId) { mutableStateOf<GeneratedSshKeypair?>(null) }
-    var importedPem by remember(editingHost?.hostId) { mutableStateOf("") }
-    var importedPass by remember(editingHost?.hostId) { mutableStateOf("") }
+    var localGeneratedKp by remember(draftKey) { mutableStateOf<GeneratedSshKeypair?>(null) }
+    val generatedKp = generatedKeypair ?: localGeneratedKp
+    val importedPemState = remember(draftKey) { TextFieldState() }
+    val importedPem = importedPemState.text.toString()
+    var showImportedPem by rememberSaveable(draftKey) { mutableStateOf(false) }
+    val importedPassState = remember(draftKey) { TextFieldState() }
+    val importedPass = importedPassState.text.toString()
+    var showImportedPass by rememberSaveable(draftKey) { mutableStateOf(false) }
     var copiedKey by remember { mutableStateOf(false) }
     var copiedCmd by remember { mutableStateOf(false) }
     var showProbeDetails by remember(lastProbeResult) { mutableStateOf(false) }
+    var attemptedSubmit by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var hostnameTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var portTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var usernameTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
 
     LaunchedEffect(copiedKey) {
         if (copiedKey) {
@@ -822,6 +1015,25 @@ internal fun AddRemoteHostSheet(
     }
 
     val hasReusableVaultKey = editingHost?.vaultKeyRef != null && authType == editingHost.authType
+    val validation = remember(
+        hostname,
+        portStr,
+        username,
+        authType,
+        generatedKp,
+        importedPem,
+        hasReusableVaultKey,
+    ) {
+        validateHostDraft(
+            hostname = hostname,
+            portStr = portStr,
+            username = username,
+            authType = authType,
+            hasGeneratedKey = generatedKp != null,
+            hasImportedPem = importedPem.isNotBlank(),
+            hasReusableVaultKey = hasReusableVaultKey,
+        )
+    }
 
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -849,12 +1061,63 @@ internal fun AddRemoteHostSheet(
                 color = colors.inkPrimary,
             )
             OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Label (e.g. Workstation)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            val showHostError = (hostnameTouched || attemptedSubmit) && validation.hostnameError != null
+            val showPortError = (portTouched || attemptedSubmit) && validation.portError != null
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedTextField(value = hostname, onValueChange = { hostname = it }, label = { Text("Hostname or IP") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(value = portStr, onValueChange = { portStr = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.width(88.dp))
+                OutlinedTextField(
+                    value = hostname,
+                    onValueChange = {
+                        hostname = it
+                        hostnameTouched = true
+                    },
+                    label = { Text(stringResource(R.string.projects_field_hostname)) },
+                    isError = showHostError,
+                    supportingText = validation.hostnameError?.takeIf { showHostError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = portStr,
+                    onValueChange = {
+                        portStr = it.filter(Char::isDigit)
+                        portTouched = true
+                    },
+                    label = { Text(stringResource(R.string.projects_field_port)) },
+                    isError = showPortError,
+                    supportingText = if (showPortError) {
+                        { Text(stringResource(R.string.projects_port_range_hint), color = colors.signalCrimson) }
+                    } else {
+                        null
+                    },
+                    singleLine = true,
+                    modifier = Modifier.width(96.dp),
+                )
             }
+            validation.portError?.takeIf { showPortError }?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalCrimson,
+                )
+            }
+            val showUserError = (usernameTouched || attemptedSubmit) && validation.usernameError != null
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = {
+                        username = it
+                        usernameTouched = true
+                    },
+                    label = { Text(stringResource(R.string.projects_field_username)) },
+                    isError = showUserError,
+                    supportingText = validation.usernameError?.takeIf { showUserError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
                 OutlinedTextField(value = defaultWorkspace, onValueChange = { defaultWorkspace = it }, label = { Text("Default dir") }, singleLine = true, modifier = Modifier.weight(1f))
             }
 
@@ -891,7 +1154,7 @@ internal fun AddRemoteHostSheet(
                     }
                     if (generatedKp == null) {
                         OutlinedButton(
-                            onClick = { generatedKp = onGenerateEd25519Key() },
+                            onClick = { localGeneratedKp = onGenerateEd25519Key() },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
                             Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -899,7 +1162,7 @@ internal fun AddRemoteHostSheet(
                             Text(if (hasReusableVaultKey) "Replace Ed25519 Keypair" else "Generate Ed25519 Keypair")
                         }
                     } else {
-                        val kp = generatedKp!!
+                        val kp = generatedKp
                         val oneLiner = "mkdir -p ~/.ssh && echo '${kp.publicKeyOpenSsh}' >> ~/.ssh/authorized_keys"
                         Column(
                             modifier = Modifier
@@ -965,18 +1228,51 @@ internal fun AddRemoteHostSheet(
                         )
                     }
                     OutlinedTextField(
-                        value = importedPem,
-                        onValueChange = { importedPem = it },
+                        state = importedPemState,
                         label = { Text("Private key PEM / OpenSSH") },
-                        minLines = 4,
+                        lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4, maxHeightInLines = 8),
+                        outputTransformation = if (showImportedPem) {
+                            null
+                        } else {
+                            OutputTransformation {
+                                for (i in 0 until length) {
+                                    if (charAt(i) != '\n') replace(i, i + 1, "\u2022")
+                                }
+                            }
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showImportedPem = !showImportedPem },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (showImportedPem) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showImportedPem) "Hide private key" else "Reveal private key",
+                                )
+                            }
+                        },
+                        isError = attemptedSubmit && validation.authError != null,
+                        supportingText = validation.authError?.takeIf { attemptedSubmit }?.let { msg ->
+                            { Text(msg, color = colors.signalCrimson) }
+                        },
                         textStyle = AgyntTextStyles.monoMicro.copy(color = colors.inkPrimary),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = importedPass,
-                        onValueChange = { importedPass = it },
+                    OutlinedSecureTextField(
+                        state = importedPassState,
                         label = { Text("Passphrase (optional)") },
-                        singleLine = true,
+                        textObfuscationMode = if (showImportedPass) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showImportedPass = !showImportedPass },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (showImportedPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showImportedPass) "Hide passphrase" else "Reveal passphrase",
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1046,14 +1342,13 @@ internal fun AddRemoteHostSheet(
                 }
             }
 
-            val canVerify = !probeInProgress &&
-                hostname.isNotBlank() &&
-                username.isNotBlank() &&
-                when (authType) {
-                    RemoteHostRecord.AUTH_ED25519_GENERATED -> generatedKp != null || hasReusableVaultKey
-                    RemoteHostRecord.AUTH_IMPORTED_KEY -> importedPem.isNotBlank() || hasReusableVaultKey
-                    else -> true
-                }
+            if (attemptedSubmit && !validation.isValid) {
+                Text(
+                    text = validation.firstError.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalCrimson,
+                )
+            }
 
             Row(
                 modifier = Modifier
@@ -1090,13 +1385,16 @@ internal fun AddRemoteHostSheet(
 
             Button(
                 onClick = {
+                    attemptedSubmit = true
+                    if (!validation.isValid) return@Button
+                    val parsedPort = validation.parsedPort ?: return@Button
                     val effectiveLabel = label.trim().ifEmpty { hostname.trim() }
                     onVerifyAndSave(
                         HostDraftRequest(
                             hostId = editingHost?.hostId,
                             label = effectiveLabel,
                             hostname = hostname.trim(),
-                            port = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 22,
+                            port = parsedPort,
                             username = username.trim(),
                             authType = authType,
                             defaultWorkspace = defaultWorkspace.trim().ifEmpty { "~" },
@@ -1107,7 +1405,7 @@ internal fun AddRemoteHostSheet(
                         ),
                     )
                 },
-                enabled = canVerify,
+                enabled = !probeInProgress,
                 shape = AgyntShapes.pill,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.signalSky, contentColor = colors.inkInverse),

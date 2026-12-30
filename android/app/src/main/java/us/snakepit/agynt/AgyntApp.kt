@@ -12,6 +12,7 @@ import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.PermissionRuleStore
@@ -101,21 +102,22 @@ class AgyntApp : Application() {
             isInteractiveUiAvailable = { isInteractiveChatActive },
         )
     }
+    private fun createPhoneToolBackend(): AndroidPhoneToolBackend = AndroidPhoneToolBackend(
+        context = this,
+        workspaceManager = workspaceManager,
+        reminderStore = reminderStore,
+        shareInboxStore = shareInboxStore,
+        remoteHostStore = remoteHostStore,
+        onDispatchRemoteTask = { hostId, workspacePath, prompt, background ->
+            val handler = remoteTaskDispatcher
+                ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
+            handler(hostId, workspacePath, prompt, background)
+        },
+    )
+
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        val backend = AndroidPhoneToolBackend(
-            context = this,
-            workspaceManager = workspaceManager,
-            reminderStore = reminderStore,
-            shareInboxStore = shareInboxStore,
-            remoteHostStore = remoteHostStore,
-            onDispatchRemoteTask = { hostId, workspacePath, prompt, background ->
-                val handler = remoteTaskDispatcher
-                    ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
-                handler(hostId, workspacePath, prompt, background)
-            },
-        )
         PhoneToolRegistry(
-            backend = backend,
+            backend = createPhoneToolBackend(),
             enabledGroupsProvider = {
                 PersonaToolScope.effectiveToolGroups(
                     globalEnabled = preferences.enabledToolGroups.value,
@@ -123,6 +125,40 @@ class AgyntApp : Application() {
                 )
             },
             actionGuardBroker = actionGuardBroker,
+        )
+    }
+
+    fun effectiveToolGroupsForPersona(personaSlug: String): Set<PhoneToolGroup> {
+        val persona = runCatching { personaStore.getPersonaBySlug(personaSlug) }.getOrNull()
+            ?: BuiltinPersonas.defaults().firstOrNull { it.slug == personaSlug }
+        return PersonaToolScope.effectiveToolGroups(
+            globalEnabled = preferences.enabledToolGroups.value,
+            personaEnabled = persona?.enabledToolGroups,
+        )
+    }
+
+    fun createPersonaScopedMcpServer(
+        personaSlug: String,
+        allowInteractiveUi: Boolean = false,
+    ): AgyntAndroidMcpServer {
+        val scopedBroker = ActionGuardBroker(
+            hasAllowRule = { toolName ->
+                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
+            },
+            saveAllowRule = { toolName ->
+                permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
+            },
+            isInteractiveUiAvailable = { allowInteractiveUi && isInteractiveChatActive },
+        )
+        val scopedRegistry = PhoneToolRegistry(
+            backend = createPhoneToolBackend(),
+            enabledGroupsProvider = { effectiveToolGroupsForPersona(personaSlug) },
+            actionGuardBroker = scopedBroker,
+        )
+        return AgyntAndroidMcpServer(
+            toolRegistry = scopedRegistry,
+            serverVersion = BuildConfig.VERSION_NAME,
+            scope = appScope,
         )
     }
     private val mcpServerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -281,11 +317,17 @@ class AgyntApp : Application() {
         }
     }
 
-    fun syncMcpConfig(removedNames: Set<String> = emptySet()) {
+    fun syncMcpConfig(
+        removedNames: Set<String> = emptySet(),
+        loopbackServerOverride: AgyntAndroidMcpServer? = null,
+    ) {
         synchronized(mcpConfigLock) {
             onMcpConfigSync?.invoke(Thread.currentThread())
-            if (!mcpServer.isRunning) {
-                runCatching { mcpServer.start() }
+            val activeLoopback = loopbackServerOverride ?: run {
+                if (!mcpServer.isRunning) {
+                    runCatching { mcpServer.start() }
+                }
+                mcpServer
             }
             val cfgFile = File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
             runCatching {
@@ -311,8 +353,8 @@ class AgyntApp : Application() {
                 val knownNames = allServers.map { it.name }.toSet() + removedNames
                 McpConfigRegistrar.syncManagedServers(
                     configFile = cfgFile,
-                    loopbackServerUrl = if (mcpServer.isRunning) mcpServer.serverUrl else null,
-                    loopbackBearerToken = if (mcpServer.isRunning) mcpServer.bearerToken else null,
+                    loopbackServerUrl = if (activeLoopback.isRunning) activeLoopback.serverUrl else null,
+                    loopbackBearerToken = if (activeLoopback.isRunning) activeLoopback.bearerToken else null,
                     managedServers = managedConfigs,
                     knownManagedNames = knownNames,
                 )

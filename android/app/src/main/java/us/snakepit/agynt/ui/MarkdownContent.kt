@@ -26,17 +26,33 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import us.snakepit.agynt.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -1056,6 +1072,7 @@ fun MarkdownContent(
                             text = annotatedText,
                             style = style,
                             color = if (block.level >= 6) colors.inkSecondary else colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
                         )
                     }
                     is AgyntMdBlock.Paragraph -> {
@@ -1144,6 +1161,23 @@ fun MarkdownContent(
                     AgyntMdBlock.Rule -> HorizontalDivider(color = colors.hairline)
                 }
             }
+        }
+    }
+}
+
+internal const val CODE_FENCE_COPY_RESET_DELAY_MS = 2_000L
+
+internal fun launchCodeFenceCopyReset(
+    scope: CoroutineScope,
+    previousJob: Job?,
+    delayMs: Long = CODE_FENCE_COPY_RESET_DELAY_MS,
+    onReset: () -> Unit,
+): Job {
+    previousJob?.cancel()
+    return scope.launch {
+        delay(delayMs)
+        if (isActive) {
+            onReset()
         }
     }
 }
@@ -1312,17 +1346,24 @@ private fun MarkdownTableCard(
 }
 
 @Composable
-private fun CodeFenceCard(language: String, code: String) {
+internal fun CodeFenceCard(language: String, code: String) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
+    var resetJob by remember(code) { mutableStateOf<Job?>(null) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(2_000L)
-            copied = false
+    DisposableEffect(code) {
+        onDispose {
+            resetJob?.cancel()
+            resetJob = null
         }
     }
+
+    val copyLabel = stringResource(R.string.action_copy)
+    val copiedLabel = stringResource(R.string.action_copied)
+    val copyCodeA11y = stringResource(R.string.action_copy_code)
+    val copiedCodeA11y = stringResource(R.string.action_copied_code)
 
     Column(
         modifier = Modifier
@@ -1348,10 +1389,18 @@ private fun CodeFenceCard(language: String, code: String) {
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(AgyntShapes.pill)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = if (copied) copiedCodeA11y else copyCodeA11y
+                        liveRegion = LiveRegionMode.Polite
+                    }
                     .clickable {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                         copied = true
+                        resetJob = launchCodeFenceCopyReset(scope, resetJob) {
+                            copied = false
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1373,12 +1422,12 @@ private fun CodeFenceCard(language: String, code: String) {
                 ) {
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = if (copied) "Copied code" else "Copy code",
+                        contentDescription = null,
                         tint = if (copied) colors.signalEmerald else colors.inkSecondary,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = if (copied) "Copied" else "Copy",
+                        text = if (copied) copiedLabel else copyLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (copied) colors.signalEmerald else colors.inkSecondary,
                     )
