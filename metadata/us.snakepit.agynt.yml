@@ -1,3 +1,27 @@
+# DRAFT F-Droid metadata — NOT YET READY for official F-Droid inclusion.
+#
+# Prebuilt native library blocker (HIGH-18 / BUILD-02):
+#   This repository tracks 8 prebuilt Termux native binaries under
+#   android/app/src/main/jniLibs/{arm64-v8a,x86_64}/:
+#     - libproot.so        (Termux proot 5.1.107.106)
+#     - libproot-loader.so (Termux proot 5.1.107.106)
+#     - libtalloc.so       (Termux libtalloc 2.6.0)
+#     - libandroid-shmem.so(Termux libandroid-shmem 0.7)
+#   These binaries are fetched and SHA-256 verified by scripts/fetch_proot_libs.sh
+#   and packaged with useLegacyPackaging=true so Android 10+ W^X SELinux permits
+#   execve() from nativeLibraryDir.
+#
+#   F-Droid policy forbids prebuilt .so binaries in git. Before submitting to
+#   official F-Droid:
+#     1. Remove android/app/src/main/jniLibs/ in prebuild: (or drop tracked .so
+#        files from git for an F-Droid branch).
+#     2. Add srclibs: + build: steps using the Android NDK to compile talloc,
+#        proot (+ loader), and libandroid-shmem from upstream source into
+#        android/app/src/main/jniLibs/<abi>/.
+#
+#   Until that NDK source-build recipe is added, official distribution is via
+#   GitHub Releases / sideload APKs verified with scripts/verify_release_apk.sh.
+
 Categories:
   - AI
   - Development

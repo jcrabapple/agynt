@@ -5,6 +5,7 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.key
@@ -96,7 +97,9 @@ class Wave4BComposeA11yTest {
     fun tearDown() {
         app?.let { agyntApp ->
             runBlocking { agyntApp.mcpInitJob.join() }
+            agyntApp.ntfyPushSubscriber.stop()
             agyntApp.mcpServer.stop()
+            runCatching { agyntApp.dbHelper.close() }
         }
     }
 
@@ -557,48 +560,50 @@ class Wave4BComposeA11yTest {
         // Verify Markdown headings have Heading semantics + ExternalMcpServersCard copy & heading
         activity.setContent {
             AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MarkdownContent("# Section Heading\n\nSome paragraph.")
-                CodeFenceCard(language = "kotlin", code = "val x = 1")
-                ExternalMcpServersCard(
-                    servers = listOf(
-                        McpServerRecord(
-                            serverId = "s1",
-                            name = "GitHub",
-                            transport = McpTransport.STREAMABLE_HTTP,
-                            endpointUrl = "https://api.githubcopilot.com/mcp",
-                            enabled = true,
-                            createdAt = "2026-12-29T00:00:00Z",
-                            updatedAt = "2026-12-29T00:00:00Z",
+                Column {
+                    MarkdownContent("# Section Heading\n\nSome paragraph.")
+                    CodeFenceCard(language = "kotlin", code = "val x = 1")
+                    ExternalMcpServersCard(
+                        servers = listOf(
+                            McpServerRecord(
+                                serverId = "s1",
+                                name = "GitHub",
+                                transport = McpTransport.STREAMABLE_HTTP,
+                                endpointUrl = "https://api.githubcopilot.com/mcp",
+                                enabled = true,
+                                createdAt = "2026-12-29T00:00:00Z",
+                                updatedAt = "2026-12-29T00:00:00Z",
+                            ),
                         ),
-                    ),
-                    runtimeAwake = false,
-                    configDirty = false,
-                    testInProgress = false,
-                    testResult = null,
-                    onLoadSecret = { us.snakepit.agynt.security.StoredMcpSecret() },
-                    onSaveServer = {},
-                    onToggleEnabled = { _, _ -> },
-                    onDeleteServer = {},
-                    onTestConnection = {},
-                    onClearTestResult = {},
-                    onImportServers = {},
-                    onReloadRuntime = {},
-                )
-                VoiceModeCallPanel(
-                    voiceState = VoiceModeUiState(
-                        isActive = true,
-                        minimized = true,
-                        micMuted = true,
-                        elapsedSeconds = 12L,
-                    ),
-                    onToggleMicMuted = {},
-                    onToggleAgentMuted = {},
-                    onCycleSpeed = {},
-                    onOpenVoicePicker = {},
-                    onToggleMinimized = {},
-                    onInterruptSpeaking = {},
-                    onEndCall = {},
-                )
+                        runtimeAwake = false,
+                        configDirty = false,
+                        testInProgress = false,
+                        testResult = null,
+                        onLoadSecret = { us.snakepit.agynt.security.StoredMcpSecret() },
+                        onSaveServer = {},
+                        onToggleEnabled = { _, _ -> },
+                        onDeleteServer = {},
+                        onTestConnection = {},
+                        onClearTestResult = {},
+                        onImportServers = {},
+                        onReloadRuntime = {},
+                    )
+                    VoiceModeCallPanel(
+                        voiceState = VoiceModeUiState(
+                            isActive = true,
+                            minimized = true,
+                            micMuted = true,
+                            elapsedSeconds = 12L,
+                        ),
+                        onToggleMicMuted = {},
+                        onToggleAgentMuted = {},
+                        onCycleSpeed = {},
+                        onOpenVoicePicker = {},
+                        onToggleMinimized = {},
+                        onInterruptSpeaking = {},
+                        onEndCall = {},
+                    )
+                }
             }
         }
         ShadowLooper.idleMainLooper()

@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.backup.BackupSecurityDiff
 import us.snakepit.agynt.backup.RemoteBackupEntry
@@ -28,7 +27,9 @@ import us.snakepit.agynt.data.BackupPreferences
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PersonaStore
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.ui.BackupUiState
 import us.snakepit.agynt.ui.RestoreSecurityReview
@@ -60,7 +61,7 @@ class BackupSyncCoordinator(
     private val onWorkspaceRestored: suspend () -> Int,
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
 ) {
-    private val backupJson = Json { ignoreUnknownKeys = true }
+    private val backupJson = SharedClients.json
 
     @Volatile
     var isRestoringWorkspace: Boolean = false
@@ -211,7 +212,7 @@ class BackupSyncCoordinator(
                 }
                 emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.SUCCESS)
             }.onFailure { err ->
-                val msg = err.message ?: "Could not save WebDAV settings."
+                val msg = SecretRedactor.redact(err.message ?: "Could not save WebDAV settings.")
                 _backupUiState.update {
                     it.copy(
                         configSaveSequence = it.configSaveSequence + 1L,
@@ -260,7 +261,7 @@ class BackupSyncCoordinator(
                     }
                     emitNotice(NoticeScope.BACKUP, "WebDAV connection succeeded.", NoticeSeverity.SUCCESS)
                 }.onFailure { err ->
-                    val msg = err.message ?: "WebDAV connection failed."
+                    val msg = SecretRedactor.redact(err.message ?: "WebDAV connection failed.")
                     _backupUiState.update {
                         it.copy(
                             webdavConnectionStatus = WebDavConnectionStatus.FAILED,
@@ -270,7 +271,7 @@ class BackupSyncCoordinator(
                     emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
                 }
             } catch (t: Throwable) {
-                val msg = t.message ?: "WebDAV connection failed."
+                val msg = SecretRedactor.redact(t.message ?: "WebDAV connection failed.")
                 _backupUiState.update {
                     it.copy(
                         webdavConnectionStatus = WebDavConnectionStatus.FAILED,
@@ -317,7 +318,11 @@ class BackupSyncCoordinator(
                     NoticeSeverity.SUCCESS,
                 )
             } catch (t: Throwable) {
-                emitNotice(NoticeScope.BACKUP, t.message ?: "WebDAV backup failed.", NoticeSeverity.ERROR)
+                emitNotice(
+                    NoticeScope.BACKUP,
+                    SecretRedactor.redact(t.message ?: "WebDAV backup failed."),
+                    NoticeSeverity.ERROR,
+                )
             } finally {
                 _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
             }
@@ -350,7 +355,7 @@ class BackupSyncCoordinator(
             }.onFailure { err ->
                 _backupUiState.value = _backupUiState.value.copy(
                     remoteBackupsLoading = false,
-                    remoteBackupsError = err.message ?: "Could not list WebDAV backups.",
+                    remoteBackupsError = SecretRedactor.redact(err.message ?: "Could not list WebDAV backups."),
                 )
             }
         }
@@ -588,6 +593,7 @@ class BackupSyncCoordinator(
             val report = withContext(ioDispatcher) {
                 val restoreReport = action()
                 conversationStore.clearCaches()
+                personaStore.invalidateSeedCache()
                 restoreReport
             }
             val result = report.result

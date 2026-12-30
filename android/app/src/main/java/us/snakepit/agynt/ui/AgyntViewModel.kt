@@ -711,11 +711,9 @@ class AgyntViewModel internal constructor(
         savedStateHandle[STATE_PENDING_SHARE_ID] = payload?.shareId
     }
 
-    private fun currentController(): AcpSessionController = when {
-        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && remoteController != null ->
-            remoteController!!
-        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && cloudController != null ->
-            cloudController!!
+    private fun currentController(): AcpSessionController = when (_activeConversationMode.value) {
+        ConversationRecord.MODE_PROJECT_SSH -> remoteController ?: localController
+        ConversationRecord.MODE_PROJECT_CLOUD -> cloudController ?: localController
         else -> localController
     }
 
@@ -1786,7 +1784,8 @@ class AgyntViewModel internal constructor(
                 mindMemoryCoordinator.setProjectMemoryEnabled(host?.shareMemoryByDefault ?: true)
                 mindMemoryCoordinator.clearPendingMemoryFacts()
                 mindMemoryCoordinator.refreshProjectMemoryBrief()
-                if (remoteControllerConvId == record.conversationId && remoteController != null) {
+                val activeRemote = remoteController
+                if (remoteControllerConvId == record.conversationId && activeRemote != null) {
                     val resolvedWs = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: record.workspacePath
                     setActiveConversationState(
                         conversationId = record.conversationId,
@@ -1798,7 +1797,7 @@ class AgyntViewModel internal constructor(
                     )
                     setActiveDraftState(draft.text)
                     _activeAttachments.value = draft.attachments
-                    _sessionState.value = remoteController!!.state.value
+                    _sessionState.value = activeRemote.state.value
                 } else {
                     detachRemoteController(force = true)
                     val pinnedDefault = record.projectId?.let { pid ->
