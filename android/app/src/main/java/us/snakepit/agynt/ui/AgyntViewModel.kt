@@ -113,6 +113,8 @@ import us.snakepit.agynt.ui.controllers.RoutineAndPushCoordinator
 import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 import us.snakepit.agynt.ui.controllers.ScopedUiNotice
 import us.snakepit.agynt.voice.AndroidVoiceEngine
+import us.snakepit.agynt.voice.VoiceBriefingItem
+import us.snakepit.agynt.voice.VoiceBriefingQueue
 import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
@@ -120,6 +122,7 @@ import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 import us.snakepit.agynt.voice.VoiceRecoveryMode
+import us.snakepit.agynt.voice.VoiceSessionScope
 import us.snakepit.agynt.voice.VoiceSpeechFormatter
 import us.snakepit.agynt.voice.VoiceTurnAction
 import us.snakepit.agynt.voice.VoiceTurnCoordinator
@@ -306,6 +309,9 @@ class AgyntViewModel internal constructor(
 
     private val _voiceRecoveryBanner = MutableStateFlow<VoiceRecoveryBannerState?>(null)
     val voiceRecoveryBanner: StateFlow<VoiceRecoveryBannerState?> = _voiceRecoveryBanner.asStateFlow()
+
+    @Volatile
+    private var isolatedVoiceConversationId: String? = null
 
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
@@ -1256,7 +1262,11 @@ class AgyntViewModel internal constructor(
 
     // ── Conversations & Project Mode ─────────────────────────────────────────
 
-    fun startNewConversation(initialPrompt: String? = null, personaSlug: String? = null) {
+    fun startNewConversation(
+        initialPrompt: String? = null,
+        personaSlug: String? = null,
+        initialTitle: String = "New Chat",
+    ) {
         persistenceScheduler.flushNow(_activeConversationId.value)
         keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = false)
@@ -1269,7 +1279,7 @@ class AgyntViewModel internal constructor(
             conversationId = convId,
             mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
-            title = "New Chat",
+            title = initialTitle,
             agentId = resolvedSlug,
             updatedAt = now,
             createdAt = now,
@@ -1292,7 +1302,7 @@ class AgyntViewModel internal constructor(
         _chatRecoveryState.value = null
         hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
-        ctrl.restoreCachedView(null, "New Chat", emptyList())
+        ctrl.restoreCachedView(null, initialTitle, emptyList())
         _sessionState.value = ctrl.state.value
 
         viewModelScope.launch(ioDispatcher) {
@@ -3355,13 +3365,153 @@ class AgyntViewModel internal constructor(
 
     // ── Voice Mode, Routines, Inbox, ntfy Push & Quota ──────────────────────
 
-    fun startVoiceMode() {
+    fun startVoiceMode(
+        isolateLocalSession: Boolean = false,
+        allowPlaybackOnly: Boolean = false,
+        forcePlaybackOnly: Boolean = false,
+    ) {
         _voiceRecoveryBanner.value = null
-        if (_activeConversationId.value == null) {
+        if (isolateLocalSession) {
             setCurrentTabState(AgyntTab.CHAT)
-            startNewConversation()
+            val alreadyInIsolatedLocal = _activeConversationId.value != null &&
+                _activeConversationId.value == isolatedVoiceConversationId &&
+                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+            if (!alreadyInIsolatedLocal) {
+                startNewConversation(initialTitle = "Local Voice")
+                isolatedVoiceConversationId = _activeConversationId.value
+            }
+            voiceEngine.setSessionScope(VoiceSessionScope.LOCAL_ISOLATED, "Local Voice · Isolated")
+        } else {
+            if (_activeConversationId.value == null) {
+                setCurrentTabState(AgyntTab.CHAT)
+                startNewConversation()
+            }
+            val (scope, label) = resolveVoiceSessionScope()
+            voiceEngine.setSessionScope(scope, label)
         }
-        voiceEngine.startVoiceMode()
+        voiceEngine.startVoiceMode(
+            allowPlaybackOnly = allowPlaybackOnly,
+            forcePlaybackOnly = forcePlaybackOnly,
+        )
+    }
+
+    private fun resolveVoiceSessionScope(): Pair<VoiceSessionScope, String> = when (_activeConversationMode.value) {
+        ConversationRecord.MODE_PROJECT_SSH -> {
+            val host = _activeHostLabel.value?.takeIf { it.isNotBlank() } ?: "Remote"
+            VoiceSessionScope.REMOTE_SSH to "SSH · $host"
+        }
+        ConversationRecord.MODE_PROJECT_CLOUD -> VoiceSessionScope.CLOUD to "Cloud Voice"
+        else -> {
+            if (_activeConversationId.value != null && _activeConversationId.value == isolatedVoiceConversationId) {
+                VoiceSessionScope.LOCAL_ISOLATED to "Local Voice · Isolated"
+            } else {
+                VoiceSessionScope.LOCAL to "Local Voice"
+            }
+        }
+    }
+
+    fun playUnreadBriefings(
+        startItemId: String? = null,
+        fallbackItem: InboxItemRecord? = null,
+        isolateLocalSession: Boolean = false,
+        forcePlaybackOnly: Boolean = false,
+    ) {
+        val shouldIsolate = isolateLocalSession ||
+            _activeConversationMode.value != ConversationRecord.MODE_ASSISTANT_LOCAL
+        if (!voiceEngine.state.value.isActive || shouldIsolate) {
+            startVoiceMode(
+                isolateLocalSession = shouldIsolate,
+                allowPlaybackOnly = true,
+                forcePlaybackOnly = forcePlaybackOnly,
+            )
+        }
+        viewModelScope.launch {
+            val briefingItems = withContext(ioDispatcher) {
+                val unread = routineStore.listInboxItems(unreadOnly = true)
+                val sourceItems = when {
+                    unread.isNotEmpty() && (startItemId == null || unread.any { it.itemId == startItemId }) -> unread
+                    fallbackItem != null -> listOf(fallbackItem) + unread.filterNot { it.itemId == fallbackItem.itemId }
+                    else -> unread
+                }
+                sourceItems.map { rec ->
+                    VoiceBriefingItem(
+                        itemId = rec.itemId,
+                        title = rec.title,
+                        summaryMarkdown = rec.summaryMarkdown,
+                        spokenSummary = VoiceSpeechFormatter.toSpokenText(rec.summaryMarkdown),
+                        conversationId = rec.conversationId,
+                    )
+                }
+            }
+            val queue = VoiceBriefingQueue.start(briefingItems, startItemId = startItemId)
+            if (queue == null) {
+                voiceEngine.setBriefingQueue(null)
+                voiceEngine.speak("You have no unread inbox briefings.")
+            } else {
+                voiceEngine.setBriefingQueue(queue)
+                speakCurrentBriefing(queue)
+            }
+        }
+    }
+
+    fun nextBriefing() {
+        val next = VoiceBriefingQueue.advanceNext(voiceEngine.state.value.briefingQueue)
+        voiceEngine.setBriefingQueue(next)
+        if (next != null) {
+            speakCurrentBriefing(next)
+        } else {
+            voiceEngine.speak("That's all your unread briefings.")
+        }
+    }
+
+    fun skipBriefing() {
+        val next = VoiceBriefingQueue.skipCurrent(voiceEngine.state.value.briefingQueue)
+        voiceEngine.setBriefingQueue(next)
+        if (next != null) {
+            speakCurrentBriefing(next)
+        } else {
+            voiceEngine.speak("That's all your unread briefings.")
+        }
+    }
+
+    fun markCurrentBriefingRead() {
+        val (markedId, next) = VoiceBriefingQueue.markCurrentReadAndAdvance(voiceEngine.state.value.briefingQueue)
+        if (markedId != null) {
+            markInboxRead(markedId)
+        }
+        voiceEngine.setBriefingQueue(next)
+        if (next != null) {
+            speakCurrentBriefing(next)
+        } else {
+            voiceEngine.speak("Marked read. You're all caught up.")
+        }
+    }
+
+    fun followUpCurrentBriefing() {
+        val (item, _) = VoiceBriefingQueue.followUpCurrent(voiceEngine.state.value.briefingQueue)
+        if (item == null) return
+        voiceEngine.setBriefingQueue(null)
+        voiceEngine.interruptSpeakingAndListen()
+        val record = InboxItemRecord(
+            itemId = item.itemId,
+            source = InboxItemRecord.SOURCE_ROUTINE,
+            title = item.title,
+            summaryMarkdown = item.summaryMarkdown,
+            conversationId = item.conversationId,
+            isRead = false,
+            createdAt = ConversationStore.nowIso(),
+        )
+        openInboxItem(record)
+    }
+
+    private fun speakCurrentBriefing(queue: us.snakepit.agynt.voice.VoiceBriefingQueueState) {
+        val current = queue.currentItem ?: return
+        val spoken = VoiceBriefingQueue.formatSpokenBriefing(
+            item = current,
+            position = queue.displayPosition,
+            total = queue.totalCount,
+        )
+        voiceEngine.speak(spoken)
     }
 
     fun stopVoiceMode() {
@@ -3430,9 +3580,15 @@ class AgyntViewModel internal constructor(
         val guard = pendingActionGuard.value
         val hasPerm = guard != null || st.pendingPermission != null
         val isTurnActive = st.status == "streaming" || st.status == "connecting"
-        when (val intent = VoiceCommandParser.parseUtterance(utterance, hasPerm, isTurnActive)) {
+        val isBriefingActive = voiceEngine.state.value.briefingQueue?.isActive == true
+        when (val intent = VoiceCommandParser.parseUtterance(utterance, hasPerm, isTurnActive, isBriefingActive)) {
             VoiceIntent.EndCall -> stopVoiceMode()
             VoiceIntent.StopTurn -> cancelTurn()
+            VoiceIntent.ReadBriefings -> playUnreadBriefings(isolateLocalSession = false)
+            VoiceIntent.NextBriefing -> nextBriefing()
+            VoiceIntent.SkipBriefing -> skipBriefing()
+            VoiceIntent.MarkBriefingRead -> markCurrentBriefingRead()
+            VoiceIntent.FollowUpBriefing -> followUpCurrentBriefing()
             is VoiceIntent.PermissionDecision -> {
                 if (guard != null) {
                     val decision = when (intent.decision) {

@@ -71,6 +71,7 @@ import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceOption
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import us.snakepit.agynt.voice.VoiceSessionScope
 import java.util.Locale
 
 @Composable
@@ -127,6 +128,50 @@ fun VoiceRecoveryBanner(
 }
 
 @Composable
+fun VoiceSessionScopeBadge(
+    scope: VoiceSessionScope,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val accent = when (scope) {
+        VoiceSessionScope.LOCAL_ISOLATED -> colors.signalEmerald
+        VoiceSessionScope.LOCAL -> colors.signalSky
+        VoiceSessionScope.REMOTE_SSH -> colors.signalAmber
+        VoiceSessionScope.CLOUD -> colors.signalViolet
+    }
+    val container = when (scope) {
+        VoiceSessionScope.LOCAL_ISOLATED -> colors.signalEmeraldDim
+        VoiceSessionScope.LOCAL -> colors.signalSkyDim
+        VoiceSessionScope.REMOTE_SSH -> colors.signalAmberDim
+        VoiceSessionScope.CLOUD -> colors.signalVioletDim
+    }
+    Row(
+        modifier = modifier
+            .clip(AgyntShapes.pill)
+            .background(container)
+            .border(1.dp, accent.copy(alpha = 0.35f), AgyntShapes.pill)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 fun VoiceModeCallPanel(
     voiceState: VoiceModeUiState,
     onToggleMicMuted: () -> Unit,
@@ -136,14 +181,24 @@ fun VoiceModeCallPanel(
     onToggleMinimized: () -> Unit,
     onInterruptSpeaking: () -> Unit,
     onRetryListening: () -> Unit = {},
+    onMarkBriefingRead: () -> Unit = {},
+    onSkipBriefing: () -> Unit = {},
+    onFollowUpBriefing: () -> Unit = {},
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
+    val briefingQueue = voiceState.briefingQueue
+    val activeBriefing = briefingQueue?.currentItem
     val isUserTurn = voiceState.phase == VoiceModePhase.LISTENING && voiceState.partialTranscript.isNotBlank()
-    val speakerLabel = if (isUserTurn) "You" else "Agynt"
+    val speakerLabel = when {
+        activeBriefing != null -> "Agynt · Briefing ${briefingQueue.displayPosition} of ${briefingQueue.totalCount}"
+        isUserTurn -> "You"
+        else -> "Agynt"
+    }
     val speakerAccent = when {
-        voiceState.micMuted -> colors.signalCrimson
+        activeBriefing != null && voiceState.phase == VoiceModePhase.SPEAKING -> colors.signalSky
+        voiceState.micMuted && !voiceState.isPlaybackOnly -> colors.signalCrimson
         isUserTurn -> colors.signalEmerald
         voiceState.phase == VoiceModePhase.SPEAKING -> colors.signalSky
         else -> colors.signalViolet
@@ -303,78 +358,181 @@ fun VoiceModeCallPanel(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
+                if (activeBriefing != null) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.height(26.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
-                        val energy = when (voiceState.phase) {
-                            VoiceModePhase.SPEAKING -> idleWave
-                            VoiceModePhase.LISTENING -> if (voiceState.micMuted) 0.15f else maxOf(0.25f, smoothRms)
-                            VoiceModePhase.PROCESSING -> idleWave * 0.6f
-                            else -> 0.2f
-                        }
-                        multipliers.forEach { mult ->
-                            val barDp = (6f + 18f * energy * mult).dp
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .width(3.dp)
-                                    .height(barDp)
-                                    .clip(AgyntShapes.pill)
-                                    .background(speakerAccent),
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.signalAmber),
                             )
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        val primaryLine = when {
-                            voiceState.errorMessage != null -> voiceState.errorMessage
-                            voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
-                            voiceState.phase == VoiceModePhase.SPEAKING && voiceState.lastSpokenReply.isNotBlank() ->
-                                voiceState.lastSpokenReply
-                            else -> voiceState.statusHint
-                        }
-                        Text(
-                            text = primaryLine,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (voiceState.phase != VoiceModePhase.SPEAKING && !voiceState.isRetryPaused) {
-                            val hintSub = when {
-                                voiceState.errorMessage != null -> voiceState.statusHint
-                                voiceState.phase == VoiceModePhase.PROCESSING &&
-                                    voiceState.statusHint.contains("approval", ignoreCase = true) ->
-                                    "Say \"allow\", \"deny\", or \"stop\""
-                                voiceState.phase == VoiceModePhase.PROCESSING ->
-                                    "Say \"stop\" to cancel · \"bye\" to end"
-                                else -> "Say \"bye\" to end voice chat"
-                            }
                             Text(
-                                text = hintSub,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkMuted,
+                                text = activeBriefing.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.signalAmber,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
+                        VoiceSessionScopeBadge(
+                            scope = voiceState.sessionScope,
+                            label = voiceState.sessionScopeLabel,
+                        )
                     }
-                }
 
-                if (voiceState.phase == VoiceModePhase.SPEAKING) {
-                    VoiceInterruptButton(onClick = onInterruptSpeaking)
-                } else if (voiceState.isRetryPaused) {
-                    VoiceInlineRetryButton(onClick = onRetryListening)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = voiceState.phase == VoiceModePhase.SPEAKING) {
+                                onInterruptSpeaking()
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        VoiceEqualizerBars(
+                            phase = voiceState.phase,
+                            micMuted = voiceState.micMuted,
+                            idleWave = idleWave,
+                            smoothRms = smoothRms,
+                            accent = if (voiceState.phase == VoiceModePhase.SPEAKING) colors.signalSky else speakerAccent,
+                        )
+                        Text(
+                            text = activeBriefing.spokenSummary.ifBlank {
+                                voiceState.lastSpokenReply.ifBlank { voiceState.statusHint }
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkPrimary,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Text(
+                        text = voiceState.errorMessage ?: if (voiceState.isPlaybackOnly) {
+                            "Tap \"Mark read\", \"Skip\", or \"Follow up\"."
+                        } else {
+                            "Say \"next\", \"mark read\", or \"follow up\"."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BriefingTriageButton(
+                            label = "Mark read",
+                            contentColor = colors.signalSky,
+                            containerColor = colors.signalSkyDim,
+                            borderColor = colors.signalSky.copy(alpha = 0.45f),
+                            onClick = onMarkBriefingRead,
+                            modifier = Modifier.weight(1f),
+                        )
+                        BriefingTriageButton(
+                            label = "Skip",
+                            contentColor = colors.inkPrimary,
+                            containerColor = colors.stratumRaised,
+                            borderColor = colors.hairline,
+                            onClick = onSkipBriefing,
+                            modifier = Modifier.weight(1f),
+                        )
+                        BriefingTriageButton(
+                            label = "Follow up",
+                            contentColor = colors.signalAmber,
+                            containerColor = colors.signalAmberDim,
+                            borderColor = colors.signalAmber.copy(alpha = 0.35f),
+                            onClick = onFollowUpBriefing,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    if (voiceState.isRetryPaused) {
+                        VoiceInlineRetryButton(onClick = onRetryListening)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        VoiceSessionScopeBadge(
+                            scope = voiceState.sessionScope,
+                            label = voiceState.sessionScopeLabel,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        VoiceEqualizerBars(
+                            phase = voiceState.phase,
+                            micMuted = voiceState.micMuted,
+                            idleWave = idleWave,
+                            smoothRms = smoothRms,
+                            accent = speakerAccent,
+                        )
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            val primaryLine = when {
+                                voiceState.errorMessage != null -> voiceState.errorMessage
+                                voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
+                                voiceState.phase == VoiceModePhase.SPEAKING && voiceState.lastSpokenReply.isNotBlank() ->
+                                    voiceState.lastSpokenReply
+                                else -> voiceState.statusHint
+                            }
+                            Text(
+                                text = primaryLine,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (voiceState.phase != VoiceModePhase.SPEAKING && !voiceState.isRetryPaused) {
+                                val hintSub = when {
+                                    voiceState.errorMessage != null -> voiceState.statusHint
+                                    voiceState.phase == VoiceModePhase.PROCESSING &&
+                                        voiceState.statusHint.contains("approval", ignoreCase = true) ->
+                                        "Say \"allow\", \"deny\", or \"stop\""
+                                    voiceState.phase == VoiceModePhase.PROCESSING ->
+                                        "Say \"stop\" to cancel · \"bye\" to end"
+                                    else -> "Say \"read my inbox\" · \"bye\" to end"
+                                }
+                                Text(
+                                    text = hintSub,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (voiceState.phase == VoiceModePhase.SPEAKING) {
+                        VoiceInterruptButton(onClick = onInterruptSpeaking)
+                    } else if (voiceState.isRetryPaused) {
+                        VoiceInlineRetryButton(onClick = onRetryListening)
+                    }
                 }
             }
 
@@ -444,6 +602,71 @@ fun VoiceModeCallPanel(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun VoiceEqualizerBars(
+    phase: VoiceModePhase,
+    micMuted: Boolean,
+    idleWave: Float,
+    smoothRms: Float,
+    accent: Color,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.height(30.dp),
+    ) {
+        val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
+        val energy = when (phase) {
+            VoiceModePhase.SPEAKING -> idleWave
+            VoiceModePhase.LISTENING -> if (micMuted) 0.15f else maxOf(0.25f, smoothRms)
+            VoiceModePhase.PROCESSING -> idleWave * 0.6f
+            else -> 0.2f
+        }
+        multipliers.forEach { mult ->
+            val barDp = (6f + 22f * energy * mult).dp
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(barDp)
+                    .clip(AgyntShapes.pill)
+                    .background(accent),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BriefingTriageButton(
+    label: String,
+    contentColor: Color,
+    containerColor: Color,
+    borderColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.pill)
+            .background(containerColor)
+            .border(1.dp, borderColor, AgyntShapes.pill)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

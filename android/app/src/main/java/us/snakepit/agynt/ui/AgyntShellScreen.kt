@@ -242,6 +242,10 @@ fun AgyntShellRoute(
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onPlayBriefings: () -> Unit = { vm.playUnreadBriefings(isolateLocalSession = true) },
+    onPlayBriefingItem: (InboxItemRecord) -> Unit = { item ->
+        vm.playUnreadBriefings(startItemId = item.itemId, fallbackItem = item, isolateLocalSession = true)
+    },
 ) {
     val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
@@ -282,6 +286,8 @@ fun AgyntShellRoute(
         vm = vm,
         onStartVoiceMode = onStartVoiceMode,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
+        onPlayBriefings = onPlayBriefings,
+        onPlayBriefingItem = onPlayBriefingItem,
     )
 }
 
@@ -291,6 +297,8 @@ private fun AgyntTabsRoute(
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onPlayBriefings: () -> Unit,
+    onPlayBriefingItem: (InboxItemRecord) -> Unit,
 ) {
     val currentTab by vm.currentTab.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
@@ -314,6 +322,8 @@ private fun AgyntTabsRoute(
             AgyntTab.MIND -> MindRoute(
                 bootstrapState = bootstrapState,
                 vm = vm,
+                onPlayBriefings = onPlayBriefings,
+                onPlayBriefingItem = onPlayBriefingItem,
             )
         }
     }
@@ -643,6 +653,9 @@ private fun ChatConsoleRoute(
         onSelectVoice = vm::selectVoice,
         onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
         onRetryVoiceListening = vm::retryVoiceListening,
+        onMarkBriefingRead = vm::markCurrentBriefingRead,
+        onSkipBriefing = vm::skipBriefing,
+        onFollowUpBriefing = vm::followUpCurrentBriefing,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onRunSystemDoctor = vm::runSystemDoctor,
@@ -893,6 +906,8 @@ private fun ProjectsRoute(
 private fun MindRoute(
     bootstrapState: BootstrapState.Ready,
     vm: AgyntViewModel,
+    onPlayBriefings: () -> Unit,
+    onPlayBriefingItem: (InboxItemRecord) -> Unit,
 ) {
     val selectedMindSection by vm.selectedMindSection.collectAsState()
     val updatingAgyCli by vm.updatingAgyCli.collectAsState()
@@ -1046,6 +1061,8 @@ private fun MindRoute(
             }
         },
         onOpenInboxItem = vm::openInboxItem,
+        onPlayBriefings = onPlayBriefings,
+        onPlayBriefingItem = onPlayBriefingItem,
         onMarkInboxRead = vm::markInboxRead,
         onMarkAllInboxRead = vm::markAllInboxRead,
         onDeleteInboxItem = vm::deleteInboxItem,

@@ -153,6 +153,31 @@ class AmbientSurfacesTest {
     }
 
     @Test
+    fun quickAskWidgetVoiceButtonLaunchesIsolatedAmbientVoice() {
+        val manager = AppWidgetManager.getInstance(app)
+        val widgetId = Shadows.shadowOf(manager).createWidget(
+            us.snakepit.agynt.widget.QuickAskWidgetProvider::class.java,
+            R.layout.widget_quick_ask,
+        )
+        AgyntWidgets.renderQuickAsk(
+            app,
+            AgyntWidgets.WidgetDataSnapshot(conversations = emptyList(), unreadInboxCount = 2),
+        )
+        val view = Shadows.shadowOf(manager).getViewFor(widgetId)
+        view.findViewById<View>(R.id.qa_voice_btn).performClick()
+        val launched = Shadows.shadowOf(app).nextStartedActivity
+        assertNotNull("Expected tapping qa_voice_btn to launch MainActivity", launched)
+        assertEquals(
+            MainActivity.LAUNCH_ACTION_AMBIENT_VOICE,
+            launched.getStringExtra(MainActivity.EXTRA_LAUNCH_ACTION),
+        )
+        assertTrue(
+            "Expected ambient widget voice launch to isolate session",
+            launched.getBooleanExtra(MainActivity.EXTRA_ISOLATE_VOICE_SESSION, false),
+        )
+    }
+
+    @Test
     fun activeTasksWidgetMakesEmptyPromptTappableAndUsesSemanticStatusDots() {
         val manager = AppWidgetManager.getInstance(app)
         val widgetId = Shadows.shadowOf(manager).createWidget(

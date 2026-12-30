@@ -6,9 +6,15 @@ import android.media.AudioManager
 import android.os.Bundle
 import android.os.Looper
 import android.speech.SpeechRecognizer
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -16,12 +22,17 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.voice.AndroidVoiceEngine
 import us.snakepit.agynt.voice.VoiceAudioFocusController
 import us.snakepit.agynt.voice.VoiceAudioFocusMode
 import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
+import us.snakepit.agynt.voice.VoiceSessionScope
 import java.time.Duration
 
 @RunWith(AgyntRobolectricTestRunner::class)
@@ -367,5 +378,187 @@ class VoiceModeEngineTest {
         assertTrue(fakeFocus.requestedModes.contains(VoiceAudioFocusMode.CAPTURE))
 
         engine.release()
+    }
+
+    @Test
+    fun playbackOnlyBriefingSpeaksWithoutSpeechRecognizerAndAbandonsPlaybackFocus() {
+        val fakeFocus = FakeAudioFocusController()
+        val spokenTexts = mutableListOf<Pair<String, String>>()
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { false }
+        engine.ttsSpeakDelegate = { text, utteranceId ->
+            spokenTexts.add(text to utteranceId)
+            android.speech.tts.TextToSpeech.SUCCESS
+        }
+
+        // SpeechRecognizer unavailable, but allowPlaybackOnly=true still activates Voice Mode for briefings
+        engine.startVoiceMode(allowPlaybackOnly = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(engine.state.value.isActive)
+        assertTrue(engine.state.value.isPlaybackOnly)
+        assertTrue(engine.state.value.micMuted)
+        assertNull(engine.state.value.errorMessage)
+
+        engine.speak("Briefing 1 of 2: Morning Digest. All checks green.")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, spokenTexts.size)
+        val utteranceId = spokenTexts.single().second
+        assertEquals(listOf(VoiceAudioFocusMode.PLAYBACK), fakeFocus.requestedModes)
+        assertTrue(fakeFocus.isHeld)
+
+        // Utterance completes in playback-only mode -> must abandon audio focus
+        engine.handleTtsDone(utteranceId)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(fakeFocus.isHeld)
+        assertTrue(fakeFocus.abandonCount >= 1)
+
+        // Speaking again and stopping voice mode must also abandon audio focus
+        engine.speak("Briefing 2 of 2: Deploy complete.")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(fakeFocus.isHeld)
+        engine.stopVoiceMode()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(engine.state.value.isActive)
+        assertFalse(engine.state.value.isPlaybackOnly)
+        assertFalse(fakeFocus.isHeld)
+
+        engine.release()
+    }
+
+    @Test
+    @Config(application = AgyntApp::class)
+    fun isolatedAmbientVoiceLeavesActiveSshSessionUntouchedAndPlaysUnreadBriefings() {
+        val agyntApp = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val store = ViewModelStore()
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                AgyntViewModel(agyntApp, Dispatchers.IO) as T
+        }
+        val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+        try {
+            val engine = vm.voiceEngineForTesting()
+            val fakeFocus = FakeAudioFocusController()
+            val spokenTexts = mutableListOf<String>()
+            engine.audioFocusController = fakeFocus
+            engine.speechAvailabilityChecker = { false }
+            engine.ttsSpeakDelegate = { text, _ ->
+                spokenTexts.add(text)
+                android.speech.tts.TextToSpeech.SUCCESS
+            }
+
+            // Seed remote host so FK constraint on conversations.host_id succeeds
+            agyntApp.remoteHostStore.upsertHost(
+                RemoteHostRecord(
+                    hostId = "host_1",
+                    label = "Devbox",
+                    hostname = "devbox.local",
+                    username = "dev",
+                    authType = RemoteHostRecord.AUTH_ED25519_GENERATED,
+                    createdAt = "2026-12-29T10:00:00Z",
+                ),
+            )
+
+            // Simulate an active remote SSH conversation
+            val sshConv = ConversationRecord(
+                conversationId = "conv_ssh_remote_1",
+                mode = ConversationRecord.MODE_PROJECT_SSH,
+                hostId = "host_1",
+                workspacePath = "/home/dev/agynt",
+                title = "Remote Refactor",
+                preview = "Working on SSH",
+                status = "idle",
+                updatedAt = "2026-12-29T12:00:00Z",
+                createdAt = "2026-12-29T11:00:00Z",
+            )
+            agyntApp.conversationStore.upsertConversation(sshConv)
+            vm.openConversation(sshConv.conversationId)
+            shadowOf(Looper.getMainLooper()).idle()
+            val openDeadline = System.currentTimeMillis() + 3_000L
+            while (vm.activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH && System.currentTimeMillis() < openDeadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(15)
+            }
+            assertEquals(ConversationRecord.MODE_PROJECT_SSH, vm.activeConversationMode.value)
+
+            // Ambient isolated voice launch must bind to a fresh local assistant conversation
+            vm.startVoiceMode(isolateLocalSession = true, allowPlaybackOnly = true)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(ConversationRecord.MODE_ASSISTANT_LOCAL, vm.activeConversationMode.value)
+            assertNotEquals(sshConv.conversationId, vm.activeConversationId.value)
+            assertEquals(VoiceSessionScope.LOCAL_ISOLATED, vm.voiceState.value.sessionScope)
+            assertEquals("Local Voice · Isolated", vm.voiceState.value.sessionScopeLabel)
+
+            // Remote SSH conversation record remains untouched
+            val persistedSsh = agyntApp.conversationStore.getConversation(sshConv.conversationId)
+            assertNotNull(persistedSsh)
+            assertEquals(ConversationRecord.MODE_PROJECT_SSH, persistedSsh?.mode)
+            assertEquals("Remote Refactor", persistedSsh?.title)
+
+            // Seed unread inbox items and play briefings
+            agyntApp.routineStore.addInboxItem(
+                InboxItemRecord(
+                    itemId = "inb_1",
+                    source = InboxItemRecord.SOURCE_ROUTINE,
+                    title = "Morning Repo Digest",
+                    summaryMarkdown = "**Three PRs** merged overnight.",
+                    isRead = false,
+                    createdAt = "2026-12-29T09:00:00Z",
+                ),
+            )
+            agyntApp.routineStore.addInboxItem(
+                InboxItemRecord(
+                    itemId = "inb_2",
+                    source = InboxItemRecord.SOURCE_PUSH_HOOK,
+                    title = "Nightly Build",
+                    summaryMarkdown = "All tests passed.",
+                    isRead = false,
+                    createdAt = "2026-12-29T08:00:00Z",
+                ),
+            )
+
+            vm.playUnreadBriefings(isolateLocalSession = true, forcePlaybackOnly = true)
+            val queueDeadline = System.currentTimeMillis() + 3_000L
+            while (vm.voiceState.value.briefingQueue == null && System.currentTimeMillis() < queueDeadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(15)
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val queue = vm.voiceState.value.briefingQueue
+            assertNotNull("Expected briefing queue to be populated", queue)
+            assertEquals(2, queue?.totalCount)
+            assertEquals("inb_1", queue?.currentItem?.itemId)
+            assertTrue(spokenTexts.any { it.contains("Morning Repo Digest") && it.contains("Three PRs merged overnight.") })
+
+            // Mark read advances to item 2 and persists is_read = true
+            vm.markCurrentBriefingRead()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("inb_2", vm.voiceState.value.briefingQueue?.currentItem?.itemId)
+            val readDeadline = System.currentTimeMillis() + 3_000L
+            while (agyntApp.routineStore.listInboxItems(unreadOnly = true).any { it.itemId == "inb_1" } && System.currentTimeMillis() < readDeadline) {
+                Thread.sleep(15)
+            }
+            assertFalse(agyntApp.routineStore.listInboxItems(unreadOnly = true).any { it.itemId == "inb_1" })
+
+            // Follow up pauses/clears queue and marks second item read
+            vm.followUpCurrentBriefing()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(vm.voiceState.value.briefingQueue)
+            val followDeadline = System.currentTimeMillis() + 3_000L
+            while (agyntApp.routineStore.unreadCount() > 0 && System.currentTimeMillis() < followDeadline) {
+                Thread.sleep(15)
+            }
+            assertEquals(0, agyntApp.routineStore.unreadCount())
+        } finally {
+            store.clear()
+            runBlocking { agyntApp.mcpInitJob.join() }
+            agyntApp.mcpServer.stop()
+        }
     }
 }
