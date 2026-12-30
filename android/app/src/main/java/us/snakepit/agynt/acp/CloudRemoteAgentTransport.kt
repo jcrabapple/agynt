@@ -1,15 +1,19 @@
 package us.snakepit.agynt.acp
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -187,7 +191,25 @@ class CloudRemoteAgentTransport(
     private val agyVersion: String,
     private val onBeforeRun: () -> Unit = {},
 ) : AcpTransport {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeLock = Any()
+
+    @Volatile
+    private var scope: CoroutineScope? = null
+
+    private fun ensureScope(): CoroutineScope = synchronized(scopeLock) {
+        val current = scope
+        if (current != null && current.isActive) return current
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scope = it }
+    }
+
+    private fun cancelScope() {
+        val toCancel = synchronized(scopeLock) {
+            scope.also { scope = null }
+        }
+        toCancel?.cancel()
+    }
+
+    internal fun hasActiveScopeForTesting(): Boolean = scope?.isActive == true
 
     private val _state = MutableStateFlow<TransportState>(TransportState.Disconnected)
     override val state: StateFlow<TransportState> = _state.asStateFlow()
@@ -287,7 +309,7 @@ class CloudRemoteAgentTransport(
                 if (id != null) {
                     cancelled = false
                     promptJob?.cancel()
-                    promptJob = scope.launch { runCloudPrompt(id, sid, promptText) }
+                    promptJob = ensureScope().launch { runCloudPrompt(id, sid, promptText) }
                 }
             }
             "session/cancel" -> {
@@ -429,6 +451,10 @@ class CloudRemoteAgentTransport(
             } else {
                 emitPromptResult(rpcId, "end_turn")
             }
+        } catch (c: CancellationException) {
+            activeProcess?.let { runCatching { it.destroyForcibly() } }
+            activeProcess = null
+            throw c
         } catch (t: Throwable) {
             activeProcess = null
             if (cancelled) {
@@ -492,12 +518,14 @@ class CloudRemoteAgentTransport(
         )
     }
 
-    override suspend fun disconnect(graceful: Boolean) {
+    override suspend fun disconnect(graceful: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
         cancelled = true
+        val proc = activeProcess
+        activeProcess = null
+        runCatching { proc?.destroyForcibly() }
         promptJob?.cancel()
         promptJob = null
-        runCatching { activeProcess?.destroyForcibly() }
-        activeProcess = null
+        cancelScope()
         _state.value = TransportState.Disconnected
     }
 }

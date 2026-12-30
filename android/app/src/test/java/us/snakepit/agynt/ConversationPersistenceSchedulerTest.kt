@@ -2,7 +2,9 @@ package us.snakepit.agynt
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -243,6 +245,41 @@ class ConversationPersistenceSchedulerTest {
 
             assertNull(store.getConversation("c_del"))
             assertTrue(store.loadMessages("c_del").isEmpty())
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun flushAllForShutdownAndJoinFlushesPendingSnapshotsAndCancelsEphemeralScope() = runBlocking {
+        val (helper, store, testScope) = newEnv()
+        try {
+            val scheduler = ConversationPersistenceScheduler(
+                scope = testScope,
+                conversationStore = store,
+                ioDispatcher = Dispatchers.IO,
+                coalesceIntervalMs = 5_000L,
+                clockMs = { testScope.testScheduler.currentTime },
+            )
+
+            // Nothing pending -> returns null and joins immediately.
+            assertNull(scheduler.flushAllForShutdown())
+            assertTrue(scheduler.flushAllForShutdownAndJoin(timeoutMs = 1_000L))
+
+            val u1 = TimelineItem.UserMessage("u1", "Save me on shutdown")
+            scheduler.schedule(snapshot("c_shut", "streaming", listOf(u1, TimelineItem.AssistantMessage("a1", "Part 1"))))
+            // Let initial immediate flush settle on IO dispatcher.
+            val initDeadline = System.currentTimeMillis() + 2_000L
+            while (store.getConversation("c_shut") == null && System.currentTimeMillis() < initDeadline) {
+                kotlinx.coroutines.delay(10)
+            }
+
+            // Queue a coalesced update that has not yet flushed.
+            scheduler.schedule(snapshot("c_shut", "streaming", listOf(u1, TimelineItem.AssistantMessage("a1", "Part 1 + shutdown"))))
+
+            val flushed = scheduler.flushAllForShutdownAndJoin(timeoutMs = 3_000L)
+            assertTrue("Expected flushAllForShutdownAndJoin to complete before timeout", flushed)
+            assertEquals("Part 1 + shutdown", (store.loadMessages("c_shut")[1] as TimelineItem.AssistantMessage).text)
         } finally {
             helper.close()
         }

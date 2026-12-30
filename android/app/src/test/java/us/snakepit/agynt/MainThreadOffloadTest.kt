@@ -4,13 +4,16 @@ import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Looper
+import android.os.StrictMode
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,6 +66,9 @@ class MainThreadOffloadTest {
         app.workspaceManager.onFileRead = null
         app.onMcpConfigSync = null
         app.onInboxChanged = null
+        AgyntApp.testOnDbAccessHook = null
+        AgyntApp.testOnPreferencesInitHook = null
+        AgyntApp.testOnStartupStepHook = null
         AgyntWidgets.onRefreshAll = null
         BroadcastAsyncDiagnostics.logger = null
         UnifiedPushReceiver.resetDedupeCacheForTesting(app)
@@ -103,12 +109,74 @@ class MainThreadOffloadTest {
         // AgyntApp.onCreate() already ran on mainThread during Robolectric setup.
         // Verify mcpInitJob was scheduled on appScope and completes cleanly.
         assertNotNull(app.mcpInitJob)
+        assertNotNull(app.startupInitJob)
         val syncThreads = CopyOnWriteArrayList<Thread>()
         app.onMcpConfigSync = { syncThreads.add(it) }
         app.mcpInitJob.join()
         assertTrue("MCP server should be running after mcpInitJob completes", app.mcpServer.isRunning)
         assertTrue("MCP server port should be non-zero", app.mcpServer.port > 0)
         assertTrue(syncThreads.none { it == mainThread })
+    }
+
+    @Test
+    fun appOnCreatePerformsZeroMainThreadDbPrefsOrIpcAndOffloadsStartupInit() = runBlocking {
+        val dbThreads = CopyOnWriteArrayList<Thread>()
+        val prefsThreads = CopyOnWriteArrayList<Thread>()
+        val stepThreads = CopyOnWriteArrayList<Pair<String, Thread>>()
+
+        AgyntApp.testOnDbAccessHook = { dbThreads.add(it) }
+        AgyntApp.testOnPreferencesInitHook = { prefsThreads.add(it) }
+        AgyntApp.testOnStartupStepHook = { step, thread -> stepThreads.add(step to thread) }
+
+        val freshApp = AgyntApp()
+        try {
+            val attachMethod = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+            attachMethod.isAccessible = true
+            attachMethod.invoke(freshApp, app.baseContext)
+
+            freshApp.onCreate()
+
+            // Immediately after onCreate() returns on mainThread, zero synchronous DB or SharedPreferences IO ran on mainThread.
+            assertTrue(
+                "Expected zero SQLite access on main thread during AgyntApp.onCreate(), saw: $dbThreads",
+                dbThreads.none { it == mainThread },
+            )
+            assertTrue(
+                "Expected zero AgyntPreferences initialization on main thread during AgyntApp.onCreate(), saw: $prefsThreads",
+                prefsThreads.none { it == mainThread },
+            )
+            assertTrue(
+                "Expected zero startup steps on main thread during AgyntApp.onCreate(), saw: $stepThreads",
+                stepThreads.none { it.second == mainThread },
+            )
+            assertNotNull("Expected StrictMode ThreadPolicy to be configured", StrictMode.getThreadPolicy())
+
+            freshApp.mcpInitJob.join()
+            freshApp.startupInitJob.join()
+
+            assertTrue("Expected SQLite access in background startup init", dbThreads.isNotEmpty())
+            assertTrue("Expected zero SQLite access on main thread overall, saw: $dbThreads", dbThreads.none { it == mainThread })
+            assertTrue("Expected AgyntPreferences warm-up in background", prefsThreads.isNotEmpty())
+            assertTrue("Expected zero AgyntPreferences init on main thread overall, saw: $prefsThreads", prefsThreads.none { it == mainThread })
+
+            val recordedSteps = stepThreads.map { it.first }.toSet()
+            assertTrue("Expected preferences step, got $recordedSteps", AgyntApp.STEP_PREFERENCES in recordedSteps)
+            assertTrue("Expected personas step, got $recordedSteps", AgyntApp.STEP_PERSONAS in recordedSteps)
+            assertTrue("Expected unified_push step, got $recordedSteps", AgyntApp.STEP_UNIFIED_PUSH in recordedSteps)
+            assertTrue("Expected ntfy_sync step, got $recordedSteps", AgyntApp.STEP_NTFY_SYNC in recordedSteps)
+            assertTrue("Expected reschedule_all step, got $recordedSteps", AgyntApp.STEP_RESCHEDULE_ALL in recordedSteps)
+            assertTrue(
+                "Expected all background startup steps off main thread, saw: $stepThreads",
+                stepThreads.none { it.second == mainThread },
+            )
+            assertTrue("Expected built-in personas seeded", freshApp.personaStore.listPersonas().isNotEmpty())
+            assertNotNull("Expected activePersonaToolGroups populated", freshApp.activePersonaToolGroups)
+        } finally {
+            if (freshApp.mcpServer.isRunning) {
+                freshApp.mcpServer.stop()
+            }
+            freshApp.appScope.cancel()
+        }
     }
 
     @Test
@@ -165,6 +233,7 @@ class MainThreadOffloadTest {
 
     @Test
     fun widgetsRefreshAllFetchesSnapshotOnceForBothWidgets() {
+        runBlocking { app.mcpInitJob.join() }
         val manager = AppWidgetManager.getInstance(app)
         shadowOf(manager).createWidgets(QuickAskWidgetProvider::class.java, R.layout.widget_quick_ask, 1)
         shadowOf(manager).createWidgets(ActiveTasksWidgetProvider::class.java, R.layout.widget_active_tasks, 1)

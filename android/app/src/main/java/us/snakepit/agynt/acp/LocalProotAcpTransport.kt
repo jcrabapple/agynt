@@ -1,15 +1,19 @@
 package us.snakepit.agynt.acp
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,7 +45,10 @@ class LocalProotAcpTransport(
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : AcpTransport {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeLock = Any()
+
+    @Volatile
+    private var scope: CoroutineScope? = null
     private val writeMutex = Mutex()
 
     private val _state = MutableStateFlow<TransportState>(TransportState.Disconnected)
@@ -68,8 +75,28 @@ class LocalProotAcpTransport(
     @Volatile
     private var closing = false
 
+    private fun ensureScope(): CoroutineScope = synchronized(scopeLock) {
+        val current = scope
+        if (current != null && current.isActive) return current
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scope = it }
+    }
+
+    private fun cancelScope() {
+        val toCancel = synchronized(scopeLock) {
+            scope.also { scope = null }
+        }
+        toCancel?.cancel()
+    }
+
+    internal fun hasActiveScopeForTesting(): Boolean = scope?.isActive == true
+
     override suspend fun connect(): Unit = withContext(Dispatchers.IO) {
         if (_state.value is TransportState.Connected) return@withContext
+        stdoutJob?.cancel()
+        stderrJob?.cancel()
+        stdoutJob = null
+        stderrJob = null
+        cancelScope()
         closing = false
         _state.value = TransportState.Connecting
         _stderrTail.value = emptyList()
@@ -98,11 +125,22 @@ class LocalProotAcpTransport(
             process = proc
             stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
 
-            stderrJob = scope.launch { readStderr(proc) }
-            stdoutJob = scope.launch { readStdout(proc) }
+            val activeScope = ensureScope()
+            stderrJob = activeScope.launch { readStderr(proc) }
+            stdoutJob = activeScope.launch { readStdout(proc) }
 
             _state.value = TransportState.Connected
         } catch (t: Throwable) {
+            stdoutJob?.cancel()
+            stderrJob?.cancel()
+            stdoutJob = null
+            stderrJob = null
+            cancelScope()
+            runCatching { stdinWriter?.close() }
+            runCatching { process?.destroyForcibly() }
+            stdinWriter = null
+            process = null
+            if (t is CancellationException) throw t
             val msg = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
             _state.value = TransportState.Error(msg)
             throw IOException("Failed to start local agy acp process: $msg", t)
@@ -119,7 +157,7 @@ class LocalProotAcpTransport(
         }
     }
 
-    override suspend fun disconnect(graceful: Boolean): Unit = withContext(Dispatchers.IO) {
+    override suspend fun disconnect(graceful: Boolean): Unit = withContext(NonCancellable + Dispatchers.IO) {
         closing = true
         _state.value = TransportState.Closing
         val proc = process
@@ -150,6 +188,7 @@ class LocalProotAcpTransport(
         stderrJob?.cancel()
         stdoutJob = null
         stderrJob = null
+        cancelScope()
         _state.value = TransportState.Disconnected
     }
 

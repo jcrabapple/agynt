@@ -7,8 +7,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +37,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import us.snakepit.agynt.acp.AcpSessionController
+import us.snakepit.agynt.acp.AcpTransport
 import us.snakepit.agynt.acp.ChatErrorMapper
 import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
@@ -151,6 +154,9 @@ class AgyntViewModel internal constructor(
     private val remoteDiffFetcher: suspend (RemoteHostRecord, SshAuthConfig, String) -> String = { host, auth, workspace ->
         (application as AgyntApp).sshClientManager.fetchGitDiff(host, auth, workspace)
     },
+    private val localTransportFactory: ((agentSlug: String, onBeforeConnect: () -> Unit) -> AcpTransport)? = null,
+    private val remoteTransportFactory: ((RemoteHostRecord, SshAuthConfig, String) -> AcpTransport)? = null,
+    private val cloudTransportFactory: ((String?, String) -> AcpTransport)? = null,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, Dispatchers.IO)
 
@@ -193,12 +199,12 @@ class AgyntViewModel internal constructor(
     private var isRestoringWorkspace: Boolean = false
 
     private var localAgentSlug: String = BuiltinPersonas.SLUG_AGYNT
-    private var localTransport: LocalProotAcpTransport = createLocalTransport(localAgentSlug)
+    private var localTransport: AcpTransport = createLocalTransport(localAgentSlug)
     private var localController: AcpSessionController = createLocalController(localTransport)
     private var localStateObserverJob: Job? = null
 
     private var remoteController: AcpSessionController? = null
-    private var remoteTransport: SshExecAcpTransport? = null
+    private var remoteTransport: AcpTransport? = null
     private var remoteControllerConvId: String? = null
     private var remoteHandoffJob: Job? = null
     private var remoteStateObserverJob: Job? = null
@@ -566,6 +572,7 @@ class AgyntViewModel internal constructor(
         onWidgetsInvalidated = {
             AgyntWidgets.refreshAll(app)
         },
+        shutdownScopeFactory = { app.appScope },
     )
 
     private val keystrokeCoordinator = KeystrokeIoCoordinator(
@@ -600,6 +607,7 @@ class AgyntViewModel internal constructor(
         deleteDraft = { conversationId ->
             conversationStore.clearDraft(conversationId)
         },
+        shutdownScopeFactory = { app.appScope },
     )
 
     private fun currentController(): AcpSessionController = when {
@@ -1315,26 +1323,30 @@ class AgyntViewModel internal constructor(
             st == "awaiting_approval"
     }
 
-    private fun createLocalTransport(agentSlug: String): LocalProotAcpTransport =
-        LocalProotAcpTransport(
+    private fun createLocalTransport(agentSlug: String): AcpTransport {
+        val beforeConnect: () -> Unit = {
+            app.syncPersonasToWorkspace()
+            app.syncMcpConfig()
+            _mcpConfigDirty.value = false
+        }
+        return localTransportFactory?.invoke(agentSlug, beforeConnect) ?: LocalProotAcpTransport(
             runtimeManager = runtimeManager,
             agentName = agentSlug,
             guestCwd = AgyCliContract.GUEST_WORKSPACE,
-            onBeforeConnect = {
-                app.syncPersonasToWorkspace()
-                app.syncMcpConfig()
-                _mcpConfigDirty.value = false
-            },
+            onBeforeConnect = beforeConnect,
         )
+    }
 
-    private fun createLocalController(transport: LocalProotAcpTransport): AcpSessionController =
+    private fun createLocalController(transport: AcpTransport): AcpSessionController =
         AcpSessionController(
             transport = transport,
             target = ExecutionTarget.LocalAssistant(AgyCliContract.GUEST_WORKSPACE),
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
-            scope = viewModelScope,
+            scope = app.appScope,
         )
+
+    internal fun localControllerForTesting(): AcpSessionController = localController
 
     private fun observeLocalController(ctrl: AcpSessionController) {
         localStateObserverJob?.cancel()
@@ -1377,7 +1389,7 @@ class AgyntViewModel internal constructor(
         observeLocalController(nextController)
         _runtimeAwake.value = false
         _mcpConfigDirty.value = false
-        viewModelScope.launch {
+        app.appScope.launch(ioDispatcher + NonCancellable) {
             runCatching { oldController.disconnectPreservingView() }
         }
         return nextController
@@ -1626,7 +1638,7 @@ class AgyntViewModel internal constructor(
                         cancelHandoffJob = false,
                     )
                     ctrl.initialize()
-                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspacePath
+                    val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspacePath
                     val sid = ctrl.attachOrResume(null, resolvedCwd)
                     withContext(Dispatchers.IO) {
                         conversationStore.getConversation(newConvId)?.let { existing ->
@@ -1820,7 +1832,7 @@ class AgyntViewModel internal constructor(
                     _activeConversationMode.value = record.mode
                     _activeHostId.value = host?.hostId ?: record.hostId
                     _activeHostLabel.value = host?.label ?: "Remote"
-                    _activeWorkspacePath.value = remoteTransport?.resolvedWorkspacePath ?: record.workspacePath
+                    _activeWorkspacePath.value = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: record.workspacePath
                     _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
                     _activeDraft.value = draft.text
                     _activeAttachments.value = draft.attachments
@@ -2334,7 +2346,7 @@ class AgyntViewModel internal constructor(
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
                         ctrl.initialize()
                     }
-                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                     val sid = ctrl.startFreshSessionWithItems(resolvedCwd, currentTitle, plan.retainedItems)
                     withContext(Dispatchers.IO) {
                         conversationStore.getConversation(activeId)?.let { existing ->
@@ -2584,7 +2596,7 @@ class AgyntViewModel internal constructor(
                 if (ctrl.state.value.transportState !is TransportState.Connected) {
                     ctrl.initialize()
                 }
-                val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                 val sid = ctrl.attachOrResume(record?.acpSessionId ?: ctrl.state.value.sessionId, resolvedCwd)
                 withContext(Dispatchers.IO) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
@@ -2726,7 +2738,7 @@ class AgyntViewModel internal constructor(
         return st == "connecting" || st == "streaming" || st == "awaiting_approval" || detachedJob?.isActive == true
     }
 
-    private fun ensureRemoteController(
+    internal fun ensureRemoteController(
         conversationId: String,
         host: RemoteHostRecord,
         auth: SshAuthConfig,
@@ -2737,7 +2749,7 @@ class AgyntViewModel internal constructor(
         val existing = remoteController
         if (existing != null && remoteControllerConvId == conversationId) return existing
         if (existing != null) detachRemoteController(force = true, cancelHandoffJob = cancelHandoffJob)
-        val transport = SshExecAcpTransport(
+        val transport = remoteTransportFactory?.invoke(host, auth, workspace) ?: SshExecAcpTransport(
             sshClient = sshClient,
             host = host,
             auth = auth,
@@ -2748,7 +2760,7 @@ class AgyntViewModel internal constructor(
             target = ExecutionTarget.RemoteSsh(host.hostId, workspace, _activeAttachMode.value),
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
-            scope = viewModelScope,
+            scope = app.appScope,
         )
         if (_activeConversationId.value == conversationId) {
             ctrl.restoreCachedView(
@@ -2769,7 +2781,8 @@ class AgyntViewModel internal constructor(
                     _sessionState.value = st
                 }
                 if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
-                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, transport.resolvedWorkspacePath, st)
+                    val resolvedPath = (transport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
+                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, resolvedPath, st)
                 }
                 val cardStatus = when (st.status) {
                     "connecting" -> "starting"
@@ -2834,7 +2847,7 @@ class AgyntViewModel internal constructor(
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
                         ctrl.initialize()
                     }
-                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                     ctrl.attachOrResume(ctrl.state.value.sessionId, resolvedCwd)
                 }
                 if (attempt.isSuccess) {
@@ -2887,7 +2900,7 @@ class AgyntViewModel internal constructor(
                     if (ctrl.state.value.transportState !is TransportState.Connected) {
                         ctrl.initialize()
                     }
-                    val resolvedCwd = remoteTransport?.resolvedWorkspacePath ?: workspace
+                    val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                     val sid = ctrl.attachOrResume(record?.acpSessionId, resolvedCwd)
                     if (_activeConversationId.value == convId) {
                         _activeWorkspacePath.value = resolvedCwd
@@ -3045,7 +3058,11 @@ class AgyntViewModel internal constructor(
         remoteFilesCacheController.invalidateHost(hostId)
     }
 
-    private fun detachRemoteController(force: Boolean = true, cancelHandoffJob: Boolean = true) {
+    private fun detachRemoteController(
+        force: Boolean = true,
+        cancelHandoffJob: Boolean = true,
+        teardownScope: CoroutineScope = app.appScope,
+    ) {
         if (!force && isRemoteSessionBusy()) return
         remoteReconnectJob?.cancel()
         remoteReconnectJob = null
@@ -3061,7 +3078,7 @@ class AgyntViewModel internal constructor(
         remoteControllerConvId = null
         _isReconnecting.value = false
         if (old != null) {
-            viewModelScope.launch { runCatching { old.disconnectPreservingView() } }
+            teardownScope.launch(ioDispatcher + NonCancellable) { runCatching { old.disconnectPreservingView() } }
         }
     }
 
@@ -4494,7 +4511,7 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun ensureCloudController(
+    internal fun ensureCloudController(
         conversationId: String,
         projectName: String?,
         agyVersion: String,
@@ -4503,7 +4520,7 @@ class AgyntViewModel internal constructor(
         val existing = cloudController
         if (existing != null && cloudControllerConvId == conversationId) return existing
         detachCloudController()
-        val transport = CloudRemoteAgentTransport(
+        val transport = cloudTransportFactory?.invoke(projectName, agyVersion) ?: CloudRemoteAgentTransport(
             runtimeManager = runtimeManager,
             projectName = projectName,
             agyVersion = agyVersion,
@@ -4514,7 +4531,7 @@ class AgyntViewModel internal constructor(
             target = ExecutionTarget.CloudRemoteAgent(projectName),
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
-            scope = viewModelScope,
+            scope = app.appScope,
         )
         if (_activeConversationId.value == conversationId) {
             ctrl.restoreCachedView(
@@ -4538,15 +4555,22 @@ class AgyntViewModel internal constructor(
         return ctrl
     }
 
-    private fun detachCloudController() {
+    private fun detachCloudController(teardownScope: CoroutineScope = app.appScope) {
         cloudStateObserverJob?.cancel()
         cloudStateObserverJob = null
         val old = cloudController
         cloudController = null
         cloudControllerConvId = null
         if (old != null) {
-            viewModelScope.launch { runCatching { old.disconnectPreservingView() } }
+            teardownScope.launch(ioDispatcher + NonCancellable) { runCatching { old.disconnectPreservingView() } }
         }
+    }
+
+    private fun detachLocalControllerForCleared(teardownScope: CoroutineScope = app.appScope) {
+        localStateObserverJob?.cancel()
+        localStateObserverJob = null
+        val old = localController
+        teardownScope.launch(ioDispatcher + NonCancellable) { runCatching { old.disconnectPreservingView() } }
     }
 
     // ── Voice Mode, Routines, Inbox, ntfy Push & Quota ──────────────────────
@@ -4985,9 +5009,10 @@ class AgyntViewModel internal constructor(
         navigateFolderJob?.cancel()
         remoteDiffJob?.cancel()
         remoteFilesCacheController.cancel()
+        detachLocalControllerForCleared(teardownScope = app.appScope)
+        detachRemoteController(force = true, teardownScope = app.appScope)
+        detachCloudController(teardownScope = app.appScope)
         sshClient.closeAll()
-        detachRemoteController(force = true)
-        detachCloudController()
         AgyntSessionService.stop(app)
         authFlow.cancel()
         super.onCleared()

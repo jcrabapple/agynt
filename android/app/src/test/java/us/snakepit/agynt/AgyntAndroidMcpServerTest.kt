@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -684,5 +685,51 @@ class AgyntAndroidMcpServerTest {
             delay(20)
         }
         error("Timed out waiting for pending Action Guard")
+    }
+
+    @Test
+    fun stopCancelsActiveAcceptAndConnectionJobsAndAllowsRestart() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = newTestServer(scope)
+        server.start()
+        val heldSocket = Socket("127.0.0.1", server.port)
+        try {
+            heldSocket.getOutputStream().write("POST /mcp".toByteArray(Charsets.ISO_8859_1))
+            heldSocket.getOutputStream().flush()
+
+            var observedJobs = false
+            repeat(50) {
+                if (server.activeJobCountForTesting() >= 2) {
+                    observedJobs = true
+                    return@repeat
+                }
+                delay(20)
+            }
+            assertTrue("Expected accept + connection jobs active while socket is open", observedJobs)
+
+            server.stop()
+            assertFalse(server.isRunning)
+            assertEquals(0, server.port)
+
+            var allCancelled = false
+            repeat(50) {
+                if (server.activeJobCountForTesting() == 0) {
+                    allCancelled = true
+                    return@repeat
+                }
+                delay(20)
+            }
+            assertTrue("Expected stop() to cancel accept and active connection jobs", allCancelled)
+            assertTrue("Caller scope must remain active after server.stop()", scope.isActive)
+
+            // Verify server can be restarted cleanly after stop().
+            server.start()
+            assertTrue(server.isRunning)
+            assertTrue(server.port > 0)
+        } finally {
+            runCatching { heldSocket.close() }
+            server.stop()
+            scope.cancel()
+        }
     }
 }

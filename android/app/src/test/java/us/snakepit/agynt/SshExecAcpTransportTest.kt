@@ -758,4 +758,33 @@ class SshExecAcpTransportTest {
             sshd.stop(true)
         }
     }
+
+    @Test
+    fun disconnectCancelsInternalTransportScopeAndReconnectCreatesFreshScope() = runBlocking {
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true)
+        val client = SshClientManager()
+        try {
+            val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+            val transport = SshExecAcpTransport(client, host, SshAuthConfig.TailscaleSsh, "/")
+            assertFalse(transport.hasActiveScopeForTesting())
+
+            transport.connect()
+            assertTrue("Expected active internal scope after connect()", transport.hasActiveScopeForTesting())
+
+            transport.disconnect(graceful = true)
+            assertFalse("Expected internal scope to be cancelled after disconnect()", transport.hasActiveScopeForTesting())
+            assertTrue(transport.state.value is us.snakepit.agynt.acp.TransportState.Disconnected)
+
+            // Reconnecting the same transport instance creates a fresh active scope.
+            transport.connect()
+            assertTrue("Expected fresh active internal scope on reconnect", transport.hasActiveScopeForTesting())
+            assertTrue(transport.state.value is us.snakepit.agynt.acp.TransportState.Connected)
+
+            transport.disconnect(graceful = true)
+            assertFalse(transport.hasActiveScopeForTesting())
+        } finally {
+            client.closeAll()
+            sshd.stop(true)
+        }
+    }
 }

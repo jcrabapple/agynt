@@ -1,7 +1,9 @@
 package us.snakepit.agynt.mcp
 
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -48,9 +50,16 @@ class AgyntAndroidMcpServer(
     private val json = Json { ignoreUnknownKeys = true }
     private val random = SecureRandom()
     private val connectionSemaphore = Semaphore(maxConcurrentConnections)
+    private val activeSockets = mutableSetOf<Socket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var sessionJob: CompletableJob? = null
+
+    @Volatile
+    private var acceptJob: Job? = null
 
     @Volatile
     var port: Int = 0
@@ -66,6 +75,8 @@ class AgyntAndroidMcpServer(
     val isRunning: Boolean
         get() = serverSocket?.let { !it.isClosed } == true
 
+    internal fun activeJobCountForTesting(): Int = sessionJob?.children?.count { it.isActive } ?: 0
+
     @Synchronized
     fun start() {
         if (isRunning) return
@@ -77,7 +88,11 @@ class AgyntAndroidMcpServer(
         port = socket.localPort
         serverSocket = socket
 
-        scope.launch {
+        val activeSessionJob = SupervisorJob(scope.coroutineContext[Job])
+        val sessionScope = CoroutineScope(scope.coroutineContext + activeSessionJob)
+        sessionJob = activeSessionJob
+
+        acceptJob = sessionScope.launch {
             while (!socket.isClosed) {
                 val client = try {
                     socket.accept()
@@ -105,21 +120,27 @@ class AgyntAndroidMcpServer(
                         connectionSemaphore.release()
                     }
                 }
+                synchronized(activeSockets) {
+                    activeSockets.add(client)
+                }
                 try {
-                    val job = scope.launch {
+                    val job = sessionScope.launch {
                         try {
                             handleConnection(client)
                         } finally {
+                            synchronized(activeSockets) { activeSockets.remove(client) }
                             releaseOnce()
                         }
                     }
                     job.invokeOnCompletion {
+                        synchronized(activeSockets) { activeSockets.remove(client) }
                         if (released.compareAndSet(false, true)) {
                             runCatching { client.close() }
                             connectionSemaphore.release()
                         }
                     }
                 } catch (_: Throwable) {
+                    synchronized(activeSockets) { activeSockets.remove(client) }
                     runCatching { client.close() }
                     releaseOnce()
                 }
@@ -133,6 +154,14 @@ class AgyntAndroidMcpServer(
         serverSocket = null
         runCatching { sock?.close() }
         port = 0
+        acceptJob?.cancel()
+        acceptJob = null
+        sessionJob?.cancel()
+        sessionJob = null
+        val socketsToClose = synchronized(activeSockets) {
+            activeSockets.toList().also { activeSockets.clear() }
+        }
+        socketsToClose.forEach { client -> runCatching { client.close() } }
     }
 
     private suspend fun handleConnection(socket: Socket) {

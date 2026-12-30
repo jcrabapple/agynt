@@ -5,17 +5,35 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import us.snakepit.agynt.acp.AcpTransport
+import us.snakepit.agynt.acp.TransportState
+import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.StorageMetrics
+import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.widget.AgyntWidgets
@@ -230,5 +248,176 @@ class AgyntViewModelConcurrencyTest {
         } finally {
             store.clear()
         }
+    }
+
+    private class TeardownTrackingTransport(
+        private val sessionId: String,
+        private val disconnectLatch: CountDownLatch,
+    ) : AcpTransport {
+        private val _state = MutableStateFlow<TransportState>(TransportState.Disconnected)
+        override val state: StateFlow<TransportState> = _state.asStateFlow()
+
+        private val _incomingFrames = MutableSharedFlow<JsonObject>(replay = 0, extraBufferCapacity = 64)
+        override val incomingFrames: SharedFlow<JsonObject> = _incomingFrames.asSharedFlow()
+
+        private val _stderrTail = MutableStateFlow<List<String>>(emptyList())
+        override val stderrTail: StateFlow<List<String>> = _stderrTail.asStateFlow()
+
+        @Volatile
+        var disconnectStarted = false
+
+        @Volatile
+        var disconnectCompleted = false
+
+        @Volatile
+        var disconnectCancelled = false
+
+        @Volatile
+        var closeRpcSent = false
+
+        override suspend fun connect() {
+            if (_state.value is TransportState.Connected) return
+            _state.value = TransportState.Connected
+        }
+
+        override suspend fun send(frame: JsonObject) {
+            val id = frame["id"] ?: return
+            val method = frame["method"]?.jsonPrimitive?.content ?: return
+            when (method) {
+                "initialize" -> _incomingFrames.emit(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put(
+                            "result",
+                            buildJsonObject {
+                                put("protocolVersion", 1)
+                                put("agentInfo", buildJsonObject { put("name", "fake"); put("version", "1.0") })
+                            },
+                        )
+                    },
+                )
+                "session/new" -> _incomingFrames.emit(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put(
+                            "result",
+                            buildJsonObject {
+                                put("sessionId", sessionId)
+                                put("configOptions", buildJsonArray {})
+                            },
+                        )
+                    },
+                )
+                "session/close" -> {
+                    closeRpcSent = true
+                    _incomingFrames.emit(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id)
+                            put("result", buildJsonObject {})
+                        },
+                    )
+                }
+            }
+        }
+
+        override suspend fun disconnect(graceful: Boolean) {
+            disconnectStarted = true
+            try {
+                // Simulate async socket/process teardown that would be aborted if launched on viewModelScope.
+                delay(60)
+                disconnectCompleted = true
+                _state.value = TransportState.Disconnected
+            } catch (c: CancellationException) {
+                disconnectCancelled = true
+                throw c
+            } finally {
+                disconnectLatch.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun onClearedDisconnectsLocalRemoteAndCloudTransportsOffViewModelScopeWithoutCancellation() = runBlocking {
+        val disconnectLatch = CountDownLatch(3)
+        val localTransport = TeardownTrackingTransport("local_sid", disconnectLatch)
+        val remoteTransport = TeardownTrackingTransport("remote_sid", disconnectLatch)
+        val cloudTransport = TeardownTrackingTransport("cloud_sid", disconnectLatch)
+
+        val store = ViewModelStore()
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = AgyntViewModel(
+                application = app,
+                ioDispatcher = Dispatchers.IO,
+                localTransportFactory = { _, _ -> localTransport },
+                remoteTransportFactory = { _, _, _ -> remoteTransport },
+                cloudTransportFactory = { _, _ -> cloudTransport },
+            ) as T
+        }
+        val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+
+        val dummyHost = RemoteHostRecord(
+            hostId = "host_teardown",
+            label = "Test Host",
+            hostname = "127.0.0.1",
+            port = 22,
+            username = "dev",
+            authType = RemoteHostRecord.AUTH_TAILSCALE_SSH,
+            createdAt = "2026-12-29T00:00:00Z",
+        )
+
+        localTransport.connect()
+        val localCtrl = vm.localControllerForTesting()
+        localCtrl.initialize(timeoutMs = 5_000L)
+        localCtrl.newSession("/root/agynt", timeoutMs = 5_000L)
+
+        remoteTransport.connect()
+        val remoteCtrl = vm.ensureRemoteController(
+            conversationId = "conv_remote_teardown",
+            host = dummyHost,
+            auth = SshAuthConfig.TailscaleSsh,
+            workspace = "~/repo",
+            cachedSid = null,
+        )
+        remoteCtrl.initialize(timeoutMs = 5_000L)
+        remoteCtrl.newSession("~/repo", timeoutMs = 5_000L)
+
+        cloudTransport.connect()
+        val cloudCtrl = vm.ensureCloudController(
+            conversationId = "conv_cloud_teardown",
+            projectName = "proj",
+            agyVersion = "1.6.5",
+            cachedSid = null,
+        )
+        cloudCtrl.initialize(timeoutMs = 5_000L)
+        cloudCtrl.newSession("proj", timeoutMs = 5_000L)
+
+        // Trigger ViewModel.onCleared(), which cancels viewModelScope immediately after launching teardown.
+        store.clear()
+
+        assertTrue(
+            "Expected all three transports to complete disconnect() after onCleared()",
+            disconnectLatch.await(5, TimeUnit.SECONDS),
+        )
+        assertTrue("Local transport disconnect should start", localTransport.disconnectStarted)
+        assertTrue("Local transport disconnect should complete without cancellation", localTransport.disconnectCompleted)
+        assertFalse("Local transport disconnect must not be cancelled", localTransport.disconnectCancelled)
+        assertTrue("Local transport should receive session/close", localTransport.closeRpcSent)
+        assertTrue(localTransport.state.value is TransportState.Disconnected)
+
+        assertTrue("Remote transport disconnect should start", remoteTransport.disconnectStarted)
+        assertTrue("Remote transport disconnect should complete without cancellation", remoteTransport.disconnectCompleted)
+        assertFalse("Remote transport disconnect must not be cancelled", remoteTransport.disconnectCancelled)
+        assertTrue("Remote transport should receive session/close", remoteTransport.closeRpcSent)
+        assertTrue(remoteTransport.state.value is TransportState.Disconnected)
+
+        assertTrue("Cloud transport disconnect should start", cloudTransport.disconnectStarted)
+        assertTrue("Cloud transport disconnect should complete without cancellation", cloudTransport.disconnectCompleted)
+        assertFalse("Cloud transport disconnect must not be cancelled", cloudTransport.disconnectCancelled)
+        assertTrue("Cloud transport should receive session/close", cloudTransport.closeRpcSent)
+        assertTrue(cloudTransport.state.value is TransportState.Disconnected)
     }
 }

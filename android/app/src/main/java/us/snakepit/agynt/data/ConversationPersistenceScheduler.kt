@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,7 +47,8 @@ class ConversationPersistenceScheduler(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val onConversationsListInvalidated: (mode: String) -> Unit = {},
     private val onWidgetsInvalidated: () -> Unit = {},
-    private val shutdownScopeFactory: () -> CoroutineScope = { CoroutineScope(SupervisorJob() + ioDispatcher) },
+    private val shutdownScopeFactory: (() -> CoroutineScope)? = null,
+    private val shutdownFlushTimeoutMs: Long = DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
 ) {
     private class ConversationWriterState {
         var pending: ConversationPersistSnapshot? = null
@@ -66,6 +68,9 @@ class ConversationPersistenceScheduler(
     private val stateLock = Any()
     private val writers = mutableMapOf<String, ConversationWriterState>()
     private val cancelledIds = mutableSetOf<String>()
+
+    @Volatile
+    private var lastShutdownJob: Job? = null
 
     fun schedule(
         snapshot: ConversationPersistSnapshot,
@@ -141,7 +146,7 @@ class ConversationPersistenceScheduler(
         }
     }
 
-    fun flushAllForShutdown() {
+    fun flushAllForShutdown(): Job? {
         val pendingSnapshots = mutableListOf<ConversationPersistSnapshot>()
         synchronized(stateLock) {
             writers.values.forEach { entry ->
@@ -152,12 +157,45 @@ class ConversationPersistenceScheduler(
                 entry.wakeSignal?.complete(Unit)
             }
         }
-        if (pendingSnapshots.isEmpty()) return
-        shutdownScopeFactory().launch {
-            pendingSnapshots.forEach { snapshot ->
-                runCatching { persistSnapshot(snapshot) }
+        if (pendingSnapshots.isEmpty()) return null
+        val customFactory = shutdownScopeFactory
+        val job = if (customFactory != null) {
+            customFactory().launch(ioDispatcher + NonCancellable) {
+                withTimeoutOrNull(shutdownFlushTimeoutMs) {
+                    pendingSnapshots.forEach { snapshot ->
+                        runCatching { persistSnapshot(snapshot) }
+                    }
+                }
+            }
+        } else {
+            val boundedScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+            boundedScope.launch(NonCancellable) {
+                try {
+                    withTimeoutOrNull(shutdownFlushTimeoutMs) {
+                        pendingSnapshots.forEach { snapshot ->
+                            runCatching { persistSnapshot(snapshot) }
+                        }
+                    }
+                } finally {
+                    boundedScope.cancel()
+                }
             }
         }
+        lastShutdownJob = job
+        return job
+    }
+
+    suspend fun flushAllForShutdownAndJoin(timeoutMs: Long = shutdownFlushTimeoutMs): Boolean {
+        val shutdownJob = flushAllForShutdown()
+        val inFlightJobs = synchronized(stateLock) {
+            writers.values.mapNotNull { it.workerJob }
+        }
+        val completed = withTimeoutOrNull(timeoutMs) {
+            inFlightJobs.forEach { job -> runCatching { job.join() } }
+            shutdownJob?.let { runCatching { it.join() } }
+            true
+        }
+        return completed ?: false
     }
 
     fun cancel(conversationId: String) {
@@ -190,6 +228,7 @@ class ConversationPersistenceScheduler(
             }
             writers.clear()
         }
+        lastShutdownJob?.let { jobs.add(it) }
         jobs.forEach { job -> runCatching { job.join() } }
     }
 
@@ -327,6 +366,7 @@ class ConversationPersistenceScheduler(
 
     companion object {
         const val DEFAULT_COALESCE_INTERVAL_MS = 1_000L
+        const val DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS = 5_000L
 
         internal fun shouldPersistRemoteInBackground(
             isViewingThis: Boolean,

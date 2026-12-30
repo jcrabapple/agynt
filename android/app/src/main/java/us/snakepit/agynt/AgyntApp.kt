@@ -8,7 +8,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import us.snakepit.agynt.backup.BackupSyncScheduler
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
@@ -16,6 +15,7 @@ import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.PermissionRuleStore
+import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.PersonaToolScope
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -36,15 +36,23 @@ import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AppForegroundTracker
 import us.snakepit.agynt.service.NtfyPushSubscriber
+import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ssh.SshClientManager
 import java.io.File
 
 class AgyntApp : Application() {
-    lateinit var runtimeManager: ProotRuntimeManager
-        private set
-    lateinit var authFlow: AgyAuthFlow
-        private set
+    val runtimeManager: ProotRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        ProotRuntimeManager(this).apply {
+            onWorkspaceSeeded = {
+                syncPersonasToWorkspace()
+                syncMcpConfig()
+            }
+        }
+    }
+    val authFlow: AgyAuthFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AgyAuthFlow(runtimeManager)
+    }
     lateinit var dbHelper: AgyntDbHelper
         private set
     lateinit var conversationStore: ConversationStore
@@ -63,35 +71,97 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServerStore: McpServerStore
         private set
-    lateinit var sshKeyVault: SshKeyVault
-        private set
-    lateinit var mcpSecretVault: McpSecretVault
-        private set
+    val sshKeyVault: SshKeyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        SshKeyVault(File(filesDir, "vault.json"))
+    }
+    val mcpSecretVault: McpSecretVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        McpSecretVault(File(filesDir, McpSecretVault.DEFAULT_VAULT_FILENAME))
+    }
     lateinit var sshClientManager: SshClientManager
         private set
-    lateinit var ntfyPushSubscriber: NtfyPushSubscriber
-        private set
-    lateinit var workspaceManager: AssistantWorkspaceManager
-        private set
-    lateinit var preferences: AgyntPreferences
-        private set
+    val workspaceManager: AssistantWorkspaceManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runtimeManager.workspaceManager
+    }
+    val preferences: AgyntPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val current = Thread.currentThread()
+        onPreferencesInit?.invoke(current)
+        testOnPreferencesInitHook?.invoke(current)
+        AgyntPreferences(this)
+    }
     lateinit var foregroundTracker: AppForegroundTracker
         private set
-    lateinit var actionGuardBroker: ActionGuardBroker
-        private set
-    lateinit var phoneToolRegistry: PhoneToolRegistry
-        private set
-    lateinit var mcpServer: AgyntAndroidMcpServer
-        private set
-    lateinit var workspaceBackupManager: WorkspaceBackupManager
-        private set
+    val actionGuardBroker: ActionGuardBroker by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        ActionGuardBroker(
+            hasAllowRule = { toolName ->
+                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
+            },
+            saveAllowRule = { toolName ->
+                permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
+            },
+            isInteractiveUiAvailable = { isInteractiveChatActive },
+        )
+    }
+    val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val backend = AndroidPhoneToolBackend(
+            context = this,
+            workspaceManager = workspaceManager,
+            reminderStore = reminderStore,
+            shareInboxStore = shareInboxStore,
+            remoteHostStore = remoteHostStore,
+            onDispatchRemoteTask = { hostId, workspacePath, prompt, background ->
+                val handler = remoteTaskDispatcher
+                    ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
+                handler(hostId, workspacePath, prompt, background)
+            },
+        )
+        PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = {
+                PersonaToolScope.effectiveToolGroups(
+                    globalEnabled = preferences.enabledToolGroups.value,
+                    personaEnabled = activePersonaToolGroups,
+                )
+            },
+            actionGuardBroker = actionGuardBroker,
+        )
+    }
+    private val mcpServerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AgyntAndroidMcpServer(
+            toolRegistry = phoneToolRegistry,
+            serverVersion = BuildConfig.VERSION_NAME,
+        )
+    }
+    val mcpServer: AgyntAndroidMcpServer by mcpServerDelegate
+    val workspaceBackupManager: WorkspaceBackupManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        WorkspaceBackupManager(
+            context = this,
+            dbHelper = dbHelper,
+            workspaceManager = workspaceManager,
+            preferences = preferences,
+            sshKeyVault = sshKeyVault,
+            mcpSecretVault = mcpSecretVault,
+        )
+    }
     lateinit var webDavClient: WebDavClient
         private set
+    private val ntfyPushSubscriberDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        NtfyPushSubscriber(
+            context = this,
+            preferences = preferences,
+            sshKeyVault = sshKeyVault,
+            routineStore = routineStore,
+            onInboxUpdated = { onInboxChanged?.invoke() },
+        )
+    }
+    val ntfyPushSubscriber: NtfyPushSubscriber by ntfyPushSubscriberDelegate
 
     @Volatile
     var onBackupSyncFinished: (() -> Unit)? = null
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var startupInitJob: Job
+        private set
 
     lateinit var mcpInitJob: Job
         private set
@@ -100,6 +170,12 @@ class AgyntApp : Application() {
 
     @Volatile
     internal var onMcpConfigSync: ((Thread) -> Unit)? = null
+
+    @Volatile
+    internal var onPreferencesInit: ((Thread) -> Unit)? = null
+
+    @Volatile
+    internal var onStartupBackgroundStep: ((step: String, thread: Thread) -> Unit)? = null
 
     @Volatile
     var remoteTaskDispatcher: ((hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String)? = null
@@ -140,99 +216,68 @@ class AgyntApp : Application() {
         foregroundTracker = AppForegroundTracker()
         registerActivityLifecycleCallbacks(foregroundTracker)
 
-        runtimeManager = ProotRuntimeManager(this)
-        authFlow = AgyAuthFlow(runtimeManager)
         dbHelper = AgyntDbHelper(this)
+        testOnDbAccessHook?.let { hook -> dbHelper.onDbAccess = hook }
         conversationStore = ConversationStore(dbHelper)
         permissionRuleStore = PermissionRuleStore(dbHelper)
         personaStore = PersonaStore(dbHelper)
-        val seededPersonas = runCatching { personaStore.seedBuiltinsIfMissing() }.getOrDefault(emptyList())
-        activePersonaToolGroups = seededPersonas.firstOrNull { it.isDefaultAgynt }?.enabledToolGroups
         reminderStore = ReminderStore(dbHelper)
         remoteHostStore = RemoteHostStore(dbHelper)
         routineStore = RoutineStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         mcpServerStore = McpServerStore(dbHelper)
-        sshKeyVault = SshKeyVault(File(filesDir, "vault.json"))
-        mcpSecretVault = McpSecretVault(File(filesDir, McpSecretVault.DEFAULT_VAULT_FILENAME))
         sshClientManager = SshClientManager()
-        workspaceManager = runtimeManager.workspaceManager
-        preferences = AgyntPreferences(this)
-        workspaceBackupManager = WorkspaceBackupManager(
-            context = this,
-            dbHelper = dbHelper,
-            workspaceManager = workspaceManager,
-            preferences = preferences,
-            sshKeyVault = sshKeyVault,
-            mcpSecretVault = mcpSecretVault,
-        )
         webDavClient = WebDavClient()
-        appScope.launch(Dispatchers.IO) {
-            BackupSyncScheduler.syncSchedule(this@AgyntApp, preferences)
-        }
-        ntfyPushSubscriber = NtfyPushSubscriber(
-            context = this,
-            preferences = preferences,
-            sshKeyVault = sshKeyVault,
-            routineStore = routineStore,
-            onInboxUpdated = { onInboxChanged?.invoke() },
-        )
-        UnifiedPushManager.autoConfigureIfEligible(this, preferences)
-        ntfyPushSubscriber.syncWithPreferences()
 
-        actionGuardBroker = ActionGuardBroker(
-            hasAllowRule = { toolName ->
-                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
-            },
-            saveAllowRule = { toolName ->
-                permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
-            },
-            isInteractiveUiAvailable = { isInteractiveChatActive },
-        )
-        val backend = AndroidPhoneToolBackend(
-            context = this,
-            workspaceManager = workspaceManager,
-            reminderStore = reminderStore,
-            shareInboxStore = shareInboxStore,
-            remoteHostStore = remoteHostStore,
-            onDispatchRemoteTask = { hostId, workspacePath, prompt, background ->
-                val handler = remoteTaskDispatcher
-                    ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
-                handler(hostId, workspacePath, prompt, background)
-            },
-        )
-        phoneToolRegistry = PhoneToolRegistry(
-            backend = backend,
-            enabledGroupsProvider = {
-                PersonaToolScope.effectiveToolGroups(
-                    globalEnabled = preferences.enabledToolGroups.value,
-                    personaEnabled = activePersonaToolGroups,
-                )
-            },
-            actionGuardBroker = actionGuardBroker,
-        )
-        mcpServer = AgyntAndroidMcpServer(
-            toolRegistry = phoneToolRegistry,
-            serverVersion = BuildConfig.VERSION_NAME,
-        )
-
-        runtimeManager.onWorkspaceSeeded = {
-            syncPersonasToWorkspace()
-            syncMcpConfig()
+        startupInitJob = appScope.launch(Dispatchers.IO) {
+            val prefs = preferences
+            val prefsThread = Thread.currentThread()
+            onStartupBackgroundStep?.invoke(STEP_PREFERENCES, prefsThread)
+            testOnStartupStepHook?.invoke(STEP_PREFERENCES, prefsThread)
+            runCatching {
+                UnifiedPushManager.autoConfigureIfEligible(this@AgyntApp, prefs)
+                val upThread = Thread.currentThread()
+                onStartupBackgroundStep?.invoke(STEP_UNIFIED_PUSH, upThread)
+                testOnStartupStepHook?.invoke(STEP_UNIFIED_PUSH, upThread)
+            }
+            runCatching {
+                ntfyPushSubscriber.syncWithPreferences()
+                val ntfyThread = Thread.currentThread()
+                onStartupBackgroundStep?.invoke(STEP_NTFY_SYNC, ntfyThread)
+                testOnStartupStepHook?.invoke(STEP_NTFY_SYNC, ntfyThread)
+            }
+            runCatching {
+                ReminderBootReceiver.rescheduleAll(this@AgyntApp)
+                val reschedThread = Thread.currentThread()
+                onStartupBackgroundStep?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
+                testOnStartupStepHook?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
+            }
         }
-        mcpInitJob = appScope.launch {
-            syncPersonasToWorkspace()
+        mcpInitJob = appScope.launch(Dispatchers.IO) {
+            val seeded = syncPersonasToWorkspaceInternal()
+            if (activePersonaToolGroups == null) {
+                activePersonaToolGroups = seeded.firstOrNull { it.isDefaultAgynt }?.enabledToolGroups
+            }
+            val personaThread = Thread.currentThread()
+            onStartupBackgroundStep?.invoke(STEP_PERSONAS, personaThread)
+            testOnStartupStepHook?.invoke(STEP_PERSONAS, personaThread)
             runCatching { mcpServer.start() }
             syncMcpConfig()
+            startupInitJob.join()
         }
     }
 
     fun syncPersonasToWorkspace() {
+        syncPersonasToWorkspaceInternal()
+    }
+
+    private fun syncPersonasToWorkspaceInternal(): List<PersonaRecord> {
         synchronized(mcpConfigLock) {
-            runCatching {
+            return runCatching {
                 val all = personaStore.seedBuiltinsIfMissing()
                 workspaceManager.syncAllPersonas(all)
-            }
+                all
+            }.getOrDefault(emptyList())
         }
     }
 
@@ -277,12 +322,30 @@ class AgyntApp : Application() {
 
     override fun onTerminate() {
         appScope.cancel()
-        ntfyPushSubscriber.stop()
-        mcpServer.stop()
+        if (ntfyPushSubscriberDelegate.isInitialized()) {
+            ntfyPushSubscriber.stop()
+        }
+        if (mcpServerDelegate.isInitialized()) {
+            mcpServer.stop()
+        }
         super.onTerminate()
     }
 
     companion object {
         const val MCP_RULE_SCOPE = "local_mcp"
+        internal const val STEP_PREFERENCES = "preferences"
+        internal const val STEP_PERSONAS = "personas"
+        internal const val STEP_UNIFIED_PUSH = "unified_push"
+        internal const val STEP_NTFY_SYNC = "ntfy_sync"
+        internal const val STEP_RESCHEDULE_ALL = "reschedule_all"
+
+        @Volatile
+        internal var testOnDbAccessHook: ((Thread) -> Unit)? = null
+
+        @Volatile
+        internal var testOnPreferencesInitHook: ((Thread) -> Unit)? = null
+
+        @Volatile
+        internal var testOnStartupStepHook: ((step: String, thread: Thread) -> Unit)? = null
     }
 }
