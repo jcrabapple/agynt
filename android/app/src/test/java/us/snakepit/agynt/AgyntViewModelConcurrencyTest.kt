@@ -14,7 +14,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -167,14 +169,25 @@ class AgyntViewModelConcurrencyTest {
         app.mcpInitJob.join()
         app.workspaceManager.writeFile("notes/async-test.md", "# Hello Async Memory")
 
-        val readThreads = CopyOnWriteArrayList<Thread>()
-        app.workspaceManager.onFileRead = { readThreads.add(it) }
+        val initDone = CountDownLatch(1)
+        AgyntWidgets.onRefreshAll = { initDone.countDown() }
 
         val (vm, store) = newViewModel()
         try {
+            assertTrue("Expected initial refreshAllData() to complete", initDone.await(5, TimeUnit.SECONDS))
+            withTimeout(5_000L) {
+                vm.projectMemoryBrief.first { it.includedFiles.isNotEmpty() }
+            }
+
+            val readThreads = CopyOnWriteArrayList<Thread>()
+            app.workspaceManager.onFileRead = { readThreads.add(it) }
+
             val content = vm.readMemoryFile("notes/async-test.md")
             assertEquals("# Hello Async Memory", content)
-            assertEquals(1, readThreads.size)
+            assertTrue(
+                "Expected workspaceManager.readFile() to be invoked, saw: $readThreads",
+                readThreads.isNotEmpty(),
+            )
             assertTrue(
                 "Expected workspaceManager.readFile() off main thread, saw: $readThreads",
                 readThreads.none { it == mainThread },

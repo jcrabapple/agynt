@@ -54,16 +54,22 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.mcp.McpConfigRegistrar
@@ -74,6 +80,120 @@ import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+
+internal data class CommandArgsParseResult(
+    val args: List<String>,
+    val error: String? = null,
+)
+
+internal data class McpServerValidationResult(
+    val nameError: String? = null,
+    val endpointUrlError: String? = null,
+    val commandError: String? = null,
+    val argsError: String? = null,
+    val parsedArgs: List<String> = emptyList(),
+) {
+    val isValidForTarget: Boolean
+        get() = endpointUrlError == null && commandError == null && argsError == null
+
+    val isValid: Boolean
+        get() = nameError == null && isValidForTarget
+
+    val firstError: String?
+        get() = nameError ?: endpointUrlError ?: commandError ?: argsError
+}
+
+internal fun parseCommandArgsStrict(raw: String): CommandArgsParseResult {
+    val out = mutableListOf<String>()
+    val current = StringBuilder()
+    var inQuotes: Char? = null
+    var quoteStartPos = -1
+    var escaped = false
+    for (idx in raw.indices) {
+        val ch = raw[idx]
+        if (escaped) {
+            current.append(ch)
+            escaped = false
+            continue
+        }
+        when {
+            ch == '\\' && inQuotes != '\'' -> escaped = true
+            inQuotes != null -> {
+                if (ch == inQuotes) {
+                    inQuotes = null
+                    quoteStartPos = -1
+                } else {
+                    current.append(ch)
+                }
+            }
+            ch == '"' || ch == '\'' -> {
+                inQuotes = ch
+                quoteStartPos = idx
+            }
+            ch.isWhitespace() -> {
+                if (current.isNotEmpty()) {
+                    out.add(current.toString())
+                    current.clear()
+                }
+            }
+            else -> current.append(ch)
+        }
+    }
+    if (escaped) {
+        return CommandArgsParseResult(out, "Trailing backslash in arguments.")
+    }
+    if (inQuotes != null) {
+        val kind = if (inQuotes == '"') "double" else "single"
+        return CommandArgsParseResult(out, "Unterminated $kind quote at character ${quoteStartPos + 1}.")
+    }
+    if (current.isNotEmpty()) out.add(current.toString())
+    return CommandArgsParseResult(out, null)
+}
+
+internal fun validateMcpServerDraft(
+    name: String,
+    transport: McpTransport,
+    endpointUrl: String,
+    command: String,
+    argsText: String,
+): McpServerValidationResult {
+    val cleanName = name.trim()
+    val nameError = when {
+        cleanName.isEmpty() -> "Server name is required."
+        McpConfigRegistrar.isReservedServerName(cleanName) ->
+            "'${McpConfigRegistrar.SERVER_NAME}' is reserved for Phone Tools."
+        else -> null
+    }
+    return if (transport == McpTransport.STDIO) {
+        val cleanCmd = command.trim()
+        val cmdError = when {
+            cleanCmd.isEmpty() -> "Command is required (e.g. npx or python3)."
+            cleanCmd.any { it.isWhitespace() } -> "Enter only the executable name; put arguments below."
+            else -> null
+        }
+        val parsed = parseCommandArgsStrict(argsText)
+        McpServerValidationResult(
+            nameError = nameError,
+            commandError = cmdError,
+            argsError = parsed.error,
+            parsedArgs = parsed.args,
+        )
+    } else {
+        val cleanUrl = endpointUrl.trim()
+        val parsedUrl = cleanUrl.toHttpUrlOrNull()
+        val urlError = when {
+            cleanUrl.isEmpty() -> "Endpoint URL is required."
+            cleanUrl.any { it.isWhitespace() } -> "Endpoint URL cannot contain spaces."
+            parsedUrl == null || (parsedUrl.scheme != "http" && parsedUrl.scheme != "https") ->
+                "Enter a valid http:// or https:// URL."
+            else -> null
+        }
+        McpServerValidationResult(
+            nameError = nameError,
+            endpointUrlError = urlError,
+        )
+    }
+}
 
 private data class SecretKeyValueRow(
     val key: String = "",
@@ -97,14 +217,42 @@ fun ExternalMcpServersCard(
     onClearTestResult: () -> Unit,
     onImportServers: (List<ParsedMcpServer>) -> Unit,
     onReloadRuntime: () -> Unit,
+    statusMessage: String? = null,
+    onConsumeStatusMessage: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val scope = rememberCoroutineScope()
     var loadSecretJob by remember { mutableStateOf<Job?>(null) }
-    var showEditorSheet by remember { mutableStateOf(false) }
-    var editingServer by remember { mutableStateOf<McpServerRecord?>(null) }
+    var showEditorSheet by rememberSaveable { mutableStateOf(false) }
+    var editingServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingServer = editingServerId?.let { id -> servers.firstOrNull { it.serverId == id } }
     var editingSecret by remember { mutableStateOf(StoredMcpSecret()) }
-    var showImportSheet by remember { mutableStateOf(false) }
+    var showImportSheet by rememberSaveable { mutableStateOf(false) }
+    var awaitingSave by remember { mutableStateOf(false) }
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(editingServerId, showEditorSheet) {
+        val id = editingServerId
+        if (showEditorSheet && id != null && editingSecret == StoredMcpSecret()) {
+            editingSecret = onLoadSecret(id)
+        }
+    }
+
+    LaunchedEffect(statusMessage, awaitingSave) {
+        val msg = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!awaitingSave) return@LaunchedEffect
+        if (msg.startsWith("Added MCP server ") || msg.startsWith("Updated MCP server ")) {
+            awaitingSave = false
+            saveError = null
+            showEditorSheet = false
+            editingServerId = null
+            onClearTestResult()
+        } else {
+            awaitingSave = false
+            saveError = msg
+            onConsumeStatusMessage()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -122,12 +270,13 @@ fun ExternalMcpServersCard(
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                 Text(
-                    text = "External MCP Servers",
+                    text = stringResource(R.string.mcp_servers_title),
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
-                    text = "Keystore-encrypted credentials",
+                    text = stringResource(R.string.mcp_servers_subtitle),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkMuted,
                 )
@@ -136,7 +285,7 @@ fun ExternalMcpServersCard(
                 onClick = { showImportSheet = true },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("Import JSON", color = colors.signalSky)
+                Text(stringResource(R.string.mcp_import_json), color = colors.signalSky)
             }
         }
 
@@ -164,8 +313,9 @@ fun ExternalMcpServersCard(
                             loadSecretJob?.cancel()
                             loadSecretJob = scope.launch {
                                 val loaded = onLoadSecret(server.serverId)
-                                editingServer = server
+                                editingServerId = server.serverId
                                 editingSecret = loaded
+                                saveError = null
                                 onClearTestResult()
                                 showEditorSheet = true
                             }
@@ -200,7 +350,7 @@ fun ExternalMcpServersCard(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "Config changed — reload runtime to apply",
+                        text = stringResource(R.string.mcp_reload_required),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.inkPrimary,
                     )
@@ -209,7 +359,7 @@ fun ExternalMcpServersCard(
                     onClick = onReloadRuntime,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Reload", color = colors.signalCrimson)
+                    Text(stringResource(R.string.mcp_reload_action), color = colors.signalCrimson)
                 }
             }
         }
@@ -217,8 +367,9 @@ fun ExternalMcpServersCard(
         // Full-width Primary Button
         Button(
             onClick = {
-                editingServer = null
+                editingServerId = null
                 editingSecret = StoredMcpSecret()
+                saveError = null
                 onClearTestResult()
                 showEditorSheet = true
             },
@@ -229,7 +380,7 @@ fun ExternalMcpServersCard(
         ) {
             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Add MCP Server")
+            Text(stringResource(R.string.mcp_add_server))
         }
     }
 
@@ -239,20 +390,32 @@ fun ExternalMcpServersCard(
             initialSecret = editingSecret,
             testInProgress = testInProgress,
             testResult = testResult,
+            isSaving = awaitingSave,
+            saveError = saveError,
             onDismiss = {
-                showEditorSheet = false
-                onClearTestResult()
+                if (!awaitingSave) {
+                    showEditorSheet = false
+                    editingServerId = null
+                    saveError = null
+                    onClearTestResult()
+                }
             },
             onTestConnection = onTestConnection,
-            onClearTestResult = onClearTestResult,
-            onSave = { draft ->
-                onSaveServer(draft)
-                showEditorSheet = false
+            onClearTestResult = {
+                saveError = null
                 onClearTestResult()
             },
+            onSave = { draft ->
+                saveError = null
+                awaitingSave = true
+                onSaveServer(draft)
+            },
             onDelete = { serverId ->
+                awaitingSave = false
+                saveError = null
                 onDeleteServer(serverId)
                 showEditorSheet = false
+                editingServerId = null
                 onClearTestResult()
             },
         )
@@ -283,7 +446,7 @@ private fun ExternalMcpServerRow(
         else -> colors.inkMuted
     }
     val statusText = when {
-        !server.enabled -> "Disabled · Tap to test"
+        !server.enabled -> "Disabled · Tap to configure"
         server.lastTestStatus == McpServerRecord.TEST_STATUS_OK -> {
             server.lastTestMessage
                 ?: server.toolCount?.let { count ->
@@ -295,7 +458,7 @@ private fun ExternalMcpServerRow(
         server.lastTestStatus == McpServerRecord.TEST_STATUS_ERROR -> {
             server.lastTestMessage ?: "Connection failed · Tap to edit"
         }
-        else -> "Untested · Tap to test"
+        else -> "Not yet tested · Tap to configure"
     }
 
     Row(
@@ -393,6 +556,8 @@ private fun McpServerEditorSheet(
     initialSecret: StoredMcpSecret,
     testInProgress: Boolean,
     testResult: McpTestResult?,
+    isSaving: Boolean,
+    saveError: String?,
     onDismiss: () -> Unit,
     onTestConnection: (McpServerDraft) -> Unit,
     onClearTestResult: () -> Unit,
@@ -400,19 +565,28 @@ private fun McpServerEditorSheet(
     onDelete: (String) -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val draftKey = existing?.serverId ?: "__new__"
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
     )
 
-    var name by remember(existing?.serverId) { mutableStateOf(existing?.name.orEmpty()) }
-    var transport by remember(existing?.serverId) { mutableStateOf(existing?.transport ?: McpTransport.STREAMABLE_HTTP) }
-    var endpointUrl by remember(existing?.serverId) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
-    var command by remember(existing?.serverId) { mutableStateOf(existing?.command.orEmpty()) }
-    var argsText by remember(existing?.serverId) { mutableStateOf(formatCommandArgs(existing?.args.orEmpty())) }
-    val bearerTokenState = rememberTextFieldState(initialSecret.bearerToken.orEmpty())
-    var bearerRevealed by remember(existing?.serverId) { mutableStateOf(false) }
-    var showDeleteConfirm by remember(existing?.serverId) { mutableStateOf(false) }
+    var name by rememberSaveable(draftKey) { mutableStateOf(existing?.name.orEmpty()) }
+    var transportName by rememberSaveable(draftKey) { mutableStateOf((existing?.transport ?: McpTransport.STREAMABLE_HTTP).name) }
+    val transport = McpTransport.entries.firstOrNull { it.name == transportName } ?: McpTransport.STREAMABLE_HTTP
+    var endpointUrl by rememberSaveable(draftKey) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
+    var command by rememberSaveable(draftKey) { mutableStateOf(existing?.command.orEmpty()) }
+    var argsText by rememberSaveable(draftKey) { mutableStateOf(formatCommandArgs(existing?.args.orEmpty())) }
+    val bearerTokenState = remember(draftKey, initialSecret.bearerToken) {
+        TextFieldState(initialText = initialSecret.bearerToken.orEmpty())
+    }
+    var bearerRevealed by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var showDeleteConfirm by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var attemptedSubmit by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var attemptedTest by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var nameTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var targetTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var argsTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
 
     LaunchedEffect(bearerTokenState) {
         snapshotFlow { bearerTokenState.text.toString() }
@@ -420,14 +594,14 @@ private fun McpServerEditorSheet(
             .collect { onClearTestResult() }
     }
 
-    val headerRows = remember(existing?.serverId) {
+    val headerRows = remember(draftKey, initialSecret.headers) {
         mutableStateListOf<SecretKeyValueRow>().apply {
             initialSecret.headers.forEach { (k, v) ->
                 add(SecretKeyValueRow(key = k, valueState = TextFieldState(initialText = v), revealed = false))
             }
         }
     }
-    val envRows = remember(existing?.serverId) {
+    val envRows = remember(draftKey, initialSecret.env) {
         mutableStateListOf<SecretKeyValueRow>().apply {
             initialSecret.env.forEach { (k, v) ->
                 add(SecretKeyValueRow(key = k, valueState = TextFieldState(initialText = v), revealed = false))
@@ -435,12 +609,15 @@ private fun McpServerEditorSheet(
         }
     }
 
-    val isReservedName = McpConfigRegistrar.isReservedServerName(name)
-    val isValidTarget = when (transport) {
-        McpTransport.STDIO -> command.isNotBlank()
-        McpTransport.STREAMABLE_HTTP, McpTransport.SSE -> endpointUrl.isNotBlank()
+    val validation = remember(name, transport, endpointUrl, command, argsText) {
+        validateMcpServerDraft(
+            name = name,
+            transport = transport,
+            endpointUrl = endpointUrl,
+            command = command,
+            argsText = argsText,
+        )
     }
-    val canSave = name.isNotBlank() && !isReservedName && isValidTarget
 
     fun buildDraft(): McpServerDraft = McpServerDraft(
         serverId = existing?.serverId,
@@ -448,7 +625,7 @@ private fun McpServerEditorSheet(
         transport = transport,
         endpointUrl = endpointUrl.trim(),
         command = command.trim(),
-        args = parseCommandArgs(argsText),
+        args = validation.parsedArgs,
         bearerToken = bearerTokenState.text.toString(),
         headers = headerRows
             .mapNotNull { row ->
@@ -484,18 +661,23 @@ private fun McpServerEditorSheet(
                 text = if (existing == null) "Add External MCP Server" else "Edit MCP Server",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
 
+            val showNameError = (nameTouched || attemptedSubmit || McpConfigRegistrar.isReservedServerName(name)) &&
+                validation.nameError != null
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = {
+                    name = it
+                    nameTouched = true
+                    onClearTestResult()
+                },
                 label = { Text("Server Name") },
                 placeholder = { Text("e.g. GitHub MCP") },
-                isError = isReservedName,
-                supportingText = if (isReservedName) {
-                    { Text("'${McpConfigRegistrar.SERVER_NAME}' is reserved for Phone Tools.") }
-                } else {
-                    null
+                isError = showNameError,
+                supportingText = validation.nameError?.takeIf { showNameError }?.let { msg ->
+                    { Text(msg, color = colors.signalCrimson) }
                 },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -507,6 +689,7 @@ private fun McpServerEditorSheet(
                     text = "Transport",
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -517,7 +700,7 @@ private fun McpServerEditorSheet(
                             selected = transport == option,
                             onClick = {
                                 if (transport != option) {
-                                    transport = option
+                                    transportName = option.name
                                     onClearTestResult()
                                 }
                             },
@@ -529,25 +712,37 @@ private fun McpServerEditorSheet(
             }
 
             if (transport == McpTransport.STDIO) {
+                val showCmdError = (targetTouched || attemptedSubmit || attemptedTest) && validation.commandError != null
                 OutlinedTextField(
                     value = command,
                     onValueChange = {
                         command = it
+                        targetTouched = true
                         onClearTestResult()
                     },
                     label = { Text("Command") },
                     placeholder = { Text("npx") },
+                    isError = showCmdError,
+                    supportingText = validation.commandError?.takeIf { showCmdError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val showArgsError = (argsTouched || attemptedSubmit || attemptedTest) && validation.argsError != null
                 OutlinedTextField(
                     value = argsText,
                     onValueChange = {
                         argsText = it
+                        argsTouched = true
                         onClearTestResult()
                     },
                     label = { Text("Arguments (space-separated)") },
                     placeholder = { Text("-y @modelcontextprotocol/server-postgres") },
+                    isError = showArgsError,
+                    supportingText = validation.argsError?.takeIf { showArgsError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -560,10 +755,12 @@ private fun McpServerEditorSheet(
                     onMutated = onClearTestResult,
                 )
             } else {
+                val showUrlError = (targetTouched || attemptedSubmit || attemptedTest) && validation.endpointUrlError != null
                 OutlinedTextField(
                     value = endpointUrl,
                     onValueChange = {
                         endpointUrl = it
+                        targetTouched = true
                         onClearTestResult()
                     },
                     label = { Text("Endpoint URL") },
@@ -573,6 +770,10 @@ private fun McpServerEditorSheet(
                             else "https://api.example.com/mcp",
                         )
                     },
+                    isError = showUrlError,
+                    supportingText = validation.endpointUrlError?.takeIf { showUrlError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -581,7 +782,10 @@ private fun McpServerEditorSheet(
                     label = { Text("Bearer Token (optional, Keystore-encrypted)") },
                     textObfuscationMode = if (bearerRevealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
-                        IconButton(onClick = { bearerRevealed = !bearerRevealed }) {
+                        IconButton(
+                            onClick = { bearerRevealed = !bearerRevealed },
+                            modifier = Modifier.size(48.dp),
+                        ) {
                             Icon(
                                 imageVector = if (bearerRevealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                 contentDescription = if (bearerRevealed) "Hide token" else "Reveal token",
@@ -602,8 +806,12 @@ private fun McpServerEditorSheet(
 
             // Test Connection Button + Result
             OutlinedButton(
-                onClick = { onTestConnection(buildDraft()) },
-                enabled = isValidTarget && !testInProgress,
+                onClick = {
+                    attemptedTest = true
+                    if (!validation.isValidForTarget) return@OutlinedButton
+                    onTestConnection(buildDraft())
+                },
+                enabled = !testInProgress && !isSaving,
                 shape = AgyntShapes.pill,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -641,16 +849,47 @@ private fun McpServerEditorSheet(
                 }
             }
 
+            val inlineSaveError = saveError ?: if (attemptedSubmit && !validation.isValid) {
+                validation.firstError
+            } else {
+                null
+            }
+            if (!inlineSaveError.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalCrimsonDim)
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = inlineSaveError,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalCrimson,
+                    )
+                }
+            }
+
             // Save Button
             Button(
-                onClick = { onSave(buildDraft()) },
-                enabled = canSave,
+                onClick = {
+                    attemptedSubmit = true
+                    if (!validation.isValid) return@Button
+                    onSave(buildDraft())
+                },
+                enabled = !isSaving,
                 shape = AgyntShapes.pill,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
             ) {
-                Text(if (existing == null) "Save Server" else "Save Changes")
+                Text(
+                    when {
+                        isSaving -> stringResource(R.string.action_saving)
+                        existing == null -> "Save Server"
+                        else -> "Save Changes"
+                    },
+                )
             }
 
             if (existing != null) {
@@ -667,7 +906,7 @@ private fun McpServerEditorSheet(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("Delete Server", color = colors.signalCrimson)
+                    Text(stringResource(R.string.delete_mcp_server_action), color = colors.signalCrimson)
                 }
             }
 
@@ -679,10 +918,10 @@ private fun McpServerEditorSheet(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete MCP server?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.delete_mcp_server_title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Remove \"${existing.name}\" and delete its Keystore-encrypted credentials.",
+                    "Remove \"${existing.name}\", delete its Keystore-encrypted credentials, and omit it from runtime mcp_config.json.",
                     color = colors.inkSecondary,
                 )
             },
@@ -694,7 +933,7 @@ private fun McpServerEditorSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -702,7 +941,7 @@ private fun McpServerEditorSheet(
                     onClick = { showDeleteConfirm = false },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -729,7 +968,9 @@ private fun SecretKeyValueEditorSection(
                 text = title,
                 style = MaterialTheme.typography.labelLarge,
                 color = colors.inkPrimary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { heading() },
             )
             TextButton(
                 onClick = { rows.add(SecretKeyValueRow()) },
@@ -764,7 +1005,10 @@ private fun SecretKeyValueEditorSection(
                     label = { Text(valueLabel) },
                     textObfuscationMode = if (row.revealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
-                        IconButton(onClick = { rows[idx] = row.copy(revealed = !row.revealed) }) {
+                        IconButton(
+                            onClick = { rows[idx] = row.copy(revealed = !row.revealed) },
+                            modifier = Modifier.size(48.dp),
+                        ) {
                             Icon(
                                 imageVector = if (row.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                 contentDescription = if (row.revealed) "Hide value" else "Reveal value",
@@ -773,10 +1017,13 @@ private fun SecretKeyValueEditorSection(
                     },
                     modifier = Modifier.weight(0.58f),
                 )
-                IconButton(onClick = {
-                    rows.removeAt(idx)
-                    onMutated()
-                }) {
+                IconButton(
+                    onClick = {
+                        rows.removeAt(idx)
+                        onMutated()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Delete,
                         contentDescription = "Remove",
@@ -799,7 +1046,7 @@ private fun McpJsonImportSheet(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
     )
-    var rawJson by remember { mutableStateOf("") }
+    var rawJson by rememberSaveable { mutableStateOf("") }
     val parsedResult = remember(rawJson) {
         if (rawJson.isBlank()) null else McpJsonImporter.parse(rawJson)
     }
@@ -822,9 +1069,10 @@ private fun McpJsonImportSheet(
                 text = "Import MCP Servers JSON",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
-                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secret headers, bearer tokens, and env values are automatically moved to the Keystore vault.",
+                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secrets are encrypted in Android Keystore and mirrored (0600) to agy's runtime mcp_config.json only while enabled (omitted when disabled or deleted).",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.inkSecondary,
             )
@@ -876,12 +1124,38 @@ private fun McpJsonImportSheet(
                     }
                 }
                 if (parsedResult.servers.isNotEmpty()) {
+                    val stdioWarning = stdioImportWarningFor(parsedResult.servers)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "Preview (${parsedResult.servers.size} server${if (parsedResult.servers.size == 1) "" else "s"})",
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
                         )
+                        if (stdioWarning != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = colors.signalAmber,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = stdioWarning,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalAmber,
+                                )
+                            }
+                        }
                         parsedResult.servers.forEach { srv ->
                             Column(
                                 modifier = Modifier
@@ -911,9 +1185,16 @@ private fun McpJsonImportSheet(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (srv.transport == McpTransport.STDIO) {
+                                    Text(
+                                        text = "Runs local command \"${srv.command.orEmpty()}\" inside Agynt Linux runtime",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.signalAmber,
+                                    )
+                                }
                                 if (srv.secretCount > 0) {
                                     Text(
-                                        text = "${srv.secretCount} secret field(s) will be encrypted in Keystore",
+                                        text = "${srv.secretCount} secret field(s) encrypted in Keystore · mirrored (0600) while enabled",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.signalEmerald,
                                     )
@@ -946,6 +1227,14 @@ private fun McpJsonImportSheet(
     }
 }
 
+internal fun stdioImportWarningFor(servers: List<ParsedMcpServer>): String? {
+    val stdioServers = servers.filter { it.transport == McpTransport.STDIO }
+    if (stdioServers.isEmpty()) return null
+    val names = stdioServers.joinToString(", ") { it.name }
+    val verb = if (stdioServers.size == 1) "executes a local program" else "execute local programs"
+    return "Local command execution warning: $names $verb inside the Agynt Linux runtime with access to workspace files and enabled MCP config."
+}
+
 private fun formatCommandArgs(args: List<String>): String =
     args.joinToString(" ") { arg ->
         if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '"' || it == '\'' }) {
@@ -955,37 +1244,4 @@ private fun formatCommandArgs(args: List<String>): String =
         }
     }
 
-private fun parseCommandArgs(raw: String): List<String> {
-    val out = mutableListOf<String>()
-    val current = StringBuilder()
-    var inQuotes: Char? = null
-    var escaped = false
-    for (ch in raw) {
-        if (escaped) {
-            current.append(ch)
-            escaped = false
-            continue
-        }
-        when {
-            ch == '\\' && inQuotes == '"' -> escaped = true
-            inQuotes != null -> {
-                if (ch == inQuotes) {
-                    inQuotes = null
-                } else {
-                    current.append(ch)
-                }
-            }
-            ch == '"' || ch == '\'' -> inQuotes = ch
-            ch.isWhitespace() -> {
-                if (current.isNotEmpty()) {
-                    out.add(current.toString())
-                    current.clear()
-                }
-            }
-            else -> current.append(ch)
-        }
-    }
-    if (escaped) current.append('\\')
-    if (current.isNotEmpty()) out.add(current.toString())
-    return out
-}
+private fun parseCommandArgs(raw: String): List<String> = parseCommandArgsStrict(raw).args

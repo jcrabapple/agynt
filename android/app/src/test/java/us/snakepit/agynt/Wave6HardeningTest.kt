@@ -76,6 +76,22 @@ class Wave6HardeningTest {
         assertTrue(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.android.settings").isSensitive)
         assertTrue(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.google.android.apps.walletnfcrel").isSensitive)
         assertTrue(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.whatsapp").isSensitive)
+        assertTrue(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "org.thoughtcrime.securesms").isSensitive)
+        assertTrue(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.chase.sig.android").isSensitive)
+
+        // SEC-H05: Tighten package token matching to avoid false positives on substring coincidences
+        assertFalse(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.example.mailroom").isSensitive)
+        assertFalse(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.example.chased").isSensitive)
+        assertFalse(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.example.signaling").isSensitive)
+        assertFalse(SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = "com.example.embankment").isSensitive)
+
+        // SEC-H05: Catch camelCase and snake_case sensitive control labels (no false negatives)
+        val snakePay = UiNodeSummary("n5", "android.widget.Button", "confirm_payment", "", "com.example.shop", true, false, false, false, "[0,0][100,100]")
+        assertTrue(SensitiveUiActionDetector.inspect("screen_tap", snakePay).isSensitive)
+        val camelDelete = UiNodeSummary("n6", "android.widget.Button", "DeleteAccount", "", "com.example.app", true, false, false, false, "[0,0][100,100]")
+        assertTrue(SensitiveUiActionDetector.inspect("screen_tap", camelDelete).isSensitive)
+        val camelPay = UiNodeSummary("n7", "android.widget.Button", "PayNow", "", "com.example.app", true, false, false, false, "[0,0][100,100]")
+        assertTrue(SensitiveUiActionDetector.inspect("screen_tap", camelPay).isSensitive)
 
         assertTrue(AndroidPackageNameValidator.isValid("com.android.calculator2"))
         assertFalse(AndroidPackageNameValidator.isValid("com.evil;id"))

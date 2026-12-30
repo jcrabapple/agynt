@@ -13,6 +13,7 @@ import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 
 class McpConfigRegistrarTest {
 
@@ -175,6 +176,24 @@ class McpConfigRegistrarTest {
             assertEquals("postgres://secret", pg["env"]!!.jsonObject["DATABASE_URL"]!!.jsonPrimitive.content)
             assertTrue("Unmanaged server still preserved", afterToggle.containsKey("unmanaged-cli"))
             assertTrue("Loopback server still preserved", afterToggle.containsKey("agynt-android"))
+
+            // SEC-03: Permissions are hardened to owner-only 0600 (config) and 0700 (config dir)
+            val filePerms = Files.getPosixFilePermissions(cfg.toPath())
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                filePerms,
+            )
+            val dirPerms = Files.getPosixFilePermissions(cfg.parentFile!!.toPath())
+            assertEquals(
+                setOf(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.OWNER_EXECUTE,
+                ),
+                dirPerms,
+            )
+            // Disabled server's secret must never appear in mcp_config.json
+            assertFalse(cfg.readText().contains("ghp_secret_123"))
         } finally {
             dir.deleteRecursively()
         }

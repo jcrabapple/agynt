@@ -25,10 +25,12 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.backup.BackupSecurityDiff
 import us.snakepit.agynt.backup.BackupSyncScheduler
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.backup.RestoreResult
+import us.snakepit.agynt.backup.RestoreWithSecurityReport
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WebDavCredentials
 import us.snakepit.agynt.backup.WrongPassphraseException
@@ -158,6 +160,7 @@ class AgyntViewModel internal constructor(
     private val localTransportFactory: ((agentSlug: String, onBeforeConnect: () -> Unit) -> AcpTransport)? = null,
     private val remoteTransportFactory: ((RemoteHostRecord, SshAuthConfig, String) -> AcpTransport)? = null,
     private val cloudTransportFactory: ((String?, String) -> AcpTransport)? = null,
+    private val sshKeyVaultOverride: us.snakepit.agynt.security.SshKeyVault? = null,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, Dispatchers.IO)
 
@@ -172,7 +175,7 @@ class AgyntViewModel internal constructor(
     private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val mcpServerStore = app.mcpServerStore
-    private val sshKeyVault = app.sshKeyVault
+    private val sshKeyVault = sshKeyVaultOverride ?: app.sshKeyVault
     private val mcpSecretVault = app.mcpSecretVault
     private val mcpConnectionTester = McpConnectionTester(
         clientVersion = BuildConfig.VERSION_NAME,
@@ -534,6 +537,10 @@ class AgyntViewModel internal constructor(
     val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
     private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
     val pendingTofuFingerprint: StateFlow<Pair<String, String>?> = _pendingTofuFingerprint.asStateFlow()
+    private val _pendingHostDraft = MutableStateFlow<HostDraftRequest?>(null)
+    val pendingHostDraft: StateFlow<HostDraftRequest?> = _pendingHostDraft.asStateFlow()
+    private val _generatedHostKeypair = MutableStateFlow<GeneratedSshKeypair?>(null)
+    val generatedHostKeypair: StateFlow<GeneratedSshKeypair?> = _generatedHostKeypair.asStateFlow()
 
     // Remote SFTP folder browser state
     private val _browsingHost = MutableStateFlow<RemoteHostRecord?>(null)
@@ -939,17 +946,23 @@ class AgyntViewModel internal constructor(
 
     // ── Remote Host Onboarding & SFTP Browser ────────────────────────────────
 
-    fun generateEd25519Keypair(): GeneratedSshKeypair = sshKeyVault.generateEd25519Keypair()
+    fun generateEd25519Keypair(): GeneratedSshKeypair =
+        sshKeyVault.generateEd25519Keypair().also { kp ->
+            _generatedHostKeypair.value = kp
+        }
 
     fun clearProbeState() {
         _lastProbeResult.value = null
         _probeProgress.value = SshProbeProgress()
         _pendingTofuFingerprint.value = null
+        _pendingHostDraft.value = null
+        _generatedHostKeypair.value = null
         _probeInProgress.value = false
     }
 
     fun dismissTofu() {
         _pendingTofuFingerprint.value = null
+        _pendingHostDraft.value = null
         _probeProgress.value = SshProbeProgress()
         _probeInProgress.value = false
     }
@@ -960,6 +973,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun verifyAndSaveHost(draft: HostDraftRequest) {
+        _pendingHostDraft.value = draft
         viewModelScope.launch {
             _probeInProgress.value = true
             _probeProgress.value = SshProbeProgress()
@@ -1036,6 +1050,8 @@ class AgyntViewModel internal constructor(
                     clearRemoteFilesCacheForHost(tempHost.hostId)
                     refreshRemoteData()
                 }
+                _pendingHostDraft.value = null
+                _generatedHostKeypair.value = null
                 _statusMessage.value = "Verified & saved ${tempHost.label}."
             }
         }
@@ -1218,20 +1234,28 @@ class AgyntViewModel internal constructor(
 
     fun pinCloudProject(label: String, projectName: String) {
         val cleanName = projectName.trim()
-        val cleanLabel = label.trim().ifEmpty { cleanName.ifEmpty { "Default Cloud Project" } }
+        val cleanLabel = label.trim().ifEmpty { cleanName }
+        if (cleanLabel.isEmpty()) {
+            _statusMessage.value = "Enter a display label or remote project ID."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val proj = PinnedProjectRecord(
-                projectId = "cproj_${UUID.randomUUID().toString().take(8)}",
-                targetType = PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT,
-                hostId = null,
-                label = cleanLabel,
-                workspacePath = cleanName,
-                defaultAttachMode = PinnedProjectRecord.ATTACH_ACP_DIRECT,
-                lastUsedAt = ConversationStore.nowIso(),
-            )
-            remoteHostStore.upsertProject(proj)
-            refreshRemoteData()
-            _statusMessage.value = "Pinned cloud project $cleanLabel."
+            runCatching {
+                val proj = PinnedProjectRecord(
+                    projectId = "cproj_${UUID.randomUUID().toString().take(8)}",
+                    targetType = PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT,
+                    hostId = null,
+                    label = cleanLabel,
+                    workspacePath = cleanName,
+                    defaultAttachMode = PinnedProjectRecord.ATTACH_ACP_DIRECT,
+                    lastUsedAt = ConversationStore.nowIso(),
+                )
+                remoteHostStore.upsertProject(proj)
+                refreshRemoteData()
+                _statusMessage.value = "Pinned cloud project $cleanLabel."
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Could not pin cloud project."
+            }
         }
     }
 
@@ -1340,12 +1364,14 @@ class AgyntViewModel internal constructor(
         startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
     }
 
-    private fun isLocalSessionBusy(): Boolean {
-        val st = localController.state.value.status
+    internal fun isLocalSessionBusy(): Boolean {
+        val st = localController.state.value
         return pendingActionGuard.value != null ||
-            st == "streaming" ||
-            st == "connecting" ||
-            st == "awaiting_approval"
+            st.pendingPermission != null ||
+            st.pendingQuestion != null ||
+            st.status == "streaming" ||
+            st.status == "connecting" ||
+            st.status == "awaiting_approval"
     }
 
     private fun createLocalTransport(agentSlug: String): AcpTransport {
@@ -1823,6 +1849,18 @@ class AgyntViewModel internal constructor(
         targetMessageSeq: Int? = null,
         initialFindQuery: String? = null,
     ) {
+        val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
+        if (isLocalSessionBusy()) {
+            if (_activeConversationId.value == conversationId &&
+                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                _pendingScrollToMessageSeq.value = targetMessageSeq
+                _pendingInitialFindQuery.value = cleanFindQuery
+            } else {
+                _statusMessage.value = "Finish or stop the current response before switching conversations."
+            }
+            return
+        }
         voiceEngine.stopStandaloneSpeech()
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _composerNotice.value = null
@@ -1834,7 +1872,6 @@ class AgyntViewModel internal constructor(
         if (previousActiveId != null && previousActiveId != conversationId) {
             persistenceScheduler.flushNow(previousActiveId)
         }
-        val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         viewModelScope.launch {
             draftFlushJob?.join()
             val (record, messages, draft) = withContext(Dispatchers.IO) {
@@ -2120,17 +2157,33 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun createQuickNote(title: String, content: String) {
+    fun createQuickNote(
+        title: String,
+        content: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
         val cleanTitle = title.trim().ifEmpty { "Quick Note" }
         val cleanBody = content.trim()
-        if (cleanBody.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+        if (cleanBody.isEmpty()) {
+            onResult(false, "Note text cannot be empty.")
+            return
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val outcome = runCatching {
                 val created = workspaceManager.createNote(cleanTitle, "# $cleanTitle\n\n$cleanBody\n")
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Saved note to ${created.relativePath}"
-            }.onFailure { err ->
-                _composerNotice.value = err.message ?: "Could not save quick note."
+                created
+            }
+            withContext(Dispatchers.Main.immediate) {
+                outcome.onSuccess {
+                    _composerNotice.value = null
+                    onResult(true, null)
+                }.onFailure { err ->
+                    val message = err.message ?: "Could not save quick note."
+                    _composerNotice.value = message
+                    onResult(false, message)
+                }
             }
         }
     }
@@ -3816,22 +3869,75 @@ class AgyntViewModel internal constructor(
     ) {
         viewModelScope.launch(ioDispatcher) {
             runCatching {
+                // Explicit disconnect / forget when serverUrl is blank
+                if (serverUrl.isBlank()) {
+                    sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
+                    preferences.clearWebDavConfig()
+                    if (backupPassphrase != null) {
+                        if (backupPassphrase.isBlank()) {
+                            sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
+                        } else {
+                            sshKeyVault.storeKey(
+                                keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
+                                privateKeyPem = backupPassphrase,
+                            )
+                        }
+                    }
+                    BackupSyncScheduler.syncSchedule(app, preferences)
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.UNCONFIGURED,
+                            webdavConnectionMessage = null,
+                            webdavLastVerifiedAtMs = 0L,
+                        )
+                    }
+                    refreshBackupState()
+                    _backupUiState.update {
+                        it.copy(
+                            configSaveSequence = it.configSaveSequence + 1L,
+                            configSaveError = null,
+                        )
+                    }
+                    _statusMessage.value = "Disconnected WebDAV and forgot saved credentials."
+                    return@runCatching
+                }
+
                 val cleanUrl = WebDavClient.normalizeBaseUrl(serverUrl)
                 val existingPassphrase = loadSavedBackupPassphrase()
-                val effectivePassphrase = backupPassphrase?.takeIf { it.isNotBlank() } ?: existingPassphrase
+                val forgetPassphrase = backupPassphrase != null && backupPassphrase.isBlank()
+                val effectivePassphrase = when {
+                    backupPassphrase == null -> existingPassphrase
+                    backupPassphrase.isBlank() -> null
+                    else -> backupPassphrase
+                }
                 if (autoSyncEnabled && effectivePassphrase.isNullOrBlank()) {
                     throw IllegalArgumentException("Enter a backup passphrase to enable scheduled sync.")
                 }
+
                 val sameOrigin = sameWebDavOrigin(cleanUrl, preferences.webdavServerUrl.value)
                 val existingCreds = if (sameOrigin) loadWebDavCredentials() else null
-                val effectivePassword = password?.takeIf { it.isNotBlank() } ?: existingCreds?.password.orEmpty()
+                val forgetPassword = password != null && password.isBlank()
+                val effectivePassword = when {
+                    password == null -> existingCreds?.password.orEmpty()
+                    password.isBlank() -> ""
+                    else -> password
+                }
+                val effectiveAutoSync = if (forgetPassword || forgetPassphrase || effectivePassword.isBlank()) {
+                    false
+                } else {
+                    autoSyncEnabled
+                }
+
                 preferences.setWebDavConfig(
                     serverUrl = cleanUrl,
                     remotePath = remotePath,
-                    autoSyncEnabled = autoSyncEnabled,
+                    autoSyncEnabled = effectiveAutoSync,
                     syncIntervalHours = syncIntervalHours,
                 )
-                if (username.isNotBlank() && effectivePassword.isNotBlank()) {
+
+                if (forgetPassword) {
+                    sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
+                } else if (username.isNotBlank() && effectivePassword.isNotBlank()) {
                     val encoded = backupJson.encodeToString(
                         WebDavCredentials(username = username.trim(), password = effectivePassword),
                     )
@@ -3842,17 +3948,47 @@ class AgyntViewModel internal constructor(
                 } else if (!sameOrigin) {
                     sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
                 }
-                if (!backupPassphrase.isNullOrBlank()) {
+
+                if (forgetPassphrase) {
+                    sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
+                } else if (!backupPassphrase.isNullOrBlank()) {
                     sshKeyVault.storeKey(
                         keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
                         privateKeyPem = backupPassphrase,
                     )
                 }
+
                 BackupSyncScheduler.syncSchedule(app, preferences)
+                if (!sameOrigin || forgetPassword || password != null) {
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.CONFIGURED_UNTESTED,
+                            webdavConnectionMessage = null,
+                            webdavLastVerifiedAtMs = 0L,
+                        )
+                    }
+                }
                 refreshBackupState()
-                _statusMessage.value = "WebDAV backup settings saved."
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Could not save WebDAV settings."
+                _backupUiState.update {
+                    it.copy(
+                        configSaveSequence = it.configSaveSequence + 1L,
+                        configSaveError = null,
+                    )
+                }
+                _statusMessage.value = when {
+                    forgetPassphrase -> "Forgot saved backup passphrase."
+                    forgetPassword -> "Forgot saved WebDAV password."
+                    else -> "WebDAV backup settings saved."
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Could not save WebDAV settings."
+                _backupUiState.update {
+                    it.copy(
+                        configSaveSequence = it.configSaveSequence + 1L,
+                        configSaveError = msg,
+                    )
+                }
+                _statusMessage.value = msg
             }
         }
     }
@@ -3864,7 +4000,14 @@ class AgyntViewModel internal constructor(
         password: String?,
     ) {
         viewModelScope.launch(ioDispatcher) {
-            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Testing WebDAV...")
+            _backupUiState.update {
+                it.copy(
+                    busy = true,
+                    busyLabel = "Testing WebDAV...",
+                    webdavConnectionStatus = WebDavConnectionStatus.CHECKING,
+                    webdavConnectionMessage = null,
+                )
+            }
             try {
                 val sameOrigin = sameWebDavOrigin(serverUrl, preferences.webdavServerUrl.value)
                 val effectivePassword = password?.takeIf { it.isNotBlank() }
@@ -3876,12 +4019,37 @@ class AgyntViewModel internal constructor(
                     username = username,
                     password = effectivePassword,
                 )
-                _statusMessage.value = res.fold(
-                    onSuccess = { "WebDAV connection succeeded." },
-                    onFailure = { it.message ?: "WebDAV connection failed." },
-                )
+                res.onSuccess {
+                    val now = System.currentTimeMillis()
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.VERIFIED,
+                            webdavConnectionMessage = "WebDAV connection succeeded.",
+                            webdavLastVerifiedAtMs = now,
+                        )
+                    }
+                    _statusMessage.value = "WebDAV connection succeeded."
+                }.onFailure { err ->
+                    val msg = err.message ?: "WebDAV connection failed."
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.FAILED,
+                            webdavConnectionMessage = msg,
+                        )
+                    }
+                    _statusMessage.value = msg
+                }
+            } catch (t: Throwable) {
+                val msg = t.message ?: "WebDAV connection failed."
+                _backupUiState.update {
+                    it.copy(
+                        webdavConnectionStatus = WebDavConnectionStatus.FAILED,
+                        webdavConnectionMessage = msg,
+                    )
+                }
+                _statusMessage.value = msg
             } finally {
-                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+                _backupUiState.update { it.copy(busy = false, busyLabel = null) }
             }
         }
     }
@@ -3961,20 +4129,58 @@ class AgyntViewModel internal constructor(
     ) {
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
-            runWorkspaceRestoreLocked("Restoring ${entry.name}...") {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("WebDAV credentials not configured.")
-                val effectivePass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
-                val bytes = webDavClient.downloadBackup(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    fileName = entry.name,
-                    username = creds.username,
-                    password = creds.password,
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = true,
+                busyLabel = "Checking ${entry.name}...",
+                pendingSecurityReview = null,
+                lastSkippedSecurityNotice = null,
+            )
+            try {
+                val (bytes, effectivePass, diff) = withContext(ioDispatcher) {
+                    val serverUrl = preferences.webdavServerUrl.value
+                    val remotePath = preferences.webdavRemotePath.value
+                    val creds = loadWebDavCredentials()
+                        ?: throw IllegalStateException("WebDAV credentials not configured.")
+                    val pass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
+                    val downloaded = webDavClient.downloadBackup(
+                        serverUrl = serverUrl,
+                        remotePath = remotePath,
+                        fileName = entry.name,
+                        username = creds.username,
+                        password = creds.password,
+                    )
+                    val inspected = backupManager.inspectBackupSecurityDiff(downloaded, pass)
+                    Triple(downloaded, pass, inspected)
+                }
+                handleInspectedRestore(
+                    bytes = bytes,
+                    passphrase = effectivePass,
+                    mode = mode,
+                    sourceLabel = entry.name,
+                    diff = diff,
                 )
-                backupManager.restoreFromBytes(bytes, effectivePass, mode)
+            } catch (e: WrongPassphraseException) {
+                val msg = e.message ?: "Incorrect backup passphrase."
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                _statusMessage.value = msg
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Restore failed."
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                _statusMessage.value = msg
             }
         }
     }
@@ -4003,11 +4209,112 @@ class AgyntViewModel internal constructor(
     ) {
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
-            runWorkspaceRestoreLocked("Restoring backup...") {
-                app.contentResolver.openInputStream(uri)?.use { input ->
-                    backupManager.restoreFromStream(input, passphrase, mode)
-                } ?: throw IllegalStateException("Could not open selected backup file.")
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = true,
+                busyLabel = "Checking backup...",
+                pendingSecurityReview = null,
+                lastSkippedSecurityNotice = null,
+            )
+            try {
+                val sourceName = queryUriDisplayName(uri) ?: "selected backup"
+                val (bytes, diff) = withContext(ioDispatcher) {
+                    val raw = app.contentResolver.openInputStream(uri)?.use { input ->
+                        backupManager.readBoundedBackupBytes(input)
+                    } ?: throw IllegalStateException("Could not open selected backup file.")
+                    val inspected = backupManager.inspectBackupSecurityDiff(raw, passphrase)
+                    raw to inspected
+                }
+                handleInspectedRestore(
+                    bytes = bytes,
+                    passphrase = passphrase,
+                    mode = mode,
+                    sourceLabel = sourceName,
+                    diff = diff,
+                )
+            } catch (e: WrongPassphraseException) {
+                val msg = e.message ?: "Incorrect backup passphrase."
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                _statusMessage.value = msg
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Restore failed."
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                _statusMessage.value = msg
             }
+        }
+    }
+
+    internal suspend fun handleInspectedRestore(
+        bytes: ByteArray,
+        passphrase: String?,
+        mode: RestoreMode,
+        sourceLabel: String,
+        diff: BackupSecurityDiff,
+    ) {
+        if (diff.hasWidening) {
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = false,
+                busyLabel = null,
+                pendingSecurityReview = RestoreSecurityReview(
+                    sourceLabel = sourceLabel,
+                    mode = mode,
+                    addedAllowRules = diff.addedAllowRules,
+                    addedToolGroups = diff.addedToolGroups,
+                    addedMcpServers = diff.addedMcpServers,
+                    onConfirmKeepLocal = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        viewModelScope.launch {
+                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+                                backupManager.restoreFromBytesWithReport(
+                                    rawBytes = bytes,
+                                    passphrase = passphrase,
+                                    mode = mode,
+                                    applySecurityWidening = false,
+                                )
+                            }
+                        }
+                    },
+                    onConfirmApplySecurity = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        viewModelScope.launch {
+                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+                                backupManager.restoreFromBytesWithReport(
+                                    rawBytes = bytes,
+                                    passphrase = passphrase,
+                                    mode = mode,
+                                    applySecurityWidening = true,
+                                )
+                            }
+                        }
+                    },
+                    onCancel = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        _statusMessage.value = "Backup restore cancelled."
+                    },
+                ),
+            )
+            return
+        }
+        runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+            backupManager.restoreFromBytesWithReport(
+                rawBytes = bytes,
+                passphrase = passphrase,
+                mode = mode,
+                applySecurityWidening = false,
+            )
         }
     }
 
@@ -4015,7 +4322,10 @@ class AgyntViewModel internal constructor(
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
             runWorkspaceRestoreLocked("Rolling back snapshot...") {
-                backupManager.rollbackToSnapshot(snapshotId)
+                RestoreWithSecurityReport(
+                    result = backupManager.rollbackToSnapshot(snapshotId),
+                    securityDiff = BackupSecurityDiff(),
+                )
             }
         }
     }
@@ -4026,10 +4336,14 @@ class AgyntViewModel internal constructor(
 
     private suspend fun runWorkspaceRestoreLocked(
         busyLabel: String,
-        action: () -> RestoreResult,
+        action: () -> RestoreWithSecurityReport,
     ) {
         isRestoringWorkspace = true
-        _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = busyLabel)
+        _backupUiState.value = _backupUiState.value.copy(
+            busy = true,
+            busyLabel = busyLabel,
+            pendingSecurityReview = null,
+        )
         try {
             // Pause active sessions and flush/cancel queued DB writers before modifying live DB and workspace files.
             idleReaper.cancel()
@@ -4046,11 +4360,13 @@ class AgyntViewModel internal constructor(
             _activeDraft.value = ""
             _runtimeAwake.value = false
 
-            val result = withContext(ioDispatcher) {
-                val restoreResult = action()
+            val report = withContext(ioDispatcher) {
+                val restoreReport = action()
                 conversationStore.clearCaches()
-                restoreResult
+                restoreReport
             }
+            val result = report.result
+            val securityDiff = report.securityDiff
 
             // Reload all stores, sync personas/MCP/skills, prune orphaned staging files, and reschedule alarms.
             withContext(ioDispatcher) {
@@ -4079,14 +4395,40 @@ class AgyntViewModel internal constructor(
                 refreshBackupState()
             }
 
-            _backupUiState.value = _backupUiState.value.copy(
-                hostsNeedingSshKeys = result.hostsNeedingSshKeys,
-            )
+            val skippedNotice = if (securityDiff.hasSkippedWidening) {
+                buildString {
+                    append("Kept local security settings (skipped ")
+                    val parts = mutableListOf<String>()
+                    if (securityDiff.skippedAllowRules.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedAllowRules.size} auto-allow rule(s)")
+                    }
+                    if (securityDiff.skippedToolGroups.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedToolGroups.size} tool group(s)")
+                    }
+                    if (securityDiff.skippedMcpServers.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedMcpServers.size} external MCP server(s)")
+                    }
+                    append(parts.joinToString(", "))
+                    append(").")
+                }
+            } else {
+                null
+            }
+
+            _backupUiState.update {
+                it.copy(
+                    hostsNeedingSshKeys = result.hostsNeedingSshKeys,
+                    lastSkippedSecurityNotice = skippedNotice,
+                    restoreSequence = it.restoreSequence + 1L,
+                    restoreError = null,
+                )
+            }
             val mcpNote = if (result.mcpServersNeedingCredentials.isNotEmpty()) {
                 " Re-enter secrets for MCP server(s): ${result.mcpServersNeedingCredentials.joinToString(", ")}."
             } else {
                 ""
             }
+            val securityNote = skippedNotice?.let { " $it" }.orEmpty()
             _statusMessage.value = when {
                 result.isLegacyMemoryZip ->
                     "Imported ${result.restoredMemoryFiles} memory file(s) from legacy archive (pre-restore snapshot saved)."
@@ -4095,13 +4437,17 @@ class AgyntViewModel internal constructor(
                 else -> {
                     val modeLabel = if (result.mode == RestoreMode.MERGE) "Merged" else "Restored"
                     val chatCount = result.stats?.conversationCount ?: _conversations.value.size
-                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files).$mcpNote"
+                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files).$securityNote$mcpNote"
                 }
             }
         } catch (e: WrongPassphraseException) {
-            _statusMessage.value = e.message ?: "Incorrect backup passphrase."
+            val msg = e.message ?: "Incorrect backup passphrase."
+            _backupUiState.update { it.copy(restoreSequence = it.restoreSequence + 1L, restoreError = msg) }
+            _statusMessage.value = msg
         } catch (t: Throwable) {
-            _statusMessage.value = t.message ?: "Restore failed."
+            val msg = t.message ?: "Restore failed."
+            _backupUiState.update { it.copy(restoreSequence = it.restoreSequence + 1L, restoreError = msg) }
+            _statusMessage.value = msg
         } finally {
             isRestoringWorkspace = false
             _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
@@ -4113,17 +4459,30 @@ class AgyntViewModel internal constructor(
         val snapshots = runCatching { backupManager.listSnapshots() }.getOrDefault(emptyList())
         val creds = loadWebDavCredentials()
         val hasPassphrase = !loadSavedBackupPassphrase().isNullOrBlank()
+        val url = preferences.webdavServerUrl.value
+        val username = creds?.username.orEmpty()
+        val hasPassword = !creds?.password.isNullOrBlank()
+        val configured = url.isNotBlank() && username.isNotBlank() && hasPassword
+        val prevStatus = _backupUiState.value.webdavConnectionStatus
+        val nextStatus = when {
+            !configured -> WebDavConnectionStatus.UNCONFIGURED
+            prevStatus == WebDavConnectionStatus.VERIFIED ||
+                prevStatus == WebDavConnectionStatus.FAILED ||
+                prevStatus == WebDavConnectionStatus.CHECKING -> prevStatus
+            else -> WebDavConnectionStatus.CONFIGURED_UNTESTED
+        }
         _backupUiState.value = _backupUiState.value.copy(
             summary = summary,
-            webdavServerUrl = preferences.webdavServerUrl.value,
+            webdavServerUrl = url,
             webdavRemotePath = preferences.webdavRemotePath.value,
-            webdavUsername = creds?.username.orEmpty(),
-            hasWebdavPassword = !creds?.password.isNullOrBlank(),
+            webdavUsername = username,
+            hasWebdavPassword = hasPassword,
             hasSavedPassphrase = hasPassphrase,
             webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
             webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
             lastSyncedAtMs = preferences.lastBackupSyncedAtMs.value,
             snapshots = snapshots,
+            webdavConnectionStatus = nextStatus,
         )
     }
 
@@ -4193,73 +4552,77 @@ class AgyntViewModel internal constructor(
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val existing = draft.serverId?.let { mcpServerStore.getServer(it) }
-            val conflicting = mcpServerStore.getServerByName(cleanName)
-            if (conflicting != null && conflicting.serverId != existing?.serverId) {
-                _statusMessage.value = "An MCP server named '$cleanName' already exists."
-                return@launch
+            runCatching {
+                val existing = draft.serverId?.let { mcpServerStore.getServer(it) }
+                val conflicting = mcpServerStore.getServerByName(cleanName)
+                if (conflicting != null && conflicting.serverId != existing?.serverId) {
+                    _statusMessage.value = "An MCP server named '$cleanName' already exists."
+                    return@runCatching
+                }
+
+                val now = ConversationStore.nowIso()
+                val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
+                val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
+
+                val cleanedHeaders = draft.headers
+                    .mapKeys { it.key.trim() }
+                    .filterKeys { it.isNotEmpty() }
+                val cleanedEnv = draft.env
+                    .mapKeys { it.key.trim() }
+                    .filterKeys { it.isNotEmpty() }
+                val cleanBearer = draft.bearerToken.trim().ifEmpty { null }
+
+                val secret = StoredMcpSecret(
+                    bearerToken = if (draft.transport == McpTransport.STDIO) null else cleanBearer,
+                    headers = if (draft.transport == McpTransport.STDIO) emptyMap() else cleanedHeaders,
+                    env = if (draft.transport == McpTransport.STDIO) cleanedEnv else emptyMap(),
+                )
+                val storedVaultRef = if (secret.isEmpty()) {
+                    mcpSecretVault.deleteSecret(vaultKeyRef)
+                    null
+                } else {
+                    mcpSecretVault.storeSecret(vaultKeyRef, secret)
+                    vaultKeyRef
+                }
+
+                val testResult = draft.lastTestResult
+                val record = McpServerRecord(
+                    serverId = serverId,
+                    name = cleanName,
+                    transport = draft.transport,
+                    endpointUrl = if (draft.transport == McpTransport.STDIO) null else draft.endpointUrl.trim(),
+                    command = if (draft.transport == McpTransport.STDIO) draft.command.trim() else null,
+                    args = if (draft.transport == McpTransport.STDIO) draft.args else emptyList(),
+                    headerKeys = if (draft.transport == McpTransport.STDIO) emptyList() else cleanedHeaders.keys.toList(),
+                    envKeys = if (draft.transport == McpTransport.STDIO) cleanedEnv.keys.toList() else emptyList(),
+                    vaultKeyRef = storedVaultRef,
+                    enabled = draft.enabled,
+                    lastTestStatus = when {
+                        testResult != null -> if (testResult.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR
+                        else -> existing?.lastTestStatus
+                    },
+                    lastTestMessage = testResult?.message ?: existing?.lastTestMessage,
+                    toolCount = if (testResult != null) testResult.toolCount else existing?.toolCount,
+                    lastTestedAt = if (testResult != null) now else existing?.lastTestedAt,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                )
+
+                val removedNames = if (existing != null && !existing.name.equals(cleanName, ignoreCase = true)) {
+                    setOf(existing.name)
+                } else {
+                    emptySet()
+                }
+                mcpServerStore.upsertServer(record)
+                app.syncMcpConfig(removedNames = removedNames)
+                refreshMcpServers()
+                if (_runtimeAwake.value) {
+                    _mcpConfigDirty.value = true
+                }
+                _statusMessage.value = if (existing == null) "Added MCP server '$cleanName'." else "Updated MCP server '$cleanName'."
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Could not save MCP server."
             }
-
-            val now = ConversationStore.nowIso()
-            val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
-            val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
-
-            val cleanedHeaders = draft.headers
-                .mapKeys { it.key.trim() }
-                .filterKeys { it.isNotEmpty() }
-            val cleanedEnv = draft.env
-                .mapKeys { it.key.trim() }
-                .filterKeys { it.isNotEmpty() }
-            val cleanBearer = draft.bearerToken.trim().ifEmpty { null }
-
-            val secret = StoredMcpSecret(
-                bearerToken = if (draft.transport == McpTransport.STDIO) null else cleanBearer,
-                headers = if (draft.transport == McpTransport.STDIO) emptyMap() else cleanedHeaders,
-                env = if (draft.transport == McpTransport.STDIO) cleanedEnv else emptyMap(),
-            )
-            val storedVaultRef = if (secret.isEmpty()) {
-                mcpSecretVault.deleteSecret(vaultKeyRef)
-                null
-            } else {
-                mcpSecretVault.storeSecret(vaultKeyRef, secret)
-                vaultKeyRef
-            }
-
-            val testResult = draft.lastTestResult
-            val record = McpServerRecord(
-                serverId = serverId,
-                name = cleanName,
-                transport = draft.transport,
-                endpointUrl = if (draft.transport == McpTransport.STDIO) null else draft.endpointUrl.trim(),
-                command = if (draft.transport == McpTransport.STDIO) draft.command.trim() else null,
-                args = if (draft.transport == McpTransport.STDIO) draft.args else emptyList(),
-                headerKeys = if (draft.transport == McpTransport.STDIO) emptyList() else cleanedHeaders.keys.toList(),
-                envKeys = if (draft.transport == McpTransport.STDIO) cleanedEnv.keys.toList() else emptyList(),
-                vaultKeyRef = storedVaultRef,
-                enabled = draft.enabled,
-                lastTestStatus = when {
-                    testResult != null -> if (testResult.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR
-                    else -> existing?.lastTestStatus
-                },
-                lastTestMessage = testResult?.message ?: existing?.lastTestMessage,
-                toolCount = if (testResult != null) testResult.toolCount else existing?.toolCount,
-                lastTestedAt = if (testResult != null) now else existing?.lastTestedAt,
-                createdAt = existing?.createdAt ?: now,
-                updatedAt = now,
-            )
-
-            val removedNames = if (existing != null && !existing.name.equals(cleanName, ignoreCase = true)) {
-                setOf(existing.name)
-            } else {
-                emptySet()
-            }
-            mcpServerStore.upsertServer(record)
-            app.syncMcpConfig(removedNames = removedNames)
-            refreshMcpServers()
-            if (_runtimeAwake.value) {
-                _mcpConfigDirty.value = true
-            }
-            _statusMessage.value = if (existing == null) "Added MCP server '$cleanName'." else "Updated MCP server '$cleanName'."
         }
     }
 
@@ -4823,8 +5186,14 @@ class AgyntViewModel internal constructor(
     }
 
     fun saveRoutine(draft: RoutineDraft) {
-        val cleanTitle = draft.title.trim().ifEmpty { return }
-        val cleanPrompt = draft.prompt.trim().ifEmpty { return }
+        val cleanTitle = draft.title.trim().ifEmpty {
+            _statusMessage.value = "Enter a routine title."
+            return
+        }
+        val cleanPrompt = draft.prompt.trim().ifEmpty {
+            _statusMessage.value = "Enter instructions for this routine."
+            return
+        }
         val cleanSchedule = draft.schedule.trim()
         val validationError = RoutineSchedule.validate(cleanSchedule)
         if (validationError != null) {
@@ -4840,32 +5209,36 @@ class AgyntViewModel internal constructor(
             null
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val existing = draft.routineId?.let { routineStore.getRoutine(it) }
-            val rec = RoutineRecord(
-                routineId = existing?.routineId ?: "rt_${UUID.randomUUID().toString().take(8)}",
-                title = cleanTitle,
-                prompt = cleanPrompt,
-                targetMode = draft.targetMode,
-                projectId = cleanProjectId,
-                cronOrSchedule = cleanSchedule,
-                enabled = existing?.enabled ?: true,
-                requireWifi = draft.requireWifi,
-                requireCharging = draft.requireCharging,
-                silentUnlessNotable = draft.silentUnlessNotable,
-                lastRunAt = existing?.lastRunAt,
-                lastStatus = existing?.lastStatus,
-                lastSummary = existing?.lastSummary,
-                lastConversationId = existing?.lastConversationId,
-                createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
-            )
-            routineStore.upsertRoutine(rec)
-            if (rec.enabled) {
-                RoutineScheduler.scheduleRoutine(app, rec)
-            } else {
-                RoutineScheduler.cancelRoutine(app, rec.routineId)
+            runCatching {
+                val existing = draft.routineId?.let { routineStore.getRoutine(it) }
+                val rec = RoutineRecord(
+                    routineId = existing?.routineId ?: "rt_${UUID.randomUUID().toString().take(8)}",
+                    title = cleanTitle,
+                    prompt = cleanPrompt,
+                    targetMode = draft.targetMode,
+                    projectId = cleanProjectId,
+                    cronOrSchedule = cleanSchedule,
+                    enabled = existing?.enabled ?: true,
+                    requireWifi = draft.requireWifi,
+                    requireCharging = draft.requireCharging,
+                    silentUnlessNotable = draft.silentUnlessNotable,
+                    lastRunAt = existing?.lastRunAt,
+                    lastStatus = existing?.lastStatus,
+                    lastSummary = existing?.lastSummary,
+                    lastConversationId = existing?.lastConversationId,
+                    createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
+                )
+                routineStore.upsertRoutine(rec)
+                if (rec.enabled) {
+                    RoutineScheduler.scheduleRoutine(app, rec)
+                } else {
+                    RoutineScheduler.cancelRoutine(app, rec.routineId)
+                }
+                refreshRoutineData()
+                _statusMessage.value = if (existing != null) "Updated \"$cleanTitle\"." else "Scheduled \"$cleanTitle\"."
+            }.onFailure { t ->
+                _statusMessage.value = t.message ?: "Could not save routine."
             }
-            refreshRoutineData()
-            _statusMessage.value = if (existing != null) "Updated \"$cleanTitle\"." else "Scheduled \"$cleanTitle\"."
         }
     }
 
@@ -4952,6 +5325,7 @@ class AgyntViewModel internal constructor(
     fun saveNtfyConfig(enabled: Boolean, serverUrl: String, topic: String, bearerToken: String?) {
         viewModelScope.launch(Dispatchers.IO) {
             preferences.setNtfyConfig(enabled, serverUrl, topic)
+            val forgotToken = bearerToken != null && bearerToken.trim().isEmpty()
             if (bearerToken != null) {
                 val trimmed = bearerToken.trim()
                 if (trimmed.isNotEmpty()) {
@@ -4964,7 +5338,11 @@ class AgyntViewModel internal constructor(
                 !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
             }.getOrDefault(false)
             ntfySubscriber.syncWithPreferences()
-            _statusMessage.value = if (enabled) "ntfy push alerts updated." else "ntfy push alerts disabled."
+            _statusMessage.value = when {
+                forgotToken -> "Forgot saved ntfy token."
+                enabled -> "ntfy push alerts updated."
+                else -> "ntfy push alerts disabled."
+            }
         }
     }
 
