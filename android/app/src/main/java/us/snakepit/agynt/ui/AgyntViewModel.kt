@@ -463,6 +463,40 @@ class AgyntViewModel internal constructor(
         },
     )
 
+    private val keystrokeCoordinator = KeystrokeIoCoordinator(
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        searchMemory = { query -> workspaceManager.search(query) },
+        onMemorySearchResults = { results -> _memorySearchResults.value = results },
+        fetchRemoteFiles = { req ->
+            val host = remoteHostStore.getHost(req.hostId)
+            val auth = host?.let { loadAuthForHost(it) }
+            if (host == null || auth == null) {
+                RemoteFilesFetchOutcome.Error(
+                    ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable."),
+                )
+            } else {
+                try {
+                    RemoteFilesFetchOutcome.Success(
+                        sshClient.listWorkspaceFiles(host, auth, req.workspace, req.query),
+                    )
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    RemoteFilesFetchOutcome.Error(ChatErrorMapper.mapRemoteFilesError(t))
+                }
+            }
+        },
+        onRemoteFilesLoading = { loading -> _remoteFilesLoading.value = loading },
+        onRemoteFilesResult = { files -> _remoteFiles.value = files },
+        onRemoteFilesError = { error -> _remoteFilesError.value = error },
+        persistDraft = { conversationId, text, attachments ->
+            conversationStore.saveDraft(conversationId, text, attachments)
+        },
+        deleteDraft = { conversationId ->
+            conversationStore.clearDraft(conversationId)
+        },
+    )
+
     private fun currentController(): AcpSessionController = when {
         _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && remoteController != null ->
             remoteController!!
@@ -953,6 +987,7 @@ class AgyntViewModel internal constructor(
         initialPrompt: String? = null,
     ) {
         persistenceScheduler.flushNow(_activeConversationId.value)
+        keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = true)
         detachCloudController()
         val cleanProject = projectName?.trim()?.takeIf { it.isNotEmpty() }
@@ -997,6 +1032,7 @@ class AgyntViewModel internal constructor(
 
     fun startNewConversation(initialPrompt: String? = null, personaSlug: String? = null) {
         persistenceScheduler.flushNow(_activeConversationId.value)
+        keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = false)
         val resolvedSlug = resolveAvailablePersonaSlug(personaSlug ?: _activePersonaSlug.value)
         val ctrl = ensureLocalControllerForPersona(resolvedSlug)
@@ -1142,6 +1178,7 @@ class AgyntViewModel internal constructor(
         initialPrompt: String? = null,
     ) {
         persistenceScheduler.flushNow(_activeConversationId.value)
+        keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = true)
         val convId = "pconv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
@@ -1515,11 +1552,13 @@ class AgyntViewModel internal constructor(
         _remoteFilesError.value = null
         lastFailedPrompt = null
         val previousActiveId = _activeConversationId.value
+        val draftFlushJob = previousActiveId?.let { keystrokeCoordinator.flushDraft(it) }
         if (previousActiveId != null && previousActiveId != conversationId) {
             persistenceScheduler.flushNow(previousActiveId)
         }
         val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         viewModelScope.launch {
+            draftFlushJob?.join()
             val (record, messages, draft) = withContext(Dispatchers.IO) {
                 Triple(
                     conversationStore.getConversation(conversationId),
@@ -1610,10 +1649,9 @@ class AgyntViewModel internal constructor(
         val activeId = _activeConversationId.value
         if (activeId != null) {
             persistenceScheduler.flushNow(activeId)
-            val currentDraft = _activeDraft.value
-            val currentAttachments = _activeAttachments.value
-            viewModelScope.launch(Dispatchers.IO) {
-                conversationStore.saveDraft(activeId, currentDraft, currentAttachments)
+            val draftFlushJob = keystrokeCoordinator.flushDraft(activeId)
+            viewModelScope.launch(ioDispatcher) {
+                draftFlushJob?.join()
                 refreshAllData()
             }
         }
@@ -1680,10 +1718,12 @@ class AgyntViewModel internal constructor(
         }
         _chatRecoveryState.value = null
         lastFailedPrompt = null
-        viewModelScope.launch(Dispatchers.IO) {
-            val remainingText = if (_activeConversationId.value == conversationId) _activeDraft.value else ""
-            val remainingAtts = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList()
-            conversationStore.saveDraft(conversationId, remainingText, remainingAtts)
+        val remainingText = if (_activeConversationId.value == conversationId) _activeDraft.value else ""
+        val remainingAtts = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList()
+        if (remainingText.isEmpty() && remainingAtts.isEmpty()) {
+            keystrokeCoordinator.clearDraft(conversationId)
+        } else {
+            keystrokeCoordinator.saveDraftNow(conversationId, remainingText, remainingAtts)
         }
     }
 
@@ -1708,9 +1748,7 @@ class AgyntViewModel internal constructor(
         } else {
             prompt
         }
-        withContext(Dispatchers.IO) {
-            conversationStore.saveDraft(conversationId, toPersist, attachments)
-        }
+        keystrokeCoordinator.saveDraftNow(conversationId, toPersist, attachments).join()
     }
 
     fun onDraftChange(text: String) {
@@ -1719,10 +1757,7 @@ class AgyntViewModel internal constructor(
         }
         _activeDraft.value = text
         val activeId = _activeConversationId.value ?: return
-        val currentAttachments = _activeAttachments.value
-        viewModelScope.launch(Dispatchers.IO) {
-            conversationStore.saveDraft(activeId, text, currentAttachments)
-        }
+        keystrokeCoordinator.scheduleDraftSave(activeId, text, _activeAttachments.value)
     }
 
     fun clearComposerNotice() {
@@ -1756,7 +1791,7 @@ class AgyntViewModel internal constructor(
                     snapshot
                 }
                 if (activeId != null) {
-                    conversationStore.saveDraft(activeId, _activeDraft.value, snapshot)
+                    keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, snapshot).join()
                 }
             }
             if (errors.isNotEmpty()) {
@@ -1789,10 +1824,9 @@ class AgyntViewModel internal constructor(
         if (updated.size == current.size) return
         _activeAttachments.value = updated
         val activeId = _activeConversationId.value
+        val saveJob = activeId?.let { keystrokeCoordinator.saveDraftNow(it, _activeDraft.value, updated) }
         viewModelScope.launch(Dispatchers.IO) {
-            if (activeId != null) {
-                conversationStore.saveDraft(activeId, _activeDraft.value, updated)
-            }
+            saveJob?.join()
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
         }
     }
@@ -2641,28 +2675,7 @@ class AgyntViewModel internal constructor(
     fun fetchRemoteFiles(query: String) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
-        _remoteFilesLoading.value = true
-        _remoteFilesError.value = null
-        viewModelScope.launch {
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
-            val auth = host?.let { loadAuthForHost(it) }
-            if (host == null || auth == null) {
-                _remoteFiles.value = emptyList()
-                _remoteFilesError.value = ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable.")
-                _remoteFilesLoading.value = false
-                return@launch
-            }
-            runCatching { sshClient.listWorkspaceFiles(host, auth, workspace, query) }
-                .onSuccess { files ->
-                    _remoteFiles.value = files
-                    _remoteFilesError.value = null
-                }
-                .onFailure { t ->
-                    _remoteFiles.value = emptyList()
-                    _remoteFilesError.value = ChatErrorMapper.mapRemoteFilesError(t)
-                }
-            _remoteFilesLoading.value = false
-        }
+        keystrokeCoordinator.submitRemoteFileSearch(hostId, workspace, query)
     }
 
     private fun detachRemoteController(force: Boolean = true, cancelHandoffJob: Boolean = true) {
@@ -2738,6 +2751,7 @@ class AgyntViewModel internal constructor(
 
     fun deleteConversation(conversationId: String) {
         persistenceScheduler.cancel(conversationId)
+        keystrokeCoordinator.cancelDraft(conversationId)
         viewModelScope.launch(Dispatchers.IO) {
             conversationStore.deleteConversation(conversationId)
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
@@ -2940,9 +2954,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun searchMemory(query: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _memorySearchResults.value = runCatching { workspaceManager.search(query) }.getOrDefault(emptyList())
-        }
+        keystrokeCoordinator.submitMemorySearch(query)
     }
 
     fun exportMemoryZip(uri: Uri) {
@@ -4007,11 +4019,7 @@ class AgyntViewModel internal constructor(
     fun stopDictation() {
         voiceEngine.stopDictation()
         val activeId = _activeConversationId.value ?: return
-        val draft = _activeDraft.value
-        val attachments = _activeAttachments.value
-        viewModelScope.launch(Dispatchers.IO) {
-            conversationStore.saveDraft(activeId, draft, attachments)
-        }
+        keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, _activeAttachments.value)
     }
 
     private fun handleDictationPartial(partial: String) {
@@ -4023,10 +4031,7 @@ class AgyntViewModel internal constructor(
         _activeDraft.value = merged
         dictationBaseDraft = merged
         val activeId = _activeConversationId.value ?: return
-        val attachments = _activeAttachments.value
-        viewModelScope.launch(Dispatchers.IO) {
-            conversationStore.saveDraft(activeId, merged, attachments)
-        }
+        keystrokeCoordinator.saveDraftNow(activeId, merged, _activeAttachments.value)
     }
 
     fun toggleVoiceMicMuted() = voiceEngine.toggleMicMuted()
@@ -4399,6 +4404,7 @@ class AgyntViewModel internal constructor(
     }
 
     override fun onCleared() {
+        keystrokeCoordinator.flushAllDraftsForShutdown()
         persistenceScheduler.flushAllForShutdown()
         app.remoteTaskDispatcher = null
         app.onInboxChanged = null
