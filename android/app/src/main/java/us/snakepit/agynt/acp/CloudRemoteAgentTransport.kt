@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -39,6 +40,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 data class CloudStreamEvent(
     val conversationId: String? = null,
@@ -48,6 +50,7 @@ data class CloudStreamEvent(
     val toolStatus: String? = null,
     val toolDetail: String? = null,
     val toolCallId: String? = null,
+    val stepIndex: Int? = null,
 )
 
 /**
@@ -134,10 +137,12 @@ object CloudStreamJsonParser {
                     } else {
                         null
                     }
+                    val stepIndex = step["step_index"]?.jsonPrimitive?.intOrNull
                     val toolCallId = if (stepType == "tool") {
                         step["tool_call_id"]?.jsonPrimitive?.contentOrNull
                             ?: step["call_id"]?.jsonPrimitive?.contentOrNull
                             ?: step["id"]?.jsonPrimitive?.contentOrNull
+                            ?: stepIndex?.let { "step_$it" }
                             ?: step["step_index"]?.jsonPrimitive?.contentOrNull?.let { "step_$it" }
                     } else {
                         null
@@ -150,6 +155,7 @@ object CloudStreamJsonParser {
                         toolStatus = toolStatus,
                         toolDetail = toolDetail,
                         toolCallId = toolCallId,
+                        stepIndex = stepIndex,
                     )
                 }
                 "result" -> {
@@ -183,6 +189,7 @@ object CloudStreamJsonParser {
                     ?: tc["output"]?.jsonPrimitive?.contentOrNull
                     ?: tc["detail"]?.jsonPrimitive?.contentOrNull
             }
+        val stepIndex = obj["step_index"]?.jsonPrimitive?.intOrNull
         val toolCallId = obj["tool_call_id"]?.jsonPrimitive?.contentOrNull
             ?: obj["call_id"]?.jsonPrimitive?.contentOrNull
             ?: (obj["tool_call"] as? JsonObject)?.let { tc ->
@@ -190,6 +197,7 @@ object CloudStreamJsonParser {
                     ?: tc["call_id"]?.jsonPrimitive?.contentOrNull
                     ?: tc["id"]?.jsonPrimitive?.contentOrNull
             }
+            ?: stepIndex?.let { "step_$it" }
         if (cid == null && delta == null && finalResp == null && toolTitle == null) return null
         return CloudStreamEvent(
             conversationId = cid,
@@ -199,6 +207,7 @@ object CloudStreamJsonParser {
             toolStatus = toolStatus,
             toolDetail = toolDetail,
             toolCallId = toolCallId,
+            stepIndex = stepIndex,
         )
     }
 }
@@ -259,6 +268,8 @@ class CloudRemoteAgentTransport(
     @Volatile
     private var cancelled = false
 
+    private val turnSeq = AtomicInteger(0)
+
     override suspend fun connect() {
         _state.value = TransportState.Connected
     }
@@ -311,8 +322,8 @@ class CloudRemoteAgentTransport(
                 }
             }
             "session/load" -> {
-                val sid = params["sessionId"]?.jsonPrimitive?.contentOrNull
-                remoteConversationId = sid?.takeUnless { it.startsWith("cloud_") }
+                val sid = params["sessionId"]?.jsonPrimitive?.contentOrNull?.trim()
+                remoteConversationId = sid?.takeIf { it.isNotEmpty() && !it.startsWith("cloud_") }
                 if (id != null) {
                     _incomingFrames.emit(
                         buildJsonObject {
@@ -388,6 +399,7 @@ class CloudRemoteAgentTransport(
         var finalFallback: String? = null
         val stderrLines = ArrayDeque<String>(MAX_STDERR_LINES)
         val stderrLock = Any()
+        val turnId = turnSeq.incrementAndGet()
         var toolSeq = 0
         val seenToolIds = HashSet<String>()
         val activeToolIdsByTitle = HashMap<String, String>()
@@ -462,8 +474,9 @@ class CloudRemoteAgentTransport(
                                 val status = ev.toolStatus ?: "completed"
                                 val isTerminal = status.lowercase() in TERMINAL_TOOL_STATUSES
                                 val explicitId = ev.toolCallId?.trim()?.takeIf { it.isNotEmpty() }
+                                    ?: ev.stepIndex?.let { "step_$it" }
                                 val (callId, updateType) = if (explicitId != null) {
-                                    val stableId = "cloud_tc_$explicitId"
+                                    val stableId = "cloud_tc_${turnId}_$explicitId"
                                     val type = if (seenToolIds.add(stableId)) "tool_call" else "tool_call_update"
                                     if (isTerminal) {
                                         activeToolIdsByTitle.remove(ev.toolTitle)
@@ -477,7 +490,7 @@ class CloudRemoteAgentTransport(
                                         if (isTerminal) activeToolIdsByTitle.remove(ev.toolTitle)
                                         existingActive to "tool_call_update"
                                     } else {
-                                        val freshId = "cloud_tc_${++toolSeq}"
+                                        val freshId = "cloud_tc_${turnId}_${++toolSeq}"
                                         seenToolIds.add(freshId)
                                         if (!isTerminal) {
                                             activeToolIdsByTitle[ev.toolTitle] = freshId

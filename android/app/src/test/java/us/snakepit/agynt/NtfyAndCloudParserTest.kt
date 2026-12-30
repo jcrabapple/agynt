@@ -81,18 +81,23 @@ class NtfyAndCloudParserTest {
         )
         assertEquals("3c765cde", deltaEv!!.conversationId)
         assertEquals("OK", deltaEv.textDelta)
+        assertEquals(1, deltaEv.stepIndex)
 
         val toolActive = CloudStreamJsonParser.parseLine(
             """{"event":"step_update","step_update":{"conversation_id":"3c765cde","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command"}}}""",
         )
         assertEquals("run_command", toolActive!!.toolTitle)
         assertEquals("running", toolActive.toolStatus)
+        assertEquals(2, toolActive.stepIndex)
+        assertEquals("step_2", toolActive.toolCallId)
 
         val toolDone = CloudStreamJsonParser.parseLine(
             """{"event":"step_update","step_update":{"conversation_id":"3c765cde","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}""",
         )
         assertEquals("run_command", toolDone!!.toolTitle)
         assertEquals("completed", toolDone.toolStatus)
+        assertEquals(2, toolDone.stepIndex)
+        assertEquals("step_2", toolDone.toolCallId)
 
         val resultEv = CloudStreamJsonParser.parseLine(
             """{"event":"result","result":{"conversation_id":"3c765cde","status":"SUCCESS","response":"PLAN.md\nSPEC.md\n"}}""",

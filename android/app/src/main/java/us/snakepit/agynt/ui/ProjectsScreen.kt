@@ -237,6 +237,7 @@ fun ProjectsScreen(
     cloudShareMemoryByDefault: Boolean = true,
     onSetHostShareMemoryDefault: (String, Boolean) -> Unit = { _, _ -> },
     onSetCloudShareMemoryDefault: (Boolean) -> Unit = {},
+    runningCloudConversationId: String? = null,
     hostLatenciesMs: Map<String, Long> = emptyMap(),
 ) {
     val colors = AgyntTheme.colors
@@ -593,6 +594,31 @@ fun ProjectsScreen(
                                     color = colors.inkSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (convo.mode == ConversationRecord.MODE_PROJECT_CLOUD &&
+                            convo.conversationId == runningCloudConversationId
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.signalVioletDim)
+                                    .border(1.dp, colors.signalViolet.copy(alpha = 0.5f), AgyntShapes.pill)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.signalViolet),
+                                )
+                                Text(
+                                    text = "Running",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.signalViolet,
                                 )
                             }
                         }

@@ -836,6 +836,7 @@ private fun ProjectsRoute(
     val projectsNotice by vm.projectsNotice.collectAsState()
     val statusMessage = projectsNotice?.message
     val cloudShareMemoryByDefault by vm.cloudShareMemoryByDefault.collectAsState()
+    val runningCloudConversationId by vm.runningCloudConversationId.collectAsState()
     val hostLatenciesMs by vm.hostLatenciesMs.collectAsState()
 
     val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit = remember(vm) {
@@ -882,6 +883,7 @@ private fun ProjectsRoute(
         cloudShareMemoryByDefault = cloudShareMemoryByDefault,
         onSetHostShareMemoryDefault = vm::setHostShareMemoryDefault,
         onSetCloudShareMemoryDefault = vm::setCloudShareMemoryDefault,
+        runningCloudConversationId = runningCloudConversationId,
         hostLatenciesMs = hostLatenciesMs,
     )
 }

@@ -1,5 +1,9 @@
 package us.snakepit.agynt
 
+import android.os.Looper
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import us.snakepit.agynt.acp.AcpRpcException
 import us.snakepit.agynt.acp.AcpSessionController
@@ -34,6 +39,7 @@ import us.snakepit.agynt.acp.CloudRemoteAgentTransport
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.ui.AgyntViewModel
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -325,6 +331,243 @@ class CloudRemoteAgentTransportTest {
         } finally {
             collector.cancel()
             collectorScope.cancel()
+        }
+    }
+
+    private class StreamingCloudProcess : Process() {
+        private val pipedOutIn = PipedInputStream(65_536)
+        private val pipedOutWriter = PipedOutputStream(pipedOutIn)
+        private val stderrStream = ByteArrayInputStream(ByteArray(0))
+        private val stdinSink = ByteArrayOutputStream()
+        private val doneLatch = CountDownLatch(1)
+        val destroyed = AtomicBoolean(false)
+
+        fun emitLine(line: String) {
+            pipedOutWriter.write((line + "\n").toByteArray(StandardCharsets.UTF_8))
+            pipedOutWriter.flush()
+        }
+
+        fun finish() {
+            runCatching { pipedOutWriter.close() }
+            doneLatch.countDown()
+        }
+
+        override fun getOutputStream(): OutputStream = stdinSink
+        override fun getInputStream(): InputStream = pipedOutIn
+        override fun getErrorStream(): InputStream = stderrStream
+
+        override fun waitFor(): Int {
+            doneLatch.await(10, TimeUnit.SECONDS)
+            return if (destroyed.get()) 137 else 0
+        }
+
+        override fun exitValue(): Int = if (destroyed.get()) 137 else 0
+
+        override fun destroy() {
+            destroyed.set(true)
+            runCatching { pipedOutWriter.close() }
+            runCatching { pipedOutIn.close() }
+            doneLatch.countDown()
+        }
+
+        override fun destroyForcibly(): Process {
+            destroy()
+            return this
+        }
+
+        override fun isAlive(): Boolean = !destroyed.get() && doneLatch.count > 0
+    }
+
+    @Test
+    fun multiTurnSameStepIndexDoesNotOverwritePreviousTurnToolCall() = runBlocking {
+        val emittedToolFrames = mutableListOf<JsonObject>()
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var turn = 0
+        val transport = CloudRemoteAgentTransport(
+            runtimeManager = runtimeManager,
+            projectName = "agynt",
+            agyVersion = "1.6.5",
+            processStarter = {
+                turn++
+                FakeCloudProcess(
+                    stdoutLines = listOf(
+                        """{"event":"init","conversation_id":"real-multi-turn-1"}""",
+                        """{"event":"step_update","step_update":{"conversation_id":"real-multi-turn-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"git status"}}""",
+                        """{"event":"step_update","step_update":{"conversation_id":"real-multi-turn-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"git status","output":"turn-$turn-ok"}}""",
+                        """{"event":"result","result":{"conversation_id":"real-multi-turn-1","status":"SUCCESS","response":"Reply $turn"}}""",
+                    ),
+                )
+            },
+        )
+        val collector = collectorScope.launch {
+            transport.incomingFrames.collect { frame ->
+                val upd = frame["params"]?.jsonObject?.get("update")?.jsonObject
+                val kind = upd?.get("sessionUpdate")?.jsonPrimitive?.contentOrNull
+                if (kind == "tool_call" || kind == "tool_call_update") {
+                    emittedToolFrames += upd
+                }
+            }
+        }
+        try {
+            val ctrl = AcpSessionController(
+                transport = transport,
+                target = ExecutionTarget.CloudRemoteAgent("agynt"),
+                scope = controllerScope,
+            )
+            ctrl.initialize(timeoutMs = 5_000L)
+            ctrl.newSession("agynt", timeoutMs = 5_000L)
+            ctrl.sendPrompt("Turn 1")
+            ctrl.sendPrompt("Turn 2")
+
+            val tools = ctrl.state.value.items.filterIsInstance<TimelineItem.ToolCallBlock>()
+            assertEquals("Expected 2 distinct completed tool blocks across 2 turns, got $tools", 2, tools.size)
+            assertEquals("turn-1-ok", tools[0].detail)
+            assertEquals("turn-2-ok", tools[1].detail)
+            assertTrue(tools[0].toolCallId != tools[1].toolCallId)
+            assertEquals("completed", tools[0].status)
+            assertEquals("completed", tools[1].status)
+
+            // Each turn should emit tool_call first, then tool_call_update with the same toolCallId
+            assertEquals(4, emittedToolFrames.size)
+            assertEquals("tool_call", emittedToolFrames[0]["sessionUpdate"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("tool_call_update", emittedToolFrames[1]["sessionUpdate"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(
+                emittedToolFrames[0]["toolCallId"]?.jsonPrimitive?.contentOrNull,
+                emittedToolFrames[1]["toolCallId"]?.jsonPrimitive?.contentOrNull,
+            )
+            assertEquals("tool_call", emittedToolFrames[2]["sessionUpdate"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("tool_call_update", emittedToolFrames[3]["sessionUpdate"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(
+                emittedToolFrames[2]["toolCallId"]?.jsonPrimitive?.contentOrNull,
+                emittedToolFrames[3]["toolCallId"]?.jsonPrimitive?.contentOrNull,
+            )
+            ctrl.disconnectPreservingView()
+        } finally {
+            collector.cancel()
+            collectorScope.cancel()
+            controllerScope.cancel()
+        }
+    }
+
+    private fun waitUntil(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate() && System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun navigatingAwayKeepsCloudTurnAlivePersistsBackgroundResponseAndResumesWithRealId() {
+        val capturedArgs = java.util.concurrent.CopyOnWriteArrayList<List<String>>()
+        val turn1Proc = StreamingCloudProcess()
+        val turn1Started = AtomicBoolean(false)
+        var invocation = 0
+
+        val store = ViewModelStore()
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                AgyntViewModel(
+                    application = app,
+                    ioDispatcher = Dispatchers.IO,
+                    cloudTransportFactory = { projectName, agyVer ->
+                        CloudRemoteAgentTransport(
+                            runtimeManager = runtimeManager,
+                            projectName = projectName,
+                            agyVersion = agyVer,
+                            processStarter = { args ->
+                                capturedArgs += args
+                                invocation++
+                                if (invocation == 1) {
+                                    turn1Started.set(true)
+                                    turn1Proc
+                                } else {
+                                    FakeCloudProcess(
+                                        stdoutLines = listOf(
+                                            """{"event":"result","result":{"conversation_id":"real-bg-conv-42","status":"SUCCESS","response":"Resumed turn 2"}}""",
+                                        ),
+                                    )
+                                }
+                            },
+                        )
+                    },
+                ) as T
+        }
+        val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+        try {
+            vm.startCloudProjectChat(projectName = "agynt")
+            val cloudConvId = vm.activeConversationId.value!!
+            waitUntil { app.conversationStore.getConversation(cloudConvId) != null }
+
+            vm.sendPrompt("Run tests in cloud")
+            waitUntil { turn1Started.get() }
+            assertTrue("Expected Cloud process to start", turn1Started.get())
+
+            // Emit init + active tool step while viewing the Cloud chat
+            turn1Proc.emitLine("""{"event":"init","conversation_id":"real-bg-conv-42"}""")
+            turn1Proc.emitLine("""{"event":"step_update","step_update":{"conversation_id":"real-bg-conv-42","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}""")
+
+            // Wait until ViewModel sees the running Cloud turn
+            waitUntil { vm.runningCloudConversationId.value == cloudConvId && app.isSessionActive }
+            assertEquals(cloudConvId, vm.runningCloudConversationId.value)
+            assertTrue(vm.isCloudSessionBusy())
+            assertTrue("Expected app.isSessionActive to be true while Cloud turn runs", app.isSessionActive)
+
+            // Navigate away back to hub and start a local chat while Cloud is still streaming!
+            vm.backToHub()
+            vm.startNewConversation()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse("Active conversation should now be a different local chat", vm.activeConversationId.value == cloudConvId)
+            assertFalse("Cloud process must NOT be destroyed when navigating away", turn1Proc.destroyed.get())
+            assertTrue("Cloud session must remain busy in background", vm.isCloudSessionBusy())
+            assertEquals(cloudConvId, vm.runningCloudConversationId.value)
+            assertTrue("Expected session service keepalive to stay active while Cloud runs in background", app.isSessionActive)
+
+            // Finish the Cloud turn while the user is away
+            turn1Proc.emitLine("""{"event":"step_update","step_update":{"conversation_id":"real-bg-conv-42","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","output":"All green"}}""")
+            turn1Proc.emitLine("""{"event":"step_update","step_update":{"conversation_id":"real-bg-conv-42","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Background reply saved."}}""")
+            turn1Proc.emitLine("""{"event":"result","result":{"conversation_id":"real-bg-conv-42","status":"SUCCESS","response":"Background reply saved."}}""")
+            turn1Proc.finish()
+
+            // Wait until background persistence saves the completed response & real conversation ID
+            waitUntil {
+                val rec = app.conversationStore.getConversation(cloudConvId)
+                val msgs = app.conversationStore.loadMessages(cloudConvId)
+                vm.runningCloudConversationId.value == null &&
+                    rec?.acpSessionId == "real-bg-conv-42" &&
+                    msgs.any { it is TimelineItem.AssistantMessage && it.text.contains("Background reply saved.") }
+            }
+
+            assertEquals(null, vm.runningCloudConversationId.value)
+            assertFalse(vm.isCloudSessionBusy())
+            val savedRecord = app.conversationStore.getConversation(cloudConvId)
+            assertNotNull(savedRecord)
+            assertEquals("real-bg-conv-42", savedRecord!!.acpSessionId)
+
+            val savedMsgs = app.conversationStore.loadMessages(cloudConvId)
+            val savedTools = savedMsgs.filterIsInstance<TimelineItem.ToolCallBlock>()
+            assertEquals("Expected 1 deduplicated completed tool block persisted, got $savedTools", 1, savedTools.size)
+            assertEquals("completed", savedTools[0].status)
+            assertTrue(savedMsgs.any { it is TimelineItem.AssistantMessage && it.text.contains("Background reply saved.") })
+
+            // Reopen the completed Cloud chat and send a follow-up prompt; verify --conversation real-bg-conv-42
+            vm.openConversation(cloudConvId)
+            waitUntil { vm.activeConversationId.value == cloudConvId }
+            assertEquals(cloudConvId, vm.activeConversationId.value)
+
+            vm.sendPrompt("Follow up after reopen")
+            waitUntil { capturedArgs.size >= 2 }
+            assertEquals(2, capturedArgs.size)
+            assertFalse(capturedArgs[0].contains("--conversation"))
+            val convIdx = capturedArgs[1].indexOf("--conversation")
+            assertTrue("Expected --conversation in reopened follow-up args: ${capturedArgs[1]}", convIdx >= 0)
+            assertEquals("real-bg-conv-42", capturedArgs[1][convIdx + 1])
+        } finally {
+            turn1Proc.destroy()
+            store.clear()
         }
     }
 }
