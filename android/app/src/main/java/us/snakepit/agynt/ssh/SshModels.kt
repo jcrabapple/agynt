@@ -68,6 +68,11 @@ data class RemoteDirEntry(
     val isDirectory: Boolean,
 )
 
+data class RemoteDirListing(
+    val resolvedPath: String,
+    val entries: List<RemoteDirEntry>,
+) : List<RemoteDirEntry> by entries
+
 data class SshExecResult(
     val exitCode: Int,
     val stdout: String,

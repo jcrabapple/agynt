@@ -1123,12 +1123,13 @@ class AgyntViewModel internal constructor(
         _browsingError.value = null
         navigateFolderJob = viewModelScope.launch {
             try {
-                val entries = sshClient.listDirectory(
+                val listing = sshClient.listDirectory(
                     host = host,
                     authProvider = { loadAuthForHost(host) },
                     path = path,
                 )
-                _browsingEntries.value = entries
+                _browsingPath.value = listing.resolvedPath
+                _browsingEntries.value = listing.entries
                 _browsingLoading.value = false
             } catch (e: CancellationException) {
                 throw e
