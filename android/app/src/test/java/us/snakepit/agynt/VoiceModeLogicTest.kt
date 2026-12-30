@@ -9,6 +9,8 @@ import org.junit.Test
 import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.ui.applySlashCommand
 import us.snakepit.agynt.ui.filterSlashCommands
+import us.snakepit.agynt.voice.VoiceBriefingItem
+import us.snakepit.agynt.voice.VoiceBriefingQueue
 import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceDescriptor
 import us.snakepit.agynt.voice.VoiceErrorMapper
@@ -226,5 +228,128 @@ class VoiceModeLogicTest {
 
         assertEquals("/plan ", applySlashCommand(commands[0]))
         assertEquals("/review ", applySlashCommand(AvailableCommand("/review", "Review")))
+    }
+
+    @Test
+    fun parsesBriefingVoiceIntentsWithoutHijackingNormalChatOrPermissions() {
+        // ReadBriefings works even when not currently in briefing mode
+        assertEquals(
+            VoiceIntent.ReadBriefings,
+            VoiceCommandParser.parseUtterance("Read my inbox", hasPendingPermission = false, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.ReadBriefings,
+            VoiceCommandParser.parseUtterance("play briefings", hasPendingPermission = false, isTurnActive = false),
+        )
+
+        // Triage commands trigger when briefing queue is active
+        assertEquals(
+            VoiceIntent.NextBriefing,
+            VoiceCommandParser.parseUtterance("next", hasPendingPermission = false, isTurnActive = false, isBriefingActive = true),
+        )
+        assertEquals(
+            VoiceIntent.SkipBriefing,
+            VoiceCommandParser.parseUtterance("skip", hasPendingPermission = false, isTurnActive = false, isBriefingActive = true),
+        )
+        assertEquals(
+            VoiceIntent.MarkBriefingRead,
+            VoiceCommandParser.parseUtterance("mark read", hasPendingPermission = false, isTurnActive = false, isBriefingActive = true),
+        )
+        assertEquals(
+            VoiceIntent.FollowUpBriefing,
+            VoiceCommandParser.parseUtterance("follow up", hasPendingPermission = false, isTurnActive = false, isBriefingActive = true),
+        )
+
+        // Outside briefing mode, triage words stay regular prompts
+        assertEquals(
+            VoiceIntent.PromptText("next"),
+            VoiceCommandParser.parseUtterance("next", hasPendingPermission = false, isTurnActive = false, isBriefingActive = false),
+        )
+        assertEquals(
+            VoiceIntent.PromptText("skip"),
+            VoiceCommandParser.parseUtterance("skip", hasPendingPermission = false, isTurnActive = false, isBriefingActive = false),
+        )
+        assertEquals(
+            VoiceIntent.PromptText("mark read"),
+            VoiceCommandParser.parseUtterance("mark read", hasPendingPermission = false, isTurnActive = false, isBriefingActive = false),
+        )
+        assertEquals(
+            VoiceIntent.PromptText("follow up"),
+            VoiceCommandParser.parseUtterance("follow up", hasPendingPermission = false, isTurnActive = false, isBriefingActive = false),
+        )
+
+        // EndCall and pending permission approvals still take precedence during briefings
+        assertEquals(
+            VoiceIntent.EndCall,
+            VoiceCommandParser.parseUtterance("goodbye", hasPendingPermission = false, isTurnActive = false, isBriefingActive = true),
+        )
+        assertEquals(
+            VoiceIntent.PermissionDecision("deny"),
+            VoiceCommandParser.parseUtterance("no", hasPendingPermission = true, isTurnActive = false, isBriefingActive = true),
+        )
+    }
+
+    @Test
+    fun transitionsBriefingQueueAcrossStartSkipMarkReadAndFollowUp() {
+        val items = listOf(
+            VoiceBriefingItem(
+                itemId = "b1",
+                title = "Morning Repo Digest",
+                summaryMarkdown = "**Three PRs** merged overnight in `agynt-core`.",
+                spokenSummary = VoiceSpeechFormatter.toSpokenText("**Three PRs** merged overnight in `agynt-core`."),
+            ),
+            VoiceBriefingItem(
+                itemId = "b2",
+                title = "CI Alert",
+                summaryMarkdown = "Build #42 passed.",
+                spokenSummary = VoiceSpeechFormatter.toSpokenText("Build #42 passed."),
+                conversationId = "conv_ci_42",
+            ),
+            VoiceBriefingItem(
+                itemId = "b3",
+                title = "Calendar Check",
+                summaryMarkdown = "Standup at 10 AM.",
+                spokenSummary = VoiceSpeechFormatter.toSpokenText("Standup at 10 AM."),
+            ),
+        )
+
+        assertNull(VoiceBriefingQueue.start(emptyList()))
+
+        val started = VoiceBriefingQueue.start(items)
+        assertTrue(started != null && started.isActive)
+        assertEquals(1, started!!.displayPosition)
+        assertEquals(3, started.totalCount)
+        assertEquals("b1", started.currentItem?.itemId)
+
+        val spoken = VoiceBriefingQueue.formatSpokenBriefing(started.currentItem!!, started.displayPosition, started.totalCount)
+        assertTrue(spoken.startsWith("Briefing 1 of 3: Morning Repo Digest."))
+        assertTrue(spoken.contains("Three PRs merged overnight in agynt-core."))
+        assertFalse(spoken.contains("**"))
+        assertFalse(spoken.contains("`"))
+
+        // Starting from a specific item moves it to the front without dropping unread items
+        val reordered = VoiceBriefingQueue.start(items, startItemId = "b2")
+        assertEquals(listOf("b2", "b1", "b3"), reordered?.items?.map { it.itemId })
+
+        // Mark read returns item ID and advances
+        val (markedId, afterMark) = VoiceBriefingQueue.markCurrentReadAndAdvance(started)
+        assertEquals("b1", markedId)
+        assertEquals("b2", afterMark?.currentItem?.itemId)
+        assertEquals(2, afterMark?.displayPosition)
+
+        // Skip advances to item 3
+        val afterSkip = VoiceBriefingQueue.skipCurrent(afterMark)
+        assertEquals("b3", afterSkip?.currentItem?.itemId)
+        assertEquals(3, afterSkip?.displayPosition)
+        assertFalse(afterSkip!!.hasNext)
+
+        // Next past last item ends queue
+        assertNull(VoiceBriefingQueue.advanceNext(afterSkip))
+
+        // Follow up returns current item and clears queue
+        val (followUpItem, afterFollowUp) = VoiceBriefingQueue.followUpCurrent(afterMark)
+        assertEquals("b2", followUpItem?.itemId)
+        assertEquals("conv_ci_42", followUpItem?.conversationId)
+        assertNull(afterFollowUp)
     }
 }

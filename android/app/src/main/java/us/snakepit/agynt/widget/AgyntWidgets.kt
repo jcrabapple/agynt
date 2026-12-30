@@ -154,7 +154,12 @@ object AgyntWidgets {
         )
         views.setOnClickPendingIntent(
             R.id.qa_voice_btn,
-            activityPendingIntent(context, 9102, MainActivity.LAUNCH_ACTION_VOICE),
+            activityPendingIntent(
+                context,
+                9102,
+                MainActivity.LAUNCH_ACTION_AMBIENT_VOICE,
+                isolateVoiceSession = true,
+            ),
         )
         views.setOnClickPendingIntent(
             R.id.qa_inbox_btn,
@@ -307,6 +312,7 @@ object AgyntWidgets {
         context: Context,
         requestCode: Int,
         launchAction: String?,
+        isolateVoiceSession: Boolean = false,
     ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -314,6 +320,9 @@ object AgyntWidgets {
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
             if (launchAction != null) {
                 putExtra(MainActivity.EXTRA_LAUNCH_ACTION, launchAction)
+            }
+            if (isolateVoiceSession) {
+                putExtra(MainActivity.EXTRA_ISOLATE_VOICE_SESSION, true)
             }
         }
         return PendingIntent.getActivity(

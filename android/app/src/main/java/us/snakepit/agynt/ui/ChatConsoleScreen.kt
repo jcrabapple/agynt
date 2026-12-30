@@ -334,6 +334,9 @@ fun ChatConsoleScreen(
     onSelectVoice: (String) -> Unit,
     onInterruptVoiceSpeaking: () -> Unit,
     onRetryVoiceListening: () -> Unit = {},
+    onMarkBriefingRead: () -> Unit = {},
+    onSkipBriefing: () -> Unit = {},
+    onFollowUpBriefing: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onRunSystemDoctor: () -> Unit = {},
@@ -404,6 +407,9 @@ fun ChatConsoleScreen(
         onSelectVoice = onSelectVoice,
         onInterruptVoiceSpeaking = onInterruptVoiceSpeaking,
         onRetryVoiceListening = onRetryVoiceListening,
+        onMarkBriefingRead = onMarkBriefingRead,
+        onSkipBriefing = onSkipBriefing,
+        onFollowUpBriefing = onFollowUpBriefing,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = onDismissVoiceRecoveryBanner,
         onPruneBackups = onPruneBackups,
@@ -538,6 +544,9 @@ internal fun ChatConsoleScreenContent(
     onSelectVoice: (String) -> Unit,
     onInterruptVoiceSpeaking: () -> Unit,
     onRetryVoiceListening: () -> Unit = {},
+    onMarkBriefingRead: () -> Unit = {},
+    onSkipBriefing: () -> Unit = {},
+    onFollowUpBriefing: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -763,41 +772,48 @@ internal fun ChatConsoleScreenContent(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!isProjectMode && !isCloudMode) {
-                    val pillAlpha = if (isStreaming) 0.55f else 1f
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(AgyntShapes.pill)
-                            .background(colors.signalSkyDim.copy(alpha = 0.7f))
-                            .border(
-                                width = 1.dp,
-                                color = colors.signalSky.copy(alpha = if (isStreaming) 0.2f else 0.4f),
-                                shape = AgyntShapes.pill,
-                            )
-                            .clickable(enabled = !isStreaming) { showPersonaSheet = true }
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Box(
+                    if (voiceState.isActive && voiceState.sessionScope == us.snakepit.agynt.voice.VoiceSessionScope.LOCAL_ISOLATED) {
+                        VoiceSessionScopeBadge(
+                            scope = voiceState.sessionScope,
+                            label = voiceState.sessionScopeLabel,
+                        )
+                    } else {
+                        val pillAlpha = if (isStreaming) 0.55f else 1f
+                        Row(
                             modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
-                        )
-                        Text(
-                            text = activePersona?.displayName ?: "Agynt",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.signalSky.copy(alpha = pillAlpha),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "Switch persona",
-                            tint = colors.signalSky.copy(alpha = pillAlpha),
-                            modifier = Modifier.size(16.dp),
-                        )
+                                .heightIn(min = 48.dp)
+                                .clip(AgyntShapes.pill)
+                                .background(colors.signalSkyDim.copy(alpha = 0.7f))
+                                .border(
+                                    width = 1.dp,
+                                    color = colors.signalSky.copy(alpha = if (isStreaming) 0.2f else 0.4f),
+                                    shape = AgyntShapes.pill,
+                                )
+                                .clickable(enabled = !isStreaming) { showPersonaSheet = true }
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
+                            )
+                            Text(
+                                text = activePersona?.displayName ?: "Agynt",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.signalSky.copy(alpha = pillAlpha),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Switch persona",
+                                tint = colors.signalSky.copy(alpha = pillAlpha),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 } else {
                     Row(
@@ -1342,6 +1358,9 @@ internal fun ChatConsoleScreenContent(
                     onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
                     onInterruptSpeaking = onInterruptVoiceSpeaking,
                     onRetryListening = onRetryVoiceListening,
+                    onMarkBriefingRead = onMarkBriefingRead,
+                    onSkipBriefing = onSkipBriefing,
+                    onFollowUpBriefing = onFollowUpBriefing,
                     onEndCall = onStopVoiceMode,
                 )
             }

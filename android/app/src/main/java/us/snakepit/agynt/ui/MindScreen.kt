@@ -259,6 +259,8 @@ fun MindScreen(
     onRunRoutineNow: (String) -> Unit,
     onOpenConversation: (String) -> Unit,
     onOpenInboxItem: (InboxItemRecord) -> Unit,
+    onPlayBriefings: () -> Unit = {},
+    onPlayBriefingItem: (InboxItemRecord) -> Unit = {},
     onMarkInboxRead: (String) -> Unit,
     onMarkAllInboxRead: () -> Unit,
     onDeleteInboxItem: (String) -> Unit,
@@ -967,8 +969,29 @@ fun MindScreen(
                                         }
                                     }
                                     if (unreadInboxCount > 0) {
-                                        TextButton(onClick = onMarkAllInboxRead, modifier = Modifier.heightIn(min = 48.dp)) {
-                                            Text("Mark all read", color = colors.signalSky)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            TextButton(
+                                                onClick = onPlayBriefings,
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.PlayArrow,
+                                                    contentDescription = null,
+                                                    tint = colors.signalEmerald,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Play briefings", color = colors.signalEmerald)
+                                            }
+                                            TextButton(
+                                                onClick = onMarkAllInboxRead,
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Text("Mark all read", color = colors.signalSky)
+                                            }
                                         }
                                     }
                                 }
@@ -1048,6 +1071,17 @@ fun MindScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f),
                                                 )
+                                                IconButton(
+                                                    onClick = { onPlayBriefingItem(item) },
+                                                    modifier = Modifier.size(48.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.PlayArrow,
+                                                        contentDescription = "Play briefing",
+                                                        tint = colors.signalSky,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
                                                 if (!item.isRead) {
                                                     TextButton(
                                                         onClick = { onMarkInboxRead(item.itemId) },

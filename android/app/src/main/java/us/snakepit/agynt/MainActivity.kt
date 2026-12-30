@@ -28,6 +28,7 @@ import android.net.Uri
 import us.snakepit.agynt.data.ConversationExporter
 import us.snakepit.agynt.data.ExportFormat
 import us.snakepit.agynt.data.ExportOptions
+import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ShareIntentParser
@@ -44,9 +45,11 @@ import us.snakepit.agynt.voice.VoiceRecoveryMode
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
+    private var pendingVoiceIsolated by mutableStateOf(false)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
     private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
     private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
+    private var pendingAudioIsolated by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -78,12 +81,14 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.RequestPermission(),
             ) { granted ->
                 val targetMode = pendingAudioMode ?: VoiceRecoveryMode.VOICE
+                val isolateSession = pendingAudioIsolated
                 pendingAudioMode = null
+                pendingAudioIsolated = false
                 if (granted) {
                     if (targetMode == VoiceRecoveryMode.DICTATE) {
                         vm.startDictation()
                     } else {
-                        vm.startVoiceMode()
+                        vm.startVoiceMode(isolateLocalSession = isolateSession)
                     }
                 } else {
                     val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
@@ -111,18 +116,33 @@ class MainActivity : ComponentActivity() {
                     vm.exportConversationToUri(pending.first, pending.second, uri)
                 }
             }
-            val startVoiceWithPermission: () -> Unit = remember(audioPermissionLauncher, vm) {
-                {
+            val startVoiceWithPermission: (Boolean) -> Unit = remember(audioPermissionLauncher, vm) {
+                { isolateLocalSession ->
                     val granted = ContextCompat.checkSelfPermission(
                         this@MainActivity,
                         Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
                     if (granted) {
-                        vm.startVoiceMode()
+                        vm.startVoiceMode(isolateLocalSession = isolateLocalSession)
                     } else {
                         pendingAudioMode = VoiceRecoveryMode.VOICE
+                        pendingAudioIsolated = isolateLocalSession
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
+                }
+            }
+            val startBriefingsPlayback: (InboxItemRecord?) -> Unit = remember(vm) {
+                { item ->
+                    val hasAudio = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    vm.playUnreadBriefings(
+                        startItemId = item?.itemId,
+                        fallbackItem = item,
+                        isolateLocalSession = true,
+                        forcePlaybackOnly = !hasAudio,
+                    )
                 }
             }
             val startDictationWithPermission: () -> Unit = remember(audioPermissionLauncher, vm) {
@@ -155,7 +175,7 @@ class MainActivity : ComponentActivity() {
                     } else if (mode == VoiceRecoveryMode.DICTATE) {
                         startDictationWithPermission()
                     } else {
-                        startVoiceWithPermission()
+                        startVoiceWithPermission(false)
                     }
                 }
             }
@@ -190,9 +210,11 @@ class MainActivity : ComponentActivity() {
                             vm.selectTab(AgyntTab.CHAT)
                             vm.startNewConversation()
                         }
-                        LAUNCH_ACTION_VOICE -> {
+                        LAUNCH_ACTION_VOICE,
+                        LAUNCH_ACTION_AMBIENT_VOICE -> {
+                            pendingVoiceIsolated = false
                             vm.selectTab(AgyntTab.CHAT)
-                            startVoiceWithPermission()
+                            startVoiceWithPermission(true)
                         }
                         LAUNCH_ACTION_INBOX -> {
                             vm.openMindSection(us.snakepit.agynt.ui.MindSection.INBOX)
@@ -206,9 +228,11 @@ class MainActivity : ComponentActivity() {
                     AgyntShellRoute(
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         vm = vm,
-                        onStartVoiceMode = startVoiceWithPermission,
+                        onStartVoiceMode = { startVoiceWithPermission(false) },
                         onStartDictation = startDictationWithPermission,
                         onVoiceRecoveryAction = onVoiceRecoveryAction,
+                        onPlayBriefings = { startBriefingsPlayback(null) },
+                        onPlayBriefingItem = startBriefingsPlayback,
                     )
 
                     pendingShare?.let { share ->
@@ -276,6 +300,10 @@ class MainActivity : ComponentActivity() {
             pendingOpenConversationId = it
             intent.removeExtra(EXTRA_OPEN_CONVERSATION_ID)
         }
+        if (intent.hasExtra(EXTRA_ISOLATE_VOICE_SESSION)) {
+            pendingVoiceIsolated = intent.getBooleanExtra(EXTRA_ISOLATE_VOICE_SESSION, false)
+            intent.removeExtra(EXTRA_ISOLATE_VOICE_SESSION)
+        }
         intent.getStringExtra(EXTRA_LAUNCH_ACTION)?.takeIf { it.isNotBlank() }?.let {
             pendingLaunchAction = it
             intent.removeExtra(EXTRA_LAUNCH_ACTION)
@@ -284,9 +312,11 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_LAUNCH_ACTION = "us.snakepit.agynt.extra.LAUNCH_ACTION"
+        const val EXTRA_ISOLATE_VOICE_SESSION = "us.snakepit.agynt.extra.ISOLATE_VOICE_SESSION"
         const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
         const val LAUNCH_ACTION_NEW_CHAT = "new_chat"
         const val LAUNCH_ACTION_VOICE = "voice"
+        const val LAUNCH_ACTION_AMBIENT_VOICE = "ambient_voice"
         const val LAUNCH_ACTION_INBOX = "inbox"
     }
 }
