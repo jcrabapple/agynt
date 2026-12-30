@@ -2,7 +2,6 @@ package us.snakepit.agynt.data
 
 import android.content.ContentValues
 import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
 
 data class RemoteHostRecord(
     val hostId: String,
@@ -55,8 +54,7 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
 
     fun upsertHost(record: RemoteHostRecord) = synchronized(lock) {
         val db = dbHelper.writableDatabase
-        val values = ContentValues().apply {
-            put("host_id", record.hostId)
+        val updateValues = ContentValues().apply {
             put("label", record.label.trim())
             put("hostname", record.hostname.trim())
             put("port", record.port)
@@ -71,7 +69,20 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
             put("share_memory_by_default", if (record.shareMemoryByDefault) 1 else 0)
             put("created_at", record.createdAt)
         }
-        db.insertWithOnConflict("remote_hosts", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        // Update in place first so SQLite CONFLICT_REPLACE does not fire ON DELETE CASCADE / SET NULL.
+        db.beginTransaction()
+        try {
+            val updated = db.update("remote_hosts", updateValues, "host_id = ?", arrayOf(record.hostId))
+            if (updated == 0) {
+                val insertValues = ContentValues(updateValues).apply {
+                    put("host_id", record.hostId)
+                }
+                db.insert("remote_hosts", null, insertValues)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getHost(hostId: String): RemoteHostRecord? = synchronized(lock) {
@@ -126,8 +137,7 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
 
     fun upsertProject(record: PinnedProjectRecord) = synchronized(lock) {
         val db = dbHelper.writableDatabase
-        val values = ContentValues().apply {
-            put("project_id", record.projectId)
+        val updateValues = ContentValues().apply {
             put("target_type", record.targetType)
             put("host_id", record.hostId)
             put("label", record.label.trim())
@@ -137,7 +147,19 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
             put("default_attach_mode", record.defaultAttachMode)
             put("last_used_at", record.lastUsedAt)
         }
-        db.insertWithOnConflict("pinned_projects", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        db.beginTransaction()
+        try {
+            val updated = db.update("pinned_projects", updateValues, "project_id = ?", arrayOf(record.projectId))
+            if (updated == 0) {
+                val insertValues = ContentValues(updateValues).apply {
+                    put("project_id", record.projectId)
+                }
+                db.insert("pinned_projects", null, insertValues)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getProject(projectId: String): PinnedProjectRecord? = synchronized(lock) {

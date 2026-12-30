@@ -3,6 +3,7 @@ package us.snakepit.agynt.data
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONObject
 
 /**
  * Local SQLite (WAL) database matching docs/SPEC.md D13.
@@ -197,6 +198,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV3(db)
         upgradeToV4(db)
         upgradeToV5(db)
+        upgradeToV6(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -380,27 +382,89 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     internal fun backfillSearchIndex(db: SQLiteDatabase) {
         if (!tableExists(db, "search_index")) return
-        db.execSQL("DELETE FROM search_index")
-        if (tableExists(db, "conversations")) {
-            db.execSQL(
-                """
-                INSERT INTO search_index(conversation_id, message_seq, role, title, body)
-                SELECT conversation_id, 0, 'title', title, preview
-                FROM conversations
-                """.trimIndent(),
-            )
-        }
-        if (tableExists(db, "messages")) {
-            db.execSQL(
-                """
-                INSERT INTO search_index(conversation_id, message_seq, role, title, body)
-                SELECT conversation_id, seq, role, '', content_markdown
-                FROM messages
-                WHERE content_markdown != ''
-                """.trimIndent(),
-            )
+        db.beginTransaction()
+        try {
+            db.execSQL("DELETE FROM search_index")
+            if (tableExists(db, "conversations")) {
+                db.execSQL(
+                    """
+                    INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+                    SELECT conversation_id, 0, 'title', title, preview
+                    FROM conversations
+                    """.trimIndent(),
+                )
+            }
+            if (tableExists(db, "messages")) {
+                db.execSQL(
+                    """
+                    INSERT INTO search_index(conversation_id, message_seq, role, title, body)
+                    SELECT conversation_id, seq, role, '', content_markdown
+                    FROM messages
+                    WHERE role NOT IN ('tool', 'handoff') AND content_markdown != ''
+                    """.trimIndent(),
+                )
+                insertToolAndHandoffSearchIndex(db)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
+
+    private fun insertToolAndHandoffSearchIndex(db: SQLiteDatabase) {
+        if (!tableExists(db, "search_index") || !tableExists(db, "messages")) return
+        val stmt = db.compileStatement(
+            "INSERT INTO search_index(conversation_id, message_seq, role, title, body) VALUES (?, ?, ?, '', ?)",
+        )
+        try {
+            db.rawQuery(
+                """
+                SELECT conversation_id, seq, role, content_markdown, metadata_json
+                FROM messages
+                WHERE role IN ('tool', 'handoff')
+                """.trimIndent(),
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val conversationId = c.getString(0) ?: continue
+                    val seq = c.getLong(1)
+                    val role = c.getString(2) ?: continue
+                    val contentMarkdown = c.getString(3).orEmpty()
+                    val metaRaw = c.getString(4).orEmpty()
+                    val meta = runCatching { JSONObject(metaRaw) }.getOrNull()
+                    val body = when (role) {
+                        "tool" -> {
+                            val title = meta.optNonNullString("title")
+                            listOf(title, contentMarkdown)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
+                        }
+                        "handoff" -> {
+                            val hostLabel = meta.optNonNullString("hostLabel")
+                            val workspacePath = meta.optNonNullString("workspacePath")
+                            listOf(hostLabel, workspacePath, contentMarkdown)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
+                        }
+                        else -> contentMarkdown
+                    }
+                    if (body.isNotBlank()) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, conversationId)
+                        stmt.bindLong(2, seq)
+                        stmt.bindString(3, role)
+                        stmt.bindString(4, body)
+                        stmt.executeInsert()
+                    }
+                }
+            }
+        } finally {
+            stmt.close()
+        }
+    }
+
+    private fun JSONObject?.optNonNullString(key: String): String =
+        if (this == null || isNull(key)) "" else optString(key, "")
 
     fun isUsingFts5(db: SQLiteDatabase): Boolean =
         db.rawQuery(
@@ -431,6 +495,54 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 "ALTER TABLE remote_hosts ADD COLUMN share_memory_by_default INTEGER NOT NULL DEFAULT 1",
             )
         }
+        // N1: Ensure v4-without-index fixtures gain idx_pinned_projects_host_used idempotently.
+        if (tableExists(db, "pinned_projects")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_pinned_projects_host_used
+                    ON pinned_projects(host_id, last_used_at DESC)
+                """.trimIndent(),
+            )
+        }
+    }
+
+    private fun upgradeToV6(db: SQLiteDatabase) {
+        if (tableExists(db, "conversations")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_conversations_host_id
+                    ON conversations(host_id)
+                """.trimIndent(),
+            )
+        }
+        if (tableExists(db, "inbox_items")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inbox_items_read_created
+                    ON inbox_items(is_read, created_at DESC)
+                """.trimIndent(),
+            )
+        }
+        if (tableExists(db, "reminders")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_reminders_fired_trigger
+                    ON reminders(fired, trigger_at_ms ASC)
+                """.trimIndent(),
+            )
+        }
+        if (tableExists(db, "permission_rules")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_permission_rules_scope_tool
+                    ON permission_rules(scope, tool_name)
+                """.trimIndent(),
+            )
+        }
+        if (tableExists(db, "search_index") && tableExists(db, "messages")) {
+            db.delete("search_index", "message_seq > 0 AND role IN ('tool', 'handoff')", null)
+            insertToolAndHandoffSearchIndex(db)
+        }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -446,10 +558,18 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 5) {
             upgradeToV5(db)
         }
+        if (oldVersion < 6) {
+            upgradeToV6(db)
+        }
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Additive schema migrations + idempotent onUpgrade allow preserving user data across
+        // version rollbacks rather than crashing on open.
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 5
+        const val SCHEMA_VERSION = 6
     }
 }

@@ -128,6 +128,22 @@ class ConversationSearchFtsTest {
                     put("metadata_json", """{"id":"a1"}""")
                     put("created_at", "2026-12-28T10:00:01Z")
                 })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "legacy-assistant")
+                    put("seq", 3)
+                    put("role", "tool")
+                    put("content_markdown", "")
+                    put("metadata_json", """{"id":"t1","toolCallId":"tc1","title":"GradleVerifyTool","kind":"execute","status":"completed"}""")
+                    put("created_at", "2026-12-28T10:00:02Z")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "legacy-assistant")
+                    put("seq", 4)
+                    put("role", "handoff")
+                    put("content_markdown", "")
+                    put("metadata_json", """{"id":"h1","targetConversationId":"c_rem","hostLabel":"WorkstationAlpha","workspacePath":"/srv/nebula","status":"started"}""")
+                    put("created_at", "2026-12-28T10:00:03Z")
+                })
             }
 
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -135,13 +151,14 @@ class ConversationSearchFtsTest {
         v2Helper.writableDatabase.close()
         v2Helper.close()
 
-        // Reopen with AgyntDbHelper (v3) to trigger onUpgrade + backfill
-        val v3Helper = AgyntDbHelper(context)
+        // Reopen with AgyntDbHelper (v6) to trigger onUpgrade + backfill
+        val v6Helper = AgyntDbHelper(context)
         try {
-            val store = ConversationStore(v3Helper)
+            assertEquals(AgyntDbHelper.SCHEMA_VERSION, v6Helper.readableDatabase.version)
+            val store = ConversationStore(v6Helper)
             // Verify zero data loss
             assertNotNull(store.getConversation("legacy-assistant"))
-            assertEquals(2, store.loadMessages("legacy-assistant").size)
+            assertEquals(4, store.loadMessages("legacy-assistant").size)
 
             // Verify FTS search finds backfilled messages & titles
             val hits = store.searchConversations("sqlite migration", ChatModeFilter.ALL)
@@ -149,8 +166,115 @@ class ConversationSearchFtsTest {
             assertEquals("legacy-assistant", hits.first().conversation.conversationId)
             assertEquals(2, hits.first().matchedMessageSeq)
             assertTrue(hits.first().snippet.contains("sqlite migration", ignoreCase = true))
+
+            // Verify ARCH-11: tool title & handoff hostLabel/workspacePath metadata are also indexed on backfill
+            val toolHits = store.searchConversations("GradleVerifyTool", ChatModeFilter.ALL)
+            assertEquals(1, toolHits.size)
+            assertEquals("legacy-assistant", toolHits.first().conversation.conversationId)
+
+            val handoffHostHits = store.searchConversations("WorkstationAlpha", ChatModeFilter.ALL)
+            assertEquals(1, handoffHostHits.size)
+            assertEquals("legacy-assistant", handoffHostHits.first().conversation.conversationId)
+
+            val handoffWorkspaceHits = store.searchConversations("nebula", ChatModeFilter.ALL)
+            assertEquals(1, handoffWorkspaceHits.size)
+            assertEquals("legacy-assistant", handoffWorkspaceHits.first().conversation.conversationId)
         } finally {
-            v3Helper.close()
+            v6Helper.close()
+        }
+    }
+
+    @Test
+    fun upgradeFromV5ToV6BackfillsToolAndHandoffMetadataIntoSearchIndex() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+
+        val v5Helper = object : SQLiteOpenHelper(context, AgyntDbHelper.DB_NAME, null, 5) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, mode TEXT NOT NULL, host_id TEXT, project_id TEXT, acp_session_id TEXT, workspace_path TEXT NOT NULL, title TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', model_id TEXT, thought_level TEXT, agent_id TEXT, parent_conversation_id TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+                db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, content_markdown TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)")
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts4(
+                        conversation_id,
+                        message_seq,
+                        role,
+                        title,
+                        body,
+                        notindexed=conversation_id,
+                        notindexed=message_seq,
+                        notindexed=role,
+                        tokenize=unicode61
+                    )
+                    """.trimIndent(),
+                )
+
+                db.insert("conversations", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("mode", ConversationRecord.MODE_ASSISTANT_LOCAL)
+                    put("workspace_path", "/root/agynt")
+                    put("title", "V5 Conversation")
+                    put("preview", "Earlier work")
+                    put("updated_at", "2026-12-28T10:00:00Z")
+                    put("created_at", "2026-12-28T10:00:00Z")
+                })
+                db.insert("search_index", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("message_seq", 0)
+                    put("role", "title")
+                    put("title", "V5 Conversation")
+                    put("body", "Earlier work")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("seq", 1)
+                    put("role", "tool")
+                    put("content_markdown", "")
+                    put("metadata_json", """{"id":"t1","toolCallId":"tc1","title":"V5BackfillTool","kind":"read","status":"completed"}""")
+                    put("created_at", "2026-12-28T10:00:01Z")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("seq", 2)
+                    put("role", "handoff")
+                    put("content_markdown", "Check logs")
+                    put("metadata_json", """{"id":"h1","targetConversationId":"c_rem","hostLabel":"AtlasHost","workspacePath":"/opt/atlas","status":"started"}""")
+                    put("created_at", "2026-12-28T10:00:02Z")
+                })
+                // Malformed metadata and explicit JSON null must not crash or index literal "null"
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("seq", 3)
+                    put("role", "tool")
+                    put("content_markdown", "ok")
+                    put("metadata_json", """{"title":null}""")
+                    put("created_at", "2026-12-28T10:00:03Z")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v5")
+                    put("seq", 4)
+                    put("role", "tool")
+                    put("content_markdown", "still_indexed")
+                    put("metadata_json", "not-json")
+                    put("created_at", "2026-12-28T10:00:04Z")
+                })
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v5Helper.writableDatabase.close()
+        v5Helper.close()
+
+        val v6Helper = AgyntDbHelper(context)
+        try {
+            assertEquals(AgyntDbHelper.SCHEMA_VERSION, v6Helper.readableDatabase.version)
+            val store = ConversationStore(v6Helper)
+            assertEquals(1, store.searchConversations("V5BackfillTool").size)
+            assertEquals(1, store.searchConversations("AtlasHost").size)
+            assertEquals(1, store.searchConversations("still_indexed").size)
+            assertTrue(store.searchConversations("null").isEmpty())
+        } finally {
+            v6Helper.close()
         }
     }
 

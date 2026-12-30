@@ -514,10 +514,12 @@ private fun ChatComposerRoute(
     val composerNotice by vm.composerNotice.collectAsState()
     val skills by vm.skills.collectAsState()
     val stackedSkills by vm.stackedSkills.collectAsState()
+    val initialIsDictating = remember(vm) { vm.voiceState.value.isDictating }
     val voiceDictatingFlow = remember(vm) { vm.voiceState.map { it.isDictating }.distinctUntilChanged() }
-    val isDictating by voiceDictatingFlow.collectAsState(initial = vm.voiceState.value.isDictating)
+    val isDictating by voiceDictatingFlow.collectAsState(initial = initialIsDictating)
+    val initialAvailableCommands = remember(vm) { vm.sessionState.value.availableCommands }
     val availableCommandsFlow = remember(vm) { vm.sessionState.map { it.availableCommands }.distinctUntilChanged() }
-    val availableCommands by availableCommandsFlow.collectAsState(initial = vm.sessionState.value.availableCommands)
+    val availableCommands by availableCommandsFlow.collectAsState(initial = initialAvailableCommands)
 
     ChatComposerBar(
         draftText = activeDraft,
@@ -697,8 +699,9 @@ private fun MindRoute(
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
     val storageMetrics by vm.storageMetrics.collectAsState()
+    val initialStderrTail = remember(vm) { vm.sessionState.value.stderrTail }
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
-    val stderrTail by stderrTailFlow.collectAsState(initial = vm.sessionState.value.stderrTail)
+    val stderrTail by stderrTailFlow.collectAsState(initial = initialStderrTail)
     val themePreset by vm.themePreset.collectAsState()
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()

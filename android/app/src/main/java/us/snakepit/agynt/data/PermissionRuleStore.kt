@@ -1,7 +1,6 @@
 package us.snakepit.agynt.data
 
 import android.content.ContentValues
-import android.database.sqlite.SQLiteDatabase
 import java.util.UUID
 
 data class PermissionRuleRecord(
@@ -53,23 +52,38 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
     fun upsertAllowRule(scope: String, toolName: String, matcherJson: String = "{}"): PermissionRuleRecord =
         synchronized(lock) {
             val db = dbHelper.writableDatabase
-            val existingId = db.rawQuery(
-                "SELECT rule_id FROM permission_rules WHERE scope = ? AND tool_name = ? LIMIT 1",
-                arrayOf(scope, toolName),
-            ).use { if (it.moveToFirst()) it.getString(0) else null }
-
-            val ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}"
             val now = ConversationStore.nowIso()
-            val values = ContentValues().apply {
-                put("rule_id", ruleId)
-                put("scope", scope)
-                put("tool_name", toolName)
-                put("matcher_json", matcherJson)
-                put("decision", "allow")
-                put("created_at", now)
+            db.beginTransaction()
+            try {
+                val existingId = db.rawQuery(
+                    "SELECT rule_id FROM permission_rules WHERE scope = ? AND tool_name = ? LIMIT 1",
+                    arrayOf(scope, toolName),
+                ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+                val ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}"
+                val updateValues = ContentValues().apply {
+                    put("scope", scope)
+                    put("tool_name", toolName)
+                    put("matcher_json", matcherJson)
+                    put("decision", "allow")
+                    put("created_at", now)
+                }
+                val updated = if (existingId != null) {
+                    db.update("permission_rules", updateValues, "rule_id = ?", arrayOf(ruleId))
+                } else {
+                    0
+                }
+                if (updated == 0) {
+                    val insertValues = ContentValues(updateValues).apply {
+                        put("rule_id", ruleId)
+                    }
+                    db.insert("permission_rules", null, insertValues)
+                }
+                db.setTransactionSuccessful()
+                PermissionRuleRecord(ruleId, scope, toolName, matcherJson, "allow", now)
+            } finally {
+                db.endTransaction()
             }
-            db.insertWithOnConflict("permission_rules", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-            PermissionRuleRecord(ruleId, scope, toolName, matcherJson, "allow", now)
         }
 
     fun deleteRule(ruleId: String): Boolean = synchronized(lock) {
