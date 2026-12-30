@@ -77,6 +77,27 @@ data class ZipImportResult(
         get() = importedPaths.any { it.equals("SOUL.md", ignoreCase = true) }
 }
 
+data class ZipPreviewEntry(
+    val relativePath: String,
+    val sizeBytes: Long,
+    val willOverwrite: Boolean,
+    val isCore: Boolean,
+)
+
+data class ZipImportPreview(
+    val entries: List<ZipPreviewEntry>,
+    val totalBytes: Long,
+) {
+    val toAdd: List<ZipPreviewEntry>
+        get() = entries.filterNot { it.willOverwrite }
+
+    val toOverwrite: List<ZipPreviewEntry>
+        get() = entries.filter { it.willOverwrite }
+
+    val coreOverwrites: List<ZipPreviewEntry>
+        get() = entries.filter { it.willOverwrite && it.isCore }
+}
+
 object PersonalizationRules {
     fun shouldAutoCompleteForReturningUser(
         alreadyCompleted: Boolean,
@@ -710,6 +731,60 @@ class AssistantWorkspaceManager(
                 }
         }
         return count
+    }
+
+    /**
+     * Read-only inspection of a memory ZIP archive. Validates entry count, path traversal,
+     * symlinks, per-file 2 MiB limit, and total 20 MiB limit without writing to disk.
+     */
+    fun inspectZip(inputStream: InputStream): ZipImportPreview {
+        val entriesByPath = linkedMapOf<String, ZipPreviewEntry>()
+        var entryCount = 0
+        var totalBytes = 0L
+        val buffer = ByteArray(16 * 1024)
+
+        ZipInputStream(inputStream.buffered()).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                try {
+                    entryCount++
+                    if (entryCount > MAX_ZIP_ENTRIES) {
+                        throw IOException("ZIP archive exceeds maximum entry limit ($MAX_ZIP_ENTRIES).")
+                    }
+                    if (entry.isDirectory) {
+                        val trimmed = entry.name.trimEnd('/')
+                        if (trimmed.isNotEmpty()) {
+                            resolveSafeFile(trimmed)
+                        }
+                        continue
+                    }
+                    val normalizedPath = normalizeRelativePath(entry.name)
+                    val safeFile = resolveSafeFile(normalizedPath)
+                    var fileBytes = 0L
+                    while (true) {
+                        val n = zis.read(buffer)
+                        if (n <= 0) break
+                        totalBytes += n
+                        fileBytes += n
+                        if (totalBytes > MAX_ZIP_TOTAL_BYTES || fileBytes > MAX_FILE_BYTES) {
+                            throw IOException("ZIP archive exceeds safety size limits.")
+                        }
+                    }
+                    entriesByPath[normalizedPath] = ZipPreviewEntry(
+                        relativePath = normalizedPath,
+                        sizeBytes = fileBytes,
+                        willOverwrite = safeFile.isFile,
+                        isCore = normalizedPath in CORE_FILES,
+                    )
+                } finally {
+                    zis.closeEntry()
+                }
+            }
+        }
+        return ZipImportPreview(
+            entries = entriesByPath.values.toList(),
+            totalBytes = totalBytes,
+        )
     }
 
     fun importZip(inputStream: InputStream): Int = importZipDetailed(inputStream).fileCount

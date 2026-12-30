@@ -301,6 +301,106 @@ class AssistantWorkspaceManagerTest {
         }
     }
 
+    @Test
+    fun inspectZipListsNewAndOverwrittenEntriesWithoutMutatingWorkspace() {
+        val dir = Files.createTempDirectory("agynt-zip-inspect").toFile()
+        try {
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            mgr.seedIfMissing()
+            mgr.writeFile("notes/existing.md", "original note content")
+            val originalSoul = mgr.readFile("SOUL.md")
+
+            val zipBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("SOUL.md"))
+                    zos.write("# Replacement Soul\n".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("notes/existing.md"))
+                    zos.write("overwritten note content".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("notes/brand-new.md"))
+                    zos.write("new note content".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+
+            val preview = mgr.inspectZip(ByteArrayInputStream(zipBytes))
+            assertEquals(3, preview.entries.size)
+            assertEquals(listOf("notes/brand-new.md"), preview.toAdd.map { it.relativePath })
+            assertEquals(listOf("SOUL.md", "notes/existing.md"), preview.toOverwrite.map { it.relativePath })
+            assertEquals(listOf("SOUL.md"), preview.coreOverwrites.map { it.relativePath })
+            assertTrue(preview.totalBytes > 0L)
+
+            // Verify inspectZip did not write or overwrite any workspace files.
+            assertEquals(originalSoul, mgr.readFile("SOUL.md"))
+            assertEquals("original note content", mgr.readFile("notes/existing.md"))
+            assertFalse(File(dir, "agynt/notes/brand-new.md").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test(expected = SecurityException::class)
+    fun inspectZipRejectsZipSlipEntry() {
+        val dir = Files.createTempDirectory("agynt-zip-inspect-slip").toFile()
+        try {
+            val maliciousZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("../../evil.md"))
+                    zos.write("nope".toByteArray())
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            mgr.inspectZip(ByteArrayInputStream(maliciousZip))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test(expected = java.io.IOException::class)
+    fun inspectZipRejectsOversizedEntry() {
+        val dir = Files.createTempDirectory("agynt-zip-inspect-big").toFile()
+        try {
+            val oversizedZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("notes/huge.md"))
+                    zos.write(ByteArray(AssistantWorkspaceManager.MAX_FILE_BYTES + 128) { 'a'.code.toByte() })
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            mgr.inspectZip(ByteArrayInputStream(oversizedZip))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test(expected = SecurityException::class)
+    fun inspectZipRejectsSymlinkTarget() {
+        val base = Files.createTempDirectory("agynt-zip-inspect-sym").toFile()
+        try {
+            val outsideDir = Files.createDirectories(base.toPath().resolve("outside"))
+            val workspaceDir = base.toPath().resolve("agynt")
+            val mgr = AssistantWorkspaceManager(workspaceDir.toFile(), File(base, "agents/agynt.md"))
+            mgr.seedIfMissing()
+
+            val linkDir = workspaceDir.resolve("notes").resolve("linked")
+            Files.createSymbolicLink(linkDir, linkDir.parent.relativize(outsideDir))
+
+            val zipBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("notes/linked/pwn.md"))
+                    zos.write("escape".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            mgr.inspectZip(ByteArrayInputStream(zipBytes))
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
     private fun readZipEntries(zipBytes: ByteArray): Map<String, String> {
         val entries = linkedMapOf<String, String>()
         ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->

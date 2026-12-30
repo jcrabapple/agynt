@@ -580,6 +580,7 @@ internal fun ChatConsoleScreenContent(
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showCreatePersonaDialog by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
     var showDiffSheet by remember { mutableStateOf(false) }
     var showFilePickerSheet by remember { mutableStateOf(false) }
     var showMemoryContextSheet by remember { mutableStateOf(false) }
@@ -1474,10 +1475,20 @@ internal fun ChatConsoleScreenContent(
                 onPruneBackups = onPruneBackups,
                 onSignOut = {
                     showDiagnostics = false
-                    onSignOut()
+                    showSignOutConfirm = true
                 },
             )
         }
+    }
+
+    if (showSignOutConfirm) {
+        SignOutConfirmDialog(
+            onDismiss = { showSignOutConfirm = false },
+            onConfirmSignOut = {
+                showSignOutConfirm = false
+                onSignOut()
+            },
+        )
     }
 
     if (showDiffSheet) {

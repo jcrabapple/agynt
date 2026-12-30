@@ -690,6 +690,11 @@ private fun MindRoute(
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val memoryFiles by vm.memoryFiles.collectAsState()
     val memorySearchResults by vm.memorySearchResults.collectAsState()
+    val memoryEditorState by vm.memoryEditorState.collectAsState()
+    val zipImportPreviewState by vm.zipImportPreviewState.collectAsState()
+    val memoryZipExporting by vm.memoryZipExporting.collectAsState()
+    val memoryZipImporting by vm.memoryZipImporting.collectAsState()
+    val pendingUndoAction by vm.pendingUndoAction.collectAsState()
     val skills by vm.skills.collectAsState()
     val skillImporting by vm.skillImporting.collectAsState()
     val personas by vm.personas.collectAsState()
@@ -740,6 +745,11 @@ private fun MindRoute(
         runtimeAwake = runtimeAwake,
         memoryFiles = memoryFiles,
         memorySearchResults = memorySearchResults,
+        memoryEditorState = memoryEditorState,
+        zipImportPreviewState = zipImportPreviewState,
+        memoryZipExporting = memoryZipExporting,
+        memoryZipImporting = memoryZipImporting,
+        pendingUndoAction = pendingUndoAction,
         skills = skills,
         skillImporting = skillImporting,
         personas = personas,
@@ -780,9 +790,18 @@ private fun MindRoute(
         backupUiState = backupUiState,
         onSearchMemory = vm::searchMemory,
         onReadMemoryFile = vm::readMemoryFile,
+        onOpenMemoryEditor = vm::openMemoryEditor,
+        onRetryMemoryEditor = vm::retryMemoryEditor,
+        onCloseMemoryEditor = vm::closeMemoryEditor,
         onSaveMemoryFile = vm::saveMemoryFile,
         onCreateNote = vm::createNote,
         onDeleteMemoryFile = vm::deleteMemoryFile,
+        onExportMemoryZip = vm::exportMemoryZip,
+        onInspectMemoryZip = vm::inspectMemoryZip,
+        onConfirmMemoryZipImport = vm::confirmMemoryZipImport,
+        onDismissMemoryZipPreview = vm::dismissMemoryZipPreview,
+        onUndoPendingDeletion = vm::undoPendingDeletion,
+        onClearPendingUndo = vm::clearPendingUndo,
         onSaveWebDavConfig = vm::saveWebDavConfig,
         onTestWebDavConnection = vm::testWebDavConnection,
         onBackupNow = vm::backupNowToWebDav,

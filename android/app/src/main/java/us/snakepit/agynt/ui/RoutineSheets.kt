@@ -43,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -137,70 +139,88 @@ fun RoutineEditorSheet(
             ?: RoutineScheduleSpec.Daily(7, 30)
     }
 
-    var title by remember(editingRoutine) { mutableStateOf(editingRoutine?.title.orEmpty()) }
-    var prompt by remember(editingRoutine) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
-    var frequency by remember(editingRoutine) {
-        mutableStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
-                is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
-                is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS
-                is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS
-            },
-        )
+    val initialTitle = remember(editingRoutine) { editingRoutine?.title.orEmpty() }
+    val initialPrompt = remember(editingRoutine) { editingRoutine?.prompt.orEmpty() }
+    val initialFrequency = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
+            is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
+            is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS
+            is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS
+        }
     }
-    var selectedHour by remember(editingRoutine) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> initialSpec.hour
-                is RoutineScheduleSpec.Weekdays -> initialSpec.hour
-                is RoutineScheduleSpec.CustomDays -> initialSpec.hour
-                is RoutineScheduleSpec.EveryHours -> 8
-            },
-        )
+    val initialHour = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> initialSpec.hour
+            is RoutineScheduleSpec.Weekdays -> initialSpec.hour
+            is RoutineScheduleSpec.CustomDays -> initialSpec.hour
+            is RoutineScheduleSpec.EveryHours -> 8
+        }
     }
-    var selectedMinute by remember(editingRoutine) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> initialSpec.minute
-                is RoutineScheduleSpec.Weekdays -> initialSpec.minute
-                is RoutineScheduleSpec.CustomDays -> initialSpec.minute
-                is RoutineScheduleSpec.EveryHours -> 30
-            },
-        )
+    val initialMinute = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.Daily -> initialSpec.minute
+            is RoutineScheduleSpec.Weekdays -> initialSpec.minute
+            is RoutineScheduleSpec.CustomDays -> initialSpec.minute
+            is RoutineScheduleSpec.EveryHours -> 30
+        }
     }
-    var selectedDays by remember(editingRoutine) {
-        mutableStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.CustomDays -> initialSpec.days
-                else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
-            },
-        )
+    val initialDays = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.CustomDays -> initialSpec.days
+            else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
+        }
     }
-    var intervalHours by remember(editingRoutine) {
-        mutableIntStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.EveryHours -> initialSpec.hours
-                else -> 6
-            },
-        )
+    val initialIntervalHours = remember(editingRoutine, initialSpec) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.EveryHours -> initialSpec.hours
+            else -> 6
+        }
     }
-    var targetMode by remember(editingRoutine) {
-        mutableStateOf(editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL)
+    val initialTargetMode = remember(editingRoutine) {
+        editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL
     }
-    var selectedProjectId by remember(editingRoutine) {
-        mutableStateOf(editingRoutine?.projectId)
-    }
-    var requireWifi by remember(editingRoutine) {
-        mutableStateOf(editingRoutine?.requireWifi ?: false)
-    }
-    var requireCharging by remember(editingRoutine) {
-        mutableStateOf(editingRoutine?.requireCharging ?: false)
-    }
-    var silentUnlessNotable by remember(editingRoutine) {
-        mutableStateOf(editingRoutine?.silentUnlessNotable ?: false)
-    }
+    val initialProjectId = remember(editingRoutine) { editingRoutine?.projectId }
+    val initialRequireWifi = remember(editingRoutine) { editingRoutine?.requireWifi ?: false }
+    val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
+    val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
+
+    var title by remember(editingRoutine) { mutableStateOf(initialTitle) }
+    var prompt by remember(editingRoutine) { mutableStateOf(initialPrompt) }
+    var frequency by remember(editingRoutine) { mutableStateOf(initialFrequency) }
+    var selectedHour by remember(editingRoutine) { mutableIntStateOf(initialHour) }
+    var selectedMinute by remember(editingRoutine) { mutableIntStateOf(initialMinute) }
+    var selectedDays by remember(editingRoutine) { mutableStateOf(initialDays) }
+    var intervalHours by remember(editingRoutine) { mutableIntStateOf(initialIntervalHours) }
+    var targetMode by remember(editingRoutine) { mutableStateOf(initialTargetMode) }
+    var selectedProjectId by remember(editingRoutine) { mutableStateOf(initialProjectId) }
+    var requireWifi by remember(editingRoutine) { mutableStateOf(initialRequireWifi) }
+    var requireCharging by remember(editingRoutine) { mutableStateOf(initialRequireCharging) }
+    var silentUnlessNotable by remember(editingRoutine) { mutableStateOf(initialSilentUnlessNotable) }
     var showTimePicker by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+
+    val isDirty = title != initialTitle ||
+        prompt != initialPrompt ||
+        frequency != initialFrequency ||
+        selectedHour != initialHour ||
+        selectedMinute != initialMinute ||
+        selectedDays != initialDays ||
+        intervalHours != initialIntervalHours ||
+        targetMode != initialTargetMode ||
+        selectedProjectId != initialProjectId ||
+        requireWifi != initialRequireWifi ||
+        requireCharging != initialRequireCharging ||
+        silentUnlessNotable != initialSilentUnlessNotable
+    val latestIsDirty by rememberUpdatedState(isDirty)
+
+    val requestDismiss: () -> Unit = {
+        if (latestIsDirty) {
+            showDiscardDialog = true
+        } else {
+            onDismiss()
+        }
+    }
 
     val builtSchedule: String? = remember(frequency, selectedHour, selectedMinute, selectedDays, intervalHours) {
         when (frequency) {
@@ -235,10 +255,18 @@ fun RoutineEditorSheet(
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        confirmValueChange = { target ->
+            if (target == SheetValue.Hidden && latestIsDirty) {
+                showDiscardDialog = true
+                false
+            } else {
+                true
+            }
+        },
     )
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = requestDismiss,
         sheetState = sheetState,
         containerColor = colors.stratumBase,
         shape = AgyntShapes.sheetTop,
@@ -654,14 +682,24 @@ fun RoutineEditorSheet(
                 }
             }
 
-            // Sticky bottom primary CTA
-            Box(
+            // Sticky bottom action row
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.stratumBase)
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                OutlinedButton(
+                    onClick = requestDismiss,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel")
+                }
                 Button(
                     onClick = {
                         val finalSchedule = builtSchedule ?: return@Button
@@ -686,13 +724,23 @@ fun RoutineEditorSheet(
                     enabled = canSave,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1.4f)
                         .heightIn(min = 48.dp),
                 ) {
                     Text("Save Routine")
                 }
             }
         }
+    }
+
+    if (showDiscardDialog) {
+        DiscardChangesDialog(
+            onKeepEditing = { showDiscardDialog = false },
+            onDiscard = {
+                showDiscardDialog = false
+                onDismiss()
+            },
+        )
     }
 
     if (showTimePicker) {

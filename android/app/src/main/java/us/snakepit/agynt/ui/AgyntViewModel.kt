@@ -93,6 +93,7 @@ import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillGitHubImporter
+import us.snakepit.agynt.memory.ZipImportPreview
 import java.io.IOException
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
@@ -335,6 +336,19 @@ class AgyntViewModel internal constructor(
 
     private val _memoryZipImporting = MutableStateFlow(false)
     val memoryZipImporting: StateFlow<Boolean> = _memoryZipImporting.asStateFlow()
+
+    private val _memoryEditorState = MutableStateFlow<MemoryEditorState>(MemoryEditorState.Closed)
+    val memoryEditorState: StateFlow<MemoryEditorState> = _memoryEditorState.asStateFlow()
+    private var memoryEditorLoadJob: Job? = null
+    private var memoryEditorLoadSeq: Long = 0L
+
+    private val _zipImportPreviewState = MutableStateFlow<ZipImportPreviewState>(ZipImportPreviewState.Closed)
+    val zipImportPreviewState: StateFlow<ZipImportPreviewState> = _zipImportPreviewState.asStateFlow()
+    private var zipInspectJob: Job? = null
+    private var zipInspectSeq: Long = 0L
+
+    private val _pendingUndoAction = MutableStateFlow<PendingUndoAction?>(null)
+    val pendingUndoAction: StateFlow<PendingUndoAction?> = _pendingUndoAction.asStateFlow()
 
     private val _updatingAgyCli = MutableStateFlow(false)
     val updatingAgyCli: StateFlow<Boolean> = _updatingAgyCli.asStateFlow()
@@ -3474,8 +3488,52 @@ class AgyntViewModel internal constructor(
         runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
     }
 
+    fun openMemoryEditor(entry: MemoryFileEntry) {
+        memoryEditorLoadJob?.cancel()
+        val seq = ++memoryEditorLoadSeq
+        _memoryEditorState.value = MemoryEditorState.Loading(entry)
+        memoryEditorLoadJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val content = workspaceManager.readFile(entry.relativePath)
+                if (memoryEditorLoadSeq == seq) {
+                    _memoryEditorState.value = MemoryEditorState.Ready(
+                        entry = entry,
+                        originalContent = content,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (memoryEditorLoadSeq == seq) {
+                    _memoryEditorState.value = MemoryEditorState.Error(
+                        entry = entry,
+                        message = t.message?.takeIf { it.isNotBlank() }
+                            ?: "Could not load ${entry.relativePath}.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryMemoryEditor() {
+        val entry = when (val current = _memoryEditorState.value) {
+            is MemoryEditorState.Loading -> current.entry
+            is MemoryEditorState.Ready -> current.entry
+            is MemoryEditorState.Error -> current.entry
+            MemoryEditorState.Closed -> return
+        }
+        openMemoryEditor(entry)
+    }
+
+    fun closeMemoryEditor() {
+        memoryEditorLoadJob?.cancel()
+        memoryEditorLoadJob = null
+        memoryEditorLoadSeq++
+        _memoryEditorState.value = MemoryEditorState.Closed
+    }
+
     fun saveMemoryFile(relativePath: String, content: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 workspaceManager.writeFile(relativePath, content)
                 _memoryFiles.value = workspaceManager.listFiles()
@@ -3485,7 +3543,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun createNote(title: String, content: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 val created = workspaceManager.createNote(title, content)
                 _memoryFiles.value = workspaceManager.listFiles()
@@ -3495,12 +3553,99 @@ class AgyntViewModel internal constructor(
     }
 
     fun deleteMemoryFile(relativePath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
+                val previousContent = runCatching { workspaceManager.readFile(relativePath) }.getOrNull()
                 workspaceManager.deleteFile(relativePath)
                 _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Deleted $relativePath"
+                if (previousContent != null) {
+                    _pendingUndoAction.value = PendingUndoAction.MemoryFile(
+                        relativePath = relativePath,
+                        content = previousContent,
+                    )
+                } else {
+                    _statusMessage.value = "Deleted $relativePath"
+                }
             }.onFailure { _statusMessage.value = it.message ?: "Could not delete file." }
+        }
+    }
+
+    fun inspectMemoryZip(uri: Uri) {
+        zipInspectJob?.cancel()
+        val seq = ++zipInspectSeq
+        _zipImportPreviewState.value = ZipImportPreviewState.Inspecting(uri)
+        zipInspectJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                val preview = app.contentResolver.openInputStream(uri)?.use { workspaceManager.inspectZip(it) }
+                    ?: throw IllegalStateException("Could not open selected zip file.")
+                if (zipInspectSeq == seq) {
+                    _zipImportPreviewState.value = ZipImportPreviewState.Ready(
+                        uri = uri,
+                        preview = preview,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (zipInspectSeq == seq) {
+                    _zipImportPreviewState.value = ZipImportPreviewState.Error(
+                        uri = uri,
+                        message = t.message?.takeIf { it.isNotBlank() } ?: "Could not inspect zip archive.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmMemoryZipImport() {
+        val ready = _zipImportPreviewState.value as? ZipImportPreviewState.Ready ?: return
+        _zipImportPreviewState.value = ZipImportPreviewState.Closed
+        importMemoryZip(ready.uri)
+    }
+
+    fun dismissMemoryZipPreview() {
+        zipInspectJob?.cancel()
+        zipInspectJob = null
+        zipInspectSeq++
+        _zipImportPreviewState.value = ZipImportPreviewState.Closed
+    }
+
+    fun undoPendingDeletion(actionId: String? = null) {
+        val current = _pendingUndoAction.value ?: return
+        if (actionId != null && current.id != actionId) return
+        _pendingUndoAction.value = null
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                when (current) {
+                    is PendingUndoAction.MemoryFile -> {
+                        workspaceManager.writeFile(current.relativePath, current.content)
+                        _memoryFiles.value = workspaceManager.listFiles()
+                        _statusMessage.value = "Restored ${current.relativePath}"
+                    }
+                    is PendingUndoAction.Routine -> {
+                        routineStore.upsertRoutine(current.record)
+                        if (current.record.enabled) {
+                            RoutineScheduler.scheduleRoutine(app, current.record)
+                        }
+                        refreshRoutineData()
+                        _statusMessage.value = "Restored ${current.record.title}"
+                    }
+                    is PendingUndoAction.InboxItem -> {
+                        routineStore.addInboxItem(current.record)
+                        refreshRoutineData()
+                        _statusMessage.value = "Restored ${current.record.title}"
+                    }
+                }
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "Could not restore deleted item."
+            }
+        }
+    }
+
+    fun clearPendingUndo(actionId: String? = null) {
+        val current = _pendingUndoAction.value ?: return
+        if (actionId == null || current.id == actionId) {
+            _pendingUndoAction.value = null
         }
     }
 
@@ -4832,10 +4977,14 @@ class AgyntViewModel internal constructor(
     }
 
     fun deleteRoutine(routineId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
+            val existing = routineStore.getRoutine(routineId)
             RoutineScheduler.cancelRoutine(app, routineId)
-            routineStore.deleteRoutine(routineId)
+            val deleted = routineStore.deleteRoutine(routineId)
             refreshRoutineData()
+            if (deleted && existing != null) {
+                _pendingUndoAction.value = PendingUndoAction.Routine(existing)
+            }
         }
     }
 
@@ -4861,9 +5010,13 @@ class AgyntViewModel internal constructor(
     }
 
     fun deleteInboxItem(itemId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.deleteInboxItem(itemId)
+        viewModelScope.launch(ioDispatcher) {
+            val existing = routineStore.getInboxItem(itemId)
+            val deleted = routineStore.deleteInboxItem(itemId)
             refreshRoutineData()
+            if (deleted && existing != null) {
+                _pendingUndoAction.value = PendingUndoAction.InboxItem(existing)
+            }
         }
     }
 
