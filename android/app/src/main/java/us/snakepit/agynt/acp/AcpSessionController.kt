@@ -604,6 +604,13 @@ class AcpSessionController(
     }
 
     fun updateHandoffCardStatus(targetConversationId: String, status: String) {
+        updateHandoffCard(targetConversationId) { it.copy(status = status) }
+    }
+
+    fun updateHandoffCard(
+        targetConversationId: String,
+        transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
+    ): Boolean {
         synchronized(timelineLock) {
             flushJob?.cancel()
             flushJob = null
@@ -612,8 +619,11 @@ class AcpSessionController(
             for (i in backingItems.indices) {
                 val item = backingItems[i]
                 if (item is TimelineItem.HandoffCard && item.targetConversationId == targetConversationId) {
-                    backingItems[i] = item.copy(status = status)
-                    changed = true
+                    val updated = transform(item)
+                    if (updated != item) {
+                        backingItems[i] = updated
+                        changed = true
+                    }
                 }
             }
             if (changed || timelineDirty) {
@@ -621,6 +631,7 @@ class AcpSessionController(
                 val snapshot = snapshotLocked()
                 _state.update { it.copy(items = snapshot) }
             }
+            return changed
         }
     }
 

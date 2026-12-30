@@ -90,6 +90,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -476,6 +477,8 @@ internal fun ChatConsoleScreenContent(
     projectHostLabel: String?,
     projectWorkspacePath: String?,
     projectAttachMode: RemoteAttachMode,
+    parentConversationId: String? = null,
+    parentConversationTitle: String? = null,
     isReconnecting: Boolean,
     runtimeAwake: Boolean,
     bootstrapLogs: List<String>,
@@ -527,6 +530,8 @@ internal fun ChatConsoleScreenContent(
     onFetchRemoteFiles: (String) -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
+    onResolveHandoffPermission: (String, String, PermissionDecision) -> Unit = { _, _, _ -> },
+    onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = {},
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onStopVoiceMode: () -> Unit,
@@ -835,6 +840,32 @@ internal fun ChatConsoleScreenContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (!parentConversationId.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(colors.stratumRaised)
+                                .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                .clickable { onOpenConversation(parentConversationId) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back to parent thread",
+                                tint = colors.signalSky,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "From ${parentConversationTitle?.takeIf { it.isNotBlank() } ?: "Assistant"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.signalSky,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -1253,6 +1284,10 @@ internal fun ChatConsoleScreenContent(
                             is TimelineItem.HandoffCard -> HandoffLinkCard(
                                 card = item,
                                 onOpen = { onOpenConversation(item.targetConversationId) },
+                                onFollowUp = { onFollowUpHandoff(item) },
+                                onResolveApproval = { requestId, decision ->
+                                    onResolveHandoffPermission(item.targetConversationId, requestId, decision)
+                                },
                             )
                         }
                     }
@@ -2708,34 +2743,235 @@ internal fun ChatComposerBar(
 private fun HandoffLinkCard(
     card: TimelineItem.HandoffCard,
     onOpen: () -> Unit,
+    onFollowUp: () -> Unit = {},
+    onResolveApproval: (String, PermissionDecision) -> Unit = { _, _ -> },
 ) {
     val colors = AgyntTheme.colors
+    val isCloud = card.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT
+    val accentColor = if (isCloud) colors.signalViolet else colors.signalEmerald
+    val headerPrefix = if (isCloud) "Cloud Agent" else "Project handoff"
+    val pathDisplay = if (isCloud && !card.workspacePath.startsWith("cloud://")) {
+        "cloud://${card.workspacePath}"
+    } else {
+        card.workspacePath
+    }
+
+    val statusLower = card.status.lowercase()
+    val statusLabel = when (statusLower) {
+        "completed" -> "Completed"
+        "needs approval" -> "Needs approval"
+        "error" -> "Error"
+        "running" -> "Running"
+        else -> "Starting"
+    }
+    val statusTextColor = when (statusLower) {
+        "completed" -> colors.signalEmerald
+        "needs approval" -> colors.signalAmber
+        "error" -> colors.signalCrimson
+        "running" -> colors.signalSky
+        else -> colors.inkSecondary
+    }
+    val statusBgColor = when (statusLower) {
+        "completed" -> colors.signalEmeraldDim.copy(alpha = 0.7f)
+        "needs approval" -> colors.signalAmberDim.copy(alpha = 0.7f)
+        "error" -> colors.signalCrimsonDim.copy(alpha = 0.7f)
+        "running" -> colors.signalSkyDim.copy(alpha = 0.7f)
+        else -> colors.stratumElevated
+    }
+    val statusBorderColor = when (statusLower) {
+        "completed" -> colors.signalEmerald.copy(alpha = 0.45f)
+        "needs approval" -> colors.signalAmber.copy(alpha = 0.45f)
+        "error" -> colors.signalCrimson.copy(alpha = 0.45f)
+        "running" -> colors.signalSky.copy(alpha = 0.45f)
+        else -> colors.hairline
+    }
+
+    val showInlineApproval = statusLower == "needs approval" && !card.pendingApprovalId.isNullOrBlank()
+    val bodyText = when {
+        statusLower == "error" && !card.errorMessage.isNullOrBlank() -> card.errorMessage
+        !card.outcomeSummary.isNullOrBlank() -> {
+            if (card.changedFilesCount > 0) {
+                val fileWord = if (card.changedFilesCount == 1) "file" else "files"
+                "${card.outcomeSummary} · ${card.changedFilesCount} $fileWord changed"
+            } else {
+                card.outcomeSummary
+            }
+        }
+        else -> card.promptPreview
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.cardRow)
-            .background(colors.signalEmeraldDim)
-            .border(1.dp, colors.signalEmerald, AgyntShapes.cardRow)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(colors.stratumRaised)
+            .border(1.dp, accentColor.copy(alpha = 0.35f), AgyntShapes.cardRow)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(accentColor),
+            )
             Text(
-                text = "Project handoff · ${card.hostLabel}",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.signalEmerald,
+                text = "$headerPrefix · ${card.hostLabel}",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(AgyntShapes.pill)
+                    .background(statusBgColor)
+                    .border(1.dp, statusBorderColor, AgyntShapes.pill)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusTextColor,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (isCloud) Icons.Rounded.CloudQueue else Icons.Rounded.Terminal,
+                contentDescription = null,
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = pathDisplay,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.inkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(card.workspacePath, style = AgyntTextStyles.monoMicro, color = colors.inkSecondary)
-        Text(card.promptPreview, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Button(
-            onClick = onOpen,
-            shape = AgyntShapes.pill,
-            modifier = Modifier.heightIn(min = 48.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = colors.signalEmerald, contentColor = colors.inkInverse),
-        ) {
-            Text("Open Project →")
+
+        if (bodyText.isNotBlank()) {
+            Text(
+                text = bodyText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (statusLower == "error") colors.signalCrimson else colors.inkPrimary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        val pendingReqId = card.pendingApprovalId
+        if (showInlineApproval && !pendingReqId.isNullOrBlank()) {
+            val reqId = pendingReqId
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.cardRow)
+                    .background(colors.signalAmberDim.copy(alpha = 0.45f))
+                    .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), AgyntShapes.cardRow)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = colors.signalAmber,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = card.pendingApprovalTitle?.takeIf { it.isNotBlank() } ?: "Approval required",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalAmber,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { onResolveApproval(reqId, PermissionDecision.ALLOW_ONCE) },
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalAmber,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text("Approve")
+                    }
+                    OutlinedButton(
+                        onClick = { onResolveApproval(reqId, PermissionDecision.DENY) },
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        border = BorderStroke(1.dp, colors.hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.stratumElevated,
+                            contentColor = colors.inkPrimary,
+                        ),
+                    ) {
+                        Text("Deny")
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        onClick = onOpen,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Open", color = accentColor)
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onOpen,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text("Open Project")
+                }
+                OutlinedButton(
+                    onClick = onFollowUp,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    border = BorderStroke(1.dp, colors.hairline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.stratumElevated,
+                        contentColor = colors.inkPrimary,
+                    ),
+                ) {
+                    Text("Follow up")
+                }
+            }
         }
     }
 }

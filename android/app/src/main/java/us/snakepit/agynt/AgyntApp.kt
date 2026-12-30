@@ -108,10 +108,25 @@ class AgyntApp : Application() {
             reminderStore = reminderStore,
             shareInboxStore = shareInboxStore,
             remoteHostStore = remoteHostStore,
-            onDispatchRemoteTask = { hostId, workspacePath, prompt, background ->
+            onDispatchRemoteTask = { hostId, workspacePath, projectId, prompt, background ->
                 val handler = remoteTaskDispatcher
                     ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
-                handler(hostId, workspacePath, prompt, background)
+                handler(hostId, workspacePath, projectId, prompt, background)
+            },
+            onRemoteTasksList = { limit, parentConversationId ->
+                val handler = remoteTasksLister
+                    ?: throw IllegalStateException("Agynt UI is not ready to list remote tasks.")
+                handler(limit, parentConversationId)
+            },
+            onRemoteTaskStatus = { conversationId ->
+                val handler = remoteTaskStatusProvider
+                    ?: throw IllegalStateException("Agynt UI is not ready to inspect remote tasks.")
+                handler(conversationId)
+            },
+            onRemoteTaskFollowup = { conversationId, prompt, background ->
+                val handler = remoteTaskFollowupDispatcher
+                    ?: throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
+                handler(conversationId, prompt, background)
             },
         )
         PhoneToolRegistry(
@@ -178,7 +193,16 @@ class AgyntApp : Application() {
     internal var onStartupBackgroundStep: ((step: String, thread: Thread) -> Unit)? = null
 
     @Volatile
-    var remoteTaskDispatcher: ((hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String)? = null
+    var remoteTaskDispatcher: ((hostId: String?, workspacePath: String?, projectId: String?, prompt: String, background: Boolean) -> String)? = null
+
+    @Volatile
+    var remoteTasksLister: ((limit: Int, parentConversationId: String?) -> String)? = null
+
+    @Volatile
+    var remoteTaskStatusProvider: ((conversationId: String) -> String)? = null
+
+    @Volatile
+    var remoteTaskFollowupDispatcher: ((conversationId: String, prompt: String, background: Boolean) -> String)? = null
 
     @Volatile
     var onInboxChanged: (() -> Unit)? = null

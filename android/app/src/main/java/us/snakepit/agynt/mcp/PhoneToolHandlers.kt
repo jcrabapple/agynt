@@ -54,7 +54,26 @@ interface PhoneToolBackend {
     fun composeSms(to: String, body: String): String
     fun postNotification(title: String, body: String): String
     fun remoteHostsList(): String
-    fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String
+    fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String =
+        throw UnsupportedOperationException("dispatchRemoteTask not implemented")
+    fun dispatchRemoteTask(
+        hostId: String?,
+        workspacePath: String?,
+        projectId: String?,
+        prompt: String,
+        background: Boolean,
+    ): String = dispatchRemoteTask(
+        hostId = hostId?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Missing required string argument: host_id"),
+        workspacePath = workspacePath?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Missing required string argument: workspace_path"),
+        prompt = prompt,
+        background = background,
+    )
+    fun remoteTasksList(limit: Int = 10, parentConversationId: String? = null): String = "No remote tasks."
+    fun remoteTaskStatus(conversationId: String): String = "Unknown remote task: $conversationId"
+    fun remoteTaskFollowup(conversationId: String, prompt: String, background: Boolean = false): String =
+        throw UnsupportedOperationException("remoteTaskFollowup not implemented")
     fun screenReadTree(maxNodes: Int): String
     fun screenDescribeNode(nodeId: String): UiNodeSummary?
     fun screenTap(nodeId: String): String
@@ -216,25 +235,58 @@ class PhoneToolRegistry(
                 required = listOf("title", "body"),
             ),
         ),
-        // Remote Project Mode Handoff (zero-gateway SSH)
+        // Remote Project Mode Handoff (SSH hosts & Cloud Agent projects)
         PhoneToolDefinition(
             name = "remote_hosts_list",
             group = PhoneToolGroup.DEVICE_AND_NOTES,
             isTier2 = false,
-            description = "List configured remote SSH hosts, default workspaces, and pinned projects (never returns keys or credentials).",
+            description = "List configured remote SSH hosts, default workspaces, pinned SSH projects, and pinned Cloud Agent projects (never returns keys or credentials).",
             inputSchema = emptyObjectSchema(),
         ),
         PhoneToolDefinition(
             name = "dispatch_remote_task",
             group = PhoneToolGroup.DEVICE_AND_NOTES,
             isTier2 = true,
-            description = "Hand off a coding task to a remote host in Project Mode and link it from this chat (requires user approval).",
+            description = "Hand off a coding task to a remote SSH host (host_id + workspace_path) or a pinned Cloud Agent / SSH project (project_id) and link a live handoff card in this chat (requires user approval).",
             inputSchema = objectSchema(
-                "host_id" to stringProp("Host ID from remote_hosts_list"),
-                "workspace_path" to stringProp("Remote workspace directory path"),
+                "host_id" to stringProp("SSH host ID from remote_hosts_list (required when project_id is omitted)"),
+                "workspace_path" to stringProp("Remote workspace directory path for SSH targets"),
+                "project_id" to stringProp("Pinned project ID from remote_hosts_list (supports Cloud Agent and pinned SSH projects)"),
                 "prompt" to stringProp("Task prompt for remote agy"),
-                "background" to buildJsonObject { put("type", "boolean"); put("description", "Run detached via agy server on host") },
-                required = listOf("host_id", "workspace_path", "prompt"),
+                "background" to buildJsonObject { put("type", "boolean"); put("description", "Run detached via agy server on SSH host") },
+                required = listOf("prompt"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "remote_tasks_list",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "List delegated and recent remote Project Mode conversations across SSH hosts and Cloud Agents with their live status.",
+            inputSchema = objectSchema(
+                "limit" to buildJsonObject { put("type", "integer"); put("description", "Max tasks to return (default 10, max 50)") },
+                "parent_conversation_id" to stringProp("Optional parent Assistant conversation ID to filter child handoffs"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "remote_task_status",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Inspect a remote task's live status, latest reply or error, pending approval prompt, and changed-file summary by conversation_id.",
+            inputSchema = objectSchema(
+                "conversation_id" to stringProp("Remote conversation ID from dispatch_remote_task or remote_tasks_list"),
+                required = listOf("conversation_id"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "remote_task_followup",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = true,
+            description = "Send a follow-up prompt to an existing remote SSH or Cloud Agent conversation by conversation_id (requires user approval).",
+            inputSchema = objectSchema(
+                "conversation_id" to stringProp("Existing remote conversation ID from dispatch_remote_task or remote_tasks_list"),
+                "prompt" to stringProp("Follow-up instructions for the remote agent"),
+                "background" to buildJsonObject { put("type", "boolean"); put("description", "Run detached via agy server on SSH host") },
+                required = listOf("conversation_id", "prompt"),
             ),
         ),
         // Tier 3: Optional Accessibility Automation (OFF by default)
@@ -400,15 +452,46 @@ class PhoneToolRegistry(
                 }
                 "remote_hosts_list" -> PhoneToolResult(backend.remoteHostsList())
                 "dispatch_remote_task" -> {
-                    val hostId = args.reqString("host_id")
-                    val workspacePath = args.reqString("workspace_path")
+                    val hostId = args.optString("host_id").trim().takeIf { it.isNotEmpty() }
+                    val workspacePath = args.optString("workspace_path").trim().takeIf { it.isNotEmpty() }
+                    val projectId = args.optString("project_id").trim().takeIf { it.isNotEmpty() }
                     val prompt = args.reqString("prompt")
                     val background = args["background"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
-                    val summary = "Host: $hostId\nWorkspace: $workspacePath\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
+                    if (projectId == null && (hostId == null || workspacePath == null)) {
+                        return PhoneToolResult(
+                            "Provide either project_id or both host_id and workspace_path.",
+                            isError = true,
+                        )
+                    }
+                    val targetSummary = if (projectId != null) {
+                        "Project: $projectId"
+                    } else {
+                        "Host: $hostId\nWorkspace: $workspacePath"
+                    }
+                    val summary = "$targetSummary\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
                     if (!approve("dispatch_remote_task", "Start remote project task", summary, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, prompt, background))
+                    PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background))
+                }
+                "remote_tasks_list" -> {
+                    val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 50)
+                    val parentId = args.optString("parent_conversation_id").trim().takeIf { it.isNotEmpty() }
+                    PhoneToolResult(backend.remoteTasksList(limit, parentId))
+                }
+                "remote_task_status" -> {
+                    val conversationId = args.reqString("conversation_id")
+                    PhoneToolResult(backend.remoteTaskStatus(conversationId))
+                }
+                "remote_task_followup" -> {
+                    val conversationId = args.reqString("conversation_id")
+                    val prompt = args.reqString("prompt")
+                    val background = args["background"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                    val summary = "Conversation: $conversationId\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
+                    if (!approve("remote_task_followup", "Follow up on remote task", summary, args)) {
+                        return denied()
+                    }
+                    PhoneToolResult(backend.remoteTaskFollowup(conversationId, prompt, background))
                 }
                 "screen_read_tree" -> {
                     val maxNodes = (args["max_nodes"]?.jsonPrimitive?.intOrNull ?: 80).coerceIn(1, 200)
@@ -654,8 +737,11 @@ class PhoneToolRegistry(
             "intent_compose_email" -> "Draft email"
             "intent_compose_sms" -> "Draft text message"
             "notification_post" -> "Post notification"
-            "remote_hosts_list" -> "List remote hosts"
+            "remote_hosts_list" -> "List remote hosts & cloud projects"
             "dispatch_remote_task" -> "Start remote project task"
+            "remote_tasks_list" -> "List remote tasks"
+            "remote_task_status" -> "Check remote task status"
+            "remote_task_followup" -> "Follow up on remote task"
             "screen_read_tree" -> "Read screen layout"
             "screen_tap" -> "Tap on screen"
             "screen_type" -> "Type into screen field"

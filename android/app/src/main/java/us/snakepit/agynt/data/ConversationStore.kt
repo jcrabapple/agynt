@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -782,9 +783,13 @@ class ConversationStore(
         is TimelineItem.ThoughtBlock -> item.text
         is TimelineItem.ToolCallBlock -> listOf(item.title, item.detail).filter { it.isNotBlank() }.joinToString(" ")
         is TimelineItem.SystemNotice -> item.message
-        is TimelineItem.HandoffCard -> listOf(item.hostLabel, item.workspacePath, item.promptPreview)
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
+        is TimelineItem.HandoffCard -> listOfNotNull(
+            item.hostLabel,
+            item.workspacePath,
+            item.promptPreview,
+            item.outcomeSummary,
+            item.errorMessage,
+        ).filter { it.isNotBlank() }.joinToString(" ")
     }
 
     private fun rolePriority(role: String): Int = when (role) {
@@ -854,6 +859,33 @@ class ConversationStore(
             persistedMessageHashes[conversationId] = fingerprints
         }
         out
+    }
+
+    fun updateHandoffCard(
+        parentConversationId: String,
+        targetConversationId: String,
+        transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
+    ): Boolean = synchronized(lock) {
+        val items = loadMessages(parentConversationId)
+        var changed = false
+        val updated = items.map { item ->
+            if (item is TimelineItem.HandoffCard && item.targetConversationId == targetConversationId) {
+                val next = transform(item)
+                if (next != item) changed = true
+                next
+            } else {
+                item
+            }
+        }
+        if (changed) {
+            syncMessages(parentConversationId, updated)
+        }
+        changed
+    }
+
+    fun appendMessage(conversationId: String, item: TimelineItem) = synchronized(lock) {
+        val items = loadMessages(conversationId)
+        syncMessages(conversationId, items + item)
     }
 
     fun saveDraft(
@@ -1006,7 +1038,21 @@ class ConversationStore(
                 mixString(item.workspacePath)
                 mixString(item.promptPreview)
                 mixString(item.status)
-                MessageRowFingerprint(h1, h2, item.promptPreview.length, item.status.length, bodyHash, bodyLen, ftsRowId)
+                mixString(item.targetType)
+                mixString(item.outcomeSummary.orEmpty())
+                mixString(item.errorMessage.orEmpty())
+                mixString(item.changedFilesCount.toString())
+                mixString(item.pendingApprovalId.orEmpty())
+                mixString(item.pendingApprovalTitle.orEmpty())
+                MessageRowFingerprint(
+                    h1,
+                    h2,
+                    item.promptPreview.length + item.outcomeSummary.orEmpty().length + item.errorMessage.orEmpty().length,
+                    item.status.length + item.changedFilesCount + item.pendingApprovalId.orEmpty().length,
+                    bodyHash,
+                    bodyLen,
+                    ftsRowId,
+                )
             }
         }
     }
@@ -1073,6 +1119,12 @@ class ConversationStore(
                 put("hostLabel", item.hostLabel)
                 put("workspacePath", item.workspacePath)
                 put("status", item.status)
+                put("targetType", item.targetType)
+                item.outcomeSummary?.let { put("outcomeSummary", it) }
+                item.errorMessage?.let { put("errorMessage", it) }
+                if (item.changedFilesCount > 0) put("changedFilesCount", item.changedFilesCount)
+                item.pendingApprovalId?.let { put("pendingApprovalId", it) }
+                item.pendingApprovalTitle?.let { put("pendingApprovalTitle", it) }
             },
         )
     }
@@ -1112,6 +1164,12 @@ class ConversationStore(
                 workspacePath = meta["workspacePath"]?.jsonPrimitive?.contentOrNull ?: "~",
                 promptPreview = content,
                 status = meta["status"]?.jsonPrimitive?.contentOrNull ?: "started",
+                targetType = meta["targetType"]?.jsonPrimitive?.contentOrNull ?: TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
+                outcomeSummary = meta["outcomeSummary"]?.jsonPrimitive?.contentOrNull,
+                errorMessage = meta["errorMessage"]?.jsonPrimitive?.contentOrNull,
+                changedFilesCount = meta["changedFilesCount"]?.jsonPrimitive?.intOrNull ?: 0,
+                pendingApprovalId = meta["pendingApprovalId"]?.jsonPrimitive?.contentOrNull,
+                pendingApprovalTitle = meta["pendingApprovalTitle"]?.jsonPrimitive?.contentOrNull,
             )
             else -> TimelineItem.SystemNotice(
                 id = id,

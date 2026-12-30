@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxRecord
@@ -35,8 +36,35 @@ class AndroidPhoneToolBackend(
     private val reminderStore: ReminderStore,
     private val shareInboxStore: ShareInboxStore,
     private val remoteHostStore: RemoteHostStore,
-    private val onDispatchRemoteTask: (hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String,
+    private val onDispatchRemoteTask: (hostId: String?, workspacePath: String?, projectId: String?, prompt: String, background: Boolean) -> String,
+    private val onRemoteTasksList: (limit: Int, parentConversationId: String?) -> String = { _, _ -> "No remote tasks." },
+    private val onRemoteTaskStatus: (conversationId: String) -> String = { id -> "Unknown remote task: $id" },
+    private val onRemoteTaskFollowup: (conversationId: String, prompt: String, background: Boolean) -> String = { _, _, _ ->
+        throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
+    },
 ) : PhoneToolBackend {
+    constructor(
+        context: Context,
+        workspaceManager: AssistantWorkspaceManager,
+        reminderStore: ReminderStore,
+        shareInboxStore: ShareInboxStore,
+        remoteHostStore: RemoteHostStore,
+        onDispatchRemoteTask: (hostId: String, workspacePath: String, prompt: String, background: Boolean) -> String,
+    ) : this(
+        context = context,
+        workspaceManager = workspaceManager,
+        reminderStore = reminderStore,
+        shareInboxStore = shareInboxStore,
+        remoteHostStore = remoteHostStore,
+        onDispatchRemoteTask = { hostId, workspacePath, _, prompt, background ->
+            onDispatchRemoteTask(
+                hostId ?: throw IllegalArgumentException("Missing host_id"),
+                workspacePath ?: "~",
+                prompt,
+                background,
+            )
+        },
+    )
 
     override fun deviceStatus(): String {
         val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -227,33 +255,94 @@ class AndroidPhoneToolBackend(
 
     override fun remoteHostsList(): String {
         val hosts = remoteHostStore.listHosts()
-        if (hosts.isEmpty()) return "No remote SSH hosts configured yet. The user can add one in the Projects tab."
-        val projectsByHost = remoteHostStore.listProjectsGroupedByHost()
-        return hosts.joinToString("\n\n") { h ->
-            val projects = projectsByHost[h.hostId].orEmpty()
-            buildString {
-                appendLine("host_id: ${h.hostId}")
-                appendLine("label: ${h.label}")
-                appendLine("target: ${h.username}@${h.hostname}:${h.port}")
-                appendLine("default_workspace: ${h.defaultWorkspace}")
-                h.agyVersion?.let { appendLine("agy_version: $it") }
-                if (projects.isNotEmpty()) {
-                    appendLine("pinned_projects: " + projects.joinToString(", ") { "${it.label} (${it.workspacePath})" })
-                }
-            }.trimEnd()
+        val allProjects = remoteHostStore.listProjects()
+        val projectsByHost = allProjects
+            .filter { it.hostId != null }
+            .groupBy { it.hostId!! }
+        val cloudProjects = allProjects.filter {
+            it.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT && it.hostId == null
         }
+        if (hosts.isEmpty() && cloudProjects.isEmpty()) {
+            return "No remote SSH hosts or Cloud Agent projects configured yet. The user can add one in the Projects tab."
+        }
+        val sections = mutableListOf<String>()
+        hosts.forEach { h ->
+            val projects = projectsByHost[h.hostId].orEmpty()
+            sections.add(
+                buildString {
+                    appendLine("host_id: ${h.hostId}")
+                    appendLine("label: ${h.label}")
+                    appendLine("target: ${h.username}@${h.hostname}:${h.port}")
+                    appendLine("default_workspace: ${h.defaultWorkspace}")
+                    h.agyVersion?.let { appendLine("agy_version: $it") }
+                    if (projects.isNotEmpty()) {
+                        appendLine("pinned_projects: " + projects.joinToString(", ") { "${it.label} (${it.workspacePath})" })
+                    }
+                }.trimEnd(),
+            )
+        }
+        cloudProjects.forEach { p ->
+            sections.add(
+                buildString {
+                    appendLine("target_type: ${PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT}")
+                    appendLine("project_id: ${p.projectId}")
+                    appendLine("label: ${p.label}")
+                    appendLine("workspace_path: ${p.workspacePath.ifBlank { "default" }}")
+                }.trimEnd(),
+            )
+        }
+        return sections.joinToString("\n\n")
     }
 
     override fun dispatchRemoteTask(
-        hostId: String,
-        workspacePath: String,
+        hostId: String?,
+        workspacePath: String?,
+        projectId: String?,
         prompt: String,
         background: Boolean,
     ): String {
-        remoteHostStore.getHost(hostId)
-            ?: throw IllegalArgumentException("Unknown remote host_id: $hostId")
-        return onDispatchRemoteTask(hostId, workspacePath, prompt, background)
+        val cleanProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanProjectId != null) {
+            val project = remoteHostStore.getProject(cleanProjectId)
+                ?: throw IllegalArgumentException("Unknown project_id: $cleanProjectId")
+            if (project.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH) {
+                val resolvedHostId = project.hostId
+                    ?: throw IllegalArgumentException("Pinned SSH project '$cleanProjectId' is missing host_id.")
+                remoteHostStore.getHost(resolvedHostId)
+                    ?: throw IllegalArgumentException("Unknown remote host_id: $resolvedHostId")
+                return onDispatchRemoteTask(
+                    resolvedHostId,
+                    workspacePath?.trim()?.takeIf { it.isNotEmpty() } ?: project.workspacePath,
+                    cleanProjectId,
+                    prompt,
+                    background,
+                )
+            }
+            return onDispatchRemoteTask(
+                null,
+                project.workspacePath.ifBlank { "default" },
+                cleanProjectId,
+                prompt,
+                false,
+            )
+        }
+        val cleanHostId = hostId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalArgumentException("Provide either project_id or host_id with workspace_path.")
+        val cleanWorkspace = workspacePath?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalArgumentException("Missing required workspace_path for SSH host_id: $cleanHostId")
+        remoteHostStore.getHost(cleanHostId)
+            ?: throw IllegalArgumentException("Unknown remote host_id: $cleanHostId")
+        return onDispatchRemoteTask(cleanHostId, cleanWorkspace, null, prompt, background)
     }
+
+    override fun remoteTasksList(limit: Int, parentConversationId: String?): String =
+        onRemoteTasksList(limit, parentConversationId)
+
+    override fun remoteTaskStatus(conversationId: String): String =
+        onRemoteTaskStatus(conversationId)
+
+    override fun remoteTaskFollowup(conversationId: String, prompt: String, background: Boolean): String =
+        onRemoteTaskFollowup(conversationId, prompt, background)
 
     override fun screenReadTree(maxNodes: Int): String =
         requireAccessibilityService().readScreenTree(maxNodes).formattedTree

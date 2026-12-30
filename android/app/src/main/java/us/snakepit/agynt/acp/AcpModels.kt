@@ -132,7 +132,18 @@ sealed interface TimelineItem {
         val workspacePath: String,
         val promptPreview: String,
         val status: String = "started",
-    ) : TimelineItem
+        val targetType: String = TARGET_REMOTE_SSH,
+        val outcomeSummary: String? = null,
+        val errorMessage: String? = null,
+        val changedFilesCount: Int = 0,
+        val pendingApprovalId: String? = null,
+        val pendingApprovalTitle: String? = null,
+    ) : TimelineItem {
+        companion object {
+            const val TARGET_REMOTE_SSH = "remote_ssh"
+            const val TARGET_CLOUD_REMOTE_AGENT = "cloud_remote_agent"
+        }
+    }
 }
 
 enum class PermissionDecision {

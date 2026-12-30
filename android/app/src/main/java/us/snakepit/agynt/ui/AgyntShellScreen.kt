@@ -41,6 +41,7 @@ import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.ChatModeFilter
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationSearchHit
@@ -353,6 +354,8 @@ private fun ChatConsoleRoute(
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
+    val activeParentConversationId by vm.activeParentConversationId.collectAsState()
+    val activeParentConversationTitle by vm.activeParentConversationTitle.collectAsState()
     val projectMemoryEnabled by vm.projectMemoryEnabled.collectAsState()
     val projectMemoryAvailableFiles by vm.projectMemoryAvailableFiles.collectAsState()
     val projectMemorySelectedFiles by vm.projectMemorySelectedFiles.collectAsState()
@@ -380,6 +383,17 @@ private fun ChatConsoleRoute(
             vm.onDraftChange("$current$prefix@$filePath ")
         }
     }
+    val onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = remember(vm) {
+        { card ->
+            val current = vm.activeDraft.value.trim()
+            val prefix = "Follow up on ${card.hostLabel} (${card.targetConversationId}): "
+            if (current.isEmpty()) {
+                vm.onDraftChange(prefix)
+            } else if (!current.contains(card.targetConversationId)) {
+                vm.onDraftChange("$prefix$current")
+            }
+        }
+    }
 
     ChatConsoleScreenContent(
         bootstrapState = bootstrapState,
@@ -389,6 +403,8 @@ private fun ChatConsoleRoute(
         projectHostLabel = activeHostLabel,
         projectWorkspacePath = activeWorkspacePath,
         projectAttachMode = activeAttachMode,
+        parentConversationId = activeParentConversationId,
+        parentConversationTitle = activeParentConversationTitle,
         isReconnecting = isReconnecting,
         runtimeAwake = runtimeAwake,
         bootstrapLogs = bootstrapLogs,
@@ -440,6 +456,8 @@ private fun ChatConsoleRoute(
         onFetchRemoteFiles = vm::fetchRemoteFiles,
         onSelectConfigOption = vm::selectConfigOption,
         onResolvePermission = vm::resolvePermission,
+        onResolveHandoffPermission = vm::resolveHandoffPermission,
+        onFollowUpHandoff = onFollowUpHandoff,
         onResolveQuestion = vm::resolveQuestion,
         onResolveActionGuard = vm::resolveActionGuard,
         onStopVoiceMode = vm::stopVoiceMode,
