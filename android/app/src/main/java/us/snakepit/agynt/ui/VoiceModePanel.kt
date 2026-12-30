@@ -54,12 +54,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -114,7 +118,7 @@ fun VoiceRecoveryBanner(
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
-                contentDescription = "Dismiss",
+                contentDescription = stringResource(R.string.action_dismiss),
                 tint = colors.inkSecondary,
                 modifier = Modifier.size(16.dp),
             )
@@ -199,6 +203,8 @@ fun VoiceModeCallPanel(
                     )
                 }
                 Column {
+                    val voiceStatusLabel = resolveVoiceStatusLabel(voiceState)
+                    val isAlertStatus = voiceState.errorMessage != null || voiceState.micMuted || voiceState.isRetryPaused
                     Text(
                         text = speakerLabel,
                         style = MaterialTheme.typography.labelLarge,
@@ -207,9 +213,11 @@ fun VoiceModeCallPanel(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = formatVoiceElapsed(voiceState.elapsedSeconds),
+                        text = "${formatVoiceElapsed(voiceState.elapsedSeconds)} · $voiceStatusLabel",
                         style = AgyntTextStyles.monoMicro,
-                        color = colors.inkMuted,
+                        color = if (isAlertStatus) colors.signalCrimson else colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -217,7 +225,9 @@ fun VoiceModeCallPanel(
             if (voiceState.minimized) {
                 VoiceControlCircle(
                     icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = if (voiceState.micMuted) "Unmute microphone" else "Mute microphone",
+                    contentDescription = stringResource(
+                        if (voiceState.micMuted) R.string.voice_unmute_mic else R.string.voice_mute_mic,
+                    ),
                     tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
                     containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
                     onClick = onToggleMicMuted,
@@ -232,9 +242,14 @@ fun VoiceModeCallPanel(
                 onClick = onToggleMinimized,
             )
 
+            val endCallLabel = stringResource(R.string.voice_end_call)
             Box(
                 modifier = Modifier
                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = endCallLabel
+                    }
                     .clickable(onClick = onEndCall),
                 contentAlignment = Alignment.Center,
             ) {
@@ -248,7 +263,7 @@ fun VoiceModeCallPanel(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.CallEnd,
-                        contentDescription = "End voice mode",
+                        contentDescription = null,
                         tint = colors.inkInverse,
                         modifier = Modifier.size(16.dp),
                     )
@@ -367,7 +382,9 @@ fun VoiceModeCallPanel(
             ) {
                 VoiceControlCircle(
                     icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = if (voiceState.micMuted) "Unmute microphone" else "Mute microphone",
+                    contentDescription = stringResource(
+                        if (voiceState.micMuted) R.string.voice_unmute_mic else R.string.voice_mute_mic,
+                    ),
                     tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
                     containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
                     onClick = onToggleMicMuted,
@@ -375,7 +392,9 @@ fun VoiceModeCallPanel(
 
                 VoiceControlCircle(
                     icon = if (voiceState.agentMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                    contentDescription = if (voiceState.agentMuted) "Unmute Agynt" else "Mute Agynt",
+                    contentDescription = stringResource(
+                        if (voiceState.agentMuted) R.string.voice_unmute_agent else R.string.voice_mute_agent,
+                    ),
                     tint = if (voiceState.agentMuted) colors.signalAmber else colors.inkPrimary,
                     containerColor = if (voiceState.agentMuted) colors.signalAmberDim else colors.stratumRaised,
                     onClick = onToggleAgentMuted,
@@ -411,7 +430,7 @@ fun VoiceModeCallPanel(
 
                 VoiceControlCircle(
                     icon = Icons.Rounded.RecordVoiceOver,
-                    contentDescription = "Choose voice",
+                    contentDescription = stringResource(R.string.voice_choose_voice),
                     tint = colors.inkSecondary,
                     containerColor = colors.stratumRaised,
                     onClick = onOpenVoicePicker,
@@ -442,7 +461,7 @@ private fun VoiceInterruptButton(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "Tap to interrupt",
+            text = stringResource(R.string.voice_tap_to_interrupt),
             style = MaterialTheme.typography.labelLarge,
             color = colors.signalSky,
         )
@@ -470,7 +489,7 @@ private fun VoiceInlineRetryButton(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "Retry",
+            text = stringResource(R.string.action_retry),
             style = MaterialTheme.typography.labelLarge,
             color = colors.signalCrimson,
         )
@@ -503,7 +522,7 @@ private fun VoiceInlineRetryRow(
             onClick = onRetry,
             modifier = Modifier.heightIn(min = 48.dp),
         ) {
-            Text("Retry", color = colors.signalCrimson)
+            Text(stringResource(R.string.action_retry), color = colors.signalCrimson)
         }
     }
 }
@@ -520,6 +539,10 @@ private fun VoiceControlCircle(
         modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                this.contentDescription = contentDescription
+            }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -532,7 +555,7 @@ private fun VoiceControlCircle(
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = contentDescription,
+                contentDescription = null,
                 tint = tint,
                 modifier = Modifier.size(18.dp),
             )
@@ -568,7 +591,12 @@ fun VoicePickerSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Choose Agynt's voice", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                Text(
+                    text = stringResource(R.string.voice_sheet_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
                 Text(
                     text = "Tap a voice to preview and apply immediately.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -601,6 +629,9 @@ fun VoicePickerSheet(
                                     if (selected) colors.signalSky else colors.hairline,
                                     AgyntShapes.compactRow,
                                 )
+                                .semantics(mergeDescendants = true) {
+                                    this.selected = selected
+                                }
                                 .clickable { onSelectVoice(opt.id) }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -623,7 +654,7 @@ fun VoicePickerSheet(
                             if (selected) {
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
-                                    contentDescription = "Selected",
+                                    contentDescription = null,
                                     tint = colors.signalSky,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -641,4 +672,16 @@ internal fun formatVoiceElapsed(totalSeconds: Long): String {
     val mins = totalSeconds / 60L
     val secs = totalSeconds % 60L
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+internal fun resolveVoiceStatusLabel(voiceState: VoiceModeUiState): String = when {
+    voiceState.errorMessage != null -> "Error"
+    voiceState.isRetryPaused -> "Paused"
+    voiceState.micMuted -> "Muted"
+    voiceState.phase == VoiceModePhase.CONNECTING -> "Connecting"
+    voiceState.phase == VoiceModePhase.SPEAKING -> "Speaking"
+    voiceState.phase == VoiceModePhase.PROCESSING -> "Thinking"
+    voiceState.phase == VoiceModePhase.LISTENING && voiceState.partialTranscript.isNotBlank() -> "Hearing you"
+    voiceState.phase == VoiceModePhase.LISTENING -> "Listening"
+    else -> "Ready"
 }
