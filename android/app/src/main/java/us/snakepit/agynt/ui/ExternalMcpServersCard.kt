@@ -64,8 +64,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.mcp.McpConfigRegistrar
@@ -266,12 +270,13 @@ fun ExternalMcpServersCard(
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                 Text(
-                    text = "External MCP Servers",
+                    text = stringResource(R.string.mcp_servers_title),
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
-                    text = "Keystore-encrypted · mirrored (0600) while enabled",
+                    text = stringResource(R.string.mcp_servers_subtitle),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkMuted,
                 )
@@ -280,7 +285,7 @@ fun ExternalMcpServersCard(
                 onClick = { showImportSheet = true },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("Import JSON", color = colors.signalSky)
+                Text(stringResource(R.string.mcp_import_json), color = colors.signalSky)
             }
         }
 
@@ -345,7 +350,7 @@ fun ExternalMcpServersCard(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "Config changed — reload runtime to apply",
+                        text = stringResource(R.string.mcp_reload_required),
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.inkPrimary,
                     )
@@ -354,7 +359,7 @@ fun ExternalMcpServersCard(
                     onClick = onReloadRuntime,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Reload", color = colors.signalCrimson)
+                    Text(stringResource(R.string.mcp_reload_action), color = colors.signalCrimson)
                 }
             }
         }
@@ -375,7 +380,7 @@ fun ExternalMcpServersCard(
         ) {
             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Add MCP Server")
+            Text(stringResource(R.string.mcp_add_server))
         }
     }
 
@@ -656,6 +661,7 @@ private fun McpServerEditorSheet(
                 text = if (existing == null) "Add External MCP Server" else "Edit MCP Server",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
 
             val showNameError = (nameTouched || attemptedSubmit || McpConfigRegistrar.isReservedServerName(name)) &&
@@ -683,6 +689,7 @@ private fun McpServerEditorSheet(
                     text = "Transport",
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -878,7 +885,7 @@ private fun McpServerEditorSheet(
             ) {
                 Text(
                     when {
-                        isSaving -> "Saving..."
+                        isSaving -> stringResource(R.string.action_saving)
                         existing == null -> "Save Server"
                         else -> "Save Changes"
                     },
@@ -899,7 +906,7 @@ private fun McpServerEditorSheet(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("Delete Server", color = colors.signalCrimson)
+                    Text(stringResource(R.string.delete_mcp_server_action), color = colors.signalCrimson)
                 }
             }
 
@@ -911,10 +918,10 @@ private fun McpServerEditorSheet(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete MCP server?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.delete_mcp_server_title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Remove \"${existing.name}\" and delete its Keystore-encrypted credentials.",
+                    "Remove \"${existing.name}\", delete its Keystore-encrypted credentials, and omit it from runtime mcp_config.json.",
                     color = colors.inkSecondary,
                 )
             },
@@ -926,7 +933,7 @@ private fun McpServerEditorSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -934,7 +941,7 @@ private fun McpServerEditorSheet(
                     onClick = { showDeleteConfirm = false },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -961,7 +968,9 @@ private fun SecretKeyValueEditorSection(
                 text = title,
                 style = MaterialTheme.typography.labelLarge,
                 color = colors.inkPrimary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { heading() },
             )
             TextButton(
                 onClick = { rows.add(SecretKeyValueRow()) },
@@ -996,7 +1005,10 @@ private fun SecretKeyValueEditorSection(
                     label = { Text(valueLabel) },
                     textObfuscationMode = if (row.revealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                     trailingIcon = {
-                        IconButton(onClick = { rows[idx] = row.copy(revealed = !row.revealed) }) {
+                        IconButton(
+                            onClick = { rows[idx] = row.copy(revealed = !row.revealed) },
+                            modifier = Modifier.size(48.dp),
+                        ) {
                             Icon(
                                 imageVector = if (row.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                 contentDescription = if (row.revealed) "Hide value" else "Reveal value",
@@ -1005,10 +1017,13 @@ private fun SecretKeyValueEditorSection(
                     },
                     modifier = Modifier.weight(0.58f),
                 )
-                IconButton(onClick = {
-                    rows.removeAt(idx)
-                    onMutated()
-                }) {
+                IconButton(
+                    onClick = {
+                        rows.removeAt(idx)
+                        onMutated()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Delete,
                         contentDescription = "Remove",
@@ -1054,9 +1069,10 @@ private fun McpJsonImportSheet(
                 text = "Import MCP Servers JSON",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
-                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secrets are encrypted in Android Keystore and mirrored (0600) to agy's runtime mcp_config.json only while a server is enabled.",
+                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secrets are encrypted in Android Keystore and mirrored (0600) to agy's runtime mcp_config.json only while enabled (omitted when disabled or deleted).",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.inkSecondary,
             )
@@ -1114,6 +1130,7 @@ private fun McpJsonImportSheet(
                             text = "Preview (${parsedResult.servers.size} server${if (parsedResult.servers.size == 1) "" else "s"})",
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
                         )
                         if (stdioWarning != null) {
                             Row(
@@ -1128,7 +1145,7 @@ private fun McpJsonImportSheet(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.WarningAmber,
-                                    contentDescription = "Warning",
+                                    contentDescription = null,
                                     tint = colors.signalAmber,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -1177,7 +1194,7 @@ private fun McpJsonImportSheet(
                                 }
                                 if (srv.secretCount > 0) {
                                     Text(
-                                        text = "${srv.secretCount} secret field(s) will be encrypted in Keystore",
+                                        text = "${srv.secretCount} secret field(s) encrypted in Keystore · mirrored (0600) while enabled",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.signalEmerald,
                                     )

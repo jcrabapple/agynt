@@ -7,8 +7,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -61,11 +64,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
@@ -173,7 +180,7 @@ private fun formatRunTimestamp(iso: String): String {
     }.getOrElse { iso.take(16).replace('T', ' ') }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RoutineEditorSheet(
     editingRoutine: RoutineRecord?,
@@ -329,6 +336,7 @@ fun RoutineEditorSheet(
                     text = if (editingRoutine != null) "Edit Routine" else "New Routine",
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 if (editingRoutine != null) {
                     TextButton(
@@ -431,9 +439,10 @@ fun RoutineEditorSheet(
                 // Schedule section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Schedule",
+                        text = stringResource(R.string.routine_schedule_heading),
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.inkSecondary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     // 4-option segmented pill selector
                     Row(
@@ -468,47 +477,15 @@ fun RoutineEditorSheet(
                         }
                     }
 
-                    // 7 circular weekday chips for Custom days
+                    // 7 circular weekday chips for Custom days (>= 48dp touch target on all widths)
                     AnimatedVisibility(visible = frequency == ScheduleFrequencyTab.CUSTOM_DAYS) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            weekdayShortLetters.forEach { (day, letter) ->
-                                val isSelected = day in selectedDays
-                                val dayLabel = day.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .padding(2.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) colors.signalEmeraldDim else colors.stratumRaised)
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (isSelected) colors.signalEmerald else colors.hairline,
-                                            shape = CircleShape,
-                                        )
-                                        .semantics { contentDescription = dayLabel }
-                                        .toggleable(
-                                            value = isSelected,
-                                            role = Role.Checkbox,
-                                            onValueChange = { checked ->
-                                                val updated = if (checked) selectedDays + day else selectedDays - day
-                                                selectedDaysRaw = updated.joinToString(",") { it.name }
-                                            },
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = letter,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (isSelected) colors.signalEmerald else colors.inkSecondary,
-                                    )
-                                }
-                            }
-                        }
+                        RoutineWeekdaySelectorRow(
+                            selectedDays = selectedDays,
+                            onToggleDay = { day, checked ->
+                                val updated = if (checked) selectedDays + day else selectedDays - day
+                                selectedDaysRaw = updated.joinToString(",") { it.name }
+                            },
+                        )
                     }
 
                     // Time selector OR interval stepper + live Next run preview
@@ -555,12 +532,17 @@ fun RoutineEditorSheet(
                                 }
                             }
                         } else {
+                            val formattedTime = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute)
                             Row(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
                                     .background(colors.stratumRaised)
-                                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                    .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
+                                    .semantics(mergeDescendants = true) {
+                                        role = Role.Button
+                                        contentDescription = "Pick run time: $formattedTime"
+                                    }
                                     .clickable { showTimePicker = true }
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -568,12 +550,12 @@ fun RoutineEditorSheet(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Schedule,
-                                    contentDescription = "Pick run time",
+                                    contentDescription = null,
                                     tint = colors.signalSky,
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute),
+                                    text = formattedTime,
                                     style = AgyntTextStyles.monoCode,
                                     color = colors.inkPrimary,
                                 )
@@ -599,9 +581,10 @@ fun RoutineEditorSheet(
                 // Run target section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Run target",
+                        text = stringResource(R.string.routine_run_target_heading),
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.inkSecondary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     val targetEntries = remember(sshProjects) {
                         buildList<PinnedProjectRecord?> {
@@ -671,9 +654,10 @@ fun RoutineEditorSheet(
                 // Delivery & constraints section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Delivery & constraints",
+                        text = stringResource(R.string.routine_constraints_heading),
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.inkSecondary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -790,7 +774,10 @@ fun RoutineEditorSheet(
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
                 ) {
-                    Text(if (isSaving) "Saving..." else "Save Routine")
+                    Text(
+                        if (isSaving) stringResource(R.string.action_saving)
+                        else stringResource(R.string.routine_save_action),
+                    )
                 }
             }
         }
@@ -816,7 +803,7 @@ fun RoutineEditorSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("OK", color = colors.signalSky)
+                    Text(stringResource(R.string.action_ok), color = colors.signalSky)
                 }
             },
             dismissButton = {
@@ -824,10 +811,61 @@ fun RoutineEditorSheet(
                     onClick = { showTimePicker = false },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
+    }
+}
+
+internal const val ROUTINE_WEEKDAY_MIN_TARGET_DP = 48
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RoutineWeekdaySelectorRow(
+    selectedDays: Set<DayOfWeek>,
+    onToggleDay: (DayOfWeek, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        weekdayShortLetters.forEach { (day, letter) ->
+            val isSelected = day in selectedDays
+            val dayLabel = day.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(
+                        minWidth = ROUTINE_WEEKDAY_MIN_TARGET_DP.dp,
+                        minHeight = ROUTINE_WEEKDAY_MIN_TARGET_DP.dp,
+                    )
+                    .clip(CircleShape)
+                    .semantics { contentDescription = dayLabel }
+                    .toggleable(
+                        value = isSelected,
+                        role = Role.Checkbox,
+                        onValueChange = { checked -> onToggleDay(day, checked) },
+                    )
+                    .padding(2.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) colors.signalEmeraldDim else colors.stratumRaised)
+                    .border(
+                        width = 1.dp,
+                        color = if (isSelected) colors.signalEmerald else colors.controlOutline,
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = letter,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isSelected) colors.signalEmerald else colors.inkSecondary,
+                )
+            }
+        }
     }
 }
 
@@ -930,6 +968,7 @@ fun RoutineHistorySheet(
                         color = colors.inkPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = "Run History · ${runs.size} of 50 max",

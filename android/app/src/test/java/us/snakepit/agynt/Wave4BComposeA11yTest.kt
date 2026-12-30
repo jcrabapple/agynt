@@ -1,0 +1,618 @@
+package us.snakepit.agynt
+
+import android.app.Application
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.acp.TransportState
+import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.McpTransport
+import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.theme.wcagContrastRatio
+import us.snakepit.agynt.ui.CODE_FENCE_COPY_RESET_DELAY_MS
+import us.snakepit.agynt.ui.ChatComposerBar
+import us.snakepit.agynt.ui.ChatConsoleScreenContent
+import us.snakepit.agynt.ui.ChatDockPanel
+import us.snakepit.agynt.ui.ChatStatusSeverity
+import us.snakepit.agynt.ui.CodeFenceCard
+import us.snakepit.agynt.ui.ComposerLayoutMode
+import us.snakepit.agynt.ui.DiffUiState
+import us.snakepit.agynt.ui.ExternalMcpServersCard
+import us.snakepit.agynt.ui.MarkdownContent
+import us.snakepit.agynt.ui.ROUTINE_WEEKDAY_MIN_TARGET_DP
+import us.snakepit.agynt.ui.RoutineWeekdaySelectorRow
+import us.snakepit.agynt.ui.VoiceModeCallPanel
+import us.snakepit.agynt.ui.classifyChatStatusSeverity
+import us.snakepit.agynt.ui.computeChatDockLayoutPlan
+import us.snakepit.agynt.ui.computeChatDockMaxHeightDp
+import us.snakepit.agynt.ui.computeComposerInputWidthDp
+import us.snakepit.agynt.ui.formatLocalPersonaLabel
+import us.snakepit.agynt.ui.formatRemoteHeaderSubtitle
+import us.snakepit.agynt.ui.isNearTimelineBottom
+import us.snakepit.agynt.ui.launchCodeFenceCopyReset
+import us.snakepit.agynt.ui.resolveChatConnectionStatusLabel
+import us.snakepit.agynt.ui.resolveComposerLayoutMode
+import us.snakepit.agynt.ui.resolveVoiceStatusLabel
+import us.snakepit.agynt.ui.shouldAutoScrollOnTimelineUpdate
+import us.snakepit.agynt.ui.shouldShowJumpToLatestPill
+import us.snakepit.agynt.voice.VoiceModePhase
+import us.snakepit.agynt.voice.VoiceModeUiState
+import java.time.DayOfWeek
+import java.util.Locale
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(AgyntRobolectricTestRunner::class)
+@Config(application = AgyntApp::class, sdk = [34])
+class Wave4BComposeA11yTest {
+
+    private var app: AgyntApp? = null
+
+    @Before
+    fun setUp() {
+        app = ApplicationProvider.getApplicationContext<Application>() as? AgyntApp
+    }
+
+    @After
+    fun tearDown() {
+        app?.let { agyntApp ->
+            runBlocking { agyntApp.mcpInitJob.join() }
+            agyntApp.mcpServer.stop()
+        }
+    }
+
+    private fun collectSemanticsNodes(
+        activity: ComponentActivity,
+        mergingEnabled: Boolean = false,
+    ): List<SemanticsNode> {
+        val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content)
+        val composeView = findComposeView(contentRoot)
+            ?: error("Expected ComposeView inside activity content")
+        val rootForTest = (0 until composeView.childCount)
+            .map { composeView.getChildAt(it) }
+            .filterIsInstance<RootForTest>()
+            .firstOrNull()
+            ?: error("Expected RootForTest child inside ComposeView")
+        return rootForTest.semanticsOwner.getAllSemanticsNodes(mergingEnabled = mergingEnabled)
+    }
+
+    private fun findComposeView(group: ViewGroup): ComposeView? {
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is ComposeView) return child
+            if (child is ViewGroup) {
+                findComposeView(child)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun SemanticsNode.allTextAndContentDescriptions(): List<String> {
+        val out = mutableListOf<String>()
+        config.getOrNullCompat(SemanticsProperties.Text)?.forEach { out += it.text }
+        config.getOrNullCompat(SemanticsProperties.ContentDescription)?.let { out += it }
+        return out
+    }
+
+    private fun <T> androidx.compose.ui.semantics.SemanticsConfiguration.getOrNullCompat(
+        key: androidx.compose.ui.semantics.SemanticsPropertyKey<T>,
+    ): T? = if (contains(key)) get(key) else null
+
+    // --- UX-14: WCAG AA >= 3:1 non-text UI contrast on controlOutline / outline ---
+
+    @Test
+    fun controlOutlineAndMaterialOutlineMeetWcag3To1AcrossAllSurfaces() {
+        for (preset in AgyntThemePreset.entries) {
+            val colors = preset.colors()
+            val scheme = preset.materialColorScheme()
+            val surfaces = listOf(
+                "chassisVoid" to colors.chassisVoid,
+                "stratumWell" to colors.stratumWell,
+                "stratumBase" to colors.stratumBase,
+                "stratumRaised" to colors.stratumRaised,
+                "stratumElevated" to colors.stratumElevated,
+            )
+            for ((surfaceName, surfaceColor) in surfaces) {
+                val controlRatio = wcagContrastRatio(colors.controlOutline, surfaceColor)
+                val outlineRatio = wcagContrastRatio(scheme.outline, surfaceColor)
+                val hairlineStrongRatio = wcagContrastRatio(colors.hairlineStrong, surfaceColor)
+                println(
+                    "CONTRAST preset=${preset.storageValue} surface=$surfaceName " +
+                        "controlOutline=${"%.2f".format(Locale.US, controlRatio)}:1 " +
+                        "schemeOutline=${"%.2f".format(Locale.US, outlineRatio)}:1",
+                )
+                assertTrue(
+                    "${preset.storageValue} controlOutline vs $surfaceName was ${"%.2f".format(controlRatio)}:1 (< 3.0:1)",
+                    controlRatio >= 3.0,
+                )
+                assertTrue(
+                    "${preset.storageValue} scheme.outline vs $surfaceName was ${"%.2f".format(outlineRatio)}:1 (< 3.0:1)",
+                    outlineRatio >= 3.0,
+                )
+                assertTrue(
+                    "${preset.storageValue} hairlineStrong vs $surfaceName was ${"%.2f".format(hairlineStrongRatio)}:1 (< 3.0:1)",
+                    hairlineStrongRatio >= 3.0,
+                )
+            }
+        }
+    }
+
+    // --- HIGH-24: Dock height cap & panel prioritization ---
+
+    @Test
+    fun dockLayoutPlanCapsHeightAndPrioritizesBlockingApprovalsAndErrors() {
+        // Compact IME-open height (300dp): dock cap leaves >= 38% for transcript.
+        val compactCap = computeChatDockMaxHeightDp(300f)
+        assertTrue("Dock cap $compactCap must stay <= 186dp on 300dp body", compactCap <= 186f)
+        assertTrue("Transcript remaining ${300f - compactCap}dp must be >= 114dp", (300f - compactCap) >= 114f)
+
+        // Very tight height (240dp): transcript still gets >= 91dp.
+        val tightCap = computeChatDockMaxHeightDp(240f)
+        assertTrue("Transcript remaining ${240f - tightCap}dp must be >= 90dp", (240f - tightCap) >= 90f)
+
+        // Normal phone body (700dp): capped at <= 420dp.
+        val normalCap = computeChatDockMaxHeightDp(700f)
+        assertTrue("Normal dock cap $normalCap must be <= 420dp", normalCap <= 420f)
+
+        // Priority: ActionGuard > Permission > Question, plus Error & Recovery; secondary panels suppressed.
+        val plan = computeChatDockLayoutPlan(
+            availableBodyHeightDp = 320f,
+            hasActionGuard = true,
+            hasPermissionGate = true,
+            hasQuestionGate = true,
+            hasChatRecovery = true,
+            hasErrorStatus = true,
+            hasInfoStatus = true,
+            hasVoiceRecovery = true,
+            hasVoiceCallActive = false,
+            hasEditBanner = false,
+            hasQuoteBar = true,
+            hasSuggestedMemory = true,
+            hasProjectMemoryBar = true,
+        )
+        assertEquals(ChatDockPanel.ACTION_GUARD, plan.visiblePanels.first())
+        assertTrue(ChatDockPanel.CHAT_RECOVERY in plan.visiblePanels)
+        assertTrue(ChatDockPanel.ERROR_STATUS in plan.visiblePanels)
+        assertTrue(ChatDockPanel.PERMISSION_GATE in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.QUESTION_GATE in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.INFO_STATUS in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.SUGGESTED_MEMORY in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.PROJECT_MEMORY_BAR in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.VOICE_RECOVERY in plan.suppressedPanels)
+        assertTrue(ChatDockPanel.QUOTE_BAR in plan.suppressedPanels)
+    }
+
+    // --- UX-10: 320dp composer ergonomics & stable action slots ---
+
+    @Test
+    fun composerUsesTwoRowLayoutAt320dpAndKeepsVoiceSlotStableWhileTyping() {
+        // 320dp screen minus 24dp dock padding = 296dp container width.
+        val mode320 = resolveComposerLayoutMode(296f)
+        assertEquals(ComposerLayoutMode.TWO_ROW, mode320)
+        val inputWidth320 = computeComposerInputWidthDp(296f, mode320, actionButtonCount = 4)
+        assertTrue("Expected uncrushed >= 260dp input at 320dp screen, got $inputWidth320", inputWidth320 >= 260f)
+
+        // 390dp screen minus 24dp dock padding = 366dp container width.
+        val mode390 = resolveComposerLayoutMode(366f)
+        assertEquals(ComposerLayoutMode.SINGLE_ROW, mode390)
+        val inputWidth390 = computeComposerInputWidthDp(366f, mode390, actionButtonCount = 4)
+        assertTrue("Expected >= 130dp input at 390dp screen, got $inputWidth390", inputWidth390 >= 130f)
+
+        // Render ChatComposerBar at 320dp width with non-blank draft -> Voice Mode slot stays present!
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                Box(modifier = Modifier.width(296.dp)) {
+                    ChatComposerBar(
+                        draftText = "Typing a message on a 320dp phone",
+                        isStreaming = false,
+                        voiceActive = false,
+                        onDraftChange = {},
+                        onSendPrompt = {},
+                        onCancelTurn = {},
+                        onStartVoiceMode = {},
+                        onStopVoiceMode = {},
+                    )
+                }
+            }
+        }
+        ShadowLooper.idleMainLooper()
+
+        val nodes = collectSemanticsNodes(activity)
+        val descriptions = nodes.flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(descriptions.contains("Attachments and actions"))
+        assertTrue(descriptions.contains("Dictate"))
+        assertTrue("Voice Mode button must stay present while typing", descriptions.contains("Start Voice Mode"))
+        assertTrue(descriptions.contains("Send"))
+    }
+
+    // --- UX-18: Near-bottom auto-scroll predicate & Jump to latest pill ---
+
+    @Test
+    fun nearBottomPredicateAndJumpToLatestPillFollowScrollPosition() {
+        assertTrue(
+            isNearTimelineBottom(
+                totalItemsCount = 20,
+                lastVisibleItemIndex = 19,
+                lastVisibleItemBottomOffset = 820,
+                viewportEndOffset = 800,
+                canScrollForward = true,
+            ),
+        )
+        assertFalse(
+            isNearTimelineBottom(
+                totalItemsCount = 20,
+                lastVisibleItemIndex = 14,
+                lastVisibleItemBottomOffset = 800,
+                viewportEndOffset = 800,
+                canScrollForward = true,
+            ),
+        )
+        assertFalse(
+            isNearTimelineBottom(
+                totalItemsCount = 20,
+                lastVisibleItemIndex = 19,
+                lastVisibleItemBottomOffset = 1100,
+                viewportEndOffset = 800,
+                canScrollForward = true,
+            ),
+        )
+
+        assertFalse(
+            shouldAutoScrollOnTimelineUpdate(
+                hasEntries = true,
+                showFindBar = false,
+                hasPendingScrollTarget = false,
+                hasJumpedEntry = false,
+                wasNearBottom = false,
+            ),
+        )
+        assertTrue(
+            shouldAutoScrollOnTimelineUpdate(
+                hasEntries = true,
+                showFindBar = false,
+                hasPendingScrollTarget = false,
+                hasJumpedEntry = false,
+                wasNearBottom = true,
+            ),
+        )
+
+        assertTrue(
+            shouldShowJumpToLatestPill(
+                hasEntries = true,
+                showFindBar = false,
+                userScrolledAway = true,
+                isStreaming = true,
+                unseenEntriesCount = 0,
+            ),
+        )
+        assertFalse(
+            shouldShowJumpToLatestPill(
+                hasEntries = true,
+                showFindBar = false,
+                userScrolledAway = false,
+                isStreaming = true,
+                unseenEntriesCount = 3,
+            ),
+        )
+    }
+
+    // --- UX-19: Pinned error banners vs transient info updates ---
+
+    @Test
+    fun errorStatusBannersStayPinnedAndResistTransientClobbering() {
+        assertEquals(ChatStatusSeverity.PINNED_ERROR, classifyChatStatusSeverity("Export failed."))
+        assertEquals(ChatStatusSeverity.PINNED_ERROR, classifyChatStatusSeverity("SSH key not found in vault."))
+        assertEquals(ChatStatusSeverity.PINNED_ERROR, classifyChatStatusSeverity("Connection reset by peer"))
+        assertEquals(ChatStatusSeverity.PINNED_ERROR, classifyChatStatusSeverity("Saved note failed"))
+        assertEquals(ChatStatusSeverity.TRANSIENT_INFO, classifyChatStatusSeverity("Saved to MEMORY.md"))
+        assertEquals(ChatStatusSeverity.TRANSIENT_INFO, classifyChatStatusSeverity("Message deleted."))
+
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        var currentStatus: String? = "Export failed."
+        var clearedCount = 0
+
+        fun renderScreen() {
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    ChatConsoleScreenContent(
+                        bootstrapState = BootstrapState.Ready(
+                            agyVersion = "1.0.0",
+                            bootstrapElapsedMs = 100L,
+                        ),
+                        sessionState = SessionUiState(
+                            items = listOf(TimelineItem.UserMessage(id = "u1", text = "hi")),
+                        ),
+                        isProjectMode = false,
+                        isCloudMode = false,
+                        projectHostLabel = null,
+                        projectWorkspacePath = null,
+                        projectAttachMode = RemoteAttachMode.ACP_DIRECT,
+                        isReconnecting = false,
+                        runtimeAwake = true,
+                        bootstrapLogs = emptyList(),
+                        pendingActionGuard = PendingActionGuard(
+                            requestId = "g1",
+                            toolName = "screen_tap",
+                            headline = "Tap button",
+                            summary = "Tap Confirm",
+                            rawArgsJson = "{}",
+                            isSensitive = false,
+                        ),
+                        remoteDiffState = DiffUiState(),
+                        remoteFiles = emptyList(),
+                        remoteFilesLoading = false,
+                        voiceState = VoiceModeUiState(),
+                        voiceRecoveryBanner = null,
+                        conversationId = "c1",
+                        statusMessage = currentStatus,
+                        onClearStatusMessage = {
+                            clearedCount++
+                            currentStatus = null
+                        },
+                        onBack = {},
+                        onAppendFileMention = {},
+                        onNewChat = {},
+                        onOpenConversation = {},
+                        onReconnectRemote = {},
+                        onToggleAttachMode = {},
+                        onFetchRemoteDiff = {},
+                        onFetchRemoteFiles = {},
+                        onSelectConfigOption = { _, _ -> },
+                        onResolvePermission = { _, _, _ -> },
+                        onResolveQuestion = { _, _, _ -> },
+                        onResolveActionGuard = { _, _ -> },
+                        onStopVoiceMode = {},
+                        onToggleVoiceMicMuted = {},
+                        onToggleVoiceAgentMuted = {},
+                        onCycleVoiceSpeed = {},
+                        onSetVoiceMinimized = {},
+                        onSetShowVoicePicker = {},
+                        onSelectVoice = {},
+                        onInterruptVoiceSpeaking = {},
+                        onVoiceRecoveryAction = {},
+                        onDismissVoiceRecoveryBanner = {},
+                        onPruneBackups = {},
+                        onRunSystemDoctor = {},
+                        onBuildRedactedBundle = { "" },
+                        onSignOut = {},
+                        onOpenMind = {},
+                        composer = { _, _, _, _, _ -> },
+                    )
+                }
+            }
+            ShadowLooper.idleMainLooper()
+        }
+
+        renderScreen()
+        assertTrue("Expected error status to be latched and consumed", clearedCount >= 1)
+        val textsAfterError = collectSemanticsNodes(activity).flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Pinned error banner must remain visible", textsAfterError.contains("Export failed."))
+        assertTrue("Error severity label must be visible", textsAfterError.contains("Error"))
+
+        // Now deliver a transient status update -> pinned error must NOT be clobbered!
+        currentStatus = "Message deleted."
+        renderScreen()
+        val textsAfterTransient = collectSemanticsNodes(activity).flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(
+            "Transient status update must not clobber pinned error banner",
+            textsAfterTransient.contains("Export failed."),
+        )
+    }
+
+    // --- UX-26: CodeFence Copy reset timing & scope guard ---
+
+    @Test
+    fun codeFenceCopyFeedbackResetsAfter2sAndGuardsCancelledJobs() = runTest {
+        var copied = true
+        var job: Job? = null
+
+        job = launchCodeFenceCopyReset(scope = this, previousJob = job) {
+            copied = false
+        }
+        advanceTimeBy(CODE_FENCE_COPY_RESET_DELAY_MS - 1L)
+        runCurrent()
+        assertTrue("Must remain Copied prior to 2000ms", copied)
+
+        // Rapid second copy cancels previous timer and restarts 2000ms window.
+        job = launchCodeFenceCopyReset(scope = this, previousJob = job) {
+            copied = false
+        }
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertTrue("Second tap must not be prematurely reset by first timer", copied)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertFalse("Must reset to Copy after 2000ms from last copy", copied)
+
+        // Cancelled job must not invoke callback.
+        var resetCalledAfterCancel = false
+        val cancelledJob = launchCodeFenceCopyReset(scope = this, previousJob = null) {
+            resetCalledAfterCancel = true
+        }
+        cancelledJob.cancel()
+        advanceTimeBy(CODE_FENCE_COPY_RESET_DELAY_MS + 500L)
+        runCurrent()
+        assertFalse("Cancelled timer must never fire reset", resetCalledAfterCancel)
+    }
+
+    // --- UX-27, UX-15, UX-16, UX-17, UX-25 ---
+
+    @Test
+    fun weekdayTargets48dpAt320dpAndHeadingsAndMcpCopyAndConnectionLabelsVerified() {
+        // UX-17 textual labels
+        assertEquals(
+            "Connected",
+            resolveChatConnectionStatusLabel(false, true, false, RemoteAttachMode.ACP_DIRECT, TransportState.Connected),
+        )
+        assertEquals(
+            "Connection failed",
+            resolveChatConnectionStatusLabel(false, true, false, RemoteAttachMode.ACP_DIRECT, TransportState.Error("timeout")),
+        )
+        assertEquals(
+            "Reconnecting",
+            resolveChatConnectionStatusLabel(false, true, true, RemoteAttachMode.ACP_DIRECT, TransportState.Disconnected),
+        )
+        assertEquals(
+            "Detached",
+            resolveChatConnectionStatusLabel(false, true, false, RemoteAttachMode.SERVER_DETACHED, TransportState.Disconnected),
+        )
+        assertTrue(
+            formatRemoteHeaderSubtitle(
+                isCloudMode = false,
+                isProjectMode = true,
+                projectHostLabel = "devbox",
+                projectWorkspacePath = "/srv/repo",
+                isReconnecting = false,
+                projectAttachMode = RemoteAttachMode.ACP_DIRECT,
+                transportState = TransportState.Error("refused"),
+            ).contains("Connection failed"),
+        )
+        assertEquals("Agynt · Active", formatLocalPersonaLabel("Agynt", runtimeAwake = true))
+        assertEquals("Agynt · Standby", formatLocalPersonaLabel("Agynt", runtimeAwake = false))
+        assertEquals("Muted", resolveVoiceStatusLabel(VoiceModeUiState(isActive = true, micMuted = true)))
+        assertEquals("Error", resolveVoiceStatusLabel(VoiceModeUiState(isActive = true, errorMessage = "Mic busy")))
+        assertEquals("Speaking", resolveVoiceStatusLabel(VoiceModeUiState(isActive = true, phase = VoiceModePhase.SPEAKING)))
+
+        // UX-25 strings.xml presence
+        val ctx = requireNotNull(app)
+        assertEquals("Jump to latest", ctx.getString(R.string.chat_jump_to_latest))
+        assertEquals("Error", ctx.getString(R.string.error_banner_prefix))
+        assertTrue(ctx.getString(R.string.mcp_servers_subtitle).contains("0600"))
+
+        // Render RoutineWeekdaySelectorRow (at 280dp sheet content width for 320dp screen),
+        // MarkdownContent headings, CodeFenceCard, and ExternalMcpServersCard.
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val density = activity.resources.displayMetrics.density
+        val minPx = ROUTINE_WEEKDAY_MIN_TARGET_DP * density - 0.5f
+
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.WARM_DAYLIGHT) {
+                Box(modifier = Modifier.width(280.dp)) {
+                    RoutineWeekdaySelectorRow(
+                        selectedDays = setOf(DayOfWeek.MONDAY),
+                        onToggleDay = { _, _ -> },
+                    )
+                }
+            }
+        }
+        ShadowLooper.idleMainLooper()
+
+        val weekdayNodes = collectSemanticsNodes(activity)
+        val dayNames = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        dayNames.forEach { dayName ->
+            val node = weekdayNodes.firstOrNull { node ->
+                node.config.getOrNullCompat(SemanticsProperties.ContentDescription)?.contains(dayName) == true
+            } ?: error("Missing weekday semantics node for $dayName")
+            assertTrue(
+                "$dayName touch width ${node.boundsInRoot.width / density}dp < 48dp",
+                node.boundsInRoot.width >= minPx,
+            )
+            assertTrue(
+                "$dayName touch height ${node.boundsInRoot.height / density}dp < 48dp",
+                node.boundsInRoot.height >= minPx,
+            )
+        }
+
+        // Verify Markdown headings have Heading semantics + ExternalMcpServersCard copy & heading
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                MarkdownContent("# Section Heading\n\nSome paragraph.")
+                CodeFenceCard(language = "kotlin", code = "val x = 1")
+                ExternalMcpServersCard(
+                    servers = listOf(
+                        McpServerRecord(
+                            serverId = "s1",
+                            name = "GitHub",
+                            transport = McpTransport.STREAMABLE_HTTP,
+                            endpointUrl = "https://api.githubcopilot.com/mcp",
+                            enabled = true,
+                            createdAt = "2026-12-29T00:00:00Z",
+                            updatedAt = "2026-12-29T00:00:00Z",
+                        ),
+                    ),
+                    runtimeAwake = false,
+                    configDirty = false,
+                    testInProgress = false,
+                    testResult = null,
+                    onLoadSecret = { us.snakepit.agynt.security.StoredMcpSecret() },
+                    onSaveServer = {},
+                    onToggleEnabled = { _, _ -> },
+                    onDeleteServer = {},
+                    onTestConnection = {},
+                    onClearTestResult = {},
+                    onImportServers = {},
+                    onReloadRuntime = {},
+                )
+                VoiceModeCallPanel(
+                    voiceState = VoiceModeUiState(
+                        isActive = true,
+                        minimized = true,
+                        micMuted = true,
+                        elapsedSeconds = 12L,
+                    ),
+                    onToggleMicMuted = {},
+                    onToggleAgentMuted = {},
+                    onCycleSpeed = {},
+                    onOpenVoicePicker = {},
+                    onToggleMinimized = {},
+                    onInterruptSpeaking = {},
+                    onEndCall = {},
+                )
+            }
+        }
+        ShadowLooper.idleMainLooper()
+
+        val combinedNodes = collectSemanticsNodes(activity)
+        val headings = combinedNodes.filter { it.config.contains(SemanticsProperties.Heading) }
+            .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Markdown heading must have heading() semantics", headings.contains("Section Heading"))
+        assertTrue("External MCP Servers title must have heading() semantics", headings.contains("External MCP Servers"))
+
+        val allTexts = combinedNodes.flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(
+            "VoiceModeCallPanel must show explicit textual 'Muted' status alongside color",
+            allTexts.any { it.contains("00:12 · Muted") },
+        )
+        assertTrue(
+            "MCP subtitle must describe 0600 runtime mirroring while enabled",
+            allTexts.any { it.contains("0600") && it.contains("while enabled") },
+        )
+        assertFalse(
+            "Stale 'Tap to test' copy must not appear",
+            allTexts.any { it.contains("Tap to test", ignoreCase = true) },
+        )
+    }
+}

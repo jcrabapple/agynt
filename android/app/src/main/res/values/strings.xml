@@ -9,4 +9,89 @@
     <string name="widget_quota_gauge_label">Agynt Quota Gauge</string>
     <string name="widget_quota_gauge_description">Gemini and Claude/GPT quota limits from local agy</string>
     <string name="accessibility_service_description">Optional screen automation for Agynt. Reads the active UI on demand only (masking passwords), and requires explicit one-time approval for sensitive taps, typing, and app launches. Off by default.</string>
+
+    <!-- Shared navigation and action labels -->
+    <string name="action_back">Back</string>
+    <string name="action_menu">Menu</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_ok">OK</string>
+    <string name="action_saving">Saving...</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_details">Details</string>
+    <string name="action_hide_details">Hide details</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied</string>
+    <string name="action_copy_code">Copy code</string>
+    <string name="action_copied_code">Copied code</string>
+
+    <!-- Chat composer and timeline -->
+    <string name="composer_placeholder_default">Message Agynt...</string>
+    <string name="composer_placeholder_edit">Edit message...</string>
+    <string name="composer_placeholder_dictating">Listening...</string>
+    <string name="composer_send">Send</string>
+    <string name="composer_save_and_resend">Save and resend</string>
+    <string name="composer_stop">Stop</string>
+    <string name="composer_attachments_actions">Attachments and actions</string>
+    <string name="composer_dictate">Dictate</string>
+    <string name="composer_stop_dictation">Stop dictation</string>
+    <string name="composer_start_voice">Start Voice Mode</string>
+    <string name="composer_stop_voice">Stop Voice Mode</string>
+    <string name="composer_dictating_indicator">Dictating into draft · tap mic to stop</string>
+    <string name="chat_jump_to_latest">Jump to latest</string>
+    <string name="chat_find_placeholder">Find in chat...</string>
+    <string name="chat_find_prev">Previous match</string>
+    <string name="chat_find_next">Next match</string>
+    <string name="chat_find_close">Close find bar</string>
+    <string name="chat_thinking">Thinking...</string>
+    <string name="chat_starting_assistant">Starting assistant...</string>
+    <string name="chat_welcome_title">How can I help?</string>
+    <string name="chat_welcome_subtitle">Ask anything — runs privately on your phone.</string>
+    <string name="chat_menu_find">Find in chat</string>
+    <string name="chat_menu_export">Export chat</string>
+    <string name="chat_menu_model">Model &amp; Effort</string>
+    <string name="chat_menu_new_chat">New Chat</string>
+
+    <!-- Connection and error banners -->
+    <string name="error_banner_prefix">Error</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_resend">Resend</string>
+
+    <!-- Permission and approval gates -->
+    <string name="permission_deny">Deny</string>
+    <string name="permission_always">Always</string>
+    <string name="permission_allow_once">Allow once</string>
+    <string name="permission_sensitive_header">Sensitive action · one-time approval only</string>
+    <string name="permission_phone_action_header">Phone action approval</string>
+    <string name="permission_acp_header">Action approval required</string>
+    <string name="question_submit">Submit</string>
+
+    <!-- Destructive confirmations -->
+    <string name="delete_message_title">Delete message?</string>
+    <string name="delete_message_body">Removes this message from the conversation history.</string>
+    <string name="delete_mcp_server_title">Delete MCP server?</string>
+    <string name="delete_mcp_server_action">Delete Server</string>
+
+    <!-- Voice mode controls -->
+    <string name="voice_mute_mic">Mute microphone</string>
+    <string name="voice_unmute_mic">Unmute microphone</string>
+    <string name="voice_mute_agent">Mute Agynt</string>
+    <string name="voice_unmute_agent">Unmute Agynt</string>
+    <string name="voice_end_call">End voice mode</string>
+    <string name="voice_tap_to_interrupt">Tap to interrupt</string>
+    <string name="voice_choose_voice">Choose voice</string>
+    <string name="voice_sheet_title">Choose Agynt\'s voice</string>
+
+    <!-- External MCP and Routines -->
+    <string name="mcp_servers_title">External MCP Servers</string>
+    <string name="mcp_servers_subtitle">Keystore-encrypted · mirrored (0600) to runtime mcp_config.json only while enabled</string>
+    <string name="mcp_add_server">Add MCP Server</string>
+    <string name="mcp_import_json">Import JSON</string>
+    <string name="mcp_reload_required">Config changed — reload runtime to apply</string>
+    <string name="mcp_reload_action">Reload</string>
+    <string name="routine_save_action">Save Routine</string>
+    <string name="routine_schedule_heading">Schedule</string>
+    <string name="routine_run_target_heading">Run target</string>
+    <string name="routine_constraints_heading">Delivery &amp; constraints</string>
 </resources>
