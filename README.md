@@ -2,7 +2,7 @@
 
 A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening complete (418/418 JVM & Robolectric unit tests passing across 74 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
+> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening complete (465/465 JVM & Robolectric unit tests passing across 80 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
 > **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
 > **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
@@ -137,7 +137,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Expected Verification Output
-- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **74 suites (`418/418` tests)** with **0** background `OutOfMemoryError` failures.
+- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **80 suites (`465/465` tests)** with **0** background `OutOfMemoryError` failures.
 - `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 required Termux `proot` libs for `arm64-v8a` & `x86_64` + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
 - R8-shrunk `app-release.apk` is `~4.9 MB` (debug APK is `~27 MB`).
 
