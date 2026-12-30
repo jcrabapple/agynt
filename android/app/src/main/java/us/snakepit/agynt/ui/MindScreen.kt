@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,11 +70,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,8 +89,17 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -137,12 +152,24 @@ import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 
+enum class MindSection(val label: String) {
+    MEMORY("Memory"),
+    INBOX("Inbox"),
+    TOOLS("Tools"),
+    SETTINGS("Settings"),
+}
+
 private val idleOptions = listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MindScreen(
     bootstrapState: BootstrapState.Ready,
+    selectedSection: MindSection = MindSection.MEMORY,
+    onSelectSection: (MindSection) -> Unit = {},
+    updatingAgyCli: Boolean = false,
+    pruningBackups: Boolean = false,
+    compactingConversations: Boolean = false,
     runtimeAwake: Boolean,
     memoryFiles: List<MemoryFileEntry>,
     memorySearchResults: List<MemorySearchHit>,
@@ -315,11 +342,21 @@ fun MindScreen(
     var showRoutineEditorSheet by remember { mutableStateOf(false) }
     var editingRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
     var historyRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
-    var showAllInbox by remember { mutableStateOf(false) }
-    var ntfyEnabledDraft by remember(ntfyEnabled) { mutableStateOf(ntfyEnabled) }
+    var ntfyExpanded by remember { mutableStateOf(ntfyEnabled || !upEndpoint.isNullOrBlank()) }
     var ntfyServerDraft by remember(ntfyServerUrl) { mutableStateOf(ntfyServerUrl) }
     var ntfyTopicDraft by remember(ntfyTopic) { mutableStateOf(ntfyTopic) }
     var ntfyTokenDraft by remember { mutableStateOf("") }
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(statusMessage) {
+        val message = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = message,
+            actionLabel = "OK",
+            duration = SnackbarDuration.Short,
+        )
+        onClearStatusMessage()
+    }
     var showUpdateConfirm by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showDoctorSheet by remember { mutableStateOf(false) }
@@ -345,837 +382,1690 @@ fun MindScreen(
         onToggleToolGroup(PhoneToolGroup.CALENDAR, granted)
     }
 
-    LazyColumn(
+    val sectionListState = remember(selectedSection) { LazyListState() }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.chassisVoid)
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .background(colors.chassisVoid),
     ) {
-        item(key = "header") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Mind",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = colors.inkPrimary,
-                )
-                Text(
-                    text = "Memory, routines, and assistant settings",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkSecondary,
-                )
-            }
-        }
-
-        if (!statusMessage.isNullOrBlank()) {
-            item(key = "status_banner") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalSkyDim)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.signalSky,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = onClearStatusMessage) {
-                        Text("OK", color = colors.signalSky)
-                    }
-                }
-            }
-        }
-
-        // Skills section
-        item(key = "skills_card") {
-            val filteredSkills = remember(skills, skillSearchQuery) {
-                val q = skillSearchQuery.trim()
-                if (q.isEmpty()) {
-                    skills
-                } else {
-                    skills.filter { s ->
-                        s.slug.contains(q, ignoreCase = true) ||
-                            s.name.contains(q, ignoreCase = true) ||
-                            s.description.contains(q, ignoreCase = true)
-                    }
-                }
-            }
-            val enabledCount = skills.count { it.enabled }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+        ) {
+            // Sticky Mind header + 4-option segmented pill bar
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
+                    .background(colors.chassisVoid)
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = colors.signalSky,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Column {
-                            Text(
-                                text = "Skills",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.inkPrimary,
-                            )
-                            Text(
-                                text = "$enabledCount enabled · ${skills.size} total · type / in chat",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkMuted,
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        TextButton(
-                            onClick = {
-                                importSkillMarkdownDraft = ""
-                                importSkillGitHubUrl = ""
-                                showImportSkillSheet = true
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Import")
-                        }
-                        TextButton(
-                            onClick = {
-                                newSkillName = ""
-                                newSkillDescription = ""
-                                newSkillInstructions = ""
-                                showNewSkillDialog = true
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("New")
-                        }
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Mind",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = "Memory, preferences, and on-device runtime",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
                 }
 
-                OutlinedTextField(
-                    value = skillSearchQuery,
-                    onValueChange = { skillSearchQuery = it },
-                    placeholder = { Text("Search skills...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                MindSegmentedPillBar(
+                    selectedSection = selectedSection,
+                    unreadInboxCount = unreadInboxCount,
+                    onSelectSection = onSelectSection,
                 )
+            }
 
-                if (filteredSkills.isEmpty()) {
-                    Text(
-                        text = if (skillSearchQuery.isBlank()) {
-                            "No skills yet. Tap New or Import to add a portable SKILL.md bundle."
-                        } else {
-                            "No skills match \"$skillSearchQuery\"."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkMuted,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        filteredSkills.forEach { skill ->
-                            Row(
+            LazyColumn(
+                state = sectionListState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 140.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                when (selectedSection) {
+                    MindSection.MEMORY -> {
+                        // Personal Memory section
+                        item(key = "memory_header") {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 56.dp)
-                                    .clip(AgyntShapes.compactRow)
-                                    .background(colors.stratumRaised)
-                                    .clickable {
-                                        openSkillJob?.cancel()
-                                        openSkillJob = scope.launch {
-                                            skillEditorText = onReadSkill(skill.slug)
-                                            editingSkill = skill
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Personal Memory",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = colors.inkPrimary,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            newNoteTitle = ""
+                                            newNoteBody = ""
+                                            showNewNoteDialog = true
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("New Note")
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = {
+                                        searchQuery = it
+                                        onSearchMemory(it)
+                                    },
+                                    placeholder = { Text("Search memory & notes...") },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                if (searchQuery.isNotBlank()) {
+                                    if (memorySearchResults.isEmpty()) {
+                                        Text(
+                                            text = "No matches found.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.inkMuted,
+                                        )
+                                    } else {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            memorySearchResults.take(15).forEach { hit ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(AgyntShapes.compactRow)
+                                                        .background(colors.stratumRaised)
+                                                        .clickable {
+                                                            val entry = memoryFiles.firstOrNull { it.relativePath == hit.relativePath }
+                                                            if (entry != null) {
+                                                                openMemoryEntry(entry)
+                                                            }
+                                                        }
+                                                        .padding(12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = "${hit.displayName}:${hit.lineNumber}",
+                                                            style = AgyntTextStyles.monoMicro,
+                                                            color = colors.signalSky,
+                                                        )
+                                                        Text(
+                                                            text = hit.snippet,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            color = colors.inkSecondary,
+                                                            maxLines = 2,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        memoryFiles.forEach { entry ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 52.dp)
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(colors.stratumRaised)
+                                                    .clickable {
+                                                        openMemoryEntry(entry)
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Description,
+                                                    contentDescription = null,
+                                                    tint = if (entry.isCore) colors.signalAmber else colors.inkSecondary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = entry.relativePath,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = colors.inkPrimary,
+                                                    )
+                                                    Text(
+                                                        text = if (entry.isCore) "Core memory · ${formatBytes(entry.sizeBytes)}" else "${entry.category} · ${formatBytes(entry.sizeBytes)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.inkMuted,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Skills section
+                        item(key = "skills_card") {
+                            val filteredSkills = remember(skills, skillSearchQuery) {
+                                val q = skillSearchQuery.trim()
+                                if (q.isEmpty()) {
+                                    skills
+                                } else {
+                                    skills.filter { s ->
+                                        s.slug.contains(q, ignoreCase = true) ||
+                                            s.name.contains(q, ignoreCase = true) ||
+                                            s.description.contains(q, ignoreCase = true)
+                                    }
+                                }
+                            }
+                            val enabledCount = skills.count { it.enabled }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) {
-                                        Text(
-                                            text = "/${skill.slug}",
-                                            style = AgyntTextStyles.monoCode,
-                                            color = if (skill.enabled) colors.signalSky else colors.inkMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                        Icon(
+                                            imageVector = Icons.Rounded.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = colors.signalSky,
+                                            modifier = Modifier.size(18.dp),
                                         )
-                                        if (!skill.name.equals(skill.slug, ignoreCase = true)) {
+                                        Column {
                                             Text(
-                                                text = skill.name,
+                                                text = "Skills",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = colors.inkPrimary,
+                                            )
+                                            Text(
+                                                text = "$enabledCount enabled · ${skills.size} total · type / in chat",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = colors.inkSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                color = colors.inkMuted,
                                             )
                                         }
                                     }
-                                    Text(
-                                        text = skill.description,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = if (skill.enabled) colors.inkSecondary else colors.inkMuted,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Switch(
-                                    checked = skill.enabled,
-                                    onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Personas section
-        item(key = "personas_section") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Personas",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.inkPrimary,
-                        )
-                        Text(
-                            text = "Specialized agent profiles synced to agy --agent",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.inkSecondary,
-                        )
-                    }
-                    TextButton(
-                        onClick = { showCreatePersonaDialog = true },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("New Persona")
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    personas.forEach { persona ->
-                        val visual = personaVisualStyle(persona.iconKey, colors)
-                        val isActive = persona.slug == activePersonaSlug
-                        var menuExpanded by remember(persona.personaId) { mutableStateOf(false) }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .border(
-                                    width = if (isActive) 1.dp else 0.dp,
-                                    color = if (isActive) colors.signalSky.copy(alpha = 0.6f) else colors.hairline.copy(alpha = 0f),
-                                    shape = AgyntShapes.compactRow,
-                                )
-                                .clickable {
-                                    openPersonaJob?.cancel()
-                                    openPersonaJob = scope.launch {
-                                        editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
-                                        editingPersona = persona
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        TextButton(
+                                            onClick = {
+                                                importSkillMarkdownDraft = ""
+                                                importSkillGitHubUrl = ""
+                                                showImportSkillSheet = true
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Import")
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                newSkillName = ""
+                                                newSkillDescription = ""
+                                                newSkillInstructions = ""
+                                                showNewSkillDialog = true
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("New")
+                                        }
                                     }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
+
+                                OutlinedTextField(
+                                    value = skillSearchQuery,
+                                    onValueChange = { skillSearchQuery = it },
+                                    placeholder = { Text("Search skills...") },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                if (filteredSkills.isEmpty()) {
+                                    Text(
+                                        text = if (skillSearchQuery.isBlank()) {
+                                            "No skills yet. Tap New or Import to add a portable SKILL.md bundle."
+                                        } else {
+                                            "No skills match \"$skillSearchQuery\"."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkMuted,
+                                    )
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        filteredSkills.forEach { skill ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 56.dp)
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(colors.stratumRaised)
+                                                    .clickable {
+                                                        openSkillJob?.cancel()
+                                                        openSkillJob = scope.launch {
+                                                            skillEditorText = onReadSkill(skill.slug)
+                                                            editingSkill = skill
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "/${skill.slug}",
+                                                            style = AgyntTextStyles.monoCode,
+                                                            color = if (skill.enabled) colors.signalSky else colors.inkMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        if (!skill.name.equals(skill.slug, ignoreCase = true)) {
+                                                            Text(
+                                                                text = skill.name,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = colors.inkSecondary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = skill.description,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = if (skill.enabled) colors.inkSecondary else colors.inkMuted,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                Switch(
+                                                    checked = skill.enabled,
+                                                    onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Personas section
+                        item(key = "personas_section") {
+                            Column(
                                 modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(visual.badgeBg),
-                                contentAlignment = Alignment.Center,
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Icon(
-                                    imageVector = visual.icon,
-                                    contentDescription = null,
-                                    tint = visual.iconTint,
-                                    modifier = Modifier.size(18.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "Personas",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            text = "Specialized agent profiles synced to agy --agent",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkSecondary,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { showCreatePersonaDialog = true },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("New Persona")
+                                    }
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    personas.forEach { persona ->
+                                        val visual = personaVisualStyle(persona.iconKey, colors)
+                                        val isActive = persona.slug == activePersonaSlug
+                                        var menuExpanded by remember(persona.personaId) { mutableStateOf(false) }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .border(
+                                                    width = if (isActive) 1.dp else 0.dp,
+                                                    color = if (isActive) colors.signalSky.copy(alpha = 0.6f) else colors.hairline.copy(alpha = 0f),
+                                                    shape = AgyntShapes.compactRow,
+                                                )
+                                                .clickable {
+                                                    openPersonaJob?.cancel()
+                                                    openPersonaJob = scope.launch {
+                                                        editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                                                        editingPersona = persona
+                                                    }
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(visual.badgeBg),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = visual.icon,
+                                                    contentDescription = null,
+                                                    tint = visual.iconTint,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Text(
+                                                        text = persona.displayName,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = colors.inkPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = "@${persona.slug}",
+                                                        style = AgyntTextStyles.monoMicro,
+                                                        color = colors.inkMuted,
+                                                        maxLines = 1,
+                                                    )
+                                                    if (persona.isBuiltin) {
+                                                        Text(
+                                                            text = "built-in",
+                                                            style = AgyntTextStyles.monoMicro,
+                                                            color = colors.signalSky,
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = formatPersonaSummary(persona, enabledToolGroups),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.inkSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Box {
+                                                IconButton(
+                                                    onClick = { menuExpanded = true },
+                                                    modifier = Modifier.size(48.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.MoreVert,
+                                                        contentDescription = "Persona options",
+                                                        tint = colors.inkSecondary,
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = menuExpanded,
+                                                    onDismissRequest = { menuExpanded = false },
+                                                    containerColor = colors.stratumElevated,
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Start chat") },
+                                                        leadingIcon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onStartChatWithPersona(persona.slug)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Edit") },
+                                                        leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            openPersonaJob?.cancel()
+                                                            openPersonaJob = scope.launch {
+                                                                editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                                                                editingPersona = persona
+                                                            }
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Duplicate") },
+                                                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onDuplicatePersona(persona.personaId)
+                                                        },
+                                                    )
+                                                    if (!persona.isBuiltin) {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Delete", color = colors.signalCrimson) },
+                                                            leadingIcon = {
+                                                                Icon(
+                                                                    Icons.Rounded.Delete,
+                                                                    contentDescription = null,
+                                                                    tint = colors.signalCrimson,
+                                                                )
+                                                            },
+                                                            onClick = {
+                                                                menuExpanded = false
+                                                                pendingDeletePersona = persona
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Backup & Sync
+                        item(key = "backup_sync_card") {
+                            BackupSyncCard(
+                                state = backupUiState,
+                                onSaveWebDavConfig = onSaveWebDavConfig,
+                                onTestWebDavConnection = onTestWebDavConnection,
+                                onBackupNow = onBackupNow,
+                                onRefreshRemoteBackups = onRefreshRemoteBackups,
+                                onRestoreFromWebDav = onRestoreFromWebDav,
+                                onExportEncryptedBackup = onExportEncryptedBackup,
+                                onRestoreFromLocalUri = onRestoreFromLocalUri,
+                                onRollbackSnapshot = onRollbackSnapshot,
+                                onDismissSshNotice = onDismissRestoredSshNotice,
+                            )
+                        }
+                    }
+
+                    MindSection.INBOX -> {
+                        // Inbox (all loaded items, no 8-item truncation)
+                        item(key = "inbox_card") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Inbox,
+                                                contentDescription = null,
+                                                tint = colors.signalAmber,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = if (unreadInboxCount > 0) "Inbox ($unreadInboxCount unread)" else "Inbox",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = colors.inkPrimary,
+                                            )
+                                        }
+                                        if (inboxItems.isNotEmpty()) {
+                                            Text(
+                                                text = if (inboxItems.size == 1) "Showing 1 item" else "Showing ${inboxItems.size} items",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted,
+                                            )
+                                        }
+                                    }
+                                    if (unreadInboxCount > 0) {
+                                        TextButton(onClick = onMarkAllInboxRead, modifier = Modifier.heightIn(min = 48.dp)) {
+                                            Text("Mark all read", color = colors.signalSky)
+                                        }
+                                    }
+                                }
+                                if (inboxItems.isEmpty()) {
+                                    Text(
+                                        text = "Routine briefings and remote push alerts will appear here.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkMuted,
+                                    )
+                                } else {
+                                    inboxItems.forEach { item ->
+                                        val timestampLabel = remember(item.createdAt) {
+                                            formatInboxTimestamp(item.createdAt)
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(if (item.isRead) colors.stratumRaised else colors.signalAmberDim)
+                                                .border(
+                                                    width = if (item.isRead) 0.dp else 1.dp,
+                                                    color = if (item.isRead) colors.hairline.copy(alpha = 0f) else colors.signalAmber.copy(alpha = 0.28f),
+                                                    shape = AgyntShapes.compactRow,
+                                                )
+                                                .clickable { onOpenInboxItem(item) }
+                                                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    if (!item.isRead) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(8.dp)
+                                                                .clip(CircleShape)
+                                                                .background(colors.signalAmber),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = item.title,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                if (timestampLabel.isNotBlank()) {
+                                                    Text(
+                                                        text = timestampLabel,
+                                                        style = AgyntTextStyles.monoMicro,
+                                                        color = colors.inkMuted,
+                                                        modifier = Modifier.padding(start = 8.dp, end = 6.dp),
+                                                    )
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                val summaryPreview = remember(item.summaryMarkdown, 180) {
+                                                    AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180)
+                                                }
+                                                Text(
+                                                    text = summaryPreview,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.inkSecondary,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (!item.isRead) {
+                                                    TextButton(
+                                                        onClick = { onMarkInboxRead(item.itemId) },
+                                                        modifier = Modifier.heightIn(min = 48.dp),
+                                                    ) {
+                                                        Text("Read", color = colors.signalSky)
+                                                    }
+                                                }
+                                                IconButton(
+                                                    onClick = { onDeleteInboxItem(item.itemId) },
+                                                    modifier = Modifier.size(48.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.Delete,
+                                                        contentDescription = "Delete alert",
+                                                        tint = colors.inkMuted,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Scheduled Routines
+                        item(key = "routines_card") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Icon(Icons.Rounded.Schedule, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
+                                        Text("Scheduled Routines", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            editingRoutine = null
+                                            showRoutineEditorSheet = true
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Add")
+                                    }
+                                }
+                                if (routines.isEmpty()) {
+                                    Text(
+                                        text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkMuted,
+                                    )
+                                } else {
+                                    val projectsById = remember(pinnedProjects) { pinnedProjects.associateBy { it.projectId } }
+                                    routines.forEach { rt ->
+                                        val isRunning = rt.routineId in runningRoutineIds
+                                        val runCount = routineRunCounts[rt.routineId] ?: 0
+                                        val targetLabel = if (rt.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                                            val proj = rt.projectId?.let { projectsById[it] }
+                                            if (proj != null) " · SSH: ${proj.label}" else " · SSH (missing)"
+                                        } else {
+                                            ""
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                                                    Text(
+                                                        text = RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule) +
+                                                            targetLabel +
+                                                            (if (rt.requireWifi) " · Wi-Fi" else "") +
+                                                            (if (rt.requireCharging) " · Charging" else "") +
+                                                            (if (rt.silentUnlessNotable) " · News only" else ""),
+                                                        style = AgyntTextStyles.monoMicro,
+                                                        color = colors.signalEmerald,
+                                                    )
+                                                }
+                                                Switch(
+                                                    checked = rt.enabled,
+                                                    onCheckedChange = { onToggleRoutineEnabled(rt.routineId, it) },
+                                                )
+                                            }
+                                            if (isRunning) {
+                                                Text(
+                                                    text = "Running now...",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.signalSky,
+                                                )
+                                            } else if (!rt.lastSummary.isNullOrBlank()) {
+                                                val displayedSummary = if (rt.lastStatus == "error") {
+                                                    rt.lastSummary
+                                                } else {
+                                                    remember(rt.lastSummary, 180) {
+                                                        AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
+                                                    }
+                                                }
+                                                val statusPrefix = when (rt.lastStatus) {
+                                                    "error" -> "Failed"
+                                                    "silent" -> "Quiet run"
+                                                    else -> "Last run"
+                                                }
+                                                Text(
+                                                    text = "$statusPrefix: $displayedSummary",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (rt.lastStatus == "error") colors.signalCrimson else colors.inkSecondary,
+                                                    maxLines = 3,
+                                                )
+                                            }
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { onRunRoutineNow(rt.routineId) },
+                                                    enabled = !isRunning,
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(if (isRunning) "Running..." else "Run now")
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        editingRoutine = rt
+                                                        showRoutineEditorSheet = true
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = colors.signalSky, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Edit", color = colors.signalSky)
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        onLoadRoutineRuns(rt.routineId)
+                                                        historyRoutine = rt
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.History, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = if (runCount > 0) "History ($runCount)" else "History",
+                                                        color = colors.inkPrimary,
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = { onDeleteRoutine(rt.routineId) },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Delete", color = colors.signalCrimson)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Remote Push Alerts (ntfy.sh / UnifiedPush) — collapsed when disabled, immediate switch persistence
+                        item(key = "ntfy_card") {
+                            val activeUpEndpoint = upEndpoint?.takeIf { it.isNotBlank() }
+                            val distributorLabel = detectedPushDistributor?.label ?: "ntfy"
+                            val hookSnippet = if (activeUpEndpoint != null) {
+                                NtfyHookSnippetGenerator.generateUnifiedPushCurlSnippet(activeUpEndpoint)
+                            } else {
+                                NtfyHookSnippetGenerator.generateCurlSnippet(
+                                    serverUrl = ntfyServerDraft,
+                                    topic = ntfyTopicDraft,
+                                    hasAuthToken = hasNtfyToken || ntfyTokenDraft.isNotBlank(),
                                 )
                             }
                             Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { ntfyExpanded = !ntfyExpanded },
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text(
-                                        text = persona.displayName,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = colors.inkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = "@${persona.slug}",
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.inkMuted,
-                                        maxLines = 1,
-                                    )
-                                    if (persona.isBuiltin) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "built-in",
-                                            style = AgyntTextStyles.monoMicro,
-                                            color = colors.signalSky,
+                                            text = "Remote Push Alerts (ntfy.sh)",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.inkPrimary,
                                         )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkMuted,
+                                                    ),
+                                            )
+                                            Text(
+                                                text = when {
+                                                    activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
+                                                    ntfyConnected -> "Connected (live updates)"
+                                                    ntfyEnabled -> "Connecting..."
+                                                    else -> "Disabled (optional)"
+                                                },
+                                                style = AgyntTextStyles.monoMicro,
+                                                color = if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkSecondary,
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (activeUpEndpoint != null) {
+                                            TextButton(
+                                                onClick = onDisconnectUnifiedPush,
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Text("Disconnect", color = colors.signalCrimson)
+                                            }
+                                        } else {
+                                            Switch(
+                                                checked = ntfyEnabled,
+                                                onCheckedChange = { wantEnable ->
+                                                    if (!wantEnable) {
+                                                        onSaveNtfyConfig(false, ntfyServerDraft, ntfyTopicDraft, null)
+                                                    } else if (ntfyServerDraft.isNotBlank() && ntfyTopicDraft.isNotBlank()) {
+                                                        requestNotificationsIfNeeded()
+                                                        onSaveNtfyConfig(
+                                                            true,
+                                                            ntfyServerDraft,
+                                                            ntfyTopicDraft,
+                                                            ntfyTokenDraft.takeIf { it.isNotBlank() },
+                                                        )
+                                                        ntfyTokenDraft = ""
+                                                    } else {
+                                                        ntfyExpanded = true
+                                                        scope.launch {
+                                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                                            snackbarHostState.showSnackbar(
+                                                                message = "Enter server URL and topic, then tap Save.",
+                                                                actionLabel = "OK",
+                                                                duration = SnackbarDuration.Short,
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { ntfyExpanded = !ntfyExpanded },
+                                            modifier = Modifier.size(48.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (ntfyExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                                contentDescription = if (ntfyExpanded) "Collapse Remote Push Alerts" else "Expand Remote Push Alerts",
+                                                tint = colors.inkSecondary,
+                                            )
+                                        }
                                     }
                                 }
-                                Text(
-                                    text = formatPersonaSummary(persona, enabledToolGroups),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.inkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Box {
-                                IconButton(
-                                    onClick = { menuExpanded = true },
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "Persona options",
-                                        tint = colors.inkSecondary,
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = menuExpanded,
-                                    onDismissRequest = { menuExpanded = false },
-                                    containerColor = colors.stratumElevated,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Start chat") },
-                                        leadingIcon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onStartChatWithPersona(persona.slug)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Edit") },
-                                        leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            openPersonaJob?.cancel()
-                                            openPersonaJob = scope.launch {
-                                                editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
-                                                editingPersona = persona
+
+                                AnimatedVisibility(visible = ntfyExpanded) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (activeUpEndpoint != null) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(colors.stratumWell)
+                                                    .padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text("Server: $ntfyServerUrl", style = AgyntTextStyles.monoMicro, color = colors.inkSecondary)
+                                                Text("Topic: $ntfyTopic", style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                                                Text("Endpoint: $activeUpEndpoint", style = AgyntTextStyles.monoMicro, color = colors.inkMuted)
                                             }
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Duplicate") },
-                                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onDuplicatePersona(persona.personaId)
-                                        },
-                                    )
-                                    if (!persona.isBuiltin) {
-                                        DropdownMenuItem(
-                                            text = { Text("Delete", color = colors.signalCrimson) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Rounded.Delete,
-                                                    contentDescription = null,
-                                                    tint = colors.signalCrimson,
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Button(
+                                                    onClick = onSendTestNtfyAlert,
+                                                    shape = AgyntShapes.pill,
+                                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Test Alert")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = onAutoConfigureNtfy,
+                                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Re-sync")
+                                                }
+                                            }
+                                        } else {
+                                            if (detectedPushDistributor != null) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(AgyntShapes.compactRow)
+                                                        .background(colors.signalSkyDim)
+                                                        .padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "Detected ${detectedPushDistributor.label} on this device. Auto-configure to receive push alerts via UnifiedPush without keeping a background stream open.",
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = colors.signalSky,
+                                                    )
+                                                    if (!upRegistrationError.isNullOrBlank()) {
+                                                        Text(
+                                                            text = upRegistrationError,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.signalCrimson,
+                                                        )
+                                                    }
+                                                    Button(
+                                                        onClick = {
+                                                            requestNotificationsIfNeeded()
+                                                            onAutoConfigureNtfy()
+                                                        },
+                                                        shape = AgyntShapes.pill,
+                                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                                    ) {
+                                                        Text("Auto-configure with ${detectedPushDistributor.label}")
+                                                    }
+                                                }
+                                            } else if (!upRegistrationError.isNullOrBlank()) {
+                                                Text(
+                                                    text = upRegistrationError,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.signalCrimson,
                                                 )
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                pendingDeletePersona = persona
-                                            },
-                                        )
+                                            }
+                                            OutlinedTextField(
+                                                value = ntfyServerDraft,
+                                                onValueChange = { ntfyServerDraft = it },
+                                                label = { Text("Server URL") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                            OutlinedTextField(
+                                                value = ntfyTopicDraft,
+                                                onValueChange = { ntfyTopicDraft = it },
+                                                label = { Text("Topic") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                            OutlinedTextField(
+                                                value = ntfyTokenDraft,
+                                                onValueChange = { ntfyTokenDraft = it },
+                                                label = { Text(if (hasNtfyToken) "Bearer token (saved securely — blank keeps)" else "Bearer token (optional)") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Button(
+                                                    onClick = {
+                                                        val enableOnSave = ntfyServerDraft.isNotBlank() && ntfyTopicDraft.isNotBlank()
+                                                        if (enableOnSave) requestNotificationsIfNeeded()
+                                                        onSaveNtfyConfig(
+                                                            enableOnSave,
+                                                            ntfyServerDraft,
+                                                            ntfyTopicDraft,
+                                                            ntfyTokenDraft.takeIf { it.isNotBlank() },
+                                                        )
+                                                        ntfyTokenDraft = ""
+                                                    },
+                                                    shape = AgyntShapes.pill,
+                                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Save")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = onSendTestNtfyAlert,
+                                                    enabled = ntfyTopicDraft.isNotBlank(),
+                                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Test Alert")
+                                                }
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumWell)
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = if (activeUpEndpoint != null) "Remote host UnifiedPush hook:" else "Remote host completion hook:",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkSecondary,
+                                            )
+                                            Text(hookSnippet, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                                            TextButton(
+                                                onClick = {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("ntfy hook", hookSnippet))
+                                                    scope.launch {
+                                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                                        snackbarHostState.showSnackbar(
+                                                            message = "Copied hook snippet",
+                                                            actionLabel = "OK",
+                                                            duration = SnackbarDuration.Short,
+                                                        )
+                                                    }
+                                                },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Copy hook snippet")
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        // Memory section
-        item(key = "memory_header") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Personal Memory",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.inkPrimary,
-                    )
-                    TextButton(
-                        onClick = {
-                            newNoteTitle = ""
-                            newNoteBody = ""
-                            showNewNoteDialog = true
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("New Note")
-                    }
-                }
-
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = {
-                        searchQuery = it
-                        onSearchMemory(it)
-                    },
-                    placeholder = { Text("Search memory & notes...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (searchQuery.isNotBlank()) {
-                    if (memorySearchResults.isEmpty()) {
-                        Text(
-                            text = "No matches found.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.inkMuted,
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            memorySearchResults.take(15).forEach { hit ->
+                    MindSection.TOOLS -> {
+                        // Phone Tools (agynt-android-mcp)
+                        item(key = "phone_tools") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Phone Tools",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            text = if (mcpPort > 0) "On-device tools ready" else "On-device tools paused",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (mcpPort > 0) colors.signalEmerald else colors.inkMuted,
+                                        )
+                                    }
+                                }
+
+                                PhoneToolGroup.entries.forEach { group ->
+                                    val checked = group in enabledToolGroups
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                            Text(
+                                                text = group.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.inkPrimary,
+                                            )
+                                            Text(
+                                                text = group.description,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted,
+                                            )
+                                        }
+                                        Switch(
+                                            checked = checked,
+                                            onCheckedChange = { wantEnable ->
+                                                when {
+                                                    group == PhoneToolGroup.CALENDAR && wantEnable -> {
+                                                        calendarPermLauncher.launch(
+                                                            arrayOf(
+                                                                Manifest.permission.READ_CALENDAR,
+                                                                Manifest.permission.WRITE_CALENDAR,
+                                                            ),
+                                                        )
+                                                    }
+                                                    group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
+                                                        showAccessibilityExplainer = true
+                                                    }
+                                                    else -> {
+                                                        onToggleToolGroup(group, wantEnable)
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
+                                    if (group == PhoneToolGroup.ACCESSIBILITY && checked) {
+                                        val a11yReady = accessibilityConnected || accessibilityEnabledInSettings
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(if (a11yReady) colors.signalEmeraldDim else colors.signalAmberDim)
+                                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = if (accessibilityConnected) {
+                                                    "Accessibility Service connected"
+                                                } else if (accessibilityEnabledInSettings) {
+                                                    "Accessibility Service enabled — waiting for system bind"
+                                                } else {
+                                                    "Enable Agynt in Android Accessibility Settings"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (a11yReady) colors.signalEmerald else colors.signalAmber,
+                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                                    }
+                                                },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            ) {
+                                                Text("Open Settings", color = if (a11yReady) colors.signalEmerald else colors.signalAmber)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (permissionRules.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = "Saved Allow Rules",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkSecondary,
+                                        )
+                                        permissionRules.forEach { rule ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(colors.stratumRaised)
+                                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = PhoneToolRegistry.displayNameForTool(rule.toolName),
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = colors.inkPrimary,
+                                                    )
+                                                    val scopeLabel = if (rule.scope.isBlank() || rule.scope == "*") {
+                                                        "Always allowed"
+                                                    } else {
+                                                        "Always allowed · ${rule.scope}"
+                                                    }
+                                                    Text(
+                                                        text = scopeLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.inkMuted,
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = { onRevokePermissionRule(rule.ruleId) },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Revoke", color = colors.signalCrimson)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // External MCP Servers
+                        item(key = "external_mcp_servers") {
+                            ExternalMcpServersCard(
+                                servers = mcpServers,
+                                runtimeAwake = runtimeAwake,
+                                configDirty = mcpConfigDirty,
+                                testInProgress = mcpTestInProgress,
+                                testResult = mcpTestResult,
+                                onLoadSecret = onLoadMcpServerSecret,
+                                onSaveServer = onSaveMcpServer,
+                                onToggleEnabled = onToggleMcpServerEnabled,
+                                onDeleteServer = onDeleteMcpServer,
+                                onTestConnection = onTestMcpServerConnection,
+                                onClearTestResult = onClearMcpTestResult,
+                                onImportServers = onImportMcpServers,
+                                onReloadRuntime = onReloadRuntimeForMcp,
+                            )
+                        }
+                    }
+
+                    MindSection.SETTINGS -> {
+                        // Account Quota
+                        item(key = "quota_card") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                                        val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
+                                        Text(
+                                            text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkMuted,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = onRefreshQuota,
+                                        enabled = !quotaRefreshing,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Refresh")
+                                    }
+                                }
+                                if (quotaSnapshot != null) {
+                                    val nowMs = System.currentTimeMillis()
+                                    quotaSnapshot.geminiFiveHour?.let { QuotaRow("Gemini · 5h", it, nowMs) }
+                                    quotaSnapshot.geminiWeekly?.let { QuotaRow("Gemini · Weekly", it, nowMs) }
+                                    quotaSnapshot.thirdPartyFiveHour?.let { QuotaRow("Claude & GPT · 5h", it, nowMs) }
+                                    quotaSnapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, nowMs) }
+                                }
+                            }
+                        }
+
+                        // Appearance & Behavior
+                        item(key = "behavior") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Text(
+                                    text = "Appearance & Behavior",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.inkPrimary,
+                                )
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AgyntThemePreset.entries.forEach { preset ->
+                                        FilterChip(
+                                            selected = themePreset == preset,
+                                            onClick = { onSelectTheme(preset) },
+                                            label = { Text(preset.label) },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Background keepalive",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            text = "Shows an ongoing notification while a task runs so Android keeps it active.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkMuted,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = keepaliveEnabled,
+                                        onCheckedChange = onToggleKeepalive,
+                                    )
+                                }
+
+                                if (!notificationsGranted) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(AgyntShapes.compactRow)
+                                            .background(colors.signalAmberDim)
+                                            .padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.NotificationsActive,
+                                                contentDescription = null,
+                                                tint = colors.signalAmber,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = "Notifications are disabled",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.signalAmber,
+                                            )
+                                        }
+                                        Text(
+                                            text = "Enable notifications so reminders and active-turn keepalive alerts appear.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Button(
+                                            onClick = {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                } else {
+                                                    runCatching {
+                                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                        context.startActivity(intent)
+                                                    }
+                                                }
+                                            },
+                                            shape = AgyntShapes.pill,
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = colors.signalAmber,
+                                                contentColor = colors.inkInverse,
+                                            ),
+                                        ) {
+                                            Text("Enable Notifications")
+                                        }
+                                    }
+                                }
+
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !exactAlarmsGranted) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(AgyntShapes.compactRow)
+                                            .background(colors.stratumRaised)
+                                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(
+                                                text = "Exact reminder timing",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.inkPrimary,
+                                            )
+                                            Text(
+                                                text = "Without this, Android may delay reminders by ~1 minute.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.inkMuted,
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                runCatching {
+                                                    val intent = Intent(
+                                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                                        Uri.parse("package:${context.packageName}"),
+                                                    )
+                                                    context.startActivity(intent)
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text("Allow", color = colors.signalSky)
+                                        }
+                                    }
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Idle assistant auto-sleep",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkPrimary,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        idleOptions.forEach { (mins, label) ->
+                                            FilterChip(
+                                                selected = idleTimeoutMinutes == mins,
+                                                onClick = { onSelectIdleTimeout(mins) },
+                                                label = { Text(label) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (runtimeAwake) {
+                                    OutlinedButton(
+                                        onClick = onSleepRuntimeNow,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Put Assistant to Sleep")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Runtime & Storage
+                        item(key = "runtime_storage") {
+                            val storage = storageMetrics ?: bootstrapState.storage
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    text = "Assistant & Storage",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.inkPrimary,
+                                )
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(AgyntShapes.compactRow)
                                         .background(colors.stratumRaised)
-                                        .clickable {
-                                            val entry = memoryFiles.firstOrNull { it.relativePath == hit.relativePath }
-                                            if (entry != null) {
-                                                openMemoryEntry(entry)
-                                            }
-                                        }
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StorageRow("Assistant version", bootstrapState.agyVersion)
+                                    StorageRow("System files", storage?.let { formatMb(it.rootfsBytes) } ?: "Calculating...")
+                                    StorageRow("Assistant engine", storage?.let { formatMb(it.agyBinaryBytes) } ?: "Calculating...")
+                                    StorageRow("Old backups", storage?.let { formatMb(it.oldBackupsBytes) } ?: "Calculating...")
+                                    StorageRow("Home & memory", storage?.let { formatMb(it.homeBytes) } ?: "Calculating...")
+                                    StorageRow("Cache", storage?.let { formatMb(it.cacheBytes) } ?: "Calculating...")
+                                    StorageRow("Total", storage?.let { formatMb(it.totalBytes) } ?: "Calculating...")
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${hit.displayName}:${hit.lineNumber}",
-                                            style = AgyntTextStyles.monoMicro,
-                                            color = colors.signalSky,
+                                    OutlinedButton(
+                                        onClick = { showUpdateConfirm = true },
+                                        enabled = !updatingAgyCli,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        if (updatingAgyCli) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = colors.signalSky,
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Updating...")
+                                        } else {
+                                            Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Check for Updates")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onPruneBackups,
+                                        enabled = !pruningBackups,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        if (pruningBackups) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = colors.signalSky,
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Pruning...")
+                                        } else {
+                                            Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Prune")
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onCompactConversations,
+                                        enabled = !compactingConversations,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        if (compactingConversations) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = colors.signalSky,
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Compacting...")
+                                        } else {
+                                            Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Compact")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onSignOut,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.Logout,
+                                            contentDescription = null,
+                                            tint = colors.signalCrimson,
+                                            modifier = Modifier.size(18.dp),
                                         )
-                                        Text(
-                                            text = hit.snippet,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = colors.inkSecondary,
-                                            maxLines = 2,
-                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Sign out", color = colors.signalCrimson)
                                     }
                                 }
-                            }
-                        }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        memoryFiles.forEach { entry ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
-                                    .clip(AgyntShapes.compactRow)
-                                    .background(colors.stratumRaised)
-                                    .clickable {
-                                        openMemoryEntry(entry)
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Description,
-                                    contentDescription = null,
-                                    tint = if (entry.isCore) colors.signalAmber else colors.inkSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = entry.relativePath,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = colors.inkPrimary,
-                                    )
-                                    Text(
-                                        text = if (entry.isCore) "Core memory · ${formatBytes(entry.sizeBytes)}" else "${entry.category} · ${formatBytes(entry.sizeBytes)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.inkMuted,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
 
-            }
-        }
-
-        // Backup & Sync
-        item(key = "backup_sync_card") {
-            BackupSyncCard(
-                state = backupUiState,
-                onSaveWebDavConfig = onSaveWebDavConfig,
-                onTestWebDavConnection = onTestWebDavConnection,
-                onBackupNow = onBackupNow,
-                onRefreshRemoteBackups = onRefreshRemoteBackups,
-                onRestoreFromWebDav = onRestoreFromWebDav,
-                onExportEncryptedBackup = onExportEncryptedBackup,
-                onRestoreFromLocalUri = onRestoreFromLocalUri,
-                onRollbackSnapshot = onRollbackSnapshot,
-                onDismissSshNotice = onDismissRestoredSshNotice,
-            )
-        }
-
-        // Account Quota
-        item(key = "quota_card") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-                        val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
-                        Text(
-                            text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkMuted,
-                        )
-                    }
-                    TextButton(
-                        onClick = onRefreshQuota,
-                        enabled = !quotaRefreshing,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Refresh")
-                    }
-                }
-                if (quotaSnapshot != null) {
-                    val nowMs = System.currentTimeMillis()
-                    quotaSnapshot.geminiFiveHour?.let { QuotaRow("Gemini · 5h", it, nowMs) }
-                    quotaSnapshot.geminiWeekly?.let { QuotaRow("Gemini · Weekly", it, nowMs) }
-                    quotaSnapshot.thirdPartyFiveHour?.let { QuotaRow("Claude & GPT · 5h", it, nowMs) }
-                    quotaSnapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, nowMs) }
-                }
-            }
-        }
-
-        // Inbox (Routines & Remote Push Alerts)
-        item(key = "inbox_card") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Inbox, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
-                        Text(
-                            text = if (unreadInboxCount > 0) "Inbox ($unreadInboxCount unread)" else "Inbox",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.inkPrimary,
-                        )
-                    }
-                    if (unreadInboxCount > 0) {
-                        TextButton(onClick = onMarkAllInboxRead, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("Mark all read", color = colors.signalSky)
-                        }
-                    }
-                }
-                if (inboxItems.isEmpty()) {
-                    Text(
-                        text = "Routine briefings and remote push alerts will appear here.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkMuted,
-                    )
-                } else {
-                    val displayedInbox = if (showAllInbox) inboxItems else inboxItems.take(8)
-                    displayedInbox.forEach { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(if (item.isRead) colors.stratumRaised else colors.signalAmberDim)
-                                .clickable { onOpenInboxItem(item) }
-                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
-                                )
-                                val summaryPreview = remember(item.summaryMarkdown, 180) {
-                                    AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180)
-                                }
-                                Text(
-                                    text = summaryPreview,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.inkSecondary,
-                                    maxLines = 2,
-                                )
-                            }
-                            if (!item.isRead) {
-                                TextButton(onClick = { onMarkInboxRead(item.itemId) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                    Text("Read", color = colors.signalSky)
-                                }
-                            }
-                            IconButton(
-                                onClick = { onDeleteInboxItem(item.itemId) },
-                                modifier = Modifier.size(48.dp),
-                            ) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Delete alert", tint = colors.inkMuted, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                    if (inboxItems.size > 8) {
-                        TextButton(
-                            onClick = { showAllInbox = !showAllInbox },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (showAllInbox) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = colors.signalSky,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (showAllInbox) "Show fewer" else "Show all (${inboxItems.size})",
-                                color = colors.signalSky,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Scheduled Routines
-        item(key = "routines_card") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Schedule, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
-                        Text("Scheduled Routines", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-                    }
-                    TextButton(
-                        onClick = {
-                            editingRoutine = null
-                            showRoutineEditorSheet = true
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Add")
-                    }
-                }
-                if (routines.isEmpty()) {
-                    Text(
-                        text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkMuted,
-                    )
-                } else {
-                    val projectsById = remember(pinnedProjects) { pinnedProjects.associateBy { it.projectId } }
-                    routines.forEach { rt ->
-                        val isRunning = rt.routineId in runningRoutineIds
-                        val runCount = routineRunCounts[rt.routineId] ?: 0
-                        val targetLabel = if (rt.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
-                            val proj = rt.projectId?.let { projectsById[it] }
-                            if (proj != null) " · SSH: ${proj.label}" else " · SSH (missing)"
-                        } else {
-                            ""
-                        }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
-                                    Text(
-                                        text = RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule) +
-                                            targetLabel +
-                                            (if (rt.requireWifi) " · Wi-Fi" else "") +
-                                            (if (rt.requireCharging) " · Charging" else "") +
-                                            (if (rt.silentUnlessNotable) " · News only" else ""),
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.signalEmerald,
-                                    )
-                                }
-                                Switch(
-                                    checked = rt.enabled,
-                                    onCheckedChange = { onToggleRoutineEnabled(rt.routineId, it) },
-                                )
-                            }
-                            if (isRunning) {
-                                Text(
-                                    text = "Running now...",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.signalSky,
-                                )
-                            } else if (!rt.lastSummary.isNullOrBlank()) {
-                                val displayedSummary = if (rt.lastStatus == "error") {
-                                    rt.lastSummary
-                                } else {
-                                    remember(rt.lastSummary, 180) {
-                                        AgyntMarkdownParser.toPlainPreview(rt.lastSummary, 180)
-                                    }
-                                }
-                                val statusPrefix = when (rt.lastStatus) {
-                                    "error" -> "Failed"
-                                    "silent" -> "Quiet run"
-                                    else -> "Last run"
-                                }
-                                Text(
-                                    text = "$statusPrefix: $displayedSummary",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (rt.lastStatus == "error") colors.signalCrimson else colors.inkSecondary,
-                                    maxLines = 3,
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
                                 OutlinedButton(
-                                    onClick = { onRunRoutineNow(rt.routineId) },
-                                    enabled = !isRunning,
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(if (isRunning) "Running..." else "Run now")
-                                }
-                                TextButton(
                                     onClick = {
-                                        editingRoutine = rt
-                                        showRoutineEditorSheet = true
+                                        showDoctorSheet = true
+                                        onRunSystemDoctor()
                                     },
-                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Edit, contentDescription = null, tint = colors.signalSky, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Edit", color = colors.signalSky)
+                                    Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("System Doctor")
                                 }
-                                TextButton(
-                                    onClick = {
-                                        onLoadRoutineRuns(rt.routineId)
-                                        historyRoutine = rt
-                                    },
-                                    modifier = Modifier.heightIn(min = 48.dp),
+
+                                // Expandable redacted logs
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .clip(AgyntShapes.compactRow)
+                                        .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                        .clickable { showDiagnostics = !showDiagnostics }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Icon(Icons.Rounded.History, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
                                     Text(
-                                        text = if (runCount > 0) "History ($runCount)" else "History",
-                                        color = colors.inkPrimary,
+                                        text = "Diagnostics logs (redacted)",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkSecondary,
+                                    )
+                                    Icon(
+                                        imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = colors.inkMuted,
                                     )
                                 }
-                                TextButton(
-                                    onClick = { onDeleteRoutine(rt.routineId) },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text("Delete", color = colors.signalCrimson)
+                                AnimatedVisibility(visible = showDiagnostics) {
+                                    RedactedLogBox(
+                                        title = "ACP stderr & bootstrap logs",
+                                        logLines = stderrTail + bootstrapLogs.takeLast(15),
+                                        emptyMessage = "No diagnostic logs.",
+                                        shareBundleProvider = onBuildRedactedBundle,
+                                    )
                                 }
                             }
                         }
@@ -1184,703 +2074,41 @@ fun MindScreen(
             }
         }
 
-        // Remote Push Alerts (ntfy.sh / UnifiedPush)
-        item(key = "ntfy_card") {
-            val activeUpEndpoint = upEndpoint?.takeIf { it.isNotBlank() }
-            val distributorLabel = detectedPushDistributor?.label ?: "ntfy"
-            val hookSnippet = if (activeUpEndpoint != null) {
-                NtfyHookSnippetGenerator.generateUnifiedPushCurlSnippet(activeUpEndpoint)
-            } else {
-                NtfyHookSnippetGenerator.generateCurlSnippet(
-                    serverUrl = ntfyServerDraft,
-                    topic = ntfyTopicDraft,
-                    hasAuthToken = hasNtfyToken || ntfyTokenDraft.isNotBlank(),
-                )
-            }
-            Column(
+        // Pinned snackbar anchored above the detached 3-tab bottom navigation pill
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 84.dp),
+        ) { data ->
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.signalSky)
+                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Remote Push Alerts (ntfy.sh)", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkMuted,
-                                    ),
-                            )
-                            Text(
-                                text = when {
-                                    activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
-                                    ntfyConnected -> "Connected (live updates)"
-                                    ntfyEnabled -> "Connecting..."
-                                    else -> "Disabled (optional)"
-                                },
-                                style = AgyntTextStyles.monoMicro,
-                                color = if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkSecondary,
-                            )
-                        }
-                    }
-                    if (activeUpEndpoint != null) {
-                        TextButton(
-                            onClick = onDisconnectUnifiedPush,
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text("Disconnect", color = colors.signalCrimson)
-                        }
-                    } else {
-                        Switch(
-                            checked = ntfyEnabledDraft,
-                            onCheckedChange = { ntfyEnabledDraft = it },
-                        )
-                    }
-                }
-
-                if (activeUpEndpoint != null) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.stratumWell)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text("Server: $ntfyServerUrl", style = AgyntTextStyles.monoMicro, color = colors.inkSecondary)
-                        Text("Topic: $ntfyTopic", style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
-                        Text("Endpoint: $activeUpEndpoint", style = AgyntTextStyles.monoMicro, color = colors.inkMuted)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Button(
-                            onClick = onSendTestNtfyAlert,
-                            shape = AgyntShapes.pill,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) {
-                            Text("Test Alert")
-                        }
-                        OutlinedButton(
-                            onClick = onAutoConfigureNtfy,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) {
-                            Text("Re-sync")
-                        }
-                    }
-                } else {
-                    if (detectedPushDistributor != null) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.signalSkyDim)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "Detected ${detectedPushDistributor.label} on this device. Auto-configure to receive push alerts via UnifiedPush without keeping a background stream open.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.signalSky,
-                            )
-                            if (!upRegistrationError.isNullOrBlank()) {
-                                Text(
-                                    text = upRegistrationError,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.signalCrimson,
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    requestNotificationsIfNeeded()
-                                    onAutoConfigureNtfy()
-                                },
-                                shape = AgyntShapes.pill,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            ) {
-                                Text("Auto-configure with ${detectedPushDistributor.label}")
-                            }
-                        }
-                    } else if (!upRegistrationError.isNullOrBlank()) {
-                        Text(
-                            text = upRegistrationError,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.signalCrimson,
-                        )
-                    }
-                    OutlinedTextField(
-                        value = ntfyServerDraft,
-                        onValueChange = { ntfyServerDraft = it },
-                        label = { Text("Server URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = ntfyTopicDraft,
-                        onValueChange = { ntfyTopicDraft = it },
-                        label = { Text("Topic") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = ntfyTokenDraft,
-                        onValueChange = { ntfyTokenDraft = it },
-                        label = { Text(if (hasNtfyToken) "Bearer token (saved securely — blank keeps)" else "Bearer token (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Button(
-                            onClick = {
-                                if (ntfyEnabledDraft) requestNotificationsIfNeeded()
-                                onSaveNtfyConfig(
-                                    ntfyEnabledDraft,
-                                    ntfyServerDraft,
-                                    ntfyTopicDraft,
-                                    ntfyTokenDraft.takeIf { it.isNotBlank() },
-                                )
-                                ntfyTokenDraft = ""
-                            },
-                            shape = AgyntShapes.pill,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) {
-                            Text("Save")
-                        }
-                        OutlinedButton(
-                            onClick = onSendTestNtfyAlert,
-                            enabled = ntfyTopicDraft.isNotBlank(),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) {
-                            Text("Test Alert")
-                        }
-                    }
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.stratumWell)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = if (activeUpEndpoint != null) "Remote host UnifiedPush hook:" else "Remote host completion hook:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.inkSecondary,
-                    )
-                    Text(hookSnippet, style = AgyntTextStyles.monoMicro, color = colors.inkPrimary)
+                Text(
+                    text = data.visuals.message,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkInverse,
+                    modifier = Modifier.weight(1f),
+                )
+                data.visuals.actionLabel?.let { label ->
                     TextButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("ntfy hook", hookSnippet))
-                        },
+                        onClick = { data.performAction() },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Copy hook snippet")
-                    }
-                }
-            }
-        }
-
-        // Appearance & Behavior
-        item(key = "behavior") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Text(
-                    text = "Appearance & Behavior",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AgyntThemePreset.entries.forEach { preset ->
-                        FilterChip(
-                            selected = themePreset == preset,
-                            onClick = { onSelectTheme(preset) },
-                            label = { Text(preset.label) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Background keepalive",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.inkPrimary,
-                        )
-                        Text(
-                            text = "Shows an ongoing notification while a task runs so Android keeps it active.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkMuted,
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = colors.inkInverse,
                         )
                     }
-                    Switch(
-                        checked = keepaliveEnabled,
-                        onCheckedChange = onToggleKeepalive,
-                    )
-                }
-
-                if (!notificationsGranted) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.signalAmberDim)
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.NotificationsActive,
-                                contentDescription = null,
-                                tint = colors.signalAmber,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "Notifications are disabled",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.signalAmber,
-                            )
-                        }
-                        Text(
-                            text = "Enable notifications so reminders and active-turn keepalive alerts appear.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkPrimary,
-                        )
-                        Button(
-                            onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                } else {
-                                    runCatching {
-                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                        context.startActivity(intent)
-                                    }
-                                }
-                            },
-                            shape = AgyntShapes.pill,
-                            modifier = Modifier.heightIn(min = 48.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.signalAmber,
-                                contentColor = colors.inkInverse,
-                            ),
-                        ) {
-                            Text("Enable Notifications")
-                        }
-                    }
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !exactAlarmsGranted) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.stratumRaised)
-                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(
-                                text = "Exact reminder timing",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.inkPrimary,
-                            )
-                            Text(
-                                text = "Without this, Android may delay reminders by ~1 minute.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkMuted,
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    val intent = Intent(
-                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                        Uri.parse("package:${context.packageName}"),
-                                    )
-                                    context.startActivity(intent)
-                                }
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text("Allow", color = colors.signalSky)
-                        }
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Idle assistant auto-sleep",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.inkPrimary,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        idleOptions.forEach { (mins, label) ->
-                            FilterChip(
-                                selected = idleTimeoutMinutes == mins,
-                                onClick = { onSelectIdleTimeout(mins) },
-                                label = { Text(label) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            )
-                        }
-                    }
-                }
-
-                if (runtimeAwake) {
-                    OutlinedButton(
-                        onClick = onSleepRuntimeNow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Put Assistant to Sleep")
-                    }
-                }
-            }
-        }
-
-        // Phone Tools (agynt-android-mcp)
-        item(key = "phone_tools") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Phone Tools",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.inkPrimary,
-                        )
-                        Text(
-                            text = if (mcpPort > 0) "On-device tools ready" else "On-device tools paused",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (mcpPort > 0) colors.signalEmerald else colors.inkMuted,
-                        )
-                    }
-                }
-
-                PhoneToolGroup.entries.forEach { group ->
-                    val checked = group in enabledToolGroups
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = group.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.inkPrimary,
-                            )
-                            Text(
-                                text = group.description,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkMuted,
-                            )
-                        }
-                        Switch(
-                            checked = checked,
-                            onCheckedChange = { wantEnable ->
-                                when {
-                                    group == PhoneToolGroup.CALENDAR && wantEnable -> {
-                                        calendarPermLauncher.launch(
-                                            arrayOf(
-                                                Manifest.permission.READ_CALENDAR,
-                                                Manifest.permission.WRITE_CALENDAR,
-                                            ),
-                                        )
-                                    }
-                                    group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
-                                        showAccessibilityExplainer = true
-                                    }
-                                    else -> {
-                                        onToggleToolGroup(group, wantEnable)
-                                    }
-                                }
-                            },
-                        )
-                    }
-                    if (group == PhoneToolGroup.ACCESSIBILITY && checked) {
-                        val a11yReady = accessibilityConnected || accessibilityEnabledInSettings
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(if (a11yReady) colors.signalEmeraldDim else colors.signalAmberDim)
-                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = if (accessibilityConnected) {
-                                    "Accessibility Service connected"
-                                } else if (accessibilityEnabledInSettings) {
-                                    "Accessibility Service enabled — waiting for system bind"
-                                } else {
-                                    "Enable Agynt in Android Accessibility Settings"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (a11yReady) colors.signalEmerald else colors.signalAmber,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp),
-                            )
-                            TextButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                    }
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Text("Open Settings", color = if (a11yReady) colors.signalEmerald else colors.signalAmber)
-                            }
-                        }
-                    }
-                }
-
-                if (permissionRules.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Saved Allow Rules",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.inkSecondary,
-                        )
-                        permissionRules.forEach { rule ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(AgyntShapes.compactRow)
-                                    .background(colors.stratumRaised)
-                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = PhoneToolRegistry.displayNameForTool(rule.toolName),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = colors.inkPrimary,
-                                    )
-                                    val scopeLabel = if (rule.scope.isBlank() || rule.scope == "*") {
-                                        "Always allowed"
-                                    } else {
-                                        "Always allowed · ${rule.scope}"
-                                    }
-                                    Text(
-                                        text = scopeLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.inkMuted,
-                                    )
-                                }
-                                TextButton(
-                                    onClick = { onRevokePermissionRule(rule.ruleId) },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text("Revoke", color = colors.signalCrimson)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // External MCP Servers
-        item(key = "external_mcp_servers") {
-            ExternalMcpServersCard(
-                servers = mcpServers,
-                runtimeAwake = runtimeAwake,
-                configDirty = mcpConfigDirty,
-                testInProgress = mcpTestInProgress,
-                testResult = mcpTestResult,
-                onLoadSecret = onLoadMcpServerSecret,
-                onSaveServer = onSaveMcpServer,
-                onToggleEnabled = onToggleMcpServerEnabled,
-                onDeleteServer = onDeleteMcpServer,
-                onTestConnection = onTestMcpServerConnection,
-                onClearTestResult = onClearMcpTestResult,
-                onImportServers = onImportMcpServers,
-                onReloadRuntime = onReloadRuntimeForMcp,
-            )
-        }
-
-        // Runtime & Storage
-        item(key = "runtime_storage") {
-            val storage = storageMetrics ?: bootstrapState.storage
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Assistant & Storage",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.stratumRaised)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    StorageRow("Assistant version", bootstrapState.agyVersion)
-                    StorageRow("System files", storage?.let { formatMb(it.rootfsBytes) } ?: "Calculating...")
-                    StorageRow("Assistant engine", storage?.let { formatMb(it.agyBinaryBytes) } ?: "Calculating...")
-                    StorageRow("Old backups", storage?.let { formatMb(it.oldBackupsBytes) } ?: "Calculating...")
-                    StorageRow("Home & memory", storage?.let { formatMb(it.homeBytes) } ?: "Calculating...")
-                    StorageRow("Cache", storage?.let { formatMb(it.cacheBytes) } ?: "Calculating...")
-                    StorageRow("Total", storage?.let { formatMb(it.totalBytes) } ?: "Calculating...")
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { showUpdateConfirm = true },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Check for Updates")
-                    }
-                    OutlinedButton(
-                        onClick = onPruneBackups,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Prune")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onCompactConversations,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Compact")
-                    }
-                    OutlinedButton(
-                        onClick = onSignOut,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Logout,
-                            contentDescription = null,
-                            tint = colors.signalCrimson,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Sign out", color = colors.signalCrimson)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        showDoctorSheet = true
-                        onRunSystemDoctor()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("System Doctor")
-                }
-
-                // Expandable redacted logs
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clip(AgyntShapes.compactRow)
-                        .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                        .clickable { showDiagnostics = !showDiagnostics }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Diagnostics logs (redacted)",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.inkSecondary,
-                    )
-                    Icon(
-                        imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = colors.inkMuted,
-                    )
-                }
-                AnimatedVisibility(visible = showDiagnostics) {
-                    RedactedLogBox(
-                        title = "ACP stderr & bootstrap logs",
-                        logLines = stderrTail + bootstrapLogs.takeLast(15),
-                        emptyMessage = "No diagnostic logs.",
-                        shareBundleProvider = onBuildRedactedBundle,
-                    )
                 }
             }
         }
@@ -2481,6 +2709,87 @@ fun MindScreen(
             },
         )
     }
+}
+
+@Composable
+private fun MindSegmentedPillBar(
+    selectedSection: MindSection,
+    unreadInboxCount: Int,
+    onSelectSection: (MindSection) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.pill)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MindSection.entries.forEach { section ->
+            val isSelected = section == selectedSection
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.pill)
+                    .background(if (isSelected) colors.signalSkyDim else colors.stratumBase)
+                    .border(
+                        width = if (isSelected) 1.dp else 0.dp,
+                        color = if (isSelected) colors.signalSky.copy(alpha = 0.35f) else colors.hairline.copy(alpha = 0f),
+                        shape = AgyntShapes.pill,
+                    )
+                    .semantics { selected = isSelected }
+                    .clickable(role = Role.Tab) { onSelectSection(section) }
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            ) {
+                Text(
+                    text = section.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSelected) colors.signalSky else colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (section == MindSection.INBOX && unreadInboxCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(AgyntShapes.pill)
+                            .background(colors.signalAmberDim)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (unreadInboxCount > 99) "99+" else unreadInboxCount.toString(),
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.signalAmber,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val inboxTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+private val inboxDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.US)
+
+private fun formatInboxTimestamp(iso: String): String {
+    if (iso.isBlank()) return ""
+    return runCatching {
+        val zone = ZoneId.systemDefault()
+        val zoned = Instant.parse(iso).atZone(zone)
+        val today = LocalDate.now(zone)
+        when (zoned.toLocalDate()) {
+            today -> zoned.format(inboxTimeFormatter)
+            today.minusDays(1) -> "Yesterday"
+            else -> zoned.format(inboxDateFormatter)
+        }
+    }.getOrDefault("")
 }
 
 @Composable

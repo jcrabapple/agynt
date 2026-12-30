@@ -570,7 +570,7 @@ private fun ChatsHubRoute(
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onStartWithPrompt: (String) -> Unit = remember(vm) { { prompt -> vm.startNewConversation(prompt) } }
-    val onOpenInbox = remember(vm) { { vm.selectTab(AgyntTab.MIND) } }
+    val onOpenInbox = remember(vm) { { vm.openMindSection(MindSection.INBOX) } }
     val onOpenConversation: (String) -> Unit = remember(vm) { { id -> vm.openConversation(id) } }
     val onOpenSearchResult: (ConversationSearchHit) -> Unit = remember(vm) {
         { hit ->
@@ -681,6 +681,10 @@ private fun MindRoute(
     bootstrapState: BootstrapState.Ready,
     vm: AgyntViewModel,
 ) {
+    val selectedMindSection by vm.selectedMindSection.collectAsState()
+    val updatingAgyCli by vm.updatingAgyCli.collectAsState()
+    val pruningBackups by vm.pruningBackups.collectAsState()
+    val compactingConversations by vm.compactingConversations.collectAsState()
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val memoryFiles by vm.memoryFiles.collectAsState()
     val memorySearchResults by vm.memorySearchResults.collectAsState()
@@ -725,6 +729,11 @@ private fun MindRoute(
 
     MindScreen(
         bootstrapState = bootstrapState,
+        selectedSection = selectedMindSection,
+        onSelectSection = vm::selectMindSection,
+        updatingAgyCli = updatingAgyCli,
+        pruningBackups = pruningBackups,
+        compactingConversations = compactingConversations,
         runtimeAwake = runtimeAwake,
         memoryFiles = memoryFiles,
         memorySearchResults = memorySearchResults,
