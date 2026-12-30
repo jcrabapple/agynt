@@ -48,11 +48,9 @@ object McpJsonImporter {
             return McpJsonImportResult(emptyList(), error = "Invalid JSON syntax.")
         }
 
-        val serversObj = when {
-            root["mcpServers"] is JsonObject -> root["mcpServers"]!!.jsonObject
-            root["servers"] is JsonObject -> root["servers"]!!.jsonObject
-            else -> root
-        }
+        val serversObj = (root["mcpServers"] as? JsonObject)
+            ?: (root["servers"] as? JsonObject)
+            ?: root
 
         val servers = mutableListOf<ParsedMcpServer>()
         val skipped = mutableListOf<String>()

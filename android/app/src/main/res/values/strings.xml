@@ -183,4 +183,23 @@
     <string name="projects_field_port">Port</string>
     <string name="projects_port_range_hint">1–65535</string>
     <string name="projects_field_username">Username</string>
+    <string name="projects_latency_ms">%1$d ms</string>
+    <string name="projects_probe_rtt_label">SSH handshake RTT: %1$d ms</string>
+    <string name="projects_remote_history_honest_note">Lists project chats started from this device. The remote agy CLI does not expose a host-side conversation list or remote quota endpoint.</string>
+
+    <!-- Chat handoff & workspace switching -->
+    <string name="chat_menu_hand_off_to_project">Hand off to Project</string>
+    <string name="chat_menu_switch_workspace">Switch Workspace</string>
+    <string name="chat_handoff_sheet_title">Hand off to Project</string>
+    <string name="chat_handoff_sheet_subtitle">Start a remote SSH or Cloud workspace session linked from this conversation.</string>
+    <string name="chat_handoff_prompt_label">Task instructions (optional)</string>
+    <string name="chat_handoff_prompt_placeholder">Describe what to inspect or build in the workspace…</string>
+    <string name="chat_handoff_background_toggle">Run in background (detached)</string>
+    <string name="chat_handoff_background_hint">Runs on the host and updates a linked Handoff card in this chat.</string>
+    <string name="chat_handoff_no_workspaces">No SSH hosts or Cloud projects configured yet. Add one in Projects first.</string>
+    <string name="chat_handoff_open_projects">Open Projects</string>
+    <string name="chat_handoff_start_action">Hand off</string>
+    <string name="chat_switch_workspace_title">Switch Workspace</string>
+    <string name="chat_switch_workspace_subtitle">Jump to another pinned SSH/Cloud project or host directory.</string>
+    <string name="chat_remote_quota_honest_note">Quota &amp; conversation lists are tracked from this device; remote agy CLI lacks remote quota or remote conversation-list endpoints.</string>
 </resources>

@@ -3,6 +3,7 @@ package us.snakepit.agynt.acp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -99,7 +100,7 @@ class AcpSessionController(
 
     private fun startCollectors() {
         if (frameJob != null) return
-        frameJob = scope.launch {
+        frameJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             transport.incomingFrames.collect { frame ->
                 handleIncomingFrame(frame)
             }

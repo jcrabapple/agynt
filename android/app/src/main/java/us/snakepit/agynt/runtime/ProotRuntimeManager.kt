@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import java.io.File
 import java.io.FileOutputStream
@@ -130,7 +131,7 @@ class ProotRuntimeManager(private val context: Context) {
     private val agentFile = File(paths.homeDir, ".gemini/config/agents/agynt.md")
     val workspaceManager = AssistantWorkspaceManager(workspaceDir, agentFile)
 
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = SharedClients.okHttp.newBuilder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -417,7 +418,8 @@ class ProotRuntimeManager(private val context: Context) {
                 installedProbe
             }
 
-            val verifiedVersion = finalProbe.agyVersion!!
+            val verifiedVersion = finalProbe.agyVersion
+                ?: throw IOException("agy installation finished, but `agy --version` was empty.")
             val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
             if (pruned > 0) {
                 appendLog("Pruned $pruned old agy backup file(s).")

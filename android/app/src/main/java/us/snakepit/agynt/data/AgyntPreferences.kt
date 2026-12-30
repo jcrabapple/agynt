@@ -21,53 +21,113 @@ enum class PhoneToolGroup(
     ACCESSIBILITY("accessibility", "Screen Automation", "Optional Accessibility Service to read the screen, open apps, and tap, type, or scroll with your approval"),
 }
 
+interface ThemePreferences {
+    val themePreset: StateFlow<AgyntThemePreset>
+    fun setThemePreset(preset: AgyntThemePreset)
+}
+
+interface RuntimePreferences {
+    val keepaliveEnabled: StateFlow<Boolean>
+    val idleTimeoutMinutes: StateFlow<Int>
+    val hasCompletedPersonalization: StateFlow<Boolean>
+    val cloudShareMemoryByDefault: StateFlow<Boolean>
+    val autoDistillProjectSessions: StateFlow<Boolean>
+    val cachedQuotaJson: StateFlow<String?>
+    val cachedQuotaFetchedAt: StateFlow<String?>
+    val hasPromptedNotifications: Boolean
+    fun setKeepaliveEnabled(enabled: Boolean)
+    fun setIdleTimeoutMinutes(minutes: Int)
+    fun setPersonalizationCompleted(completed: Boolean)
+    fun setCloudShareMemoryByDefault(enabled: Boolean)
+    fun setAutoDistillProjectSessions(enabled: Boolean)
+    fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String)
+    fun markNotificationsPrompted()
+}
+
+interface ToolGroupPreferences {
+    val enabledToolGroups: StateFlow<Set<PhoneToolGroup>>
+    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean)
+}
+
+interface PushPreferences {
+    val ntfyEnabled: StateFlow<Boolean>
+    val ntfyServerUrl: StateFlow<String>
+    val ntfyTopic: StateFlow<String>
+    val upEndpoint: StateFlow<String?>
+    val upRegistrationError: StateFlow<String?>
+    fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String)
+}
+
+interface BackupPreferences {
+    val webdavServerUrl: StateFlow<String>
+    val webdavRemotePath: StateFlow<String>
+    val webdavAutoSyncEnabled: StateFlow<Boolean>
+    val webdavSyncIntervalHours: StateFlow<Int>
+    val lastBackupSyncedAtMs: StateFlow<Long>
+    fun setWebDavConfig(serverUrl: String, remotePath: String, autoSyncEnabled: Boolean, syncIntervalHours: Int)
+    fun clearWebDavConfig()
+    fun markBackupSynced(timestampMs: Long)
+}
+
+interface VoicePreferences {
+    val voiceSpeed: StateFlow<Float>
+    val voiceId: StateFlow<String?>
+    fun setVoiceSpeed(speed: Float)
+    fun setVoiceId(id: String?)
+}
+
 class AgyntPreferences internal constructor(
     private val prefs: SharedPreferences,
-) {
+) : ThemePreferences,
+    RuntimePreferences,
+    ToolGroupPreferences,
+    PushPreferences,
+    BackupPreferences,
+    VoicePreferences {
     constructor(context: Context) : this(
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
     )
 
     private val _themePreset = MutableStateFlow(readThemePreset())
-    val themePreset: StateFlow<AgyntThemePreset> = _themePreset.asStateFlow()
+    override val themePreset: StateFlow<AgyntThemePreset> = _themePreset.asStateFlow()
 
     private val _keepaliveEnabled = MutableStateFlow(prefs.getBoolean(KEY_KEEPALIVE, true))
-    val keepaliveEnabled: StateFlow<Boolean> = _keepaliveEnabled.asStateFlow()
+    override val keepaliveEnabled: StateFlow<Boolean> = _keepaliveEnabled.asStateFlow()
 
     private val _idleTimeoutMinutes = MutableStateFlow(prefs.getInt(KEY_IDLE_MINUTES, DEFAULT_IDLE_MINUTES))
-    val idleTimeoutMinutes: StateFlow<Int> = _idleTimeoutMinutes.asStateFlow()
+    override val idleTimeoutMinutes: StateFlow<Int> = _idleTimeoutMinutes.asStateFlow()
 
     private val _enabledToolGroups = MutableStateFlow(readEnabledToolGroups())
-    val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
+    override val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
 
     private val _ntfyEnabled = MutableStateFlow(prefs.getBoolean(KEY_NTFY_ENABLED, false))
-    val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
+    override val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
 
     private val _ntfyServerUrl = MutableStateFlow(
         prefs.getString(KEY_NTFY_SERVER_URL, DEFAULT_NTFY_SERVER_URL) ?: DEFAULT_NTFY_SERVER_URL,
     )
-    val ntfyServerUrl: StateFlow<String> = _ntfyServerUrl.asStateFlow()
+    override val ntfyServerUrl: StateFlow<String> = _ntfyServerUrl.asStateFlow()
 
     private val _ntfyTopic = MutableStateFlow(prefs.getString(KEY_NTFY_TOPIC, "").orEmpty())
-    val ntfyTopic: StateFlow<String> = _ntfyTopic.asStateFlow()
+    override val ntfyTopic: StateFlow<String> = _ntfyTopic.asStateFlow()
 
     private val _upDistributorPackage = MutableStateFlow(prefs.getString(KEY_UP_DISTRIBUTOR, null))
     val upDistributorPackage: StateFlow<String?> = _upDistributorPackage.asStateFlow()
 
     private val _upEndpoint = MutableStateFlow(prefs.getString(KEY_UP_ENDPOINT, null))
-    val upEndpoint: StateFlow<String?> = _upEndpoint.asStateFlow()
+    override val upEndpoint: StateFlow<String?> = _upEndpoint.asStateFlow()
 
     private val _upRegistrationError = MutableStateFlow(prefs.getString(KEY_UP_ERROR, null))
-    val upRegistrationError: StateFlow<String?> = _upRegistrationError.asStateFlow()
+    override val upRegistrationError: StateFlow<String?> = _upRegistrationError.asStateFlow()
 
     val upAutoConfigDismissed: Boolean
         get() = prefs.getBoolean(KEY_UP_DISMISSED, false)
 
     private val _cachedQuotaJson = MutableStateFlow(prefs.getString(KEY_QUOTA_JSON, null))
-    val cachedQuotaJson: StateFlow<String?> = _cachedQuotaJson.asStateFlow()
+    override val cachedQuotaJson: StateFlow<String?> = _cachedQuotaJson.asStateFlow()
 
     private val _cachedQuotaFetchedAt = MutableStateFlow(prefs.getString(KEY_QUOTA_FETCHED_AT, null))
-    val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
+    override val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
 
     private val _quotaAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_QUOTA_AUTO_SYNC, true))
     val quotaAutoSyncEnabled: StateFlow<Boolean> = _quotaAutoSyncEnabled.asStateFlow()
@@ -78,71 +138,71 @@ class AgyntPreferences internal constructor(
     val nextQuotaResetWakeupMs: StateFlow<Long?> = _nextQuotaResetWakeupMs.asStateFlow()
 
     private val _voiceSpeed = MutableStateFlow(prefs.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f))
-    val voiceSpeed: StateFlow<Float> = _voiceSpeed.asStateFlow()
+    override val voiceSpeed: StateFlow<Float> = _voiceSpeed.asStateFlow()
 
     private val _voiceId = MutableStateFlow(prefs.getString(KEY_VOICE_ID, null))
-    val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
+    override val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
 
     private val _hasCompletedPersonalization = MutableStateFlow(
         prefs.getBoolean(KEY_PERSONALIZATION_COMPLETED, false),
     )
-    val hasCompletedPersonalization: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
+    override val hasCompletedPersonalization: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
 
     private val _webdavServerUrl = MutableStateFlow(prefs.getString(KEY_WEBDAV_SERVER_URL, "").orEmpty())
-    val webdavServerUrl: StateFlow<String> = _webdavServerUrl.asStateFlow()
+    override val webdavServerUrl: StateFlow<String> = _webdavServerUrl.asStateFlow()
 
     private val _webdavRemotePath = MutableStateFlow(
         prefs.getString(KEY_WEBDAV_REMOTE_PATH, PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH)
             ?: PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
     )
-    val webdavRemotePath: StateFlow<String> = _webdavRemotePath.asStateFlow()
+    override val webdavRemotePath: StateFlow<String> = _webdavRemotePath.asStateFlow()
 
     private val _webdavAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_WEBDAV_AUTO_SYNC, false))
-    val webdavAutoSyncEnabled: StateFlow<Boolean> = _webdavAutoSyncEnabled.asStateFlow()
+    override val webdavAutoSyncEnabled: StateFlow<Boolean> = _webdavAutoSyncEnabled.asStateFlow()
 
     private val _webdavSyncIntervalHours = MutableStateFlow(
         prefs.getInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
             .coerceAtLeast(1),
     )
-    val webdavSyncIntervalHours: StateFlow<Int> = _webdavSyncIntervalHours.asStateFlow()
+    override val webdavSyncIntervalHours: StateFlow<Int> = _webdavSyncIntervalHours.asStateFlow()
 
     private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
-    val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
+    override val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
 
     private val _cloudShareMemoryByDefault = MutableStateFlow(
         prefs.getBoolean(KEY_CLOUD_SHARE_MEMORY, true),
     )
-    val cloudShareMemoryByDefault: StateFlow<Boolean> = _cloudShareMemoryByDefault.asStateFlow()
+    override val cloudShareMemoryByDefault: StateFlow<Boolean> = _cloudShareMemoryByDefault.asStateFlow()
 
     private val _autoDistillProjectSessions = MutableStateFlow(
         prefs.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false),
     )
-    val autoDistillProjectSessions: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
+    override val autoDistillProjectSessions: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
 
-    fun setThemePreset(preset: AgyntThemePreset) {
+    override fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
         _themePreset.value = preset
     }
 
-    fun setKeepaliveEnabled(enabled: Boolean) {
+    override fun setKeepaliveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_KEEPALIVE, enabled).apply()
         _keepaliveEnabled.value = enabled
     }
 
-    fun setIdleTimeoutMinutes(minutes: Int) {
+    override fun setIdleTimeoutMinutes(minutes: Int) {
         val clamped = minutes.coerceAtLeast(0)
         prefs.edit().putInt(KEY_IDLE_MINUTES, clamped).apply()
         _idleTimeoutMinutes.value = clamped
     }
 
-    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
+    override fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
         val updated = _enabledToolGroups.value.toMutableSet()
         if (enabled) updated.add(group) else updated.remove(group)
         prefs.edit().putStringSet(KEY_TOOL_GROUPS, updated.map { it.storageKey }.toSet()).apply()
         _enabledToolGroups.value = updated
     }
 
-    fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String) {
+    override fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String) {
         val cleanUrl = serverUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
         val cleanTopic = topic.trim().trim('/')
         prefs.edit()
@@ -215,7 +275,7 @@ class AgyntPreferences internal constructor(
         _ntfyEnabled.value = false
     }
 
-    fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String) {
+    override fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String) {
         prefs.edit()
             .putString(KEY_QUOTA_JSON, rawJson)
             .putString(KEY_QUOTA_FETCHED_AT, fetchedAtIso)
@@ -241,33 +301,33 @@ class AgyntPreferences internal constructor(
         _nextQuotaResetWakeupMs.value = clean
     }
 
-    fun setVoiceSpeed(speed: Float) {
+    override fun setVoiceSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.75f, 2.0f)
         prefs.edit().putFloat(KEY_VOICE_SPEED, clamped).apply()
         _voiceSpeed.value = clamped
     }
 
-    fun setVoiceId(id: String?) {
+    override fun setVoiceId(id: String?) {
         prefs.edit().putString(KEY_VOICE_ID, id).apply()
         _voiceId.value = id
     }
 
-    var hasPromptedNotifications: Boolean
+    override var hasPromptedNotifications: Boolean
         get() = prefs.getBoolean(KEY_PROMPTED_NOTIFICATIONS, false)
         private set(value) {
             prefs.edit().putBoolean(KEY_PROMPTED_NOTIFICATIONS, value).apply()
         }
 
-    fun markNotificationsPrompted() {
+    override fun markNotificationsPrompted() {
         hasPromptedNotifications = true
     }
 
-    fun setPersonalizationCompleted(completed: Boolean) {
+    override fun setPersonalizationCompleted(completed: Boolean) {
         prefs.edit().putBoolean(KEY_PERSONALIZATION_COMPLETED, completed).apply()
         _hasCompletedPersonalization.value = completed
     }
 
-    fun setWebDavConfig(
+    override fun setWebDavConfig(
         serverUrl: String,
         remotePath: String,
         autoSyncEnabled: Boolean,
@@ -288,7 +348,7 @@ class AgyntPreferences internal constructor(
         _webdavSyncIntervalHours.value = cleanInterval
     }
 
-    fun clearWebDavConfig() {
+    override fun clearWebDavConfig() {
         val defaultPath = PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH
         val defaultInterval = PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS
         prefs.edit()
@@ -305,17 +365,17 @@ class AgyntPreferences internal constructor(
         _lastBackupSyncedAtMs.value = 0L
     }
 
-    fun markBackupSynced(timestampMs: Long) {
+    override fun markBackupSynced(timestampMs: Long) {
         prefs.edit().putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs).apply()
         _lastBackupSyncedAtMs.value = timestampMs
     }
 
-    fun setCloudShareMemoryByDefault(enabled: Boolean) {
+    override fun setCloudShareMemoryByDefault(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_CLOUD_SHARE_MEMORY, enabled).apply()
         _cloudShareMemoryByDefault.value = enabled
     }
 
-    fun setAutoDistillProjectSessions(enabled: Boolean) {
+    override fun setAutoDistillProjectSessions(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, enabled).apply()
         _autoDistillProjectSessions.value = enabled
     }
