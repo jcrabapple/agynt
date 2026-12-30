@@ -337,6 +337,7 @@ private fun ChatConsoleRoute(
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val pendingActionGuard by vm.pendingActionGuard.collectAsState()
     val remoteDiffState by vm.remoteDiffState.collectAsState()
+    val remoteDiffActionBusyPath by vm.remoteDiffActionBusyPath.collectAsState()
     val remoteFiles by vm.remoteFiles.collectAsState()
     val remoteFilesLoading by vm.remoteFilesLoading.collectAsState()
     val remoteFilesError by vm.remoteFilesError.collectAsState()
@@ -392,6 +393,7 @@ private fun ChatConsoleRoute(
         enabledToolGroups = enabledToolGroups,
         pendingActionGuard = pendingActionGuard,
         remoteDiffState = remoteDiffState,
+        remoteDiffActionBusyPath = remoteDiffActionBusyPath,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
         remoteFilesError = remoteFilesError,
@@ -425,6 +427,9 @@ private fun ChatConsoleRoute(
         onReconnectRemote = vm::reconnectRemote,
         onToggleAttachMode = vm::toggleAttachMode,
         onFetchRemoteDiff = vm::fetchRemoteDiff,
+        onStageRemoteFile = vm::stageRemoteFile,
+        onUnstageRemoteFile = vm::unstageRemoteFile,
+        onRevertRemoteFile = vm::revertRemoteFile,
         onFetchRemoteFiles = vm::fetchRemoteFiles,
         onSelectConfigOption = vm::selectConfigOption,
         onResolvePermission = vm::resolvePermission,

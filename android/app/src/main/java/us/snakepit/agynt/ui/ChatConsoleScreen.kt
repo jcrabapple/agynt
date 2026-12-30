@@ -271,6 +271,7 @@ fun ChatConsoleScreen(
     storageMetrics: StorageMetrics? = null,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffState: DiffUiState,
+    remoteDiffActionBusyPath: String? = null,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
     remoteFilesError: String?,
@@ -306,6 +307,9 @@ fun ChatConsoleScreen(
     onReconnectRemote: () -> Unit,
     onToggleAttachMode: () -> Unit,
     onFetchRemoteDiff: () -> Unit,
+    onStageRemoteFile: (String) -> Unit = {},
+    onUnstageRemoteFile: (String) -> Unit = {},
+    onRevertRemoteFile: (String) -> Unit = {},
     onFetchRemoteFiles: (String) -> Unit,
     onChatRecoveryAction: (ChatRecoveryAction) -> Unit,
     onDismissChatRecovery: () -> Unit,
@@ -355,6 +359,7 @@ fun ChatConsoleScreen(
         onBuildRedactedBundle = onBuildRedactedBundle,
         pendingActionGuard = pendingActionGuard,
         remoteDiffState = remoteDiffState,
+        remoteDiffActionBusyPath = remoteDiffActionBusyPath,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
         remoteFilesError = remoteFilesError,
@@ -377,6 +382,9 @@ fun ChatConsoleScreen(
         onReconnectRemote = onReconnectRemote,
         onToggleAttachMode = onToggleAttachMode,
         onFetchRemoteDiff = onFetchRemoteDiff,
+        onStageRemoteFile = onStageRemoteFile,
+        onUnstageRemoteFile = onUnstageRemoteFile,
+        onRevertRemoteFile = onRevertRemoteFile,
         onFetchRemoteFiles = onFetchRemoteFiles,
         onSelectConfigOption = onSelectConfigOption,
         onResolvePermission = onResolvePermission,
@@ -474,6 +482,7 @@ internal fun ChatConsoleScreenContent(
     enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
     pendingActionGuard: PendingActionGuard?,
     remoteDiffState: DiffUiState,
+    remoteDiffActionBusyPath: String? = null,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
     remoteFilesError: String? = null,
@@ -507,6 +516,9 @@ internal fun ChatConsoleScreenContent(
     onReconnectRemote: () -> Unit,
     onToggleAttachMode: () -> Unit,
     onFetchRemoteDiff: () -> Unit,
+    onStageRemoteFile: (String) -> Unit = {},
+    onUnstageRemoteFile: (String) -> Unit = {},
+    onRevertRemoteFile: (String) -> Unit = {},
     onFetchRemoteFiles: (String) -> Unit,
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
@@ -849,16 +861,20 @@ internal fun ChatConsoleScreenContent(
                             showModelSheet = true
                         },
                     )
-                    if (isProjectMode) {
+                    if (isProjectMode || isCloudMode) {
                         DropdownMenuItem(
-                            text = { Text("Files Changed (Git Diff)") },
+                            text = { Text(if (isProjectMode) "Files Changed (Git Diff)" else "Files Changed") },
                             leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null) },
                             onClick = {
                                 showMenu = false
                                 showDiffSheet = true
-                                onFetchRemoteDiff()
+                                if (isProjectMode) {
+                                    onFetchRemoteDiff()
+                                }
                             },
                         )
+                    }
+                    if (isProjectMode) {
                         DropdownMenuItem(
                             text = { Text("Insert @file") },
                             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null) },
@@ -1400,10 +1416,52 @@ internal fun ChatConsoleScreenContent(
     }
 
     if (showDiffSheet) {
+        val cloudDiffState by produceState(
+            initialValue = DiffUiState(isLoading = isCloudMode),
+            sessionState.items,
+            isCloudMode,
+        ) {
+            value = if (isCloudMode) {
+                val parsed = withContext(Dispatchers.Default) {
+                    val extracted = CloudDiffExtractor.extractFromTimeline(sessionState.items)
+                    DiffParser.parseToState(extracted)
+                }
+                DiffUiState(parsed = parsed, isLoading = false, errorMessage = null)
+            } else {
+                DiffUiState()
+            }
+        }
         DiffViewerSheet(
-            title = "Files Changed · ${projectHostLabel ?: "Remote"}",
-            diffState = remoteDiffState,
+            title = if (isCloudMode) {
+                "Files Changed · Cloud"
+            } else {
+                "Files Changed · ${projectHostLabel ?: "Remote"}"
+            },
+            diffState = if (isCloudMode) cloudDiffState else remoteDiffState,
             onDismiss = { showDiffSheet = false },
+            isCloudMode = isCloudMode,
+            enableGitActions = isProjectMode,
+            busyFilePath = if (isProjectMode) remoteDiffActionBusyPath else null,
+            onRefresh = if (isProjectMode) onFetchRemoteDiff else null,
+            onRequestCloudDiff = if (isCloudMode) {
+                {
+                    showDiffSheet = false
+                    onSendPrompt(CloudDiffExtractor.REQUEST_LATEST_DIFF_PROMPT)
+                }
+            } else {
+                null
+            },
+            onStageFile = if (isProjectMode) onStageRemoteFile else null,
+            onUnstageFile = if (isProjectMode) onUnstageRemoteFile else null,
+            onRevertFile = if (isProjectMode) onRevertRemoteFile else null,
+            onInsertIntoDraft = { formatted ->
+                onDraftChange(DiffReviewFormatter.mergeIntoDraft(onGetCurrentDraft(), formatted))
+                showDiffSheet = false
+            },
+            onSendReview = { formatted ->
+                showDiffSheet = false
+                onSendPrompt(formatted)
+            },
         )
     }
 

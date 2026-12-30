@@ -487,6 +487,8 @@ class AgyntViewModel internal constructor(
     private val _remoteDiffState = MutableStateFlow(DiffUiState())
     val remoteDiffState: StateFlow<DiffUiState> = _remoteDiffState.asStateFlow()
     private var remoteDiffJob: Job? = null
+    private val _remoteDiffActionBusyPath = MutableStateFlow<String?>(null)
+    val remoteDiffActionBusyPath: StateFlow<String?> = _remoteDiffActionBusyPath.asStateFlow()
 
     private val _remoteFiles = MutableStateFlow<List<String>>(emptyList())
     val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
@@ -2791,6 +2793,67 @@ class AgyntViewModel internal constructor(
                         },
                     )
                 }
+        }
+    }
+
+    fun stageRemoteFile(relativePath: String) {
+        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
+            sshClient.stageFile(host, auth, workspace, relativePath)
+        }
+    }
+
+    fun unstageRemoteFile(relativePath: String) {
+        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
+            sshClient.unstageFile(host, auth, workspace, relativePath)
+        }
+    }
+
+    fun revertRemoteFile(relativePath: String) {
+        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
+            sshClient.revertFile(host, auth, workspace, relativePath)
+        }
+    }
+
+    private fun runRemoteGitFileAction(
+        relativePath: String,
+        action: suspend (RemoteHostRecord, SshAuthConfig, String) -> Unit,
+    ) {
+        val hostId = _activeHostId.value ?: return
+        val workspace = _activeWorkspacePath.value ?: return
+        if (_remoteDiffActionBusyPath.value != null) return
+        _remoteDiffActionBusyPath.value = relativePath
+        _remoteDiffState.value = _remoteDiffState.value.copy(errorMessage = null)
+        viewModelScope.launch {
+            try {
+                val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
+                val auth = host?.let { loadAuthForHost(it) }
+                if (host == null || auth == null) {
+                    _remoteDiffState.value = _remoteDiffState.value.copy(
+                        errorMessage = "Host or SSH key unavailable.",
+                    )
+                    return@launch
+                }
+                runCatching {
+                    action(host, auth, workspace)
+                    remoteDiffFetcher(host, auth, workspace)
+                }.onSuccess { refreshedDiff ->
+                    val parsed = withContext(defaultDispatcher) {
+                        DiffParser.parseToState(refreshedDiff)
+                    }
+                    _remoteDiffState.value = DiffUiState(
+                        parsed = parsed,
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }.onFailure { t ->
+                    if (t is CancellationException) throw t
+                    _remoteDiffState.value = _remoteDiffState.value.copy(
+                        errorMessage = t.message ?: "Git action failed.",
+                    )
+                }
+            } finally {
+                _remoteDiffActionBusyPath.value = null
+            }
         }
     }
 
