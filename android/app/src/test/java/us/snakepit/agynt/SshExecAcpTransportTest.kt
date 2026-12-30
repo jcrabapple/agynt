@@ -160,7 +160,7 @@ class SshExecAcpTransportTest {
                         val reply = "BIN:/usr/local/bin/agy\nVER:1.6.5\nAUTH:OK\n"
                         out.write(reply.toByteArray(StandardCharsets.UTF_8))
                         out.flush()
-                    } else if (cmd.contains("git status --short")) {
+                    } else if (cmd.contains("git status --short") || cmd.contains("status --short")) {
                         val diff = " M src/Main.kt\n\ndiff --git a/src/Main.kt b/src/Main.kt\n+println(\"ok\")\n"
                         out.write(diff.toByteArray(StandardCharsets.UTF_8))
                         out.flush()
