@@ -52,10 +52,15 @@ import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +73,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SnackbarDuration
@@ -83,7 +89,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
@@ -157,6 +167,116 @@ enum class MindSection(val label: String) {
     INBOX("Inbox"),
     TOOLS("Tools"),
     SETTINGS("Settings"),
+}
+
+internal data class AccessibilityStatusBannerState(
+    val visible: Boolean,
+    val isReady: Boolean,
+    val message: String,
+    val actionLabel: String = "Open Settings",
+)
+
+internal fun resolveAccessibilityStatusBanner(
+    appToggleEnabled: Boolean,
+    accessibilityConnected: Boolean,
+    accessibilityEnabledInSettings: Boolean,
+): AccessibilityStatusBannerState {
+    val osEnabled = accessibilityConnected || accessibilityEnabledInSettings
+    return when {
+        appToggleEnabled && accessibilityConnected -> AccessibilityStatusBannerState(
+            visible = true,
+            isReady = true,
+            message = "Android Accessibility Service connected",
+        )
+        appToggleEnabled && accessibilityEnabledInSettings -> AccessibilityStatusBannerState(
+            visible = true,
+            isReady = true,
+            message = "Android Accessibility Service enabled — waiting for system bind",
+        )
+        appToggleEnabled -> AccessibilityStatusBannerState(
+            visible = true,
+            isReady = false,
+            message = "Enable Agynt in Android Accessibility Settings",
+        )
+        osEnabled -> AccessibilityStatusBannerState(
+            visible = true,
+            isReady = false,
+            message = "Screen Automation is off in Agynt, but Android Accessibility Service is still enabled in Android Settings. Open Settings to revoke.",
+        )
+        else -> AccessibilityStatusBannerState(
+            visible = false,
+            isReady = false,
+            message = "",
+        )
+    }
+}
+
+internal enum class PendingMindSave {
+    MEMORY_EDIT,
+    NEW_NOTE,
+    SKILL_EDIT,
+    NEW_SKILL,
+    SKILL_IMPORT,
+    ROUTINE,
+    PERSONA_CREATE,
+    PERSONA_EDIT,
+}
+
+internal fun isMindSaveSuccess(kind: PendingMindSave, statusMessage: String): Boolean = when (kind) {
+    PendingMindSave.MEMORY_EDIT -> statusMessage.startsWith("Saved ")
+    PendingMindSave.NEW_NOTE -> statusMessage.startsWith("Created ")
+    PendingMindSave.SKILL_EDIT -> statusMessage.startsWith("Saved skill ")
+    PendingMindSave.NEW_SKILL -> statusMessage.startsWith("Created skill ")
+    PendingMindSave.SKILL_IMPORT -> statusMessage.startsWith("Imported ")
+    PendingMindSave.ROUTINE -> statusMessage.startsWith("Updated \"") || statusMessage.startsWith("Scheduled \"")
+    PendingMindSave.PERSONA_CREATE, PendingMindSave.PERSONA_EDIT ->
+        statusMessage.startsWith("Created persona ") || statusMessage.startsWith("Updated persona ")
+}
+
+internal enum class NtfyStatusTone {
+    POSITIVE,
+    WARNING,
+    ERROR,
+    NEUTRAL,
+}
+
+internal data class NtfyStatusDisplay(
+    val text: String,
+    val tone: NtfyStatusTone,
+)
+
+internal fun resolveNtfyStatusDisplay(
+    activeUpEndpoint: String?,
+    distributorLabel: String,
+    upRegistrationError: String?,
+    ntfyConnected: Boolean,
+    ntfyEnabled: Boolean,
+    ntfyTopic: String,
+): NtfyStatusDisplay = when {
+    activeUpEndpoint != null -> NtfyStatusDisplay(
+        text = "UnifiedPush registered · $distributorLabel",
+        tone = NtfyStatusTone.POSITIVE,
+    )
+    !upRegistrationError.isNullOrBlank() -> NtfyStatusDisplay(
+        text = "UnifiedPush error · Check settings",
+        tone = NtfyStatusTone.ERROR,
+    )
+    ntfyConnected -> NtfyStatusDisplay(
+        text = "Connected (live updates)",
+        tone = NtfyStatusTone.POSITIVE,
+    )
+    ntfyEnabled && ntfyTopic.isBlank() -> NtfyStatusDisplay(
+        text = "Configured without topic · Not connected",
+        tone = NtfyStatusTone.WARNING,
+    )
+    ntfyEnabled -> NtfyStatusDisplay(
+        text = "Connecting...",
+        tone = NtfyStatusTone.WARNING,
+    )
+    else -> NtfyStatusDisplay(
+        text = "Disabled (optional)",
+        tone = NtfyStatusTone.NEUTRAL,
+    )
 }
 
 private val idleOptions = listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never")
@@ -281,18 +401,24 @@ fun MindScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
+    var notificationsPermanentlyDenied by rememberSaveable { mutableStateOf(false) }
     var exactAlarmsGranted by remember { mutableStateOf(ReminderScheduler.canScheduleExactAlarms(context)) }
     val accessibilityConnected by AgyntAccessibilityService.isConnected.collectAsState()
     var accessibilityEnabledInSettings by remember {
         mutableStateOf(AgyntAccessibilityService.isEnabledInSettings(context))
     }
-    var showAccessibilityExplainer by remember { mutableStateOf(false) }
+    var calendarLevel by remember { mutableStateOf(checkCalendarPermissionLevel(context)) }
+    var calendarDeniedNotice by rememberSaveable { mutableStateOf(false) }
+    var showAccessibilityExplainer by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
+                val nowNotif = AgyntNotifications.hasNotificationPermission(context)
+                notificationsGranted = nowNotif
+                if (nowNotif) notificationsPermanentlyDenied = false
                 exactAlarmsGranted = ReminderScheduler.canScheduleExactAlarms(context)
                 accessibilityEnabledInSettings = AgyntAccessibilityService.isEnabledInSettings(context)
+                calendarLevel = checkCalendarPermissionLevel(context)
                 onRefreshPushDistributor()
             }
         }
@@ -301,12 +427,25 @@ fun MindScreen(
     }
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) {
-        notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
+    ) { granted ->
+        val nowGranted = AgyntNotifications.hasNotificationPermission(context)
+        notificationsGranted = nowGranted
+        if (nowGranted) {
+            notificationsPermanentlyDenied = false
+        } else if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val activity = context.findActivity()
+            val showRationale = activity?.let {
+                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.POST_NOTIFICATIONS)
+            } ?: false
+            if (!showRationale) {
+                notificationsPermanentlyDenied = true
+            }
+        }
     }
     fun requestNotificationsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !AgyntNotifications.hasNotificationPermission(context)
+            !AgyntNotifications.hasNotificationPermission(context) &&
+            !notificationsPermanentlyDenied
         ) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -314,41 +453,93 @@ fun MindScreen(
     val scope = rememberCoroutineScope()
     var openMemoryJob by remember { mutableStateOf<Job?>(null) }
     var openSkillJob by remember { mutableStateOf<Job?>(null) }
-    var searchQuery by remember { mutableStateOf("") }
-    var skillSearchQuery by remember { mutableStateOf("") }
-    var editingEntry by remember { mutableStateOf<MemoryFileEntry?>(null) }
-    var editorText by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var skillSearchQuery by rememberSaveable { mutableStateOf("") }
+    var editingMemoryPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingEntry = editingMemoryPath?.let { p -> memoryFiles.firstOrNull { it.relativePath == p } }
+    var editorText by rememberSaveable { mutableStateOf("") }
+    var pendingMindSaveName by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingMindSave = pendingMindSaveName?.let { name -> PendingMindSave.entries.firstOrNull { it.name == name } }
+    var sheetInlineError by rememberSaveable { mutableStateOf<String?>(null) }
+
     val openMemoryEntry: (MemoryFileEntry) -> Unit = { entry ->
         openMemoryJob?.cancel()
         openMemoryJob = scope.launch {
             val content = onReadMemoryFile(entry.relativePath)
             editorText = content
-            editingEntry = entry
+            sheetInlineError = null
+            editingMemoryPath = entry.relativePath
         }
     }
-    var editingSkill by remember { mutableStateOf<SkillEntry?>(null) }
-    var skillEditorText by remember { mutableStateOf("") }
-    var showNewSkillDialog by remember { mutableStateOf(false) }
-    var newSkillName by remember { mutableStateOf("") }
-    var newSkillDescription by remember { mutableStateOf("") }
-    var newSkillInstructions by remember { mutableStateOf("") }
-    var showImportSkillSheet by remember { mutableStateOf(false) }
-    var importSkillSource by remember { mutableStateOf("markdown") } // markdown | file | github
-    var importSkillMarkdownDraft by remember { mutableStateOf("") }
-    var importSkillGitHubUrl by remember { mutableStateOf("") }
-    var showNewNoteDialog by remember { mutableStateOf(false) }
-    var newNoteTitle by remember { mutableStateOf("") }
-    var newNoteBody by remember { mutableStateOf("") }
-    var showRoutineEditorSheet by remember { mutableStateOf(false) }
-    var editingRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
-    var historyRoutine by remember { mutableStateOf<RoutineRecord?>(null) }
-    var ntfyExpanded by remember { mutableStateOf(ntfyEnabled || !upEndpoint.isNullOrBlank()) }
-    var ntfyServerDraft by remember(ntfyServerUrl) { mutableStateOf(ntfyServerUrl) }
-    var ntfyTopicDraft by remember(ntfyTopic) { mutableStateOf(ntfyTopic) }
-    var ntfyTokenDraft by remember { mutableStateOf("") }
+    var editingSkillSlug by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingSkill = editingSkillSlug?.let { slug -> skills.firstOrNull { it.slug == slug } }
+    var skillEditorText by rememberSaveable { mutableStateOf("") }
+    var showNewSkillDialog by rememberSaveable { mutableStateOf(false) }
+    var newSkillName by rememberSaveable { mutableStateOf("") }
+    var newSkillDescription by rememberSaveable { mutableStateOf("") }
+    var newSkillInstructions by rememberSaveable { mutableStateOf("") }
+    var showImportSkillSheet by rememberSaveable { mutableStateOf(false) }
+    var importSkillSource by rememberSaveable { mutableStateOf("markdown") } // markdown | file | github
+    var importSkillMarkdownDraft by rememberSaveable { mutableStateOf("") }
+    var importSkillGitHubUrl by rememberSaveable { mutableStateOf("") }
+    var showNewNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var newNoteTitle by rememberSaveable { mutableStateOf("") }
+    var newNoteBody by rememberSaveable { mutableStateOf("") }
+    var showRoutineEditorSheet by rememberSaveable { mutableStateOf(false) }
+    var editingRoutineId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingRoutine = editingRoutineId?.let { id -> routines.firstOrNull { it.routineId == id } }
+    var historyRoutineId by rememberSaveable { mutableStateOf<String?>(null) }
+    val historyRoutine = historyRoutineId?.let { id -> routines.firstOrNull { it.routineId == id } }
+    var ntfyExpanded by rememberSaveable { mutableStateOf(ntfyEnabled || !upEndpoint.isNullOrBlank()) }
+    var ntfyServerDraft by rememberSaveable(ntfyServerUrl) { mutableStateOf(ntfyServerUrl) }
+    var ntfyTopicDraft by rememberSaveable(ntfyTopic) { mutableStateOf(ntfyTopic) }
+    val ntfyTokenState = remember { TextFieldState() }
+    var ntfyTokenRevealed by rememberSaveable { mutableStateOf(false) }
+    var showForgetNtfyTokenConfirm by rememberSaveable { mutableStateOf(false) }
+
+    var showUpdateConfirm by rememberSaveable { mutableStateOf(false) }
+    var showPruneConfirm by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showDoctorSheet by rememberSaveable { mutableStateOf(false) }
+    var showCreatePersonaDialog by rememberSaveable { mutableStateOf(false) }
+    var editingPersonaId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingPersona = editingPersonaId?.let { id -> personas.firstOrNull { it.personaId == id } }
+    var editingPersonaInstructions by rememberSaveable { mutableStateOf("") }
+    var openPersonaJob by remember { mutableStateOf<Job?>(null) }
+    var pendingDeletePersonaId by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingDeletePersona = pendingDeletePersonaId?.let { id -> personas.firstOrNull { it.personaId == id } }
+    var pendingDeleteMemoryPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteSkillSlug by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteRoutineId by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingDeleteRoutine = pendingDeleteRoutineId?.let { id -> routines.firstOrNull { it.routineId == id } }
+    var pendingDeleteInboxItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingDeleteInboxItem = pendingDeleteInboxItemId?.let { id -> inboxItems.firstOrNull { it.itemId == id } }
+
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusMessage) {
         val message = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val pendingKind = pendingMindSave
+        if (pendingKind != null) {
+            if (isMindSaveSuccess(pendingKind, message)) {
+                pendingMindSaveName = null
+                sheetInlineError = null
+                when (pendingKind) {
+                    PendingMindSave.MEMORY_EDIT -> editingMemoryPath = null
+                    PendingMindSave.NEW_NOTE -> showNewNoteDialog = false
+                    PendingMindSave.SKILL_EDIT -> editingSkillSlug = null
+                    PendingMindSave.NEW_SKILL -> showNewSkillDialog = false
+                    PendingMindSave.SKILL_IMPORT -> showImportSkillSheet = false
+                    PendingMindSave.ROUTINE -> showRoutineEditorSheet = false
+                    PendingMindSave.PERSONA_CREATE -> showCreatePersonaDialog = false
+                    PendingMindSave.PERSONA_EDIT -> editingPersonaId = null
+                }
+            } else {
+                pendingMindSaveName = null
+                sheetInlineError = message
+                onClearStatusMessage()
+                return@LaunchedEffect
+            }
+        }
         snackbarHostState.currentSnackbarData?.dismiss()
         snackbarHostState.showSnackbar(
             message = message,
@@ -357,29 +548,27 @@ fun MindScreen(
         )
         onClearStatusMessage()
     }
-    var showUpdateConfirm by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
-    var showDoctorSheet by remember { mutableStateOf(false) }
-    var showCreatePersonaDialog by remember { mutableStateOf(false) }
-    var editingPersona by remember { mutableStateOf<PersonaRecord?>(null) }
-    var editingPersonaInstructions by remember { mutableStateOf("") }
-    var openPersonaJob by remember { mutableStateOf<Job?>(null) }
-    var pendingDeletePersona by remember { mutableStateOf<PersonaRecord?>(null) }
 
     val skillFileImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
+            sheetInlineError = null
+            pendingMindSaveName = PendingMindSave.SKILL_IMPORT.name
             onImportSkillFile(uri)
-            showImportSkillSheet = false
         }
     }
     val calendarPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
-        val granted = grants[Manifest.permission.READ_CALENDAR] == true ||
-            grants[Manifest.permission.WRITE_CALENDAR] == true
-        onToggleToolGroup(PhoneToolGroup.CALENDAR, granted)
+        val canRead = grants[Manifest.permission.READ_CALENDAR] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        val canWrite = grants[Manifest.permission.WRITE_CALENDAR] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        val level = resolveCalendarPermissionLevel(canRead, canWrite)
+        calendarLevel = level
+        calendarDeniedNotice = level == CalendarPermissionLevel.NONE
+        onToggleToolGroup(PhoneToolGroup.CALENDAR, level != CalendarPermissionLevel.NONE)
     }
 
     val sectionListState = remember(selectedSection) { LazyListState() }
@@ -456,6 +645,7 @@ fun MindScreen(
                                         onClick = {
                                             newNoteTitle = ""
                                             newNoteBody = ""
+                                            sheetInlineError = null
                                             showNewNoteDialog = true
                                         },
                                         modifier = Modifier.heightIn(min = 48.dp),
@@ -618,6 +808,7 @@ fun MindScreen(
                                             onClick = {
                                                 importSkillMarkdownDraft = ""
                                                 importSkillGitHubUrl = ""
+                                                sheetInlineError = null
                                                 showImportSkillSheet = true
                                             },
                                             modifier = Modifier.heightIn(min = 48.dp),
@@ -631,6 +822,7 @@ fun MindScreen(
                                                 newSkillName = ""
                                                 newSkillDescription = ""
                                                 newSkillInstructions = ""
+                                                sheetInlineError = null
                                                 showNewSkillDialog = true
                                             },
                                             modifier = Modifier.heightIn(min = 48.dp),
@@ -674,7 +866,8 @@ fun MindScreen(
                                                         openSkillJob?.cancel()
                                                         openSkillJob = scope.launch {
                                                             skillEditorText = onReadSkill(skill.slug)
-                                                            editingSkill = skill
+                                                            sheetInlineError = null
+                                                            editingSkillSlug = skill.slug
                                                         }
                                                     }
                                                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -753,7 +946,10 @@ fun MindScreen(
                                         )
                                     }
                                     TextButton(
-                                        onClick = { showCreatePersonaDialog = true },
+                                        onClick = {
+                                            sheetInlineError = null
+                                            showCreatePersonaDialog = true
+                                        },
                                         modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
                                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -781,7 +977,8 @@ fun MindScreen(
                                                     openPersonaJob?.cancel()
                                                     openPersonaJob = scope.launch {
                                                         editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
-                                                        editingPersona = persona
+                                                        sheetInlineError = null
+                                                        editingPersonaId = persona.personaId
                                                     }
                                                 }
                                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -871,7 +1068,8 @@ fun MindScreen(
                                                             openPersonaJob?.cancel()
                                                             openPersonaJob = scope.launch {
                                                                 editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
-                                                                editingPersona = persona
+                                                                sheetInlineError = null
+                                                                editingPersonaId = persona.personaId
                                                             }
                                                         },
                                                     )
@@ -895,7 +1093,7 @@ fun MindScreen(
                                                             },
                                                             onClick = {
                                                                 menuExpanded = false
-                                                                pendingDeletePersona = persona
+                                                                pendingDeletePersonaId = persona.personaId
                                                             },
                                                         )
                                                     }
@@ -1057,7 +1255,7 @@ fun MindScreen(
                                                     }
                                                 }
                                                 IconButton(
-                                                    onClick = { onDeleteInboxItem(item.itemId) },
+                                                    onClick = { pendingDeleteInboxItemId = item.itemId },
                                                     modifier = Modifier.size(48.dp),
                                                 ) {
                                                     Icon(
@@ -1096,7 +1294,8 @@ fun MindScreen(
                                     }
                                     TextButton(
                                         onClick = {
-                                            editingRoutine = null
+                                            editingRoutineId = null
+                                            sheetInlineError = null
                                             showRoutineEditorSheet = true
                                         },
                                         modifier = Modifier.heightIn(min = 48.dp),
@@ -1194,7 +1393,8 @@ fun MindScreen(
                                                 }
                                                 TextButton(
                                                     onClick = {
-                                                        editingRoutine = rt
+                                                        editingRoutineId = rt.routineId
+                                                        sheetInlineError = null
                                                         showRoutineEditorSheet = true
                                                     },
                                                     modifier = Modifier.heightIn(min = 48.dp),
@@ -1206,7 +1406,7 @@ fun MindScreen(
                                                 TextButton(
                                                     onClick = {
                                                         onLoadRoutineRuns(rt.routineId)
-                                                        historyRoutine = rt
+                                                        historyRoutineId = rt.routineId
                                                     },
                                                     modifier = Modifier.heightIn(min = 48.dp),
                                                 ) {
@@ -1218,7 +1418,7 @@ fun MindScreen(
                                                     )
                                                 }
                                                 TextButton(
-                                                    onClick = { onDeleteRoutine(rt.routineId) },
+                                                    onClick = { pendingDeleteRoutineId = rt.routineId },
                                                     modifier = Modifier.heightIn(min = 48.dp),
                                                 ) {
                                                     Text("Delete", color = colors.signalCrimson)
@@ -1234,14 +1434,29 @@ fun MindScreen(
                         item(key = "ntfy_card") {
                             val activeUpEndpoint = upEndpoint?.takeIf { it.isNotBlank() }
                             val distributorLabel = detectedPushDistributor?.label ?: "ntfy"
+                            val ntfyToken = ntfyTokenState.text.toString()
                             val hookSnippet = if (activeUpEndpoint != null) {
                                 NtfyHookSnippetGenerator.generateUnifiedPushCurlSnippet(activeUpEndpoint)
                             } else {
                                 NtfyHookSnippetGenerator.generateCurlSnippet(
                                     serverUrl = ntfyServerDraft,
                                     topic = ntfyTopicDraft,
-                                    hasAuthToken = hasNtfyToken || ntfyTokenDraft.isNotBlank(),
+                                    hasAuthToken = hasNtfyToken || ntfyToken.isNotBlank(),
                                 )
+                            }
+                            val ntfyStatusDisplay = resolveNtfyStatusDisplay(
+                                activeUpEndpoint = activeUpEndpoint,
+                                distributorLabel = distributorLabel,
+                                upRegistrationError = upRegistrationError,
+                                ntfyConnected = ntfyConnected,
+                                ntfyEnabled = ntfyEnabled,
+                                ntfyTopic = ntfyTopic,
+                            )
+                            val ntfyDotColor = when (ntfyStatusDisplay.tone) {
+                                NtfyStatusTone.POSITIVE -> colors.signalEmerald
+                                NtfyStatusTone.WARNING -> colors.signalAmber
+                                NtfyStatusTone.ERROR -> colors.signalCrimson
+                                NtfyStatusTone.NEUTRAL -> colors.inkMuted
                             }
                             Column(
                                 modifier = Modifier
@@ -1270,19 +1485,12 @@ fun MindScreen(
                                                 modifier = Modifier
                                                     .size(7.dp)
                                                     .clip(CircleShape)
-                                                    .background(
-                                                        if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkMuted,
-                                                    ),
+                                                    .background(ntfyDotColor),
                                             )
                                             Text(
-                                                text = when {
-                                                    activeUpEndpoint != null -> "UnifiedPush active · $distributorLabel"
-                                                    ntfyConnected -> "Connected (live updates)"
-                                                    ntfyEnabled -> "Connecting..."
-                                                    else -> "Disabled (optional)"
-                                                },
+                                                text = ntfyStatusDisplay.text,
                                                 style = AgyntTextStyles.monoMicro,
-                                                color = if (activeUpEndpoint != null || ntfyConnected) colors.signalEmerald else colors.inkSecondary,
+                                                color = if (ntfyStatusDisplay.tone == NtfyStatusTone.NEUTRAL) colors.inkSecondary else ntfyDotColor,
                                             )
                                         }
                                     }
@@ -1309,9 +1517,9 @@ fun MindScreen(
                                                             true,
                                                             ntfyServerDraft,
                                                             ntfyTopicDraft,
-                                                            ntfyTokenDraft.takeIf { it.isNotBlank() },
+                                                            ntfyToken.takeIf { it.isNotBlank() },
                                                         )
-                                                        ntfyTokenDraft = ""
+                                                        ntfyTokenState.clearText()
                                                     } else {
                                                         ntfyExpanded = true
                                                         scope.launch {
@@ -1426,13 +1634,38 @@ fun MindScreen(
                                                 singleLine = true,
                                                 modifier = Modifier.fillMaxWidth(),
                                             )
-                                            OutlinedTextField(
-                                                value = ntfyTokenDraft,
-                                                onValueChange = { ntfyTokenDraft = it },
+                                            OutlinedSecureTextField(
+                                                state = ntfyTokenState,
                                                 label = { Text(if (hasNtfyToken) "Bearer token (saved securely — blank keeps)" else "Bearer token (optional)") },
-                                                singleLine = true,
+                                                textObfuscationMode = if (ntfyTokenRevealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                                                trailingIcon = {
+                                                    IconButton(
+                                                        onClick = { ntfyTokenRevealed = !ntfyTokenRevealed },
+                                                        modifier = Modifier.size(48.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (ntfyTokenRevealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                            contentDescription = if (ntfyTokenRevealed) "Hide bearer token" else "Reveal bearer token",
+                                                        )
+                                                    }
+                                                },
                                                 modifier = Modifier.fillMaxWidth(),
                                             )
+                                            if (hasNtfyToken) {
+                                                TextButton(
+                                                    onClick = { showForgetNtfyTokenConfirm = true },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Delete,
+                                                        contentDescription = null,
+                                                        tint = colors.signalAmber,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Forget saved token", color = colors.signalAmber)
+                                                }
+                                            }
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1445,9 +1678,9 @@ fun MindScreen(
                                                             enableOnSave,
                                                             ntfyServerDraft,
                                                             ntfyTopicDraft,
-                                                            ntfyTokenDraft.takeIf { it.isNotBlank() },
+                                                            ntfyToken.takeIf { it.isNotBlank() },
                                                         )
-                                                        ntfyTokenDraft = ""
+                                                        ntfyTokenState.clearText()
                                                     },
                                                     shape = AgyntShapes.pill,
                                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
@@ -1557,6 +1790,7 @@ fun MindScreen(
                                             onCheckedChange = { wantEnable ->
                                                 when {
                                                     group == PhoneToolGroup.CALENDAR && wantEnable -> {
+                                                        calendarDeniedNotice = false
                                                         calendarPermLauncher.launch(
                                                             arrayOf(
                                                                 Manifest.permission.READ_CALENDAR,
@@ -1568,44 +1802,94 @@ fun MindScreen(
                                                         showAccessibilityExplainer = true
                                                     }
                                                     else -> {
+                                                        if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
                                                         onToggleToolGroup(group, wantEnable)
                                                     }
                                                 }
                                             },
                                         )
                                     }
-                                    if (group == PhoneToolGroup.ACCESSIBILITY && checked) {
-                                        val a11yReady = accessibilityConnected || accessibilityEnabledInSettings
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(AgyntShapes.compactRow)
-                                                .background(if (a11yReady) colors.signalEmeraldDim else colors.signalAmberDim)
-                                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(
-                                                text = if (accessibilityConnected) {
-                                                    "Accessibility Service connected"
-                                                } else if (accessibilityEnabledInSettings) {
-                                                    "Accessibility Service enabled — waiting for system bind"
-                                                } else {
-                                                    "Enable Agynt in Android Accessibility Settings"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (a11yReady) colors.signalEmerald else colors.signalAmber,
-                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
-                                            )
-                                            TextButton(
-                                                onClick = {
-                                                    runCatching {
-                                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                                    }
-                                                },
-                                                modifier = Modifier.heightIn(min = 48.dp),
+                                    if (group == PhoneToolGroup.CALENDAR &&
+                                        ((checked && calendarLevel != CalendarPermissionLevel.FULL) || calendarDeniedNotice)
+                                    ) {
+                                        val partialMsg = calendarPartialAccessMessage(calendarLevel)
+                                        if (partialMsg != null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(colors.signalAmberDim)
+                                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
                                             ) {
-                                                Text("Open Settings", color = if (a11yReady) colors.signalEmerald else colors.signalAmber)
+                                                Text(
+                                                    text = partialMsg,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.signalAmber,
+                                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                                )
+                                                if (calendarLevel == CalendarPermissionLevel.READ_ONLY ||
+                                                    calendarLevel == CalendarPermissionLevel.WRITE_ONLY
+                                                ) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            calendarPermLauncher.launch(
+                                                                arrayOf(
+                                                                    Manifest.permission.READ_CALENDAR,
+                                                                    Manifest.permission.WRITE_CALENDAR,
+                                                                ),
+                                                            )
+                                                        },
+                                                        modifier = Modifier.heightIn(min = 48.dp),
+                                                    ) {
+                                                        Text("Grant Full", color = colors.signalAmber)
+                                                    }
+                                                }
+                                                TextButton(
+                                                    onClick = { openAppDetailsSettings(context) },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Open Settings", color = colors.signalAmber)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (group == PhoneToolGroup.ACCESSIBILITY) {
+                                        val a11yBanner = resolveAccessibilityStatusBanner(
+                                            appToggleEnabled = checked,
+                                            accessibilityConnected = accessibilityConnected,
+                                            accessibilityEnabledInSettings = accessibilityEnabledInSettings,
+                                        )
+                                        if (a11yBanner.visible) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(AgyntShapes.compactRow)
+                                                    .background(if (a11yBanner.isReady) colors.signalEmeraldDim else colors.signalAmberDim)
+                                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = a11yBanner.message,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (a11yBanner.isReady) colors.signalEmerald else colors.signalAmber,
+                                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                )
+                                                TextButton(
+                                                    onClick = {
+                                                        runCatching {
+                                                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                                        }
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Text(
+                                                        a11yBanner.actionLabel,
+                                                        color = if (a11yBanner.isReady) colors.signalEmerald else colors.signalAmber,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1674,6 +1958,8 @@ fun MindScreen(
                                 onClearTestResult = onClearMcpTestResult,
                                 onImportServers = onImportMcpServers,
                                 onReloadRuntime = onReloadRuntimeForMcp,
+                                statusMessage = statusMessage,
+                                onConsumeStatusMessage = onClearStatusMessage,
                             )
                         }
                     }
@@ -1793,36 +2079,58 @@ fun MindScreen(
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Text(
-                                                text = "Notifications are disabled",
+                                                text = if (notificationsPermanentlyDenied || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                                    "Notifications are blocked in Settings"
+                                                } else {
+                                                    "Notifications are disabled"
+                                                },
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = colors.signalAmber,
                                             )
                                         }
                                         Text(
-                                            text = "Enable notifications so reminders and active-turn keepalive alerts appear.",
+                                            text = if (notificationsPermanentlyDenied || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                                "Notification permission was denied. Open Android Notification Settings to enable reminders, routines, and keepalive alerts."
+                                            } else {
+                                                "Enable notifications so reminders, routines, and active-turn keepalive alerts appear."
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.inkPrimary,
                                         )
-                                        Button(
-                                            onClick = {
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                                } else {
-                                                    runCatching {
-                                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                                        context.startActivity(intent)
-                                                    }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (!notificationsPermanentlyDenied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                Button(
+                                                    onClick = {
+                                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                    },
+                                                    shape = AgyntShapes.pill,
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = colors.signalAmber,
+                                                        contentColor = colors.inkInverse,
+                                                    ),
+                                                ) {
+                                                    Text("Enable Notifications")
                                                 }
-                                            },
-                                            shape = AgyntShapes.pill,
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = colors.signalAmber,
-                                                contentColor = colors.inkInverse,
-                                            ),
-                                        ) {
-                                            Text("Enable Notifications")
+                                                TextButton(
+                                                    onClick = { openAppNotificationSettings(context) },
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                ) {
+                                                    Text("Open Settings", color = colors.signalAmber)
+                                                }
+                                            } else {
+                                                Button(
+                                                    onClick = { openAppNotificationSettings(context) },
+                                                    shape = AgyntShapes.pill,
+                                                    modifier = Modifier.heightIn(min = 48.dp),
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = colors.signalAmber,
+                                                        contentColor = colors.inkInverse,
+                                                    ),
+                                                ) {
+                                                    Text("Open Notification Settings")
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1958,7 +2266,7 @@ fun MindScreen(
                                         }
                                     }
                                     OutlinedButton(
-                                        onClick = onPruneBackups,
+                                        onClick = { showPruneConfirm = true },
                                         enabled = !pruningBackups,
                                         modifier = Modifier
                                             .weight(1f)
@@ -2119,8 +2427,14 @@ fun MindScreen(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
+        val isSavingSkill = pendingMindSave == PendingMindSave.SKILL_EDIT
         ModalBottomSheet(
-            onDismissRequest = { editingSkill = null },
+            onDismissRequest = {
+                if (!isSavingSkill) {
+                    editingSkillSlug = null
+                    sheetInlineError = null
+                }
+            },
             sheetState = skillSheetState,
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
@@ -2152,10 +2466,9 @@ fun MindScreen(
                         )
                     }
                     TextButton(
-                        onClick = {
-                            onDeleteSkill(skill.slug)
-                            editingSkill = null
-                        },
+                        onClick = { pendingDeleteSkillSlug = skill.slug },
+                        enabled = !isSavingSkill,
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
@@ -2164,16 +2477,28 @@ fun MindScreen(
                 }
                 OutlinedTextField(
                     value = skillEditorText,
-                    onValueChange = { skillEditorText = it },
+                    onValueChange = {
+                        skillEditorText = it
+                        sheetInlineError = null
+                    },
                     textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
                     minLines = 12,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!sheetInlineError.isNullOrBlank()) {
+                    Text(
+                        text = sheetInlineError!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.signalCrimson,
+                    )
+                }
                 Button(
                     onClick = {
+                        sheetInlineError = null
+                        pendingMindSaveName = PendingMindSave.SKILL_EDIT.name
                         onSaveSkill(skill.slug, skillEditorText)
-                        editingSkill = null
                     },
+                    enabled = !isSavingSkill,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2183,7 +2508,7 @@ fun MindScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text("Save Skill")
+                    Text(if (isSavingSkill) "Saving..." else "Save Skill")
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -2191,8 +2516,14 @@ fun MindScreen(
     }
 
     if (showNewSkillDialog) {
+        val isSavingNewSkill = pendingMindSave == PendingMindSave.NEW_SKILL
         AlertDialog(
-            onDismissRequest = { showNewSkillDialog = false },
+            onDismissRequest = {
+                if (!isSavingNewSkill) {
+                    showNewSkillDialog = false
+                    sheetInlineError = null
+                }
+            },
             containerColor = colors.stratumRaised,
             title = { Text("New Skill", color = colors.inkPrimary) },
             text = {
@@ -2204,14 +2535,20 @@ fun MindScreen(
                     )
                     OutlinedTextField(
                         value = newSkillName,
-                        onValueChange = { newSkillName = it },
+                        onValueChange = {
+                            newSkillName = it
+                            sheetInlineError = null
+                        },
                         label = { Text("Skill name (e.g. meeting-notes)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = newSkillDescription,
-                        onValueChange = { newSkillDescription = it },
+                        onValueChange = {
+                            newSkillDescription = it
+                            sheetInlineError = null
+                        },
                         label = { Text("Short description") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -2223,21 +2560,37 @@ fun MindScreen(
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!sheetInlineError.isNullOrBlank()) {
+                        Text(
+                            text = sheetInlineError!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
+                        sheetInlineError = null
+                        pendingMindSaveName = PendingMindSave.NEW_SKILL.name
                         onCreateSkill(newSkillName, newSkillDescription, newSkillInstructions)
-                        showNewSkillDialog = false
                     },
-                    enabled = newSkillName.isNotBlank() && newSkillDescription.isNotBlank(),
+                    enabled = !isSavingNewSkill && newSkillName.isNotBlank() && newSkillDescription.isNotBlank(),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Create", color = colors.signalSky)
+                    Text(if (isSavingNewSkill) "Creating..." else "Create", color = colors.signalSky)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showNewSkillDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showNewSkillDialog = false
+                        sheetInlineError = null
+                    },
+                    enabled = !isSavingNewSkill,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel", color = colors.inkSecondary)
                 }
             },
@@ -2249,8 +2602,14 @@ fun MindScreen(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
+        val isImportingSkill = skillImporting || pendingMindSave == PendingMindSave.SKILL_IMPORT
         ModalBottomSheet(
-            onDismissRequest = { showImportSkillSheet = false },
+            onDismissRequest = {
+                if (!isImportingSkill) {
+                    showImportSkillSheet = false
+                    sheetInlineError = null
+                }
+            },
             sheetState = importSheetState,
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
@@ -2277,19 +2636,19 @@ fun MindScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = importSkillSource == "markdown",
-                        onClick = { importSkillSource = "markdown" },
+                        onClick = { importSkillSource = "markdown"; sheetInlineError = null },
                         label = { Text("Paste MD") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                     FilterChip(
                         selected = importSkillSource == "file",
-                        onClick = { importSkillSource = "file" },
+                        onClick = { importSkillSource = "file"; sheetInlineError = null },
                         label = { Text("Local File") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                     FilterChip(
                         selected = importSkillSource == "github",
-                        onClick = { importSkillSource = "github" },
+                        onClick = { importSkillSource = "github"; sheetInlineError = null },
                         label = { Text("GitHub URL") },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
@@ -2299,19 +2658,26 @@ fun MindScreen(
                     "markdown" -> {
                         OutlinedTextField(
                             value = importSkillMarkdownDraft,
-                            onValueChange = { importSkillMarkdownDraft = it },
+                            onValueChange = {
+                                importSkillMarkdownDraft = it
+                                sheetInlineError = null
+                            },
                             label = { Text("SKILL.md Markdown") },
                             placeholder = { Text("---\nname: meeting-notes\ndescription: Structured agenda and action items\n---\n") },
                             textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
                             minLines = 8,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        if (!sheetInlineError.isNullOrBlank()) {
+                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        }
                         Button(
                             onClick = {
+                                sheetInlineError = null
+                                pendingMindSaveName = PendingMindSave.SKILL_IMPORT.name
                                 onImportSkillMarkdown(importSkillMarkdownDraft)
-                                showImportSkillSheet = false
                             },
-                            enabled = !skillImporting && importSkillMarkdownDraft.isNotBlank(),
+                            enabled = !isImportingSkill && importSkillMarkdownDraft.isNotBlank(),
                             shape = AgyntShapes.pill,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2321,7 +2687,7 @@ fun MindScreen(
                                 contentColor = colors.inkInverse,
                             ),
                         ) {
-                            Text(if (skillImporting) "Importing..." else "Import Markdown")
+                            Text(if (isImportingSkill) "Importing..." else "Import Markdown")
                         }
                     }
                     "file" -> {
@@ -2330,8 +2696,12 @@ fun MindScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
+                        if (!sheetInlineError.isNullOrBlank()) {
+                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        }
                         Button(
                             onClick = {
+                                sheetInlineError = null
                                 skillFileImportLauncher.launch(
                                     arrayOf(
                                         "text/markdown",
@@ -2342,7 +2712,7 @@ fun MindScreen(
                                     ),
                                 )
                             },
-                            enabled = !skillImporting,
+                            enabled = !isImportingSkill,
                             shape = AgyntShapes.pill,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2354,13 +2724,16 @@ fun MindScreen(
                         ) {
                             Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (skillImporting) "Importing..." else "Choose .md or .zip file")
+                            Text(if (isImportingSkill) "Importing..." else "Choose .md or .zip file")
                         }
                     }
                     "github" -> {
                         OutlinedTextField(
                             value = importSkillGitHubUrl,
-                            onValueChange = { importSkillGitHubUrl = it },
+                            onValueChange = {
+                                importSkillGitHubUrl = it
+                                sheetInlineError = null
+                            },
                             label = { Text("HTTPS GitHub URL") },
                             placeholder = { Text("https://github.com/owner/repo/blob/main/skills/my-skill/SKILL.md") },
                             singleLine = true,
@@ -2371,12 +2744,16 @@ fun MindScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
+                        if (!sheetInlineError.isNullOrBlank()) {
+                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        }
                         Button(
                             onClick = {
+                                sheetInlineError = null
+                                pendingMindSaveName = PendingMindSave.SKILL_IMPORT.name
                                 onImportSkillFromGitHub(importSkillGitHubUrl)
-                                showImportSkillSheet = false
                             },
-                            enabled = !skillImporting && importSkillGitHubUrl.isNotBlank(),
+                            enabled = !isImportingSkill && importSkillGitHubUrl.isNotBlank(),
                             shape = AgyntShapes.pill,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2386,7 +2763,7 @@ fun MindScreen(
                                 contentColor = colors.inkInverse,
                             ),
                         ) {
-                            Text(if (skillImporting) "Importing..." else "Import from GitHub")
+                            Text(if (isImportingSkill) "Importing..." else "Import from GitHub")
                         }
                     }
                 }
@@ -2407,7 +2784,10 @@ fun MindScreen(
                 logLines = stderrTail.takeLast(12) + bootstrapLogs.takeLast(12),
                 onRunDoctor = onRunSystemDoctor,
                 onBuildRedactedBundle = onBuildRedactedBundle,
-                onPruneBackups = onPruneBackups,
+                onPruneBackups = {
+                    showDoctorSheet = false
+                    showPruneConfirm = true
+                },
                 onSignOut = {
                     showDoctorSheet = false
                     onSignOut()
@@ -2421,8 +2801,14 @@ fun MindScreen(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
+        val isSavingMemory = pendingMindSave == PendingMindSave.MEMORY_EDIT
         ModalBottomSheet(
-            onDismissRequest = { editingEntry = null },
+            onDismissRequest = {
+                if (!isSavingMemory) {
+                    editingMemoryPath = null
+                    sheetInlineError = null
+                }
+            },
             sheetState = sheetState,
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
@@ -2449,10 +2835,9 @@ fun MindScreen(
                     )
                     if (!entry.isCore) {
                         TextButton(
-                            onClick = {
-                                onDeleteMemoryFile(entry.relativePath)
-                                editingEntry = null
-                            },
+                            onClick = { pendingDeleteMemoryPath = entry.relativePath },
+                            enabled = !isSavingMemory,
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
@@ -2462,16 +2847,28 @@ fun MindScreen(
                 }
                 OutlinedTextField(
                     value = editorText,
-                    onValueChange = { editorText = it },
+                    onValueChange = {
+                        editorText = it
+                        sheetInlineError = null
+                    },
                     textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
                     minLines = 10,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!sheetInlineError.isNullOrBlank()) {
+                    Text(
+                        text = sheetInlineError!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.signalCrimson,
+                    )
+                }
                 Button(
                     onClick = {
+                        sheetInlineError = null
+                        pendingMindSaveName = PendingMindSave.MEMORY_EDIT.name
                         onSaveMemoryFile(entry.relativePath, editorText)
-                        editingEntry = null
                     },
+                    enabled = !isSavingMemory,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2481,7 +2878,7 @@ fun MindScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text("Save")
+                    Text(if (isSavingMemory) "Saving..." else "Save")
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -2500,7 +2897,7 @@ fun MindScreen(
                         "• Read strictly on demand when you ask (no background scraping)\n" +
                         "• Password and PIN fields are automatically redacted\n" +
                         "• Messaging, payment, delete, and system settings actions always require explicit one-time approval\n" +
-                        "• Off by default and revocable here or in Android Settings anytime",
+                        "• Off by default; disable tool access here and revoke the Accessibility permission in Android Settings anytime",
                     color = colors.inkSecondary,
                 )
             },
@@ -2528,41 +2925,69 @@ fun MindScreen(
     }
 
     if (showNewNoteDialog) {
+        val isSavingNote = pendingMindSave == PendingMindSave.NEW_NOTE
         AlertDialog(
-            onDismissRequest = { showNewNoteDialog = false },
+            onDismissRequest = {
+                if (!isSavingNote) {
+                    showNewNoteDialog = false
+                    sheetInlineError = null
+                }
+            },
             containerColor = colors.stratumRaised,
             title = { Text("New Note", color = colors.inkPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = newNoteTitle,
-                        onValueChange = { newNoteTitle = it },
+                        onValueChange = {
+                            newNoteTitle = it
+                            sheetInlineError = null
+                        },
                         label = { Text("Title") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = newNoteBody,
-                        onValueChange = { newNoteBody = it },
+                        onValueChange = {
+                            newNoteBody = it
+                            sheetInlineError = null
+                        },
                         label = { Text("Content") },
                         minLines = 4,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!sheetInlineError.isNullOrBlank()) {
+                        Text(
+                            text = sheetInlineError!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
+                        sheetInlineError = null
+                        pendingMindSaveName = PendingMindSave.NEW_NOTE.name
                         onCreateNote(newNoteTitle, newNoteBody)
-                        showNewNoteDialog = false
                     },
-                    enabled = newNoteTitle.isNotBlank(),
+                    enabled = !isSavingNote && newNoteTitle.isNotBlank(),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Create", color = colors.signalSky)
+                    Text(if (isSavingNote) "Creating..." else "Create", color = colors.signalSky)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showNewNoteDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showNewNoteDialog = false
+                        sheetInlineError = null
+                    },
+                    enabled = !isSavingNote,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel", color = colors.inkSecondary)
                 }
             },
@@ -2570,20 +2995,32 @@ fun MindScreen(
     }
 
     if (showRoutineEditorSheet) {
+        val isSavingRoutine = pendingMindSave == PendingMindSave.ROUTINE
         RoutineEditorSheet(
             editingRoutine = editingRoutine,
             runCount = editingRoutine?.let { routineRunCounts[it.routineId] ?: 0 } ?: 0,
             pinnedProjects = pinnedProjects,
-            onDismiss = { showRoutineEditorSheet = false },
+            isSaving = isSavingRoutine,
+            externalError = sheetInlineError,
+            onDismiss = {
+                if (!isSavingRoutine) {
+                    showRoutineEditorSheet = false
+                    editingRoutineId = null
+                    sheetInlineError = null
+                }
+            },
             onOpenHistory = { rt ->
                 showRoutineEditorSheet = false
+                editingRoutineId = null
+                sheetInlineError = null
                 onLoadRoutineRuns(rt.routineId)
-                historyRoutine = rt
+                historyRoutineId = rt.routineId
             },
             onSave = { draft ->
                 requestNotificationsIfNeeded()
+                sheetInlineError = null
+                pendingMindSaveName = PendingMindSave.ROUTINE.name
                 onSaveRoutine(draft)
-                showRoutineEditorSheet = false
             },
         )
     }
@@ -2593,11 +3030,11 @@ fun MindScreen(
             routine = rt,
             runs = activeRoutineRuns.filter { it.routineId == rt.routineId },
             onDismiss = {
-                historyRoutine = null
+                historyRoutineId = null
                 onClearRoutineRunsHistory()
             },
             onOpenConversation = { convId ->
-                historyRoutine = null
+                historyRoutineId = null
                 onClearRoutineRunsHistory()
                 onOpenConversation(convId)
             },
@@ -2609,9 +3046,13 @@ fun MindScreen(
             editingPersona = null,
             initialInstructions = "",
             globalEnabledGroups = enabledToolGroups,
-            onDismiss = { showCreatePersonaDialog = false },
-            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+            onDismiss = {
                 showCreatePersonaDialog = false
+                sheetInlineError = null
+            },
+            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+                sheetInlineError = null
+                pendingMindSaveName = PendingMindSave.PERSONA_CREATE.name
                 onSavePersona(
                     null,
                     displayName,
@@ -2633,9 +3074,13 @@ fun MindScreen(
             editingPersona = target,
             initialInstructions = editingPersonaInstructions,
             globalEnabledGroups = enabledToolGroups,
-            onDismiss = { editingPersona = null },
+            onDismiss = {
+                editingPersonaId = null
+                sheetInlineError = null
+            },
             onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
-                editingPersona = null
+                sheetInlineError = null
+                pendingMindSaveName = PendingMindSave.PERSONA_EDIT.name
                 onSavePersona(
                     target.personaId,
                     displayName,
@@ -2654,7 +3099,7 @@ fun MindScreen(
 
     pendingDeletePersona?.let { target ->
         AlertDialog(
-            onDismissRequest = { pendingDeletePersona = null },
+            onDismissRequest = { pendingDeletePersonaId = null },
             containerColor = colors.stratumRaised,
             title = { Text("Delete ${target.displayName}?", color = colors.inkPrimary) },
             text = {
@@ -2666,15 +3111,222 @@ fun MindScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pendingDeletePersona = null
+                        pendingDeletePersonaId = null
                         onDeletePersona(target.personaId)
                     },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Delete", color = colors.signalCrimson)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDeletePersona = null }) {
+                TextButton(
+                    onClick = { pendingDeletePersonaId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDeleteMemoryPath?.let { path ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMemoryPath = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete $path?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Permanently removes this memory note from your workspace.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteMemoryPath = null
+                        editingMemoryPath = null
+                        onDeleteMemoryFile(path)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteMemoryPath = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDeleteSkillSlug?.let { slug ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSkillSlug = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete skill /$slug?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Permanently removes this SKILL.md bundle and disables /$slug in chat.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteSkillSlug = null
+                        editingSkillSlug = null
+                        onDeleteSkill(slug)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteSkillSlug = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDeleteRoutine?.let { rt ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRoutineId = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete \"${rt.title}\"?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Cancels its schedule and permanently removes its run history.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteRoutineId = null
+                        onDeleteRoutine(rt.routineId)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteRoutineId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDeleteInboxItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteInboxItemId = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete inbox alert?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Permanently removes \"${item.title}\" from your Inbox.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteInboxItemId = null
+                        onDeleteInboxItem(item.itemId)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteInboxItemId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showForgetNtfyTokenConfirm) {
+        AlertDialog(
+            onDismissRequest = { showForgetNtfyTokenConfirm = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Forget ntfy bearer token?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Removes the saved ntfy authentication token from Android KeyStore. Your server URL and topic stay configured.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showForgetNtfyTokenConfirm = false
+                        ntfyTokenState.clearText()
+                        onSaveNtfyConfig(ntfyEnabled, ntfyServerDraft, ntfyTopicDraft, "")
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Forget token", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showForgetNtfyTokenConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showPruneConfirm) {
+        val storage = storageMetrics ?: bootstrapState.storage
+        val oldBackupsLabel = storage?.let { formatMb(it.oldBackupsBytes) } ?: "old backups"
+        AlertDialog(
+            onDismissRequest = { showPruneConfirm = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Prune old engine backups?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Removes $oldBackupsLabel of cached previous assistant engine versions. Your memory, chats, and current engine stay untouched, but you will no longer be able to roll back to an older CLI version.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showPruneConfirm = false
+                        onPruneBackups()
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Prune", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPruneConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel", color = colors.inkSecondary)
                 }
             },

@@ -1,10 +1,16 @@
 package us.snakepit.agynt.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
@@ -34,9 +40,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -44,6 +52,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -66,6 +75,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,7 +86,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.PersonalizationRules
@@ -84,11 +101,85 @@ import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.security.GeneratedSshKeypair
+import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+
+internal enum class CalendarPermissionLevel {
+    NONE,
+    READ_ONLY,
+    WRITE_ONLY,
+    FULL,
+}
+
+internal fun resolveCalendarPermissionLevel(
+    canRead: Boolean,
+    canWrite: Boolean,
+): CalendarPermissionLevel = when {
+    canRead && canWrite -> CalendarPermissionLevel.FULL
+    canRead -> CalendarPermissionLevel.READ_ONLY
+    canWrite -> CalendarPermissionLevel.WRITE_ONLY
+    else -> CalendarPermissionLevel.NONE
+}
+
+internal fun checkCalendarPermissionLevel(context: Context): CalendarPermissionLevel {
+    val canRead = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_CALENDAR,
+    ) == PackageManager.PERMISSION_GRANTED
+    val canWrite = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.WRITE_CALENDAR,
+    ) == PackageManager.PERMISSION_GRANTED
+    return resolveCalendarPermissionLevel(canRead, canWrite)
+}
+
+internal fun calendarPartialAccessMessage(level: CalendarPermissionLevel): String? = when (level) {
+    CalendarPermissionLevel.FULL -> null
+    CalendarPermissionLevel.READ_ONLY ->
+        "Partial access: Read Calendar granted, Write Calendar denied (creating events will fail)."
+    CalendarPermissionLevel.WRITE_ONLY ->
+        "Partial access: Write Calendar granted, Read Calendar denied (listing events will fail)."
+    CalendarPermissionLevel.NONE ->
+        "Calendar permissions are denied in Android Settings."
+}
+
+internal fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
+}
+
+internal fun openAppNotificationSettings(context: Context) {
+    val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(notifIntent) }.onFailure {
+        openAppDetailsSettings(context)
+    }
+}
+
+internal fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+}
+
+internal fun launchAuthUrlWithFallback(
+    customTabsLaunch: () -> Unit,
+    viewIntentLaunch: () -> Unit,
+): Boolean {
+    if (runCatching { customTabsLaunch() }.isSuccess) return true
+    return runCatching { viewIntentLaunch() }.isSuccess
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -154,11 +245,22 @@ fun OnboardingScreen(
     var showDoctorSheet by rememberSaveable { mutableStateOf(false) }
     var authCode by rememberSaveable { mutableStateOf("") }
     var lastOpenedUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var browserLaunchFailed by rememberSaveable { mutableStateOf(false) }
+    var copiedAuthUrl by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedAuthUrl) {
+        if (copiedAuthUrl) {
+            delay(2000L)
+            copiedAuthUrl = false
+        }
+    }
 
     LaunchedEffect(authState) {
         if (authState is AuthUiState.AwaitingCode && authState.authUrl != lastOpenedUrl) {
             lastOpenedUrl = authState.authUrl
-            openAuthUrl(context, authState.authUrl)
+            browserLaunchFailed = !openAuthUrl(context, authState.authUrl)
+        } else if (authState !is AuthUiState.AwaitingCode) {
+            browserLaunchFailed = false
         }
     }
 
@@ -465,8 +567,31 @@ fun OnboardingScreen(
                     }
 
                     is AuthUiState.AwaitingCode -> {
+                        if (browserLaunchFailed) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Couldn't open a browser automatically",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalAmber,
+                                )
+                                Text(
+                                    text = "Copy the Google sign-in link below, open it in any browser, complete sign-in, and paste the authorization code here.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkPrimary,
+                                )
+                            }
+                        }
                         OutlinedButton(
-                            onClick = { openAuthUrl(context, authState.authUrl) },
+                            onClick = {
+                                browserLaunchFailed = !openAuthUrl(context, authState.authUrl)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
@@ -474,6 +599,42 @@ fun OnboardingScreen(
                             Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Re-open Google Sign-In")
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumWell)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = authState.authUrl,
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Google Sign-In URL", authState.authUrl))
+                                    copiedAuthUrl = true
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedAuthUrl) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    tint = if (copiedAuthUrl) colors.signalEmerald else colors.signalSky,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (copiedAuthUrl) "Copied sign-in link" else "Copy sign-in link",
+                                    color = if (copiedAuthUrl) colors.signalEmerald else colors.signalSky,
+                                )
+                            }
                         }
                         OutlinedTextField(
                             value = authCode,
@@ -679,13 +840,32 @@ private fun MakeItYoursStep(
     onSkip: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var assistantName by rememberSaveable { mutableStateOf("Agynt") }
     var selectedToneName by rememberSaveable { mutableStateOf(AssistantTone.CALM_CONCISE.name) }
     val selectedTone = AssistantTone.entries.firstOrNull { it.name == selectedToneName }
         ?: AssistantTone.CALM_CONCISE
     var hasEditedPersonaAfterRestore by rememberSaveable { mutableStateOf(false) }
-    var showAddHostSheet by remember { mutableStateOf(false) }
+    var showAddHostSheet by rememberSaveable { mutableStateOf(false) }
     var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
+    var calendarLevel by remember { mutableStateOf(checkCalendarPermissionLevel(context)) }
+    var calendarDeniedNotice by rememberSaveable { mutableStateOf(false) }
+    var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
+    var notificationsPermanentlyDenied by rememberSaveable { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                calendarLevel = checkCalendarPermissionLevel(context)
+                val nowNotif = AgyntNotifications.hasNotificationPermission(context)
+                notificationsGranted = nowNotif
+                if (nowNotif) notificationsPermanentlyDenied = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(backupSoulRestoreCount) {
         if (backupSoulRestoreCount > 0) {
@@ -707,9 +887,27 @@ private fun MakeItYoursStep(
     val calendarPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
-        val granted = grants[Manifest.permission.READ_CALENDAR] == true ||
-            grants[Manifest.permission.WRITE_CALENDAR] == true
-        onToggleToolGroup(PhoneToolGroup.CALENDAR, granted)
+        val canRead = grants[Manifest.permission.READ_CALENDAR] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        val canWrite = grants[Manifest.permission.WRITE_CALENDAR] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        val level = resolveCalendarPermissionLevel(canRead, canWrite)
+        calendarLevel = level
+        calendarDeniedNotice = level == CalendarPermissionLevel.NONE
+        onToggleToolGroup(PhoneToolGroup.CALENDAR, level != CalendarPermissionLevel.NONE)
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        notificationsGranted = AgyntNotifications.hasNotificationPermission(context)
+        if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val activity = context.findActivity()
+            val showRationale = activity?.let {
+                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.POST_NOTIFICATIONS)
+            } ?: false
+            if (!showRationale) notificationsPermanentlyDenied = true
+        }
     }
 
     LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
@@ -935,6 +1133,7 @@ private fun MakeItYoursStep(
                             checked = checked,
                             onCheckedChange = { wantEnable ->
                                 if (group == PhoneToolGroup.CALENDAR && wantEnable) {
+                                    calendarDeniedNotice = false
                                     calendarPermLauncher.launch(
                                         arrayOf(
                                             Manifest.permission.READ_CALENDAR,
@@ -942,10 +1141,92 @@ private fun MakeItYoursStep(
                                         ),
                                     )
                                 } else {
+                                    if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
                                     onToggleToolGroup(group, wantEnable)
                                 }
                             },
                         )
+                    }
+                    if (group == PhoneToolGroup.CALENDAR &&
+                        ((checked && calendarLevel != CalendarPermissionLevel.FULL) || calendarDeniedNotice)
+                    ) {
+                        val partialMsg = calendarPartialAccessMessage(calendarLevel)
+                        if (partialMsg != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = partialMsg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalAmber,
+                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                )
+                                TextButton(
+                                    onClick = { openAppDetailsSettings(context) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Open Settings", color = colors.signalAmber)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!notificationsGranted) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.signalAmberDim)
+                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (notificationsPermanentlyDenied || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                    "Notifications blocked — open Settings to enable routine & alert notifications."
+                                } else {
+                                    "Notifications disabled — enable for routine & keepalive alerts."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.signalAmber,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                if (!notificationsPermanentlyDenied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    openAppNotificationSettings(context)
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = if (!notificationsPermanentlyDenied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    "Enable"
+                                } else {
+                                    "Open Settings"
+                                },
+                                color = colors.signalAmber,
+                            )
+                        }
                     }
                 }
             }
@@ -984,7 +1265,7 @@ private fun MakeItYoursStep(
                     icon = Icons.Rounded.Terminal,
                     title = "Add SSH Host",
                     subtitle = if (remoteHostCount > 0) {
-                        "$remoteHostCount workstation${if (remoteHostCount == 1) "" else "s"} connected"
+                        "$remoteHostCount workstation${if (remoteHostCount == 1) "" else "s"} configured"
                     } else {
                         "Optional · Connect a workstation for Project Mode"
                     },
@@ -1258,14 +1539,13 @@ private fun LegRow(
     }
 }
 
-private fun openAuthUrl(context: Context, url: String) {
+private fun openAuthUrl(context: Context, url: String): Boolean {
     val uri = Uri.parse(url)
-    runCatching {
-        CustomTabsIntent.Builder().build().launchUrl(context, uri)
-    }.onFailure {
-        runCatching {
+    return launchAuthUrlWithFallback(
+        customTabsLaunch = { CustomTabsIntent.Builder().build().launchUrl(context, uri) },
+        viewIntentLaunch = {
             val fallback = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(fallback)
-        }
-    }
+        },
+    )
 }

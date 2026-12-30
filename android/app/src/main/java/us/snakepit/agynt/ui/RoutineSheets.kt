@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,13 +72,16 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduleSpec
+import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Locale
 
 data class RoutineDraft(
@@ -112,6 +116,57 @@ private val weekdayShortLetters: List<Pair<DayOfWeek, String>> = listOf(
 private val runTimestampFormatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.US)
 
+internal data class RoutineDraftValidation(
+    val titleError: String? = null,
+    val promptError: String? = null,
+    val scheduleError: String? = null,
+    val targetError: String? = null,
+) {
+    val isValid: Boolean
+        get() = titleError == null && promptError == null && scheduleError == null && targetError == null
+}
+
+internal fun validateRoutineDraft(
+    title: String,
+    prompt: String,
+    builtSchedule: String?,
+    targetProjectMissing: Boolean,
+): RoutineDraftValidation {
+    val titleError = if (title.trim().isEmpty()) "Enter a routine title." else null
+    val promptError = if (prompt.trim().isEmpty()) "Enter instructions for this routine." else null
+    val scheduleError = if (builtSchedule == null) {
+        "Select at least one day of the week."
+    } else {
+        RoutineSchedule.validate(builtSchedule)
+    }
+    val targetError = if (targetProjectMissing) {
+        "Select an available remote SSH project or Local Assistant."
+    } else {
+        null
+    }
+    return RoutineDraftValidation(
+        titleError = titleError,
+        promptError = promptError,
+        scheduleError = scheduleError,
+        targetError = targetError,
+    )
+}
+
+/**
+ * Formats the next scheduled run using [RoutineScheduler.computeNextTriggerMsOrNull]
+ * so DST spring-forward gaps and fall-back overlaps match actual alarm scheduling.
+ */
+internal fun formatRoutineNextRunPreview(
+    schedule: String,
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String? {
+    val nextMs = RoutineScheduler.computeNextTriggerMsOrNull(schedule, nowMs, zoneId) ?: return null
+    val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nextMs), zoneId)
+    val day = zdt.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+    return String.format(Locale.US, "Next run: %s %02d:%02d", day, zdt.hour, zdt.minute)
+}
+
 private fun formatRunTimestamp(iso: String): String {
     return runCatching {
         Instant.parse(iso).atZone(ZoneId.systemDefault()).format(runTimestampFormatter)
@@ -127,8 +182,11 @@ fun RoutineEditorSheet(
     onDismiss: () -> Unit,
     onOpenHistory: (RoutineRecord) -> Unit,
     onSave: (RoutineDraft) -> Unit,
+    isSaving: Boolean = false,
+    externalError: String? = null,
 ) {
     val colors = AgyntTheme.colors
+    val draftKey = editingRoutine?.routineId ?: "__new__"
     val sshProjects = remember(pinnedProjects) {
         pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH }
     }
@@ -137,19 +195,21 @@ fun RoutineEditorSheet(
             ?: RoutineScheduleSpec.Daily(7, 30)
     }
 
-    var title by remember(editingRoutine) { mutableStateOf(editingRoutine?.title.orEmpty()) }
-    var prompt by remember(editingRoutine) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
-    var frequency by remember(editingRoutine) {
+    var title by rememberSaveable(draftKey) { mutableStateOf(editingRoutine?.title.orEmpty()) }
+    var prompt by rememberSaveable(draftKey) { mutableStateOf(editingRoutine?.prompt.orEmpty()) }
+    var frequencyName by rememberSaveable(draftKey) {
         mutableStateOf(
             when (initialSpec) {
-                is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
-                is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
-                is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS
-                is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS
+                is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY.name
+                is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS.name
+                is RoutineScheduleSpec.CustomDays -> ScheduleFrequencyTab.CUSTOM_DAYS.name
+                is RoutineScheduleSpec.EveryHours -> ScheduleFrequencyTab.EVERY_N_HOURS.name
             },
         )
     }
-    var selectedHour by remember(editingRoutine) {
+    val frequency = ScheduleFrequencyTab.entries.firstOrNull { it.name == frequencyName }
+        ?: ScheduleFrequencyTab.DAILY
+    var selectedHour by rememberSaveable(draftKey) {
         mutableIntStateOf(
             when (initialSpec) {
                 is RoutineScheduleSpec.Daily -> initialSpec.hour
@@ -159,7 +219,7 @@ fun RoutineEditorSheet(
             },
         )
     }
-    var selectedMinute by remember(editingRoutine) {
+    var selectedMinute by rememberSaveable(draftKey) {
         mutableIntStateOf(
             when (initialSpec) {
                 is RoutineScheduleSpec.Daily -> initialSpec.minute
@@ -169,15 +229,21 @@ fun RoutineEditorSheet(
             },
         )
     }
-    var selectedDays by remember(editingRoutine) {
-        mutableStateOf(
-            when (initialSpec) {
-                is RoutineScheduleSpec.CustomDays -> initialSpec.days
-                else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
-            },
-        )
+    val defaultDays = remember(editingRoutine) {
+        when (initialSpec) {
+            is RoutineScheduleSpec.CustomDays -> initialSpec.days
+            else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
+        }
     }
-    var intervalHours by remember(editingRoutine) {
+    var selectedDaysRaw by rememberSaveable(draftKey) {
+        mutableStateOf(defaultDays.joinToString(",") { it.name })
+    }
+    val selectedDays = remember(selectedDaysRaw) {
+        selectedDaysRaw.split(",")
+            .mapNotNull { token -> DayOfWeek.entries.firstOrNull { it.name == token } }
+            .toSet()
+    }
+    var intervalHours by rememberSaveable(draftKey) {
         mutableIntStateOf(
             when (initialSpec) {
                 is RoutineScheduleSpec.EveryHours -> initialSpec.hours
@@ -185,22 +251,25 @@ fun RoutineEditorSheet(
             },
         )
     }
-    var targetMode by remember(editingRoutine) {
+    var targetMode by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL)
     }
-    var selectedProjectId by remember(editingRoutine) {
+    var selectedProjectId by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.projectId)
     }
-    var requireWifi by remember(editingRoutine) {
+    var requireWifi by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.requireWifi ?: false)
     }
-    var requireCharging by remember(editingRoutine) {
+    var requireCharging by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.requireCharging ?: false)
     }
-    var silentUnlessNotable by remember(editingRoutine) {
+    var silentUnlessNotable by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.silentUnlessNotable ?: false)
     }
-    var showTimePicker by remember { mutableStateOf(false) }
+    var showTimePicker by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var attemptedSave by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var titleTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var promptTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
 
     val builtSchedule: String? = remember(frequency, selectedHour, selectedMinute, selectedDays, intervalHours) {
         when (frequency) {
@@ -217,20 +286,20 @@ fun RoutineEditorSheet(
                 RoutineSchedule.toScheduleString(RoutineScheduleSpec.EveryHours(intervalHours))
         }
     }
-    val scheduleValidationError = remember(builtSchedule) {
-        if (builtSchedule == null) "Select at least one day of the week."
-        else RoutineSchedule.validate(builtSchedule)
-    }
-    val nextRunPreview = remember(builtSchedule) {
-        builtSchedule?.let { RoutineSchedule.formatNextRunPreview(it) }
-    }
     val targetProjectMissing = targetMode == ConversationRecord.MODE_PROJECT_SSH &&
         sshProjects.none { it.projectId == selectedProjectId }
-    val canSave = title.isNotBlank() &&
-        prompt.isNotBlank() &&
-        builtSchedule != null &&
-        scheduleValidationError == null &&
-        !targetProjectMissing
+    val validation = remember(title, prompt, builtSchedule, targetProjectMissing) {
+        validateRoutineDraft(
+            title = title,
+            prompt = prompt,
+            builtSchedule = builtSchedule,
+            targetProjectMissing = targetProjectMissing,
+        )
+    }
+    val scheduleValidationError = validation.scheduleError
+    val nextRunPreview = remember(builtSchedule) {
+        builtSchedule?.let { formatRoutineNextRunPreview(it) }
+    }
 
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -299,7 +368,7 @@ fun RoutineEditorSheet(
                             onClick = {
                                 title = "Morning Briefing"
                                 prompt = "Summarize today's calendar events, reminders, and recent notes concisely."
-                                frequency = ScheduleFrequencyTab.DAILY
+                                frequencyName = ScheduleFrequencyTab.DAILY.name
                                 selectedHour = 7
                                 selectedMinute = 30
                                 silentUnlessNotable = false
@@ -312,7 +381,7 @@ fun RoutineEditorSheet(
                             onClick = {
                                 title = "Evening Tidy"
                                 prompt = "Review unfinished tasks from today and suggest a calm plan for tomorrow."
-                                frequency = ScheduleFrequencyTab.DAILY
+                                frequencyName = ScheduleFrequencyTab.DAILY.name
                                 selectedHour = 21
                                 selectedMinute = 0
                                 silentUnlessNotable = true
@@ -324,20 +393,36 @@ fun RoutineEditorSheet(
                 }
 
                 // Title
+                val showTitleError = (titleTouched || attemptedSave) && validation.titleError != null
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = {
+                        title = it
+                        titleTouched = true
+                    },
                     label = { Text("Title") },
+                    isError = showTitleError,
+                    supportingText = validation.titleError?.takeIf { showTitleError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
                     singleLine = true,
                     shape = AgyntShapes.compactRow,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 // Prompt
+                val showPromptError = (promptTouched || attemptedSave) && validation.promptError != null
                 OutlinedTextField(
                     value = prompt,
-                    onValueChange = { prompt = it },
+                    onValueChange = {
+                        prompt = it
+                        promptTouched = true
+                    },
                     label = { Text("Prompt") },
+                    isError = showPromptError,
+                    supportingText = validation.promptError?.takeIf { showPromptError }?.let { msg ->
+                        { Text(msg, color = colors.signalCrimson) }
+                    },
                     minLines = 3,
                     shape = AgyntShapes.compactRow,
                     modifier = Modifier.fillMaxWidth(),
@@ -368,7 +453,7 @@ fun RoutineEditorSheet(
                                     .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.pill)
                                     .background(if (selected) colors.signalSky else colors.stratumRaised)
-                                    .clickable(role = Role.Tab) { frequency = tab }
+                                    .clickable(role = Role.Tab) { frequencyName = tab.name }
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -410,7 +495,8 @@ fun RoutineEditorSheet(
                                             value = isSelected,
                                             role = Role.Checkbox,
                                             onValueChange = { checked ->
-                                                selectedDays = if (checked) selectedDays + day else selectedDays - day
+                                                val updated = if (checked) selectedDays + day else selectedDays - day
+                                                selectedDaysRaw = updated.joinToString(",") { it.name }
                                             },
                                         ),
                                     contentAlignment = Alignment.Center,
@@ -655,15 +741,30 @@ fun RoutineEditorSheet(
             }
 
             // Sticky bottom primary CTA
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.stratumBase)
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val activeError = externalError ?: if (attemptedSave && !validation.isValid) {
+                    validation.titleError ?: validation.promptError ?: validation.scheduleError ?: validation.targetError
+                } else {
+                    null
+                }
+                if (!activeError.isNullOrBlank()) {
+                    Text(
+                        text = activeError,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.signalCrimson,
+                    )
+                }
                 Button(
                     onClick = {
+                        attemptedSave = true
+                        if (!validation.isValid) return@Button
                         val finalSchedule = builtSchedule ?: return@Button
                         onSave(
                             RoutineDraft(
@@ -683,13 +784,13 @@ fun RoutineEditorSheet(
                             ),
                         )
                     },
-                    enabled = canSave,
+                    enabled = !isSaving,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
                 ) {
-                    Text("Save Routine")
+                    Text(if (isSaving) "Saving..." else "Save Routine")
                 }
             }
         }

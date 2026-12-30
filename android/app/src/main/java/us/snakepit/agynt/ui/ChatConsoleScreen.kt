@@ -576,24 +576,31 @@ internal fun ChatConsoleScreenContent(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var showMenu by remember { mutableStateOf(false) }
-    var showModelSheet by remember { mutableStateOf(false) }
-    var showPersonaSheet by remember { mutableStateOf(false) }
-    var showCreatePersonaDialog by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
-    var showDiffSheet by remember { mutableStateOf(false) }
-    var showFilePickerSheet by remember { mutableStateOf(false) }
-    var showMemoryContextSheet by remember { mutableStateOf(false) }
-    var fileFilter by remember { mutableStateOf("") }
-    var showFindBar by remember(conversationId) { mutableStateOf(false) }
-    var findQuery by remember(conversationId) { mutableStateOf("") }
-    var activeMatchOrdinal by remember(conversationId) { mutableIntStateOf(0) }
+    var showModelSheet by rememberSaveable { mutableStateOf(false) }
+    var showPersonaSheet by rememberSaveable { mutableStateOf(false) }
+    var showCreatePersonaDialog by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showDiffSheet by rememberSaveable { mutableStateOf(false) }
+    var showFilePickerSheet by rememberSaveable { mutableStateOf(false) }
+    var showMemoryContextSheet by rememberSaveable { mutableStateOf(false) }
+    var fileFilter by rememberSaveable { mutableStateOf("") }
+    var showFindBar by rememberSaveable(conversationId) { mutableStateOf(false) }
+    var findQuery by rememberSaveable(conversationId) { mutableStateOf("") }
+    var activeMatchOrdinal by rememberSaveable(conversationId) { mutableIntStateOf(0) }
     var jumpedEntryIndex by remember(conversationId) { mutableStateOf<Int?>(null) }
-    var actionSheetItem by remember(conversationId) { mutableStateOf<TimelineItem?>(null) }
-    var quotedMessage by remember(conversationId) { mutableStateOf<TimelineItem?>(null) }
-    var editingMessage by remember(conversationId) { mutableStateOf<TimelineItem.UserMessage?>(null) }
-    var draftBeforeEdit by remember(conversationId) { mutableStateOf("") }
-    var saveToMemoryText by remember(conversationId) { mutableStateOf<String?>(null) }
+    var actionSheetItemId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val actionSheetItem = actionSheetItemId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
+    var quotedMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val quotedMessage = quotedMessageId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
+    var editingMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val editingMessage = editingMessageId?.let { id ->
+        sessionState.items.firstOrNull { it.id == id } as? TimelineItem.UserMessage
+    }
+    var draftBeforeEdit by rememberSaveable(conversationId) { mutableStateOf("") }
+    var saveToMemoryText by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     var pendingTruncateAction by remember(conversationId) { mutableStateOf<PendingTruncateAction?>(null) }
+    var pendingDeleteMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val pendingDeleteMessage = pendingDeleteMessageId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
     val findFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
@@ -1172,7 +1179,7 @@ internal fun ChatConsoleScreenContent(
                                 highlightTerms = activeHighlightTerms,
                                 onLongPress = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    actionSheetItem = item
+                                    actionSheetItemId = item.id
                                 },
                             )
                             is TimelineItem.AssistantMessage -> {
@@ -1187,7 +1194,7 @@ internal fun ChatConsoleScreenContent(
                                                 onLongClickLabel = "Message actions",
                                                 onLongClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    actionSheetItem = item
+                                                    actionSheetItemId = item.id
                                                 },
                                             ),
                                     ) {
@@ -1207,7 +1214,7 @@ internal fun ChatConsoleScreenContent(
                                                 }
                                             },
                                             onRegenerate = { triggerRegenerate(item) },
-                                            onMore = { actionSheetItem = item },
+                                            onMore = { actionSheetItemId = item.id },
                                         )
                                     }
                                 }
@@ -1353,7 +1360,7 @@ internal fun ChatConsoleScreenContent(
                 InlineEditBanner(
                     truncatesLaterTurns = hasLaterTurns,
                     onCancel = {
-                        editingMessage = null
+                        editingMessageId = null
                         onDraftChange(draftBeforeEdit)
                         draftBeforeEdit = ""
                     },
@@ -1369,7 +1376,7 @@ internal fun ChatConsoleScreenContent(
                 DockedQuotePreviewBar(
                     label = quoteLabel,
                     previewText = quoteBody,
-                    onDismiss = { quotedMessage = null },
+                    onDismiss = { quotedMessageId = null },
                 )
             }
             if (pendingMemoryFacts.isNotEmpty()) {
@@ -1419,7 +1426,7 @@ internal fun ChatConsoleScreenContent(
                             truncatedCount = plan.truncatedMessageCount,
                         )
                     } else {
-                        editingMessage = null
+                        editingMessageId = null
                         draftBeforeEdit = ""
                         onDraftChange("")
                         onEditAndResend(editing.id, text)
@@ -1433,7 +1440,7 @@ internal fun ChatConsoleScreenContent(
                         is TimelineItem.AssistantMessage -> quoted.text
                         else -> ""
                     }
-                    quotedMessage = null
+                    quotedMessageId = null
                     onSendPrompt(MessageActionsHelper.formatQuotedPrompt(quoteText, text))
                 } else {
                     onSendPrompt(text)
@@ -1713,7 +1720,7 @@ internal fun ChatConsoleScreenContent(
         }
         val isSpeakingThis = voiceState.speakingMessageId == targetItem.id
         ModalBottomSheet(
-            onDismissRequest = { actionSheetItem = null },
+            onDismissRequest = { actionSheetItemId = null },
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
         ) {
@@ -1723,44 +1730,44 @@ internal fun ChatConsoleScreenContent(
                 isSpeaking = isSpeakingThis,
                 onCopy = {
                     copyToClipboard(itemText)
-                    actionSheetItem = null
+                    actionSheetItemId = null
                 },
                 onQuote = {
                     if (editingMessage != null) {
-                        editingMessage = null
+                        editingMessageId = null
                         onDraftChange(draftBeforeEdit)
                         draftBeforeEdit = ""
                     }
-                    quotedMessage = targetItem
-                    actionSheetItem = null
+                    quotedMessageId = targetItem.id
+                    actionSheetItemId = null
                 },
                 onEditAndResend = {
                     if (targetItem is TimelineItem.UserMessage && !isStreaming) {
-                        quotedMessage = null
+                        quotedMessageId = null
                         if (editingMessage == null) {
                             draftBeforeEdit = onGetCurrentDraft()
                         }
-                        editingMessage = targetItem
+                        editingMessageId = targetItem.id
                         onDraftChange(targetItem.text)
-                        actionSheetItem = null
+                        actionSheetItemId = null
                     }
                 },
                 onRegenerate = {
                     if (targetItem is TimelineItem.AssistantMessage && !isStreaming) {
-                        actionSheetItem = null
+                        actionSheetItemId = null
                         triggerRegenerate(targetItem)
                     }
                 },
                 onFork = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     onForkAtMessage(targetItem.id)
                 },
                 onSaveToMemory = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     saveToMemoryText = itemText
                 },
                 onToggleReadAloud = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     if (isSpeakingThis) {
                         onStopReadAloud()
                     } else {
@@ -1769,20 +1776,53 @@ internal fun ChatConsoleScreenContent(
                 },
                 onDelete = {
                     if (!isStreaming) {
-                        if (editingMessage?.id == targetItem.id) {
-                            editingMessage = null
-                            onDraftChange(draftBeforeEdit)
-                            draftBeforeEdit = ""
-                        }
-                        if (quotedMessage?.id == targetItem.id) {
-                            quotedMessage = null
-                        }
-                        actionSheetItem = null
-                        onDeleteMessage(targetItem.id)
+                        actionSheetItemId = null
+                        pendingDeleteMessageId = targetItem.id
                     }
                 },
             )
         }
+    }
+
+    pendingDeleteMessage?.let { targetItem ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessageId = null },
+            containerColor = colors.stratumRaised,
+            title = { Text("Delete message?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Removes this message from the conversation history.",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (editingMessage?.id == targetItem.id) {
+                            editingMessageId = null
+                            onDraftChange(draftBeforeEdit)
+                            draftBeforeEdit = ""
+                        }
+                        if (quotedMessage?.id == targetItem.id) {
+                            quotedMessageId = null
+                        }
+                        pendingDeleteMessageId = null
+                        onDeleteMessage(targetItem.id)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Delete", color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteMessageId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     pendingTruncateAction?.let { pending ->
@@ -1810,7 +1850,7 @@ internal fun ChatConsoleScreenContent(
                     onClick = {
                         when (pending) {
                             is PendingTruncateAction.EditAndResend -> {
-                                editingMessage = null
+                                editingMessageId = null
                                 draftBeforeEdit = ""
                                 onDraftChange("")
                                 onEditAndResend(pending.messageId, pending.editedText)
@@ -1842,7 +1882,7 @@ internal fun ChatConsoleScreenContent(
     }
 
     saveToMemoryText?.let { memoryText ->
-        var noteTitle by remember(memoryText) {
+        var noteTitle by rememberSaveable(memoryText) {
             mutableStateOf(MessageActionsHelper.deriveNoteTitle(memoryText))
         }
         AlertDialog(
