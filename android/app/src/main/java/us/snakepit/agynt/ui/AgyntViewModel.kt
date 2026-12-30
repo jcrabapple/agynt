@@ -142,6 +142,10 @@ private data class GuardNotificationState(
 class AgyntViewModel internal constructor(
     application: Application,
     private val ioDispatcher: CoroutineDispatcher,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val remoteDiffFetcher: suspend (RemoteHostRecord, SshAuthConfig, String) -> String = { host, auth, workspace ->
+        (application as AgyntApp).sshClientManager.fetchGitDiff(host, auth, workspace)
+    },
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, Dispatchers.IO)
 
@@ -195,7 +199,6 @@ class AgyntViewModel internal constructor(
     private var remoteStateObserverJob: Job? = null
     private var remoteReconnectJob: Job? = null
     private var navigateFolderJob: Job? = null
-    private var fetchRemoteDiffJob: Job? = null
     private val remoteFilesCacheController = RemoteWorkspaceFileCache(
         scope = viewModelScope,
         fetchAllFiles = { hostId, workspace ->
@@ -481,12 +484,9 @@ class AgyntViewModel internal constructor(
     val browsingError: StateFlow<String?> = _browsingError.asStateFlow()
 
     // Remote git diff & @file picker state
-    private val _remoteDiffText = MutableStateFlow("")
-    val remoteDiffText: StateFlow<String> = _remoteDiffText.asStateFlow()
-    private val _remoteDiffLoading = MutableStateFlow(false)
-    val remoteDiffLoading: StateFlow<Boolean> = _remoteDiffLoading.asStateFlow()
-    private val _remoteDiffError = MutableStateFlow<String?>(null)
-    val remoteDiffError: StateFlow<String?> = _remoteDiffError.asStateFlow()
+    private val _remoteDiffState = MutableStateFlow(DiffUiState())
+    val remoteDiffState: StateFlow<DiffUiState> = _remoteDiffState.asStateFlow()
+    private var remoteDiffJob: Job? = null
 
     private val _remoteFiles = MutableStateFlow<List<String>>(emptyList())
     val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
@@ -2754,33 +2754,43 @@ class AgyntViewModel internal constructor(
     fun fetchRemoteDiff() {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
-        fetchRemoteDiffJob?.cancel()
-        _remoteDiffLoading.value = true
-        _remoteDiffError.value = null
-        fetchRemoteDiffJob = viewModelScope.launch {
-            try {
-                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
-                if (host == null) {
-                    _remoteDiffError.value = "Host or SSH key unavailable."
-                    _remoteDiffLoading.value = false
-                    return@launch
-                }
-                val diff = sshClient.fetchGitDiff(
-                    host = host,
-                    authProvider = { loadAuthForHost(host) },
-                    workspacePath = workspace,
+        remoteDiffJob?.cancel()
+        _remoteDiffState.value = _remoteDiffState.value.copy(
+            isLoading = true,
+            errorMessage = null,
+        )
+        remoteDiffJob = viewModelScope.launch {
+            val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
+            val auth = host?.let { loadAuthForHost(it) }
+            if (host == null || auth == null) {
+                _remoteDiffState.value = _remoteDiffState.value.copy(
+                    isLoading = false,
+                    errorMessage = "Host or SSH key unavailable.",
                 )
-                _remoteDiffText.value = diff
-                _remoteDiffLoading.value = false
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: MissingSshCredentialsException) {
-                _remoteDiffError.value = "Host or SSH key unavailable."
-                _remoteDiffLoading.value = false
-            } catch (t: Throwable) {
-                _remoteDiffError.value = t.message
-                _remoteDiffLoading.value = false
+                return@launch
             }
+            runCatching { remoteDiffFetcher(host, auth, workspace) }
+                .onSuccess { rawDiff ->
+                    val parsed = withContext(defaultDispatcher) {
+                        DiffParser.parseToState(rawDiff)
+                    }
+                    _remoteDiffState.value = DiffUiState(
+                        parsed = parsed,
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure { t ->
+                    if (t is CancellationException) throw t
+                    _remoteDiffState.value = _remoteDiffState.value.copy(
+                        isLoading = false,
+                        errorMessage = if (t is MissingSshCredentialsException) {
+                            "Host or SSH key unavailable."
+                        } else {
+                            t.message
+                        },
+                    )
+                }
         }
     }
 
@@ -4031,7 +4041,7 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(Dispatchers.IO) {
+    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(ioDispatcher) {
         if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) return@withContext SshAuthConfig.TailscaleSsh
         val ref = host.vaultKeyRef ?: return@withContext null
         val cred = sshKeyVault.loadKey(ref) ?: return@withContext null
@@ -4566,7 +4576,7 @@ class AgyntViewModel internal constructor(
         idleReaper.cancel()
         actionGuardBroker.cancelAll()
         navigateFolderJob?.cancel()
-        fetchRemoteDiffJob?.cancel()
+        remoteDiffJob?.cancel()
         remoteFilesCacheController.cancel()
         sshClient.closeAll()
         detachRemoteController(force = true)

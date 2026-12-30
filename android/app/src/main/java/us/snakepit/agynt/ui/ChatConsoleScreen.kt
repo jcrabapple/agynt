@@ -270,9 +270,7 @@ fun ChatConsoleScreen(
     doctorRunning: Boolean,
     storageMetrics: StorageMetrics? = null,
     pendingActionGuard: PendingActionGuard?,
-    remoteDiffText: String,
-    remoteDiffLoading: Boolean,
-    remoteDiffError: String?,
+    remoteDiffState: DiffUiState,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
     remoteFilesError: String?,
@@ -356,9 +354,7 @@ fun ChatConsoleScreen(
         onRefreshStorage = onRefreshStorage,
         onBuildRedactedBundle = onBuildRedactedBundle,
         pendingActionGuard = pendingActionGuard,
-        remoteDiffText = remoteDiffText,
-        remoteDiffLoading = remoteDiffLoading,
-        remoteDiffError = remoteDiffError,
+        remoteDiffState = remoteDiffState,
         remoteFiles = remoteFiles,
         remoteFilesLoading = remoteFilesLoading,
         remoteFilesError = remoteFilesError,
@@ -477,9 +473,7 @@ internal fun ChatConsoleScreenContent(
     activePersonaSlug: String = "agynt",
     enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
     pendingActionGuard: PendingActionGuard?,
-    remoteDiffText: String,
-    remoteDiffLoading: Boolean,
-    remoteDiffError: String?,
+    remoteDiffState: DiffUiState,
     remoteFiles: List<String>,
     remoteFilesLoading: Boolean,
     remoteFilesError: String? = null,
@@ -1408,9 +1402,7 @@ internal fun ChatConsoleScreenContent(
     if (showDiffSheet) {
         DiffViewerSheet(
             title = "Files Changed · ${projectHostLabel ?: "Remote"}",
-            rawDiff = remoteDiffText,
-            isLoading = remoteDiffLoading,
-            errorMessage = remoteDiffError,
+            diffState = remoteDiffState,
             onDismiss = { showDiffSheet = false },
         )
     }
