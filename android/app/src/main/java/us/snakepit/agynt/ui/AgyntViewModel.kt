@@ -107,8 +107,10 @@ import us.snakepit.agynt.service.ShareAttachmentIngestor
 import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
+import us.snakepit.agynt.ssh.MissingSshCredentialsException
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
+import us.snakepit.agynt.ssh.RemoteWorkspaceFileCache
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshExecAcpTransport
 import us.snakepit.agynt.ssh.ProbeLegState
@@ -192,6 +194,43 @@ class AgyntViewModel internal constructor(
     private var remoteHandoffJob: Job? = null
     private var remoteStateObserverJob: Job? = null
     private var remoteReconnectJob: Job? = null
+    private var navigateFolderJob: Job? = null
+    private var fetchRemoteDiffJob: Job? = null
+    private val remoteFilesCacheController = RemoteWorkspaceFileCache(
+        scope = viewModelScope,
+        fetchAllFiles = { hostId, workspace ->
+            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+                ?: throw MissingSshCredentialsException("Host or SSH key unavailable.")
+            sshClient.listWorkspaceFiles(
+                host = host,
+                authProvider = { loadAuthForHost(host) },
+                workspacePath = workspace,
+                query = "",
+                maxResults = 400,
+            )
+        },
+        onState = { files, loading, error ->
+            if (loading) {
+                _remoteFilesLoading.value = true
+                _remoteFilesError.value = null
+            } else if (error != null) {
+                _remoteFiles.value = emptyList()
+                _remoteFilesError.value = if (error is MissingSshCredentialsException) {
+                    ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable.")
+                } else {
+                    ChatErrorMapper.mapRemoteFilesError(error)
+                }
+                _remoteFilesLoading.value = false
+            } else {
+                _remoteFiles.value = files
+                _remoteFilesError.value = null
+                _remoteFilesLoading.value = false
+            }
+        },
+        isActiveTarget = { hostId, workspace ->
+            _activeHostId.value == hostId && _activeWorkspacePath.value == workspace
+        },
+    )
     private var cloudController: AcpSessionController? = null
     private var cloudControllerConvId: String? = null
     private var cloudStateObserverJob: Job? = null
@@ -888,6 +927,8 @@ class AgyntViewModel internal constructor(
                             lastVerifiedAt = ConversationStore.nowIso(),
                         ),
                     )
+                    sshClient.invalidateHost(tempHost.hostId)
+                    clearRemoteFilesCacheForHost(tempHost.hostId)
                     refreshRemoteData()
                 }
                 _statusMessage.value = "Verified & saved ${tempHost.label}."
@@ -911,6 +952,7 @@ class AgyntViewModel internal constructor(
                         agyBinPath = res.detectedAgyBin,
                         agyVersion = res.agyVersion,
                     )
+                    sshClient.invalidateHost(host.hostId)
                     refreshRemoteData()
                 }
                 _statusMessage.value = "${host.label} ready."
@@ -921,6 +963,8 @@ class AgyntViewModel internal constructor(
     }
 
     fun deleteHost(host: RemoteHostRecord) {
+        sshClient.invalidateHost(host.hostId)
+        clearRemoteFilesCacheForHost(host.hostId)
         viewModelScope.launch(Dispatchers.IO) {
             host.vaultKeyRef?.let { sshKeyVault.deleteKey(it) }
             remoteHostStore.deleteHost(host.hostId)
@@ -936,28 +980,34 @@ class AgyntViewModel internal constructor(
 
     fun navigateFolder(path: String) {
         val host = _browsingHost.value ?: return
+        navigateFolderJob?.cancel()
         _browsingPath.value = path
         _browsingLoading.value = true
         _browsingError.value = null
-        viewModelScope.launch {
-            val auth = loadAuthForHost(host) ?: run {
+        navigateFolderJob = viewModelScope.launch {
+            try {
+                val entries = sshClient.listDirectory(
+                    host = host,
+                    authProvider = { loadAuthForHost(host) },
+                    path = path,
+                )
+                _browsingEntries.value = entries
                 _browsingLoading.value = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MissingSshCredentialsException) {
                 _browsingError.value = "Missing SSH key in vault."
-                return@launch
+                _browsingLoading.value = false
+            } catch (t: Throwable) {
+                _browsingError.value = t.message ?: "Failed to list directory."
+                _browsingLoading.value = false
             }
-            runCatching { sshClient.listDirectory(host, auth, path) }
-                .onSuccess { entries ->
-                    _browsingEntries.value = entries
-                    _browsingLoading.value = false
-                }
-                .onFailure { t ->
-                    _browsingError.value = t.message ?: "Failed to list directory."
-                    _browsingLoading.value = false
-                }
         }
     }
 
     fun closeFolderBrowser() {
+        navigateFolderJob?.cancel()
+        navigateFolderJob = null
         _browsingHost.value = null
         _browsingEntries.value = emptyList()
         _browsingError.value = null
@@ -2704,26 +2754,53 @@ class AgyntViewModel internal constructor(
     fun fetchRemoteDiff() {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
+        fetchRemoteDiffJob?.cancel()
         _remoteDiffLoading.value = true
         _remoteDiffError.value = null
-        viewModelScope.launch {
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
-            val auth = host?.let { loadAuthForHost(it) }
-            if (host == null || auth == null) {
+        fetchRemoteDiffJob = viewModelScope.launch {
+            try {
+                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
+                if (host == null) {
+                    _remoteDiffError.value = "Host or SSH key unavailable."
+                    _remoteDiffLoading.value = false
+                    return@launch
+                }
+                val diff = sshClient.fetchGitDiff(
+                    host = host,
+                    authProvider = { loadAuthForHost(host) },
+                    workspacePath = workspace,
+                )
+                _remoteDiffText.value = diff
+                _remoteDiffLoading.value = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MissingSshCredentialsException) {
                 _remoteDiffError.value = "Host or SSH key unavailable."
                 _remoteDiffLoading.value = false
-                return@launch
+            } catch (t: Throwable) {
+                _remoteDiffError.value = t.message
+                _remoteDiffLoading.value = false
             }
-            runCatching { sshClient.fetchGitDiff(host, auth, workspace) }
-                .onSuccess { diff -> _remoteDiffText.value = diff; _remoteDiffLoading.value = false }
-                .onFailure { t -> _remoteDiffError.value = t.message; _remoteDiffLoading.value = false }
         }
     }
 
     fun fetchRemoteFiles(query: String) {
+        fetchRemoteFiles(query = query, forceRefresh = false)
+    }
+
+    fun fetchRemoteFiles(query: String, forceRefresh: Boolean) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: return
-        keystrokeCoordinator.submitRemoteFileSearch(hostId, workspace, query)
+        remoteFilesCacheController.query(
+            hostId = hostId,
+            workspacePath = workspace,
+            query = query,
+            forceRefresh = forceRefresh,
+        )
+    }
+
+    private fun clearRemoteFilesCacheForHost(hostId: String) {
+        remoteFilesCacheController.invalidateHost(hostId)
     }
 
     private fun detachRemoteController(force: Boolean = true, cancelHandoffJob: Boolean = true) {
@@ -4488,6 +4565,10 @@ class AgyntViewModel internal constructor(
         voiceEngine.release()
         idleReaper.cancel()
         actionGuardBroker.cancelAll()
+        navigateFolderJob?.cancel()
+        fetchRemoteDiffJob?.cancel()
+        remoteFilesCacheController.cancel()
+        sshClient.closeAll()
         detachRemoteController(force = true)
         detachCloudController()
         AgyntSessionService.stop(app)
