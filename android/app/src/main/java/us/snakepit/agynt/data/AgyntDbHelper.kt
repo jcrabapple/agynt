@@ -50,6 +50,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 default_workspace    TEXT NOT NULL DEFAULT '~',
                 agy_version          TEXT,
                 last_verified_at     TEXT,
+                share_memory_by_default INTEGER NOT NULL DEFAULT 1,
                 created_at           TEXT NOT NULL
             )
             """.trimIndent(),
@@ -194,6 +195,8 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
         createV2Tables(db)
         upgradeToV3(db)
+        upgradeToV4(db)
+        upgradeToV5(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -422,6 +425,14 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    private fun upgradeToV5(db: SQLiteDatabase) {
+        if (tableExists(db, "remote_hosts") && !hasColumn(db, "remote_hosts", "share_memory_by_default")) {
+            db.execSQL(
+                "ALTER TABLE remote_hosts ADD COLUMN share_memory_by_default INTEGER NOT NULL DEFAULT 1",
+            )
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -432,10 +443,13 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 4) {
             upgradeToV4(db)
         }
+        if (oldVersion < 5) {
+            upgradeToV5(db)
+        }
     }
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 5
     }
 }

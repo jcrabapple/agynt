@@ -80,9 +80,14 @@ import us.snakepit.agynt.mcp.PendingActionGuard
 import android.provider.OpenableColumns
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.memory.CompiledMemoryBrief
+import us.snakepit.agynt.memory.MemoryBriefFileSummary
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.PersonalizationRules
+import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
+import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillGitHubImporter
 import java.io.IOException
@@ -421,6 +426,37 @@ class AgyntViewModel internal constructor(
 
     private val _memorySearchResults = MutableStateFlow<List<MemorySearchHit>>(emptyList())
     val memorySearchResults: StateFlow<List<MemorySearchHit>> = _memorySearchResults.asStateFlow()
+
+    private val _projectMemoryEnabled = MutableStateFlow(true)
+    val projectMemoryEnabled: StateFlow<Boolean> = _projectMemoryEnabled.asStateFlow()
+
+    private val _projectMemorySelectedFiles = MutableStateFlow<Set<String>>(
+        AssistantWorkspaceManager.DEFAULT_BRIEF_FILES.toSet(),
+    )
+    val projectMemorySelectedFiles: StateFlow<Set<String>> = _projectMemorySelectedFiles.asStateFlow()
+
+    private val _projectMemoryAvailableFiles = MutableStateFlow<List<MemoryBriefFileSummary>>(emptyList())
+    val projectMemoryAvailableFiles: StateFlow<List<MemoryBriefFileSummary>> = _projectMemoryAvailableFiles.asStateFlow()
+
+    private val _projectMemoryBrief = MutableStateFlow(
+        CompiledMemoryBrief(
+            markdown = "",
+            includedFiles = emptyList(),
+            charCount = 0,
+            maxChars = AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS,
+            wasTruncated = false,
+        ),
+    )
+    val projectMemoryBrief: StateFlow<CompiledMemoryBrief> = _projectMemoryBrief.asStateFlow()
+
+    val cloudShareMemoryByDefault: StateFlow<Boolean> = preferences.cloudShareMemoryByDefault
+    val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
+
+    private val _isDistillingSession = MutableStateFlow(false)
+    val isDistillingSession: StateFlow<Boolean> = _isDistillingSession.asStateFlow()
+
+    private val _pendingMemoryFacts = MutableStateFlow<List<PendingMemoryFact>>(emptyList())
+    val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = _pendingMemoryFacts.asStateFlow()
 
     private val _skills = MutableStateFlow<List<SkillEntry>>(emptyList())
     val skills: StateFlow<List<SkillEntry>> = _skills.asStateFlow()
@@ -885,6 +921,7 @@ class AgyntViewModel internal constructor(
                 vaultKeyRef = existingHost?.vaultKeyRef,
                 hostKeySha256 = if (endpointUnchanged) existingHost.hostKeySha256 else null,
                 defaultWorkspace = draft.defaultWorkspace,
+                shareMemoryByDefault = draft.shareMemoryByDefault,
                 createdAt = existingHost?.createdAt ?: ConversationStore.nowIso(),
             )
             val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint) { progress ->
@@ -973,6 +1010,57 @@ class AgyntViewModel internal constructor(
             refreshRemoteData()
             _statusMessage.value = "Removed ${host.label}."
         }
+    }
+
+    fun setHostShareMemoryDefault(hostId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            remoteHostStore.updateHostMemorySharing(hostId, enabled)
+            refreshRemoteData()
+            if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && _activeHostId.value == hostId) {
+                _projectMemoryEnabled.value = enabled
+            }
+        }
+    }
+
+    fun setCloudShareMemoryDefault(enabled: Boolean) {
+        preferences.setCloudShareMemoryByDefault(enabled)
+        if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
+            _projectMemoryEnabled.value = enabled
+        }
+    }
+
+    fun setAutoDistillProjectSessions(enabled: Boolean) {
+        preferences.setAutoDistillProjectSessions(enabled)
+    }
+
+    fun setProjectMemoryEnabled(enabled: Boolean) {
+        _projectMemoryEnabled.value = enabled
+    }
+
+    fun toggleProjectMemoryFile(relativePath: String) {
+        val current = _projectMemorySelectedFiles.value.toMutableSet()
+        if (!current.add(relativePath)) {
+            current.remove(relativePath)
+        }
+        _projectMemorySelectedFiles.value = current
+        refreshProjectMemoryBrief()
+    }
+
+    fun refreshProjectMemoryBrief() {
+        val selected = _projectMemorySelectedFiles.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val available = runCatching { workspaceManager.listSelectableBriefFiles() }.getOrDefault(emptyList())
+            val validSelected = selected.filter { path -> available.any { it.relativePath == path } }.toSet()
+            val brief = runCatching { workspaceManager.compileMemoryBrief(validSelected) }.getOrElse {
+                CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false)
+            }
+            _projectMemoryAvailableFiles.value = available
+            _projectMemoryBrief.value = brief
+        }
+    }
+
+    suspend fun readRedactedMemoryPreview(relativePath: String): String = withContext(ioDispatcher) {
+        runCatching { workspaceManager.readRedactedPreview(relativePath) }.getOrDefault("")
     }
 
     fun openFolderBrowser(host: RemoteHostRecord, initialPath: String) {
@@ -1110,6 +1198,9 @@ class AgyntViewModel internal constructor(
         _activeHostLabel.value = cleanProject ?: "default"
         _activeWorkspacePath.value = cleanProject ?: "default"
         _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
+        _projectMemoryEnabled.value = preferences.cloudShareMemoryByDefault.value
+        _pendingMemoryFacts.value = emptyList()
+        refreshProjectMemoryBrief()
         _activeDraft.value = ""
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
@@ -1299,6 +1390,9 @@ class AgyntViewModel internal constructor(
         _activeHostLabel.value = host.label
         _activeWorkspacePath.value = workspacePath
         _activeAttachMode.value = attachMode
+        _projectMemoryEnabled.value = host.shareMemoryByDefault
+        _pendingMemoryFacts.value = emptyList()
+        refreshProjectMemoryBrief()
         _activeDraft.value = ""
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
@@ -1346,6 +1440,19 @@ class AgyntViewModel internal constructor(
             ),
         )
         val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
+        val handoffWirePrompt = if (host.shareMemoryByDefault) {
+            val brief = runCatching {
+                workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value)
+            }.getOrNull()
+            ProjectMemoryPromptAssembler.prependBriefIfNeeded(
+                rawPrompt = prompt,
+                brief = brief,
+                isFirstTurn = true,
+                sharingEnabled = true,
+            )
+        } else {
+            prompt
+        }
         if (background) {
             conversationStore.replaceMessages(newConvId, listOf(userMsg))
         }
@@ -1393,7 +1500,7 @@ class AgyntViewModel internal constructor(
                         auth = auth,
                         workspacePath = workspacePath,
                         acpSessionId = null,
-                        prompt = prompt,
+                        prompt = handoffWirePrompt,
                         onTextDelta = { chunk ->
                             outText += chunk
                             if (_activeConversationId.value == newConvId) {
@@ -1501,7 +1608,7 @@ class AgyntViewModel internal constructor(
                     if (_activeConversationId.value == newConvId) {
                         _activeWorkspacePath.value = resolvedCwd
                     }
-                    ctrl.sendPrompt(prompt)
+                    ctrl.sendPrompt(text = prompt, wirePromptText = handoffWirePrompt)
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     val errMsg = t.message ?: "Remote dispatch failed."
@@ -1671,6 +1778,9 @@ class AgyntViewModel internal constructor(
             if (record.mode == ConversationRecord.MODE_PROJECT_SSH && record.hostId != null) {
                 detachCloudController()
                 val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(record.hostId) }
+                _projectMemoryEnabled.value = host?.shareMemoryByDefault ?: true
+                _pendingMemoryFacts.value = emptyList()
+                refreshProjectMemoryBrief()
                 if (remoteControllerConvId == record.conversationId && remoteController != null) {
                     _activeConversationId.value = record.conversationId
                     _activeConversationMode.value = record.mode
@@ -1707,6 +1817,9 @@ class AgyntViewModel internal constructor(
                 if (cloudControllerConvId != record.conversationId) {
                     detachCloudController()
                 }
+                _projectMemoryEnabled.value = preferences.cloudShareMemoryByDefault.value
+                _pendingMemoryFacts.value = emptyList()
+                refreshProjectMemoryBrief()
                 _activeConversationId.value = record.conversationId
                 _activeConversationMode.value = record.mode
                 _activeHostId.value = null
@@ -2404,11 +2517,27 @@ class AgyntViewModel internal constructor(
             }
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
             val existingItems = _sessionState.value.items
+            val isFirstTurn = record?.acpSessionId.isNullOrBlank() &&
+                existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
-            val wirePrompt = if (needsSeed) {
-                MessageActionsHelper.buildSeededPrompt(existingItems, prompt)
+            val memoryEnabled = _projectMemoryEnabled.value
+            val compiledBrief = if (isFirstTurn && memoryEnabled) {
+                withContext(Dispatchers.IO) {
+                    runCatching { workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value) }.getOrNull()
+                }
             } else {
-                prompt
+                null
+            }
+            val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
+                rawPrompt = prompt,
+                brief = compiledBrief,
+                isFirstTurn = isFirstTurn,
+                sharingEnabled = memoryEnabled,
+            )
+            val wirePrompt = if (needsSeed) {
+                MessageActionsHelper.buildSeededPrompt(existingItems, baseWirePrompt)
+            } else {
+                baseWirePrompt
             }
 
             if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
@@ -2445,6 +2574,9 @@ class AgyntViewModel internal constructor(
                     attachments = attachments,
                     onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments) },
                 )
+                if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
+                    distillActiveSessionToDailyLog(silent = true)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 preserveDraftOnFailure(conversationId, prompt, attachments)
@@ -2526,6 +2658,9 @@ class AgyntViewModel internal constructor(
                     items = _sessionState.value.items + notice,
                     status = "idle",
                 )
+                if (preferences.autoDistillProjectSessions.value && accum.isNotBlank() && _activeConversationId.value == conversationId) {
+                    distillActiveSessionToDailyLog(silent = true)
+                }
             }.onFailure { t ->
                 if (t is CancellationException) throw t
                 if (accum.isBlank()) {
@@ -3117,7 +3252,127 @@ class AgyntViewModel internal constructor(
     fun refreshMemoryFiles() {
         viewModelScope.launch(Dispatchers.IO) {
             _memoryFiles.value = runCatching { workspaceManager.listFiles() }.getOrDefault(emptyList())
+            val available = runCatching { workspaceManager.listSelectableBriefFiles() }.getOrDefault(emptyList())
+            _projectMemoryAvailableFiles.value = available
+            val selected = _projectMemorySelectedFiles.value.filter { path ->
+                available.any { it.relativePath == path }
+            }.toSet()
+            _projectMemoryBrief.value = runCatching {
+                workspaceManager.compileMemoryBrief(selected)
+            }.getOrElse {
+                CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false)
+            }
         }
+    }
+
+    /**
+     * Distills the active Project Mode conversation on-device using the local `proot`
+     * runtime and appends a timestamped entry to `/root/agynt/daily/YYYY-MM-DD.md`.
+     * Any durable facts suggested for `MEMORY.md` are surfaced in `pendingMemoryFacts`
+     * for explicit user approval and are NEVER written silently.
+     */
+    fun distillActiveSessionToDailyLog(silent: Boolean = false) {
+        if (_isDistillingSession.value) return
+        val items = _sessionState.value.items
+        if (items.none { it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage }) {
+            if (!silent) {
+                _statusMessage.value = "Send at least one message before saving to daily memory."
+            }
+            return
+        }
+        val title = _sessionState.value.title
+        val mode = _activeConversationMode.value
+        val targetLabel = when (mode) {
+            ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud · ${_activeWorkspacePath.value ?: "default"}"
+            ConversationRecord.MODE_PROJECT_SSH -> {
+                val folder = _activeWorkspacePath.value?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
+                "${_activeHostLabel.value ?: "Remote"} · $folder"
+            }
+            else -> "On Device"
+        }
+
+        _isDistillingSession.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val prompt = SessionDistillationEngine.buildDistillationPrompt(
+                    title = title,
+                    targetLabel = targetLabel,
+                    items = items,
+                )
+                val execResult = runCatching {
+                    runtimeManager.runProotOneShot(
+                        command = SessionDistillationEngine.buildCommand(prompt),
+                        guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                        timeoutMs = 120_000L,
+                    )
+                }.getOrNull()
+
+                val parsed = execResult
+                    ?.takeIf { !it.timedOut && it.stdout.isNotBlank() }
+                    ?.let { SessionDistillationEngine.parseDistillationOutput(it.stdout) }
+                    ?: SessionDistillationEngine.buildFallbackDistillation(title, items)
+
+                val dateStr = SessionDistillationEngine.todayDateStr()
+                val heading = SessionDistillationEngine.currentTimeHeading(title, targetLabel)
+                val entry = workspaceManager.appendDailyLog(
+                    dateStr = dateStr,
+                    heading = heading,
+                    bodyMarkdown = parsed.dailySummaryMarkdown,
+                )
+                _memoryFiles.value = workspaceManager.listFiles()
+
+                if (parsed.suggestedMemoryFacts.isNotEmpty()) {
+                    val existingPending = _pendingMemoryFacts.value
+                    val newFacts = parsed.suggestedMemoryFacts.map { factText ->
+                        PendingMemoryFact(
+                            id = "fact_${UUID.randomUUID().toString().take(8)}",
+                            text = factText,
+                            sourceTitle = title,
+                        )
+                    }
+                    _pendingMemoryFacts.value = existingPending + newFacts
+                }
+                if (!silent) {
+                    val factHint = if (parsed.suggestedMemoryFacts.isNotEmpty()) {
+                        " · ${parsed.suggestedMemoryFacts.size} suggested fact(s) to review"
+                    } else {
+                        ""
+                    }
+                    _statusMessage.value = "Saved session summary to ${entry.relativePath}$factHint"
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (!silent) {
+                    _statusMessage.value = t.message ?: "Could not distill session to daily log."
+                }
+            } finally {
+                _isDistillingSession.value = false
+            }
+        }
+    }
+
+    fun approvePendingMemoryFact(factId: String, editedText: String) {
+        val clean = editedText.trim()
+        _pendingMemoryFacts.value = _pendingMemoryFacts.value.filterNot { it.id == factId }
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                workspaceManager.appendFactToMemory(clean)
+                _memoryFiles.value = workspaceManager.listFiles()
+                refreshProjectMemoryBrief()
+                _statusMessage.value = "Added to MEMORY.md"
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Could not append to MEMORY.md."
+            }
+        }
+    }
+
+    fun dismissPendingMemoryFact(factId: String) {
+        _pendingMemoryFacts.value = _pendingMemoryFacts.value.filterNot { it.id == factId }
+    }
+
+    fun dismissAllPendingMemoryFacts() {
+        _pendingMemoryFacts.value = emptyList()
     }
 
     suspend fun readMemoryFile(relativePath: String): String = withContext(ioDispatcher) {
@@ -4116,11 +4371,27 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
             val existingItems = _sessionState.value.items
+            val isFirstTurn = record?.acpSessionId.isNullOrBlank() &&
+                existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
-            val wirePrompt = if (needsSeed) {
-                MessageActionsHelper.buildSeededPrompt(existingItems, prompt)
+            val memoryEnabled = _projectMemoryEnabled.value
+            val compiledBrief = if (isFirstTurn && memoryEnabled) {
+                withContext(Dispatchers.IO) {
+                    runCatching { workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value) }.getOrNull()
+                }
             } else {
-                prompt
+                null
+            }
+            val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
+                rawPrompt = prompt,
+                brief = compiledBrief,
+                isFirstTurn = isFirstTurn,
+                sharingEnabled = memoryEnabled,
+            )
+            val wirePrompt = if (needsSeed) {
+                MessageActionsHelper.buildSeededPrompt(existingItems, baseWirePrompt)
+            } else {
+                baseWirePrompt
             }
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             try {
@@ -4135,6 +4406,9 @@ class AgyntViewModel internal constructor(
                 }
                 ctrl.sendPrompt(prompt, wirePrompt) {
                     clearDraftAfterDispatch(conversationId, prompt)
+                }
+                if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
+                    distillActiveSessionToDailyLog(silent = true)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t

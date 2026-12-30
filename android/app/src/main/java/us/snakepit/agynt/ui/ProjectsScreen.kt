@@ -66,6 +66,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -106,6 +108,7 @@ data class HostDraftRequest(
     val generatedKeypair: GeneratedSshKeypair?,
     val importedPrivateKeyPem: String?,
     val importedPassphrase: String?,
+    val shareMemoryByDefault: Boolean = true,
     val acceptFingerprint: String? = null,
 )
 
@@ -143,6 +146,9 @@ fun ProjectsScreen(
     onCloseFolderBrowser: () -> Unit,
     onPinAndOpenFolder: (RemoteHostRecord, String, String) -> Unit,
     onClearStatusMessage: () -> Unit,
+    cloudShareMemoryByDefault: Boolean = true,
+    onSetHostShareMemoryDefault: (String, Boolean) -> Unit = { _, _ -> },
+    onSetCloudShareMemoryDefault: (Boolean) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     var showAddHostSheet by remember { mutableStateOf(false) }
@@ -256,6 +262,9 @@ fun ProjectsScreen(
                             },
                             onReverify = { onReverifyHost(host) },
                             onDelete = { deleteHostTarget = host },
+                            onToggleShareMemory = { enabled ->
+                                onSetHostShareMemoryDefault(host.hostId, enabled)
+                            },
                         )
                     }
                 }
@@ -286,6 +295,38 @@ fun ProjectsScreen(
                             color = colors.inkMuted,
                         )
                     }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Share memory brief by default",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkPrimary,
+                        )
+                        Text(
+                            text = "Attach redacted USER.md & MEMORY.md on first turn",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = cloudShareMemoryByDefault,
+                        onCheckedChange = onSetCloudShareMemoryDefault,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.inkInverse,
+                            checkedTrackColor = colors.signalViolet,
+                        ),
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -615,6 +656,7 @@ private fun RemoteHostCard(
     onEdit: () -> Unit,
     onReverify: () -> Unit,
     onDelete: () -> Unit,
+    onToggleShareMemory: (Boolean) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     var menuOpen by remember { mutableStateOf(false) }
@@ -681,6 +723,37 @@ private fun RemoteHostCard(
                 }
             }
         }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(AgyntShapes.compactRow)
+                .background(colors.stratumBase)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Share memory brief",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkPrimary,
+                )
+                Text(
+                    text = if (host.shareMemoryByDefault) "Attached on first turn" else "Off by default for this host",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkMuted,
+                )
+            }
+            Switch(
+                checked = host.shareMemoryByDefault,
+                onCheckedChange = onToggleShareMemory,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                ),
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
                 onClick = onBrowse,
@@ -724,6 +797,9 @@ internal fun AddRemoteHostSheet(
     var defaultWorkspace by remember(editingHost?.hostId) { mutableStateOf(editingHost?.defaultWorkspace ?: "~") }
     var authType by remember(editingHost?.hostId) {
         mutableStateOf(editingHost?.authType ?: RemoteHostRecord.AUTH_ED25519_GENERATED)
+    }
+    var shareMemoryByDefault by remember(editingHost?.hostId) {
+        mutableStateOf(editingHost?.shareMemoryByDefault ?: true)
     }
     var generatedKp by remember(editingHost?.hostId) { mutableStateOf<GeneratedSshKeypair?>(null) }
     var importedPem by remember(editingHost?.hostId) { mutableStateOf("") }
@@ -979,6 +1055,39 @@ internal fun AddRemoteHostSheet(
                     else -> true
                 }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Share memory brief by default",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = "Attach redacted USER.md & MEMORY.md on first turn",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = shareMemoryByDefault,
+                    onCheckedChange = { shareMemoryByDefault = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.inkInverse,
+                        checkedTrackColor = colors.signalSky,
+                    ),
+                )
+            }
+
             Button(
                 onClick = {
                     val effectiveLabel = label.trim().ifEmpty { hostname.trim() }
@@ -994,6 +1103,7 @@ internal fun AddRemoteHostSheet(
                             generatedKeypair = generatedKp,
                             importedPrivateKeyPem = importedPem.takeIf { it.isNotBlank() },
                             importedPassphrase = importedPass.takeIf { it.isNotBlank() },
+                            shareMemoryByDefault = shareMemoryByDefault,
                         ),
                     )
                 },

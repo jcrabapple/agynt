@@ -17,6 +17,7 @@ data class RemoteHostRecord(
     val defaultWorkspace: String = "~",
     val agyVersion: String? = null,
     val lastVerifiedAt: String? = null,
+    val shareMemoryByDefault: Boolean = true,
     val createdAt: String,
 ) {
     companion object {
@@ -67,6 +68,7 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
             put("default_workspace", record.defaultWorkspace)
             put("agy_version", record.agyVersion)
             put("last_verified_at", record.lastVerifiedAt)
+            put("share_memory_by_default", if (record.shareMemoryByDefault) 1 else 0)
             put("created_at", record.createdAt)
         }
         db.insertWithOnConflict("remote_hosts", null, values, SQLiteDatabase.CONFLICT_REPLACE)
@@ -91,6 +93,12 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
     fun updateHostFingerprint(hostId: String, sha256: String) = synchronized(lock) {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("host_key_sha256", sha256) }
+        db.update("remote_hosts", values, "host_id = ?", arrayOf(hostId))
+    }
+
+    fun updateHostMemorySharing(hostId: String, enabled: Boolean) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply { put("share_memory_by_default", if (enabled) 1 else 0) }
         db.update("remote_hosts", values, "host_id = ?", arrayOf(hostId))
     }
 
@@ -194,6 +202,9 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         defaultWorkspace = getString(getColumnIndexOrThrow("default_workspace")),
         agyVersion = getNullableString("agy_version"),
         lastVerifiedAt = getNullableString("last_verified_at"),
+        shareMemoryByDefault = getColumnIndex("share_memory_by_default").let { idx ->
+            if (idx < 0 || isNull(idx)) true else getInt(idx) != 0
+        },
         createdAt = getString(getColumnIndexOrThrow("created_at")),
     )
 

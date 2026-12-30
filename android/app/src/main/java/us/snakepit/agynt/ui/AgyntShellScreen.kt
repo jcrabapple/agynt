@@ -353,6 +353,13 @@ private fun ChatConsoleRoute(
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
+    val projectMemoryEnabled by vm.projectMemoryEnabled.collectAsState()
+    val projectMemoryAvailableFiles by vm.projectMemoryAvailableFiles.collectAsState()
+    val projectMemorySelectedFiles by vm.projectMemorySelectedFiles.collectAsState()
+    val projectMemoryBrief by vm.projectMemoryBrief.collectAsState()
+    val autoDistillProjectSessions by vm.autoDistillProjectSessions.collectAsState()
+    val isDistillingSession by vm.isDistillingSession.collectAsState()
+    val pendingMemoryFacts by vm.pendingMemoryFacts.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -454,6 +461,22 @@ private fun ChatConsoleRoute(
         onOpenMind = onOpenMind,
         onSwitchPersona = vm::switchPersona,
         onSavePersona = vm::savePersona,
+        projectMemoryEnabled = projectMemoryEnabled,
+        projectMemoryAvailableFiles = projectMemoryAvailableFiles,
+        projectMemorySelectedFiles = projectMemorySelectedFiles,
+        projectMemoryBrief = projectMemoryBrief,
+        autoDistillProjectSessions = autoDistillProjectSessions,
+        isDistillingSession = isDistillingSession,
+        pendingMemoryFacts = pendingMemoryFacts,
+        onSetProjectMemoryEnabled = vm::setProjectMemoryEnabled,
+        onToggleProjectMemoryFile = vm::toggleProjectMemoryFile,
+        onRefreshProjectMemoryBrief = vm::refreshProjectMemoryBrief,
+        onReadRedactedMemoryPreview = vm::readRedactedMemoryPreview,
+        onDistillSessionToDailyLog = remember(vm) { { vm.distillActiveSessionToDailyLog(silent = false) } },
+        onSetAutoDistillProjectSessions = vm::setAutoDistillProjectSessions,
+        onApprovePendingMemoryFact = vm::approvePendingMemoryFact,
+        onDismissPendingMemoryFact = vm::dismissPendingMemoryFact,
+        onDismissAllPendingMemoryFacts = vm::dismissAllPendingMemoryFacts,
         composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
@@ -606,6 +629,7 @@ private fun ProjectsRoute(
     val browsingLoading by vm.browsingLoading.collectAsState()
     val browsingError by vm.browsingError.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
+    val cloudShareMemoryByDefault by vm.cloudShareMemoryByDefault.collectAsState()
 
     val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit = remember(vm) {
         { h, p, m -> vm.startHostChat(h, p, m) }
@@ -646,6 +670,9 @@ private fun ProjectsRoute(
         onCloseFolderBrowser = vm::closeFolderBrowser,
         onPinAndOpenFolder = vm::pinAndOpenFolder,
         onClearStatusMessage = vm::clearStatusMessage,
+        cloudShareMemoryByDefault = cloudShareMemoryByDefault,
+        onSetHostShareMemoryDefault = vm::setHostShareMemoryDefault,
+        onSetCloudShareMemoryDefault = vm::setCloudShareMemoryDefault,
     )
 }
 
