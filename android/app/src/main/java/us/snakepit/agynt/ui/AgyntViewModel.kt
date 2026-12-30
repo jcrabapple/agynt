@@ -956,7 +956,7 @@ class AgyntViewModel internal constructor(
                     if (busy && preferences.keepaliveEnabled.value) {
                         idleReaper.markBusy()
                         val notifTitle = if (!foregroundBusy && cloudBackgroundBusy) {
-                            runningCloudId?.let { remoteSessionPool.get(it)?.controller?.state?.value?.title }
+                            remoteSessionPool.get(runningCloudId)?.controller?.state?.value?.title
                                 ?.takeIf { it.isNotBlank() } ?: "Cloud Agent"
                         } else {
                             st.title.ifBlank { "Agynt" }
@@ -2294,11 +2294,12 @@ class AgyntViewModel internal constructor(
             outcome.onSuccess { res ->
                 if (res.exitCode != 0 && outText.isBlank()) {
                     finalStatus = "error"
-                    errMsg = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }
+                    val detachedError = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }
+                    errMsg = detachedError
                     finalItems.add(
                         TimelineItem.SystemNotice(
                             "err_${UUID.randomUUID().toString().take(6)}",
-                            errMsg!!,
+                            detachedError,
                             isError = true,
                         ),
                     )

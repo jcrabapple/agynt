@@ -257,8 +257,8 @@ class AndroidPhoneToolBackend(
         val hosts = remoteHostStore.listHosts()
         val allProjects = remoteHostStore.listProjects()
         val projectsByHost = allProjects
-            .filter { it.hostId != null }
-            .groupBy { it.hostId!! }
+            .mapNotNull { project -> project.hostId?.let { hostId -> hostId to project } }
+            .groupBy({ it.first }, { it.second })
         val cloudProjects = allProjects.filter {
             it.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT && it.hostId == null
         }
