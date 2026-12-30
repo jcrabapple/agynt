@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -32,6 +31,7 @@ import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.RoutineStore
+import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.widget.AgyntWidgets
@@ -54,7 +54,7 @@ data class NtfyAlertEvent(
 )
 
 object NtfyPushParser {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = SharedClients.json
 
     fun parseLine(line: String): NtfyAlertEvent? {
         val trimmed = line.trim()
@@ -98,7 +98,7 @@ class NtfyPushSubscriber(
     private val sshKeyVault: SshKeyVault,
     private val routineStore: RoutineStore,
     private val onInboxUpdated: () -> Unit = {},
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = SharedClients.okHttp.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // streaming NDJSON
         .build(),

@@ -2,8 +2,9 @@ package us.snakepit.agynt.ui
 
 import android.app.Application
 import android.net.Uri
-import android.os.Build
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -13,31 +14,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
-import us.snakepit.agynt.backup.BackupSecurityDiff
-import us.snakepit.agynt.backup.BackupSyncScheduler
-import us.snakepit.agynt.backup.RemoteBackupEntry
-import us.snakepit.agynt.backup.RestoreMode
-import us.snakepit.agynt.backup.RestoreResult
-import us.snakepit.agynt.backup.RestoreWithSecurityReport
-import us.snakepit.agynt.backup.WebDavClient
-import us.snakepit.agynt.backup.WebDavCredentials
-import us.snakepit.agynt.backup.WrongPassphraseException
-import us.snakepit.agynt.service.ReminderScheduler
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
 import us.snakepit.agynt.acp.ChatErrorMapper
@@ -51,7 +37,10 @@ import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
-import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.backup.BackupSecurityDiff
+import us.snakepit.agynt.backup.BackupSyncScheduler
+import us.snakepit.agynt.backup.RemoteBackupEntry
+import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ChatModeFilter
@@ -68,7 +57,6 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
-import us.snakepit.agynt.data.PersonaSlugValidator
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -76,15 +64,11 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardDecision
-import us.snakepit.agynt.mcp.ManagedMcpServerConfig
-import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.McpConnectionTester
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PendingActionGuard
-import android.provider.OpenableColumns
 import us.snakepit.agynt.memory.AssistantTone
-import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.CompiledMemoryBrief
 import us.snakepit.agynt.memory.MemoryBriefFileSummary
 import us.snakepit.agynt.memory.MemoryFileEntry
@@ -92,12 +76,8 @@ import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
-import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.memory.SkillEntry
-import us.snakepit.agynt.memory.SkillGitHubImporter
-import java.io.IOException
 import us.snakepit.agynt.runtime.AgyCliContract
-import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.AndroidSystemDoctorProbe
 import us.snakepit.agynt.runtime.AuthUiState
@@ -110,23 +90,28 @@ import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
-import us.snakepit.agynt.service.RoutineRunnerService
-import us.snakepit.agynt.service.RoutineSchedule
+import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.service.UnifiedPushDistributor
-import us.snakepit.agynt.service.UnifiedPushManager
-import us.snakepit.agynt.ssh.MissingSshCredentialsException
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.RemoteDirEntry
-import us.snakepit.agynt.ssh.RemoteWorkspaceFileCache
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshExecAcpTransport
-import us.snakepit.agynt.ssh.ProbeLegState
 import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.controllers.BackupSyncCoordinator
+import us.snakepit.agynt.ui.controllers.DetachedSshTurnCoordinator
+import us.snakepit.agynt.ui.controllers.HostProjectsCoordinator
+import us.snakepit.agynt.ui.controllers.McpAndDiagnosticsCoordinator
+import us.snakepit.agynt.ui.controllers.MindMemoryCoordinator
+import us.snakepit.agynt.ui.controllers.NoticeScope
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.RoutineAndPushCoordinator
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
+import us.snakepit.agynt.ui.controllers.ScopedUiNotice
 import us.snakepit.agynt.voice.AndroidVoiceEngine
 import us.snakepit.agynt.voice.VoiceBriefingItem
 import us.snakepit.agynt.voice.VoiceBriefingQueue
@@ -163,8 +148,18 @@ class AgyntViewModel internal constructor(
     private val remoteTransportFactory: ((RemoteHostRecord, SshAuthConfig, String) -> AcpTransport)? = null,
     private val cloudTransportFactory: ((String?, String) -> AcpTransport)? = null,
     private val sshKeyVaultOverride: us.snakepit.agynt.security.SshKeyVault? = null,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle(emptyMap()),
 ) : AndroidViewModel(application) {
-    constructor(application: Application) : this(application, Dispatchers.IO)
+    constructor(application: Application) : this(application, SavedStateHandle(emptyMap()))
+
+    constructor(
+        application: Application,
+        savedStateHandle: SavedStateHandle,
+    ) : this(
+        application = application,
+        ioDispatcher = Dispatchers.IO,
+        savedStateHandle = savedStateHandle,
+    )
 
     private val app = application as AgyntApp
     private val runtimeManager = app.runtimeManager
@@ -193,18 +188,64 @@ class AgyntViewModel internal constructor(
     private val ntfySubscriber = app.ntfyPushSubscriber
     private val workspaceManager = app.workspaceManager
     private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
-    private val skillGitHubImporter = SkillGitHubImporter()
     private val backupManager = app.workspaceBackupManager
     private val webDavClient = app.webDavClient
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBroker = app.actionGuardBroker
-    private val backupJson = Json { ignoreUnknownKeys = true }
 
-    @Volatile
-    private var isRestoringWorkspace: Boolean = false
+    private val noticeChannel = ScopedNoticeChannel()
+    val chatNotice: StateFlow<ScopedUiNotice?> = noticeChannel.chatNotice
+    val projectsNotice: StateFlow<ScopedUiNotice?> = noticeChannel.projectsNotice
+    val mindNotice: StateFlow<ScopedUiNotice?> = noticeChannel.mindNotice
+    val backupNotice: StateFlow<ScopedUiNotice?> = noticeChannel.backupNotice
+    val uiEvents: SharedFlow<ScopedUiNotice> = noticeChannel.events
+    val statusMessage: StateFlow<String?> = noticeChannel.legacyStatusMessage
 
-    private var localAgentSlug: String = BuiltinPersonas.SLUG_AGYNT
+    private val restoredTab: AgyntTab = savedStateHandle.get<String>(STATE_SELECTED_TAB)
+        ?.let { raw -> AgyntTab.entries.firstOrNull { it.name == raw } }
+        ?: AgyntTab.CHAT
+
+    private val restoredMindSection: MindSection = savedStateHandle.get<String>(STATE_SELECTED_MIND_SECTION)
+        ?.let { raw -> MindSection.entries.firstOrNull { it.name == raw } }
+        ?: MindSection.MEMORY
+
+    private val restoredConversationId: String? = savedStateHandle.get<String>(STATE_ACTIVE_CONVERSATION_ID)
+        ?.takeIf { it.isNotBlank() }
+
+    private val restoredConversationMode: String = savedStateHandle.get<String>(STATE_ACTIVE_CONVERSATION_MODE)
+        ?.takeIf { it.isNotBlank() }
+        ?: ConversationRecord.MODE_ASSISTANT_LOCAL
+
+    private val restoredHostId: String? = savedStateHandle.get<String>(STATE_ACTIVE_HOST_ID)
+        ?.takeIf { it.isNotBlank() }
+
+    private val restoredHostLabel: String? = savedStateHandle.get<String>(STATE_ACTIVE_HOST_LABEL)
+        ?.takeIf { it.isNotBlank() }
+
+    private val restoredWorkspacePath: String? = savedStateHandle.get<String>(STATE_ACTIVE_WORKSPACE_PATH)
+        ?.takeIf { it.isNotBlank() }
+
+    private val restoredAttachMode: RemoteAttachMode = savedStateHandle.get<String>(STATE_ACTIVE_ATTACH_MODE)
+        ?.let { RemoteAttachMode.fromStorage(it) }
+        ?: RemoteAttachMode.ACP_DIRECT
+
+    private val restoredPersonaSlug: String = savedStateHandle.get<String>(STATE_ACTIVE_PERSONA_SLUG)
+        ?.takeIf { it.isNotBlank() }
+        ?: BuiltinPersonas.SLUG_AGYNT
+
+    private val restoredDraft: String = savedStateHandle.get<String>(STATE_ACTIVE_DRAFT).orEmpty()
+
+    private val restoredChatModeFilter: ChatModeFilter = savedStateHandle.get<String>(STATE_CHAT_MODE_FILTER)
+        ?.let { raw -> ChatModeFilter.entries.firstOrNull { it.name == raw } }
+        ?: ChatModeFilter.ALL
+
+    private val restoredChatSearchQuery: String = savedStateHandle.get<String>(STATE_CHAT_SEARCH_QUERY).orEmpty()
+
+    private val restoredPendingShareId: String? = savedStateHandle.get<String>(STATE_PENDING_SHARE_ID)
+        ?.takeIf { it.isNotBlank() }
+
+    private var localAgentSlug: String = restoredPersonaSlug
     private var localTransport: AcpTransport = createLocalTransport(localAgentSlug)
     private var localController: AcpSessionController = createLocalController(localTransport)
     private var localStateObserverJob: Job? = null
@@ -215,50 +256,13 @@ class AgyntViewModel internal constructor(
     private var remoteHandoffJob: Job? = null
     private var remoteStateObserverJob: Job? = null
     private var remoteReconnectJob: Job? = null
-    private var navigateFolderJob: Job? = null
-    private val remoteFilesCacheController = RemoteWorkspaceFileCache(
-        scope = viewModelScope,
-        fetchAllFiles = { hostId, workspace ->
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
-                ?: throw MissingSshCredentialsException("Host or SSH key unavailable.")
-            sshClient.listWorkspaceFiles(
-                host = host,
-                authProvider = { loadAuthForHost(host) },
-                workspacePath = workspace,
-                query = "",
-                maxResults = 400,
-            )
-        },
-        onState = { files, loading, error ->
-            if (loading) {
-                _remoteFilesLoading.value = true
-                _remoteFilesError.value = null
-            } else if (error != null) {
-                _remoteFiles.value = emptyList()
-                _remoteFilesError.value = if (error is MissingSshCredentialsException) {
-                    ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable.")
-                } else {
-                    ChatErrorMapper.mapRemoteFilesError(error)
-                }
-                _remoteFilesLoading.value = false
-            } else {
-                _remoteFiles.value = files
-                _remoteFilesError.value = null
-                _remoteFilesLoading.value = false
-            }
-        },
-        isActiveTarget = { hostId, workspace ->
-            _activeHostId.value == hostId && _activeWorkspacePath.value == workspace
-        },
-    )
     private var cloudController: AcpSessionController? = null
     private var cloudControllerConvId: String? = null
     private var cloudStateObserverJob: Job? = null
-    private var detachedJob: Job? = null
-    private var detachedConvId: String? = null
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
     private var dictationBaseDraft: String = ""
+    private var checkedReturningUserPersonalization = false
 
     private val idleReaper = IdleProcessReaper(
         scope = viewModelScope,
@@ -275,16 +279,14 @@ class AgyntViewModel internal constructor(
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
     val hasCompletedPersonalization: StateFlow<Boolean> = preferences.hasCompletedPersonalization
-    private val _backupSoulRestoreCount = MutableStateFlow(0)
-    val backupSoulRestoreCount: StateFlow<Int> = _backupSoulRestoreCount.asStateFlow()
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
     val ntfyTopic: StateFlow<String> = preferences.ntfyTopic
     val ntfyConnected: StateFlow<Boolean> = ntfySubscriber.isConnected
     val upEndpoint: StateFlow<String?> = preferences.upEndpoint
     val upRegistrationError: StateFlow<String?> = preferences.upRegistrationError
-    private val _detectedPushDistributor = MutableStateFlow<UnifiedPushDistributor?>(null)
-    val detectedPushDistributor: StateFlow<UnifiedPushDistributor?> = _detectedPushDistributor.asStateFlow()
+    val cloudShareMemoryByDefault: StateFlow<Boolean> = preferences.cloudShareMemoryByDefault
+    val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
     val pendingActionGuard: StateFlow<PendingActionGuard?> = actionGuardBroker.pendingGuard
 
     private val voiceEngine: AndroidVoiceEngine = AndroidVoiceEngine(
@@ -310,53 +312,6 @@ class AgyntViewModel internal constructor(
     @Volatile
     private var isolatedVoiceConversationId: String? = null
 
-    private val _routines = MutableStateFlow<List<RoutineRecord>>(emptyList())
-    val routines: StateFlow<List<RoutineRecord>> = _routines.asStateFlow()
-
-    private val _routineRunCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
-    val routineRunCounts: StateFlow<Map<String, Int>> = _routineRunCounts.asStateFlow()
-
-    private val _activeRoutineRuns = MutableStateFlow<List<RoutineRunRecord>>(emptyList())
-    val activeRoutineRuns: StateFlow<List<RoutineRunRecord>> = _activeRoutineRuns.asStateFlow()
-
-    @Volatile
-    private var activeHistoryRoutineId: String? = null
-
-    private val _runningRoutineIds = MutableStateFlow<Set<String>>(emptySet())
-    val runningRoutineIds: StateFlow<Set<String>> = _runningRoutineIds.asStateFlow()
-
-    private val _inboxItems = MutableStateFlow<List<InboxItemRecord>>(emptyList())
-    val inboxItems: StateFlow<List<InboxItemRecord>> = _inboxItems.asStateFlow()
-
-    private val _unreadInboxCount = MutableStateFlow(0)
-    val unreadInboxCount: StateFlow<Int> = _unreadInboxCount.asStateFlow()
-
-    private val _quotaSnapshot = MutableStateFlow<AgyQuotaSnapshot?>(
-        preferences.cachedQuotaJson.value?.let { AgyQuotaParser.parse(it, preferences.cachedQuotaFetchedAt.value) },
-    )
-    val quotaSnapshot: StateFlow<AgyQuotaSnapshot?> = _quotaSnapshot.asStateFlow()
-
-    private val _quotaRefreshing = MutableStateFlow(false)
-    val quotaRefreshing: StateFlow<Boolean> = _quotaRefreshing.asStateFlow()
-
-    private val _memoryZipExporting = MutableStateFlow(false)
-    val memoryZipExporting: StateFlow<Boolean> = _memoryZipExporting.asStateFlow()
-
-    private val _memoryZipImporting = MutableStateFlow(false)
-    val memoryZipImporting: StateFlow<Boolean> = _memoryZipImporting.asStateFlow()
-
-    private val _updatingAgyCli = MutableStateFlow(false)
-    val updatingAgyCli: StateFlow<Boolean> = _updatingAgyCli.asStateFlow()
-
-    private val _pruningBackups = MutableStateFlow(false)
-    val pruningBackups: StateFlow<Boolean> = _pruningBackups.asStateFlow()
-
-    private val _compactingConversations = MutableStateFlow(false)
-    val compactingConversations: StateFlow<Boolean> = _compactingConversations.asStateFlow()
-
-    private val _hasNtfyToken = MutableStateFlow(false)
-    val hasNtfyToken: StateFlow<Boolean> = _hasNtfyToken.asStateFlow()
-
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
@@ -367,14 +322,6 @@ class AgyntViewModel internal constructor(
             workspaceManager = workspaceManager,
         ),
     )
-    private val _doctorReport = MutableStateFlow<DoctorReport?>(null)
-    val doctorReport: StateFlow<DoctorReport?> = _doctorReport.asStateFlow()
-
-    private val _doctorRunning = MutableStateFlow(false)
-    val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
-
-    private var doctorJob: Job? = null
-    private var storageRefreshJob: Job? = null
 
     val mcpPort: Int
         get() = app.mcpServer.port
@@ -385,19 +332,19 @@ class AgyntViewModel internal constructor(
     private val _disableSeccomp = MutableStateFlow(runtimeManager.disableSeccomp)
     val disableSeccomp: StateFlow<Boolean> = _disableSeccomp.asStateFlow()
 
-    private val _currentTab = MutableStateFlow(AgyntTab.CHAT)
+    private val _currentTab = MutableStateFlow(restoredTab)
     val currentTab: StateFlow<AgyntTab> = _currentTab.asStateFlow()
 
-    private val _selectedMindSection = MutableStateFlow(MindSection.MEMORY)
+    private val _selectedMindSection = MutableStateFlow(restoredMindSection)
     val selectedMindSection: StateFlow<MindSection> = _selectedMindSection.asStateFlow()
 
     private val _conversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val conversations: StateFlow<List<ConversationRecord>> = _conversations.asStateFlow()
 
-    private val _chatModeFilter = MutableStateFlow(ChatModeFilter.ALL)
+    private val _chatModeFilter = MutableStateFlow(restoredChatModeFilter)
     val chatModeFilter: StateFlow<ChatModeFilter> = _chatModeFilter.asStateFlow()
 
-    private val _chatSearchQuery = MutableStateFlow("")
+    private val _chatSearchQuery = MutableStateFlow(restoredChatSearchQuery)
     val chatSearchQuery: StateFlow<String> = _chatSearchQuery.asStateFlow()
 
     private val _chatSearchResults = MutableStateFlow<List<ConversationSearchHit>>(emptyList())
@@ -417,32 +364,26 @@ class AgyntViewModel internal constructor(
     private val _projectConversations = MutableStateFlow<List<ConversationRecord>>(emptyList())
     val projectConversations: StateFlow<List<ConversationRecord>> = _projectConversations.asStateFlow()
 
-    private val _remoteHosts = MutableStateFlow<List<RemoteHostRecord>>(emptyList())
-    val remoteHosts: StateFlow<List<RemoteHostRecord>> = _remoteHosts.asStateFlow()
-
-    private val _pinnedProjects = MutableStateFlow<List<PinnedProjectRecord>>(emptyList())
-    val pinnedProjects: StateFlow<List<PinnedProjectRecord>> = _pinnedProjects.asStateFlow()
-
-    private val _activeConversationId = MutableStateFlow<String?>(null)
+    private val _activeConversationId = MutableStateFlow(restoredConversationId)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
 
-    private val _activeConversationMode = MutableStateFlow(ConversationRecord.MODE_ASSISTANT_LOCAL)
+    private val _activeConversationMode = MutableStateFlow(restoredConversationMode)
     val activeConversationMode: StateFlow<String> = _activeConversationMode.asStateFlow()
 
-    private val _activeHostId = MutableStateFlow<String?>(null)
-    private val _activeHostLabel = MutableStateFlow<String?>(null)
+    private val _activeHostId = MutableStateFlow(restoredHostId)
+    private val _activeHostLabel = MutableStateFlow(restoredHostLabel)
     val activeHostLabel: StateFlow<String?> = _activeHostLabel.asStateFlow()
 
-    private val _activeWorkspacePath = MutableStateFlow<String?>(null)
+    private val _activeWorkspacePath = MutableStateFlow(restoredWorkspacePath)
     val activeWorkspacePath: StateFlow<String?> = _activeWorkspacePath.asStateFlow()
 
-    private val _activeAttachMode = MutableStateFlow(RemoteAttachMode.ACP_DIRECT)
+    private val _activeAttachMode = MutableStateFlow(restoredAttachMode)
     val activeAttachMode: StateFlow<RemoteAttachMode> = _activeAttachMode.asStateFlow()
 
     private val _isReconnecting = MutableStateFlow(false)
     val isReconnecting: StateFlow<Boolean> = _isReconnecting.asStateFlow()
 
-    private val _activeDraft = MutableStateFlow("")
+    private val _activeDraft = MutableStateFlow(restoredDraft)
     val activeDraft: StateFlow<String> = _activeDraft.asStateFlow()
 
     private val _activeAttachments = MutableStateFlow<List<ComposerAttachment>>(emptyList())
@@ -454,121 +395,8 @@ class AgyntViewModel internal constructor(
     private val _runtimeAwake = MutableStateFlow(false)
     val runtimeAwake: StateFlow<Boolean> = _runtimeAwake.asStateFlow()
 
-    private val _memoryFiles = MutableStateFlow<List<MemoryFileEntry>>(emptyList())
-    val memoryFiles: StateFlow<List<MemoryFileEntry>> = _memoryFiles.asStateFlow()
-
-    private val _memorySearchResults = MutableStateFlow<List<MemorySearchHit>>(emptyList())
-    val memorySearchResults: StateFlow<List<MemorySearchHit>> = _memorySearchResults.asStateFlow()
-
-    private val _projectMemoryEnabled = MutableStateFlow(true)
-    val projectMemoryEnabled: StateFlow<Boolean> = _projectMemoryEnabled.asStateFlow()
-
-    private val _projectMemorySelectedFiles = MutableStateFlow<Set<String>>(
-        AssistantWorkspaceManager.DEFAULT_BRIEF_FILES.toSet(),
-    )
-    val projectMemorySelectedFiles: StateFlow<Set<String>> = _projectMemorySelectedFiles.asStateFlow()
-
-    private val _projectMemoryAvailableFiles = MutableStateFlow<List<MemoryBriefFileSummary>>(emptyList())
-    val projectMemoryAvailableFiles: StateFlow<List<MemoryBriefFileSummary>> = _projectMemoryAvailableFiles.asStateFlow()
-
-    private val _projectMemoryBrief = MutableStateFlow(
-        CompiledMemoryBrief(
-            markdown = "",
-            includedFiles = emptyList(),
-            charCount = 0,
-            maxChars = AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS,
-            wasTruncated = false,
-        ),
-    )
-    val projectMemoryBrief: StateFlow<CompiledMemoryBrief> = _projectMemoryBrief.asStateFlow()
-
-    val cloudShareMemoryByDefault: StateFlow<Boolean> = preferences.cloudShareMemoryByDefault
-    val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
-
-    private val _isDistillingSession = MutableStateFlow(false)
-    val isDistillingSession: StateFlow<Boolean> = _isDistillingSession.asStateFlow()
-
-    private val _pendingMemoryFacts = MutableStateFlow<List<PendingMemoryFact>>(emptyList())
-    val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = _pendingMemoryFacts.asStateFlow()
-
-    private val _skills = MutableStateFlow<List<SkillEntry>>(emptyList())
-    val skills: StateFlow<List<SkillEntry>> = _skills.asStateFlow()
-
-    private val _stackedSkills = MutableStateFlow<List<SkillEntry>>(emptyList())
-    val stackedSkills: StateFlow<List<SkillEntry>> = _stackedSkills.asStateFlow()
-
-    private val _skillImporting = MutableStateFlow(false)
-    val skillImporting: StateFlow<Boolean> = _skillImporting.asStateFlow()
-
-    private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
-    val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
-
-    private val _mcpServers = MutableStateFlow<List<McpServerRecord>>(emptyList())
-    val mcpServers: StateFlow<List<McpServerRecord>> = _mcpServers.asStateFlow()
-
-    private val _mcpConfigDirty = MutableStateFlow(false)
-    val mcpConfigDirty: StateFlow<Boolean> = _mcpConfigDirty.asStateFlow()
-
-    private val _mcpTestInProgress = MutableStateFlow(false)
-    val mcpTestInProgress: StateFlow<Boolean> = _mcpTestInProgress.asStateFlow()
-
-    private val _mcpTestResult = MutableStateFlow<McpTestResult?>(null)
-    val mcpTestResult: StateFlow<McpTestResult?> = _mcpTestResult.asStateFlow()
-
-    private val _personas = MutableStateFlow<List<PersonaRecord>>(emptyList())
-    val personas: StateFlow<List<PersonaRecord>> = _personas.asStateFlow()
-
-    private val _activePersonaSlug = MutableStateFlow(BuiltinPersonas.SLUG_AGYNT)
-    val activePersonaSlug: StateFlow<String> = _activePersonaSlug.asStateFlow()
-
     private val _pendingShare = MutableStateFlow<PendingSharePayload?>(null)
     val pendingShare: StateFlow<PendingSharePayload?> = _pendingShare.asStateFlow()
-
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
-
-    private val _backupUiState = MutableStateFlow(BackupUiState())
-    val backupUiState: StateFlow<BackupUiState> = _backupUiState.asStateFlow()
-
-    // Host onboarding / TOFU state
-    private val _probeInProgress = MutableStateFlow(false)
-    val probeInProgress: StateFlow<Boolean> = _probeInProgress.asStateFlow()
-    private val _probeProgress = MutableStateFlow(SshProbeProgress())
-    val probeProgress: StateFlow<SshProbeProgress> = _probeProgress.asStateFlow()
-    private val _lastProbeResult = MutableStateFlow<SshProbeResult?>(null)
-    val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
-    private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
-    val pendingTofuFingerprint: StateFlow<Pair<String, String>?> = _pendingTofuFingerprint.asStateFlow()
-    private val _pendingHostDraft = MutableStateFlow<HostDraftRequest?>(null)
-    val pendingHostDraft: StateFlow<HostDraftRequest?> = _pendingHostDraft.asStateFlow()
-    private val _generatedHostKeypair = MutableStateFlow<GeneratedSshKeypair?>(null)
-    val generatedHostKeypair: StateFlow<GeneratedSshKeypair?> = _generatedHostKeypair.asStateFlow()
-
-    // Remote SFTP folder browser state
-    private val _browsingHost = MutableStateFlow<RemoteHostRecord?>(null)
-    val browsingHost: StateFlow<RemoteHostRecord?> = _browsingHost.asStateFlow()
-    private val _browsingPath = MutableStateFlow("~")
-    val browsingPath: StateFlow<String> = _browsingPath.asStateFlow()
-    private val _browsingEntries = MutableStateFlow<List<RemoteDirEntry>>(emptyList())
-    val browsingEntries: StateFlow<List<RemoteDirEntry>> = _browsingEntries.asStateFlow()
-    private val _browsingLoading = MutableStateFlow(false)
-    val browsingLoading: StateFlow<Boolean> = _browsingLoading.asStateFlow()
-    private val _browsingError = MutableStateFlow<String?>(null)
-    val browsingError: StateFlow<String?> = _browsingError.asStateFlow()
-
-    // Remote git diff & @file picker state
-    private val _remoteDiffState = MutableStateFlow(DiffUiState())
-    val remoteDiffState: StateFlow<DiffUiState> = _remoteDiffState.asStateFlow()
-    private var remoteDiffJob: Job? = null
-    private val _remoteDiffActionBusyPath = MutableStateFlow<String?>(null)
-    val remoteDiffActionBusyPath: StateFlow<String?> = _remoteDiffActionBusyPath.asStateFlow()
-
-    private val _remoteFiles = MutableStateFlow<List<String>>(emptyList())
-    val remoteFiles: StateFlow<List<String>> = _remoteFiles.asStateFlow()
-    private val _remoteFilesLoading = MutableStateFlow(false)
-    val remoteFilesLoading: StateFlow<Boolean> = _remoteFilesLoading.asStateFlow()
-    private val _remoteFilesError = MutableStateFlow<String?>(null)
-    val remoteFilesError: StateFlow<String?> = _remoteFilesError.asStateFlow()
 
     private val _chatRecoveryState = MutableStateFlow<ChatRecoveryState?>(null)
     val chatRecoveryState: StateFlow<ChatRecoveryState?> = _chatRecoveryState.asStateFlow()
@@ -578,7 +406,7 @@ class AgyntViewModel internal constructor(
     private val persistenceScheduler = ConversationPersistenceScheduler(
         scope = viewModelScope,
         conversationStore = conversationStore,
-        ioDispatcher = Dispatchers.IO,
+        ioDispatcher = ioDispatcher,
         onConversationsListInvalidated = { mode ->
             refreshConversationListsForMode(mode)
         },
@@ -592,10 +420,10 @@ class AgyntViewModel internal constructor(
         scope = viewModelScope,
         ioDispatcher = ioDispatcher,
         searchMemory = { query -> workspaceManager.search(query) },
-        onMemorySearchResults = { results -> _memorySearchResults.value = results },
+        onMemorySearchResults = { results -> mindMemoryCoordinator.setMemorySearchResults(results) },
         fetchRemoteFiles = { req ->
             val host = remoteHostStore.getHost(req.hostId)
-            val auth = host?.let { loadAuthForHost(it) }
+            val auth = host?.let { hostProjectsCoordinator.loadAuthForHost(it) }
             if (host == null || auth == null) {
                 RemoteFilesFetchOutcome.Error(
                     ChatErrorMapper.mapRemoteFilesError(rawMessage = "Host or SSH key unavailable."),
@@ -611,9 +439,9 @@ class AgyntViewModel internal constructor(
                 }
             }
         },
-        onRemoteFilesLoading = { loading -> _remoteFilesLoading.value = loading },
-        onRemoteFilesResult = { files -> _remoteFiles.value = files },
-        onRemoteFilesError = { error -> _remoteFilesError.value = error },
+        onRemoteFilesLoading = {},
+        onRemoteFilesResult = {},
+        onRemoteFilesError = {},
         persistDraft = { conversationId, text, attachments ->
             conversationStore.saveDraft(conversationId, text, attachments)
         },
@@ -623,11 +451,275 @@ class AgyntViewModel internal constructor(
         shutdownScopeFactory = { app.appScope },
     )
 
-    private fun currentController(): AcpSessionController = when {
-        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && remoteController != null ->
-            remoteController!!
-        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && cloudController != null ->
-            cloudController!!
+    private val hostProjectsCoordinator: HostProjectsCoordinator = HostProjectsCoordinator(
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        defaultDispatcher = defaultDispatcher,
+        sshClient = sshClient,
+        remoteHostStore = remoteHostStore,
+        sshKeyVault = sshKeyVault,
+        remoteDiffFetcher = remoteDiffFetcher,
+        activeHostIdProvider = { _activeHostId.value },
+        activeWorkspaceProvider = { _activeWorkspacePath.value },
+        onStartHostChat = { host, path, mode, projectId ->
+            startHostChat(host, path, mode, projectId)
+        },
+        onHostMemoryDefaultChanged = { hostId, enabled ->
+            if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && _activeHostId.value == hostId) {
+                mindMemoryCoordinator.setProjectMemoryEnabled(enabled)
+            }
+        },
+        emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+    )
+
+    private val mindMemoryCoordinator: MindMemoryCoordinator = MindMemoryCoordinator(
+        app = app,
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        workspaceManager = workspaceManager,
+        personaStore = personaStore,
+        runtimeManager = runtimeManager,
+        preferences = preferences,
+        keystrokeCoordinator = keystrokeCoordinator,
+        queryUriDisplayName = { uri -> queryUriDisplayName(uri) },
+        initialPersonaSlug = restoredPersonaSlug,
+        onActivePersonaToolGroupsChanged = { groups -> app.activePersonaToolGroups = groups },
+        onActivePersonaSlugChanged = { slug -> savedStateHandle[STATE_ACTIVE_PERSONA_SLUG] = slug },
+        onSyncPersonasToWorkspace = { app.syncPersonasToWorkspace() },
+        onSwitchPersonaRequested = { slug -> switchPersona(slug) },
+        onEnsureLocalPersonaController = { slug -> ensureLocalControllerForPersona(slug) },
+        onSoulRestoredFromImport = { backupCoordinator.incrementSoulRestoreCount() },
+        onPersonalizationCompleted = {
+            backupCoordinator.resetSoulRestoreCount()
+            noticeChannel.clear(NoticeScope.GLOBAL)
+        },
+        activeSessionSnapshot = {
+            Triple(_sessionState.value.title, _activeConversationMode.value, _sessionState.value.items)
+        },
+        activeConversationIdProvider = { _activeConversationId.value },
+        activeHostLabelProvider = { _activeHostLabel.value },
+        activeWorkspacePathProvider = { _activeWorkspacePath.value },
+        emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+    )
+
+    private val backupCoordinator: BackupSyncCoordinator = BackupSyncCoordinator(
+        app = app,
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        preferences = preferences,
+        sshKeyVault = sshKeyVault,
+        backupManager = backupManager,
+        webDavClient = webDavClient,
+        workspaceManager = workspaceManager,
+        conversationStore = conversationStore,
+        personaStore = personaStore,
+        attachmentStagingManager = attachmentStagingManager,
+        queryUriDisplayName = { uri -> queryUriDisplayName(uri) },
+        syncBackupSchedule = { BackupSyncScheduler.syncSchedule(app, preferences) },
+        prepareForWorkspaceRestore = {
+            idleReaper.cancel()
+            actionGuardBroker.cancelAll()
+            persistenceScheduler.cancelAllAndJoin()
+            detachRemoteController(force = true)
+            detachCloudController()
+            localController.disconnectPreservingView()
+            AgyntSessionService.stop(app)
+            setActiveConversationState(conversationId = null)
+            _activeAttachments.value = emptyList()
+            _composerNotice.value = null
+            mindMemoryCoordinator.clearStackedSkills()
+            setActiveDraftState("")
+            _runtimeAwake.value = false
+        },
+        onWorkspaceRestored = {
+            app.syncPersonasToWorkspace()
+            app.syncMcpConfig()
+            refreshAllData()
+            mindMemoryCoordinator.refreshPersonasSync()
+            mindMemoryCoordinator.syncSkillsList()
+            mcpDiagnosticsCoordinator.refreshMcpServersSync()
+            ReminderScheduler.rescheduleAllPending(app, reminderStore)
+            RoutineScheduler.rescheduleAllEnabled(app, routineStore)
+            ntfySubscriber.syncWithPreferences()
+            _conversations.value.size
+        },
+        emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+    )
+
+    private val routinePushCoordinator: RoutineAndPushCoordinator = RoutineAndPushCoordinator(
+        app = app,
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        routineStore = routineStore,
+        preferences = preferences,
+        sshKeyVault = sshKeyVault,
+        ntfySubscriber = ntfySubscriber,
+        runtimeManager = runtimeManager,
+        onNavigateToChatConversation = { convId ->
+            setCurrentTabState(AgyntTab.CHAT)
+            openConversation(convId)
+        },
+        onStartNewChatWithPrompt = { prompt ->
+            setCurrentTabState(AgyntTab.CHAT)
+            startNewConversation(prompt)
+        },
+        emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+    )
+
+    private val mcpDiagnosticsCoordinator: McpAndDiagnosticsCoordinator = McpAndDiagnosticsCoordinator(
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        mcpServerStore = mcpServerStore,
+        mcpSecretVault = mcpSecretVault,
+        permissionRuleStore = permissionRuleStore,
+        mcpConnectionTester = mcpConnectionTester,
+        runtimeManager = runtimeManager,
+        systemDoctor = systemDoctor,
+        awaitMcpInit = { app.mcpInitJob.join() },
+        syncMcpConfig = { removed -> app.syncMcpConfig(removedNames = removed) },
+        isRuntimeAwake = { _runtimeAwake.value },
+        disconnectLocalRuntime = {
+            idleReaper.cancel()
+            actionGuardBroker.cancelAll()
+            localController.disconnectPreservingView()
+            AgyntSessionService.stop(app)
+            _runtimeAwake.value = false
+        },
+        sessionStateProvider = { sessionState.value },
+        bootstrapStateProvider = { bootstrapState.value },
+        bootstrapLogsProvider = { bootstrapLogs.value },
+        emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+    )
+
+    private val detachedTurnCoordinator: DetachedSshTurnCoordinator = DetachedSshTurnCoordinator(
+        scope = viewModelScope,
+        ioDispatcher = ioDispatcher,
+        sshClient = sshClient,
+        conversationStore = conversationStore,
+        persistenceScheduler = persistenceScheduler,
+        loadAuthForHost = { host -> hostProjectsCoordinator.loadAuthForHost(host) },
+        isActiveConversation = { convId -> _activeConversationId.value == convId },
+        readSessionState = { _sessionState.value },
+        writeSessionState = { next -> _sessionState.value = next },
+        writeChatRecoveryState = { rec -> _chatRecoveryState.value = rec },
+        onClearDraftAfterDispatch = { convId, prompt -> clearDraftAfterDispatch(convId, prompt) },
+        onPreserveDraftOnFailure = { convId, prompt -> preserveDraftOnFailure(convId, prompt) },
+        onUpdateHandoffCardStatus = { convId, status -> localController.updateHandoffCardStatus(convId, status) },
+        onShouldDistill = { convId -> preferences.autoDistillProjectSessions.value && _activeConversationId.value == convId },
+        onDistillSession = { distillActiveSessionToDailyLog(silent = true) },
+        onRefreshAfterHandoff = { refreshAllData() },
+    )
+
+    // Exposed coordinator StateFlows
+    val remoteHosts: StateFlow<List<RemoteHostRecord>> = hostProjectsCoordinator.remoteHosts
+    val pinnedProjects: StateFlow<List<PinnedProjectRecord>> = hostProjectsCoordinator.pinnedProjects
+    val hostLatenciesMs: StateFlow<Map<String, Long>> = hostProjectsCoordinator.hostLatenciesMs
+    val probeInProgress: StateFlow<Boolean> = hostProjectsCoordinator.probeInProgress
+    val probeProgress: StateFlow<SshProbeProgress> = hostProjectsCoordinator.probeProgress
+    val lastProbeResult: StateFlow<SshProbeResult?> = hostProjectsCoordinator.lastProbeResult
+    val pendingTofuFingerprint: StateFlow<Pair<String, String>?> = hostProjectsCoordinator.pendingTofuFingerprint
+    val pendingHostDraft: StateFlow<HostDraftRequest?> = hostProjectsCoordinator.pendingHostDraft
+    val generatedHostKeypair: StateFlow<GeneratedSshKeypair?> = hostProjectsCoordinator.generatedHostKeypair
+    val browsingHost: StateFlow<RemoteHostRecord?> = hostProjectsCoordinator.browsingHost
+    val browsingPath: StateFlow<String> = hostProjectsCoordinator.browsingPath
+    val browsingEntries: StateFlow<List<RemoteDirEntry>> = hostProjectsCoordinator.browsingEntries
+    val browsingLoading: StateFlow<Boolean> = hostProjectsCoordinator.browsingLoading
+    val browsingError: StateFlow<String?> = hostProjectsCoordinator.browsingError
+    val remoteDiffState: StateFlow<DiffUiState> = hostProjectsCoordinator.remoteDiffState
+    val remoteDiffActionBusyPath: StateFlow<String?> = hostProjectsCoordinator.remoteDiffActionBusyPath
+    val remoteFiles: StateFlow<List<String>> = hostProjectsCoordinator.remoteFiles
+    val remoteFilesLoading: StateFlow<Boolean> = hostProjectsCoordinator.remoteFilesLoading
+    val remoteFilesError: StateFlow<String?> = hostProjectsCoordinator.remoteFilesError
+
+    val memoryFiles: StateFlow<List<MemoryFileEntry>> = mindMemoryCoordinator.memoryFiles
+    val memorySearchResults: StateFlow<List<MemorySearchHit>> = mindMemoryCoordinator.memorySearchResults
+    val projectMemoryEnabled: StateFlow<Boolean> = mindMemoryCoordinator.projectMemoryEnabled
+    val projectMemorySelectedFiles: StateFlow<Set<String>> = mindMemoryCoordinator.projectMemorySelectedFiles
+    val projectMemoryAvailableFiles: StateFlow<List<MemoryBriefFileSummary>> = mindMemoryCoordinator.projectMemoryAvailableFiles
+    val projectMemoryBrief: StateFlow<CompiledMemoryBrief> = mindMemoryCoordinator.projectMemoryBrief
+    val isDistillingSession: StateFlow<Boolean> = mindMemoryCoordinator.isDistillingSession
+    val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = mindMemoryCoordinator.pendingMemoryFacts
+    val memoryZipExporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipExporting
+    val memoryZipImporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipImporting
+    val skills: StateFlow<List<SkillEntry>> = mindMemoryCoordinator.skills
+    val stackedSkills: StateFlow<List<SkillEntry>> = mindMemoryCoordinator.stackedSkills
+    val skillImporting: StateFlow<Boolean> = mindMemoryCoordinator.skillImporting
+    val personas: StateFlow<List<PersonaRecord>> = mindMemoryCoordinator.personas
+    val activePersonaSlug: StateFlow<String> = mindMemoryCoordinator.activePersonaSlug
+
+    val backupUiState: StateFlow<BackupUiState> = backupCoordinator.backupUiState
+    val backupSoulRestoreCount: StateFlow<Int> = backupCoordinator.backupSoulRestoreCount
+
+    val routines: StateFlow<List<RoutineRecord>> = routinePushCoordinator.routines
+    val routineRunCounts: StateFlow<Map<String, Int>> = routinePushCoordinator.routineRunCounts
+    val activeRoutineRuns: StateFlow<List<RoutineRunRecord>> = routinePushCoordinator.activeRoutineRuns
+    val runningRoutineIds: StateFlow<Set<String>> = routinePushCoordinator.runningRoutineIds
+    val inboxItems: StateFlow<List<InboxItemRecord>> = routinePushCoordinator.inboxItems
+    val unreadInboxCount: StateFlow<Int> = routinePushCoordinator.unreadInboxCount
+    val quotaSnapshot: StateFlow<AgyQuotaSnapshot?> = routinePushCoordinator.quotaSnapshot
+    val quotaRefreshing: StateFlow<Boolean> = routinePushCoordinator.quotaRefreshing
+    val hasNtfyToken: StateFlow<Boolean> = routinePushCoordinator.hasNtfyToken
+    val detectedPushDistributor: StateFlow<UnifiedPushDistributor?> = routinePushCoordinator.detectedPushDistributor
+
+    val permissionRules: StateFlow<List<PermissionRuleRecord>> = mcpDiagnosticsCoordinator.permissionRules
+    val mcpServers: StateFlow<List<McpServerRecord>> = mcpDiagnosticsCoordinator.mcpServers
+    val mcpConfigDirty: StateFlow<Boolean> = mcpDiagnosticsCoordinator.mcpConfigDirty
+    val mcpTestInProgress: StateFlow<Boolean> = mcpDiagnosticsCoordinator.mcpTestInProgress
+    val mcpTestResult: StateFlow<McpTestResult?> = mcpDiagnosticsCoordinator.mcpTestResult
+    val doctorReport: StateFlow<DoctorReport?> = mcpDiagnosticsCoordinator.doctorReport
+    val doctorRunning: StateFlow<Boolean> = mcpDiagnosticsCoordinator.doctorRunning
+    val updatingAgyCli: StateFlow<Boolean> = mcpDiagnosticsCoordinator.updatingAgyCli
+    val pruningBackups: StateFlow<Boolean> = mcpDiagnosticsCoordinator.pruningBackups
+    val compactingConversations: StateFlow<Boolean> = mcpDiagnosticsCoordinator.compactingConversations
+
+    // ── SavedStateHandle Synchronization Helpers ─────────────────────────────
+
+    private fun setCurrentTabState(tab: AgyntTab) {
+        _currentTab.value = tab
+        savedStateHandle[STATE_SELECTED_TAB] = tab.name
+    }
+
+    private fun setMindSectionState(section: MindSection) {
+        _selectedMindSection.value = section
+        savedStateHandle[STATE_SELECTED_MIND_SECTION] = section.name
+    }
+
+    private fun setActiveConversationState(
+        conversationId: String?,
+        mode: String = _activeConversationMode.value,
+        hostId: String? = _activeHostId.value,
+        hostLabel: String? = _activeHostLabel.value,
+        workspacePath: String? = _activeWorkspacePath.value,
+        attachMode: RemoteAttachMode = _activeAttachMode.value,
+    ) {
+        _activeConversationId.value = conversationId
+        _activeConversationMode.value = mode
+        _activeHostId.value = hostId
+        _activeHostLabel.value = hostLabel
+        _activeWorkspacePath.value = workspacePath
+        _activeAttachMode.value = attachMode
+
+        savedStateHandle[STATE_ACTIVE_CONVERSATION_ID] = conversationId
+        savedStateHandle[STATE_ACTIVE_CONVERSATION_MODE] = mode
+        savedStateHandle[STATE_ACTIVE_HOST_ID] = hostId
+        savedStateHandle[STATE_ACTIVE_HOST_LABEL] = hostLabel
+        savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = workspacePath
+        savedStateHandle[STATE_ACTIVE_ATTACH_MODE] = attachMode.storageValue
+    }
+
+    private fun setActiveDraftState(text: String) {
+        _activeDraft.value = text
+        savedStateHandle[STATE_ACTIVE_DRAFT] = text
+    }
+
+    private fun setPendingShareState(payload: PendingSharePayload?) {
+        _pendingShare.value = payload
+        savedStateHandle[STATE_PENDING_SHARE_ID] = payload?.shareId
+    }
+
+    private fun currentController(): AcpSessionController = when (_activeConversationMode.value) {
+        ConversationRecord.MODE_PROJECT_SSH -> remoteController ?: localController
+        ConversationRecord.MODE_PROJECT_CLOUD -> cloudController ?: localController
         else -> localController
     }
 
@@ -636,34 +728,38 @@ class AgyntViewModel internal constructor(
             handleMcpRemoteDispatch(hostId, workspacePath, prompt, background)
         }
         app.onInboxChanged = {
-            viewModelScope.launch(Dispatchers.IO) { refreshRoutineData() }
+            viewModelScope.launch(ioDispatcher) {
+                routinePushCoordinator.refreshRoutineDataSync()
+            }
         }
         app.onPushStateChanged = {
-            refreshPushDistributor()
+            routinePushCoordinator.refreshPushDistributor()
         }
         app.onBackupSyncFinished = {
-            viewModelScope.launch(Dispatchers.IO) { refreshBackupState() }
+            viewModelScope.launch(ioDispatcher) { backupCoordinator.refreshBackupState() }
         }
         app.onStopActiveSession = {
             cancelTurn()
         }
         app.onRoutineFinished = { routineId, title, status, summary ->
-            _runningRoutineIds.value = _runningRoutineIds.value - routineId
-            viewModelScope.launch(Dispatchers.IO) {
-                refreshRoutineData()
+            routinePushCoordinator.markRoutineFinished(routineId)
+            viewModelScope.launch(ioDispatcher) {
+                routinePushCoordinator.refreshRoutineDataSync()
                 _conversations.value = conversationStore.listConversations(null)
                 rerunActiveChatSearch()
                 refreshRemoteData()
             }
+            val msg = when (status) {
+                "ok" -> "$title finished — saved to Inbox."
+                "silent" -> "$title ran: nothing urgent ([SILENT])."
+                "skipped_constraints" -> "$title skipped (Wi-Fi/charging required)."
+                else -> "$title failed: ${summary.take(120)}"
+            }
+            val sev = if (status == "ok" || status == "silent") NoticeSeverity.SUCCESS else NoticeSeverity.ERROR
             if (_currentTab.value == AgyntTab.MIND) {
-                _statusMessage.value = when (status) {
-                    "ok" -> "$title finished — saved to Inbox."
-                    "silent" -> "$title ran: nothing urgent ([SILENT])."
-                    "skipped_constraints" -> "$title skipped (Wi-Fi/charging required)."
-                    else -> "$title failed: ${summary.take(120)}"
-                }
-            } else if (_statusMessage.value?.startsWith("Running ") == true) {
-                _statusMessage.value = null
+                noticeChannel.emit(NoticeScope.MIND, msg, sev)
+            } else if (status != "ok" && status != "silent") {
+                noticeChannel.emit(NoticeScope.MIND, msg, sev)
             }
         }
 
@@ -674,6 +770,7 @@ class AgyntViewModel internal constructor(
         }
         viewModelScope.launch {
             refreshAllData()
+            hydrateRestoredProcessDeathState()
         }
         viewModelScope.launch {
             var previousWasReady = bootstrapState.value is BootstrapState.Ready
@@ -715,7 +812,6 @@ class AgyntViewModel internal constructor(
                         null
                     }
 
-                    // Auto-speak completed assistant reply in Voice Mode and recover from stalls
                     val voiceSt = voiceEngine.state.value
                     if (voiceSt.isActive) {
                         val lastAssistant = st.items.lastOrNull { it is TimelineItem.AssistantMessage } as? TimelineItem.AssistantMessage
@@ -815,6 +911,110 @@ class AgyntViewModel internal constructor(
         initializeOnLaunch()
     }
 
+    private suspend fun hydrateRestoredProcessDeathState() {
+        val convId = restoredConversationId
+        if (convId != null && _activeConversationId.value == convId && _sessionState.value.items.isEmpty()) {
+            val (record, messages, draft) = withContext(ioDispatcher) {
+                Triple(
+                    conversationStore.getConversation(convId),
+                    conversationStore.loadMessages(convId),
+                    conversationStore.loadComposerDraft(convId),
+                )
+            }
+            if (_activeConversationId.value == convId) {
+                if (record == null) {
+                    setActiveConversationState(conversationId = null)
+                } else {
+                    if (_activeDraft.value.isEmpty() && draft.text.isNotEmpty()) {
+                        setActiveDraftState(draft.text)
+                    }
+                    if (_activeAttachments.value.isEmpty() && draft.attachments.isNotEmpty()) {
+                        _activeAttachments.value = draft.attachments
+                    }
+                    when (record.mode) {
+                        ConversationRecord.MODE_PROJECT_SSH -> {
+                            val host = record.hostId?.let { id -> withContext(ioDispatcher) { remoteHostStore.getHost(id) } }
+                            mindMemoryCoordinator.setProjectMemoryEnabled(host?.shareMemoryByDefault ?: true)
+                            mindMemoryCoordinator.refreshProjectMemoryBrief()
+                            setActiveConversationState(
+                                conversationId = record.conversationId,
+                                mode = record.mode,
+                                hostId = host?.hostId ?: record.hostId,
+                                hostLabel = host?.label ?: restoredHostLabel ?: "Remote",
+                                workspacePath = record.workspacePath,
+                                attachMode = restoredAttachMode,
+                            )
+                            _sessionState.value = SessionUiState(
+                                sessionId = record.acpSessionId,
+                                target = ExecutionTarget.RemoteSsh(
+                                    hostId = host?.hostId ?: record.hostId.orEmpty(),
+                                    workspacePath = record.workspacePath,
+                                    attachMode = restoredAttachMode,
+                                ),
+                                title = record.title,
+                                items = messages,
+                            )
+                        }
+                        ConversationRecord.MODE_PROJECT_CLOUD -> {
+                            mindMemoryCoordinator.setProjectMemoryEnabled(preferences.cloudShareMemoryByDefault.value)
+                            mindMemoryCoordinator.refreshProjectMemoryBrief()
+                            setActiveConversationState(
+                                conversationId = record.conversationId,
+                                mode = record.mode,
+                                hostId = null,
+                                hostLabel = record.workspacePath,
+                                workspacePath = record.workspacePath,
+                                attachMode = RemoteAttachMode.ACP_DIRECT,
+                            )
+                            _sessionState.value = SessionUiState(
+                                sessionId = record.acpSessionId,
+                                target = ExecutionTarget.CloudRemoteAgent(record.workspacePath.takeUnless { it == "default" }),
+                                title = record.title,
+                                items = messages,
+                            )
+                        }
+                        else -> {
+                            val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId ?: restoredPersonaSlug)
+                            val ctrl = ensureLocalControllerForPersona(resolvedSlug)
+                            setActiveConversationState(
+                                conversationId = record.conversationId,
+                                mode = record.mode,
+                                hostId = null,
+                                hostLabel = null,
+                                workspacePath = record.workspacePath,
+                                attachMode = RemoteAttachMode.ACP_DIRECT,
+                            )
+                            ctrl.restoreCachedView(record.acpSessionId, record.title, messages)
+                            _sessionState.value = ctrl.state.value
+                        }
+                    }
+                }
+            }
+        }
+
+        val shareId = restoredPendingShareId
+        if (shareId != null && _pendingShare.value == null) {
+            val savedShare = withContext(ioDispatcher) {
+                shareInboxStore.listRecent(20).firstOrNull { it.shareId == shareId && !it.consumed && it.savedNotePath == null }
+            }
+            if (savedShare != null && _pendingShare.value == null) {
+                _pendingShare.value = PendingSharePayload(
+                    shareId = savedShare.shareId,
+                    text = savedShare.textContent,
+                    subject = savedShare.subject,
+                    mimeType = savedShare.mimeType,
+                    attachments = savedShare.attachments,
+                )
+            } else if (savedShare == null) {
+                savedStateHandle[STATE_PENDING_SHARE_ID] = null
+            }
+        }
+
+        if (restoredChatSearchQuery.isNotBlank()) {
+            runChatSearch(restoredChatSearchQuery, _chatModeFilter.value)
+        }
+    }
+
     fun initializeOnLaunch() {
         viewModelScope.launch { runtimeManager.initializeOnLaunch() }
     }
@@ -833,40 +1033,42 @@ class AgyntViewModel internal constructor(
     fun cancelSignIn() = authFlow.cancel()
 
     fun selectMindSection(section: MindSection) {
-        _selectedMindSection.value = section
+        setMindSectionState(section)
     }
 
     fun openMindSection(section: MindSection) {
-        _selectedMindSection.value = section
+        setMindSectionState(section)
         selectTab(AgyntTab.MIND)
     }
 
     fun selectTab(tab: AgyntTab) {
-        if (_currentTab.value != tab) {
-            _statusMessage.value = null
-        }
-        _currentTab.value = tab
+        setCurrentTabState(tab)
         if (tab == AgyntTab.MIND) {
-            refreshMemoryFiles()
-            refreshSkills()
-            refreshPersonas()
-            viewModelScope.launch(ioDispatcher) { refreshPermissionRules() }
-            refreshPushDistributor()
+            mindMemoryCoordinator.refreshMemoryFiles()
+            mindMemoryCoordinator.refreshSkills()
+            mindMemoryCoordinator.refreshPersonas()
+            viewModelScope.launch(ioDispatcher) { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() }
+            routinePushCoordinator.refreshPushDistributor()
             viewModelScope.launch(ioDispatcher) {
-                refreshRoutineData()
-                refreshBackupState()
+                routinePushCoordinator.refreshRoutineDataSync()
+                backupCoordinator.refreshBackupState()
             }
             viewModelScope.launch { runtimeManager.refreshReadyState() }
-            refreshStorageUsageIfNeeded(force = false)
+            mcpDiagnosticsCoordinator.refreshStorageUsageIfNeeded(force = false)
         } else if (tab == AgyntTab.PROJECTS) {
             viewModelScope.launch(ioDispatcher) { refreshRemoteData() }
         }
     }
 
+    fun clearChatNotice() = noticeChannel.clear(NoticeScope.CHAT)
+    fun clearProjectsNotice() = noticeChannel.clear(NoticeScope.PROJECTS)
+    fun clearMindNotice() = noticeChannel.clear(NoticeScope.MIND)
+    fun clearBackupNotice() = noticeChannel.clear(NoticeScope.BACKUP)
+
     // ── Share Sheet ──────────────────────────────────────────────────────────
 
     fun handleIncomingShare(payload: PendingSharePayload) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             workspaceManager.seedIfMissing()
             val shareId = ShareInboxStore.newShareId()
             val ingestor = ShareAttachmentIngestor(
@@ -887,26 +1089,28 @@ class AgyntViewModel internal constructor(
                 sourceUri = null,
                 attachments = result.attachments,
             )
-            _pendingShare.value = payload.copy(
-                shareId = saved.shareId,
-                attachments = result.attachments,
-                ingestionWarnings = result.warnings,
+            setPendingShareState(
+                payload.copy(
+                    shareId = saved.shareId,
+                    attachments = result.attachments,
+                    ingestionWarnings = result.warnings,
+                ),
             )
         }
     }
 
-    fun dismissPendingShare() { _pendingShare.value = null }
+    fun dismissPendingShare() = setPendingShareState(null)
 
     fun askAgyntAboutShare(
         payload: PendingSharePayload,
         instruction: String,
         useCurrentChat: Boolean = false,
     ) {
-        _pendingShare.value = null
+        setPendingShareState(null)
         val prompt = SharePromptFormatter.buildAskPrompt(payload, instruction)
         if (prompt.isBlank()) return
-        payload.shareId?.let { id -> viewModelScope.launch(Dispatchers.IO) { shareInboxStore.markConsumed(id) } }
-        _currentTab.value = AgyntTab.CHAT
+        payload.shareId?.let { id -> viewModelScope.launch(ioDispatcher) { shareInboxStore.markConsumed(id) } }
+        setCurrentTabState(AgyntTab.CHAT)
         val canUseCurrentLocal = useCurrentChat &&
             _activeConversationId.value != null &&
             _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
@@ -918,287 +1122,53 @@ class AgyntViewModel internal constructor(
     }
 
     fun saveShareToNotes(payload: PendingSharePayload) {
-        _pendingShare.value = null
-        viewModelScope.launch(Dispatchers.IO) {
+        setPendingShareState(null)
+        viewModelScope.launch(ioDispatcher) {
             val title = SharePromptFormatter.noteTitleFor(payload)
             val body = SharePromptFormatter.buildNoteMarkdown(payload)
             val created = workspaceManager.createNote(title, body)
             payload.shareId?.let { shareInboxStore.markSavedToNote(it, created.relativePath) }
-            _memoryFiles.value = workspaceManager.listFiles()
-            _statusMessage.value = "Saved to ${created.relativePath}"
-            _selectedMindSection.value = MindSection.MEMORY
-            _currentTab.value = AgyntTab.MIND
+            mindMemoryCoordinator.setMemoryFiles(workspaceManager.listFiles())
+            noticeChannel.emit(NoticeScope.MIND, "Saved to ${created.relativePath}", NoticeSeverity.SUCCESS)
+            setMindSectionState(MindSection.MEMORY)
+            setCurrentTabState(AgyntTab.MIND)
         }
     }
 
-    // ── Remote Host Onboarding & SFTP Browser ────────────────────────────────
+    // ── Remote Host Onboarding & SFTP Browser (Delegated) ────────────────────
 
-    fun generateEd25519Keypair(): GeneratedSshKeypair =
-        sshKeyVault.generateEd25519Keypair().also { kp ->
-            _generatedHostKeypair.value = kp
-        }
-
-    fun clearProbeState() {
-        _lastProbeResult.value = null
-        _probeProgress.value = SshProbeProgress()
-        _pendingTofuFingerprint.value = null
-        _pendingHostDraft.value = null
-        _generatedHostKeypair.value = null
-        _probeInProgress.value = false
-    }
-
-    fun dismissTofu() {
-        _pendingTofuFingerprint.value = null
-        _pendingHostDraft.value = null
-        _probeProgress.value = SshProbeProgress()
-        _probeInProgress.value = false
-    }
-
-    fun confirmTofuAndSave(draft: HostDraftRequest, fingerprint: String) {
-        _pendingTofuFingerprint.value = null
-        verifyAndSaveHost(draft.copy(acceptFingerprint = fingerprint))
-    }
-
-    fun verifyAndSaveHost(draft: HostDraftRequest) {
-        _pendingHostDraft.value = draft
-        viewModelScope.launch {
-            _probeInProgress.value = true
-            _probeProgress.value = SshProbeProgress()
-            _lastProbeResult.value = null
-            val existingHost = draft.hostId?.let { id ->
-                withContext(Dispatchers.IO) { remoteHostStore.getHost(id) }
-            }
-            val auth = resolveDraftAuth(draft, existingHost)
-            if (auth == null) {
-                _probeInProgress.value = false
-                _probeProgress.value = SshProbeProgress(leg1 = ProbeLegState.FAILED)
-                _lastProbeResult.value = SshProbeResult(false, errorLeg = 1, errorMessage = "Missing SSH key credentials.")
-                return@launch
-            }
-            val endpointUnchanged = existingHost != null &&
-                existingHost.hostname == draft.hostname &&
-                existingHost.port == draft.port
-            val tempHost = RemoteHostRecord(
-                hostId = existingHost?.hostId ?: draft.hostId ?: "host_${UUID.randomUUID().toString().take(8)}",
-                label = draft.label,
-                hostname = draft.hostname,
-                port = draft.port,
-                username = draft.username,
-                authType = draft.authType,
-                vaultKeyRef = existingHost?.vaultKeyRef,
-                hostKeySha256 = if (endpointUnchanged) existingHost.hostKeySha256 else null,
-                defaultWorkspace = draft.defaultWorkspace,
-                shareMemoryByDefault = draft.shareMemoryByDefault,
-                createdAt = existingHost?.createdAt ?: ConversationStore.nowIso(),
-            )
-            val result = sshClient.verifyHost(tempHost, auth, draft.acceptFingerprint) { progress ->
-                _probeProgress.value = progress
-            }
-            _lastProbeResult.value = result
-            _probeInProgress.value = false
-
-            if (!result.leg1Ok && result.hostKeySha256 != null && result.errorMessage?.startsWith("Unverified") == true) {
-                _pendingTofuFingerprint.value = result.hostKeySha256 to (result.hostKeyType ?: "ssh-host")
-                return@launch
-            }
-
-            if (result.allOk) {
-                withContext(Dispatchers.IO) {
-                    var keyRef: String? = null
-                    when (auth) {
-                        is SshAuthConfig.KeyAuth -> {
-                            val providedNewKey = draft.generatedKeypair != null || !draft.importedPrivateKeyPem.isNullOrBlank()
-                            if (providedNewKey || existingHost?.vaultKeyRef == null) {
-                                keyRef = "ssh_${tempHost.hostId}"
-                                sshKeyVault.storeKey(
-                                    keyRef = keyRef,
-                                    privateKeyPem = auth.privateKeyPem,
-                                    passphrase = auth.passphrase,
-                                    publicKeyOpenSsh = draft.generatedKeypair?.publicKeyOpenSsh,
-                                )
-                            } else {
-                                keyRef = existingHost.vaultKeyRef
-                            }
-                        }
-                        SshAuthConfig.TailscaleSsh -> {
-                            existingHost?.vaultKeyRef?.let { sshKeyVault.deleteKey(it) }
-                        }
-                    }
-                    remoteHostStore.upsertHost(
-                        tempHost.copy(
-                            vaultKeyRef = keyRef,
-                            hostKeySha256 = result.hostKeySha256,
-                            agyBinPath = result.detectedAgyBin ?: tempHost.agyBinPath,
-                            agyVersion = result.agyVersion,
-                            lastVerifiedAt = ConversationStore.nowIso(),
-                        ),
-                    )
-                    sshClient.invalidateHost(tempHost.hostId)
-                    clearRemoteFilesCacheForHost(tempHost.hostId)
-                    refreshRemoteData()
-                }
-                _pendingHostDraft.value = null
-                _generatedHostKeypair.value = null
-                _statusMessage.value = "Verified & saved ${tempHost.label}."
-            }
-        }
-    }
-
-    fun reverifyHost(host: RemoteHostRecord) {
-        viewModelScope.launch {
-            val auth = loadAuthForHost(host) ?: run {
-                _statusMessage.value = "Missing stored key for ${host.label}."
-                return@launch
-            }
-            _statusMessage.value = "Verifying ${host.label}..."
-            val res = sshClient.verifyHost(host, auth)
-            if (res.allOk) {
-                withContext(Dispatchers.IO) {
-                    remoteHostStore.updateHostVerification(
-                        hostId = host.hostId,
-                        hostKeySha256 = res.hostKeySha256,
-                        agyBinPath = res.detectedAgyBin,
-                        agyVersion = res.agyVersion,
-                    )
-                    sshClient.invalidateHost(host.hostId)
-                    refreshRemoteData()
-                }
-                _statusMessage.value = "${host.label} ready."
-            } else {
-                _statusMessage.value = res.errorMessage ?: "Verification failed on step ${res.errorLeg}."
-            }
-        }
-    }
-
-    fun deleteHost(host: RemoteHostRecord) {
-        sshClient.invalidateHost(host.hostId)
-        clearRemoteFilesCacheForHost(host.hostId)
-        viewModelScope.launch(Dispatchers.IO) {
-            host.vaultKeyRef?.let { sshKeyVault.deleteKey(it) }
-            remoteHostStore.deleteHost(host.hostId)
-            refreshRemoteData()
-            _statusMessage.value = "Removed ${host.label}."
-        }
-    }
-
-    fun setHostShareMemoryDefault(hostId: String, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            remoteHostStore.updateHostMemorySharing(hostId, enabled)
-            refreshRemoteData()
-            if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH && _activeHostId.value == hostId) {
-                _projectMemoryEnabled.value = enabled
-            }
-        }
-    }
+    fun generateEd25519Keypair(): GeneratedSshKeypair = hostProjectsCoordinator.generateEd25519Keypair()
+    fun clearProbeState() = hostProjectsCoordinator.clearProbeState()
+    fun dismissTofu() = hostProjectsCoordinator.dismissTofu()
+    fun confirmTofuAndSave(draft: HostDraftRequest, fingerprint: String) = hostProjectsCoordinator.confirmTofuAndSave(draft, fingerprint)
+    fun verifyAndSaveHost(draft: HostDraftRequest) = hostProjectsCoordinator.verifyAndSaveHost(draft)
+    fun reverifyHost(host: RemoteHostRecord) = hostProjectsCoordinator.reverifyHost(host)
+    fun deleteHost(host: RemoteHostRecord) = hostProjectsCoordinator.deleteHost(host)
+    fun setHostShareMemoryDefault(hostId: String, enabled: Boolean) = hostProjectsCoordinator.setHostShareMemoryDefault(hostId, enabled)
 
     fun setCloudShareMemoryDefault(enabled: Boolean) {
         preferences.setCloudShareMemoryByDefault(enabled)
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
-            _projectMemoryEnabled.value = enabled
+            mindMemoryCoordinator.setProjectMemoryEnabled(enabled)
         }
     }
 
-    fun setAutoDistillProjectSessions(enabled: Boolean) {
-        preferences.setAutoDistillProjectSessions(enabled)
-    }
+    fun setAutoDistillProjectSessions(enabled: Boolean) = preferences.setAutoDistillProjectSessions(enabled)
+    fun setProjectMemoryEnabled(enabled: Boolean) = mindMemoryCoordinator.setProjectMemoryEnabled(enabled)
+    fun toggleProjectMemoryFile(relativePath: String) = mindMemoryCoordinator.toggleProjectMemoryFile(relativePath)
+    fun refreshProjectMemoryBrief() = mindMemoryCoordinator.refreshProjectMemoryBrief()
+    suspend fun readRedactedMemoryPreview(relativePath: String): String = mindMemoryCoordinator.readRedactedMemoryPreview(relativePath)
 
-    fun setProjectMemoryEnabled(enabled: Boolean) {
-        _projectMemoryEnabled.value = enabled
-    }
-
-    fun toggleProjectMemoryFile(relativePath: String) {
-        val current = _projectMemorySelectedFiles.value.toMutableSet()
-        if (!current.add(relativePath)) {
-            current.remove(relativePath)
-        }
-        _projectMemorySelectedFiles.value = current
-        refreshProjectMemoryBrief()
-    }
-
-    fun refreshProjectMemoryBrief() {
-        val selected = _projectMemorySelectedFiles.value
-        viewModelScope.launch(Dispatchers.IO) {
-            val available = runCatching { workspaceManager.listSelectableBriefFiles() }.getOrDefault(emptyList())
-            val validSelected = selected.filter { path -> available.any { it.relativePath == path } }.toSet()
-            val brief = runCatching { workspaceManager.compileMemoryBrief(validSelected) }.getOrElse {
-                CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false)
-            }
-            _projectMemoryAvailableFiles.value = available
-            _projectMemoryBrief.value = brief
-        }
-    }
-
-    suspend fun readRedactedMemoryPreview(relativePath: String): String = withContext(ioDispatcher) {
-        runCatching { workspaceManager.readRedactedPreview(relativePath) }.getOrDefault("")
-    }
-
-    fun openFolderBrowser(host: RemoteHostRecord, initialPath: String) {
-        _browsingHost.value = host
-        navigateFolder(initialPath)
-    }
-
-    fun navigateFolder(path: String) {
-        val host = _browsingHost.value ?: return
-        navigateFolderJob?.cancel()
-        _browsingPath.value = path
-        _browsingLoading.value = true
-        _browsingError.value = null
-        navigateFolderJob = viewModelScope.launch {
-            try {
-                val entries = sshClient.listDirectory(
-                    host = host,
-                    authProvider = { loadAuthForHost(host) },
-                    path = path,
-                )
-                _browsingEntries.value = entries
-                _browsingLoading.value = false
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: MissingSshCredentialsException) {
-                _browsingError.value = "Missing SSH key in vault."
-                _browsingLoading.value = false
-            } catch (t: Throwable) {
-                _browsingError.value = t.message ?: "Failed to list directory."
-                _browsingLoading.value = false
-            }
-        }
-    }
-
-    fun closeFolderBrowser() {
-        navigateFolderJob?.cancel()
-        navigateFolderJob = null
-        _browsingHost.value = null
-        _browsingEntries.value = emptyList()
-        _browsingError.value = null
-    }
-
-    fun pinAndOpenFolder(host: RemoteHostRecord, label: String, path: String) {
-        closeFolderBrowser()
-        viewModelScope.launch(Dispatchers.IO) {
-            val proj = PinnedProjectRecord(
-                projectId = "proj_${UUID.randomUUID().toString().take(8)}",
-                hostId = host.hostId,
-                label = label,
-                workspacePath = path,
-                defaultAttachMode = PinnedProjectRecord.ATTACH_ACP_DIRECT,
-                lastUsedAt = ConversationStore.nowIso(),
-            )
-            remoteHostStore.upsertProject(proj)
-            refreshRemoteData()
-            startHostChat(host, path, RemoteAttachMode.ACP_DIRECT, proj.projectId)
-        }
-    }
-
-    fun deletePinnedProject(projectId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            remoteHostStore.deleteProject(projectId)
-            refreshRemoteData()
-        }
-    }
+    fun openFolderBrowser(host: RemoteHostRecord, initialPath: String) = hostProjectsCoordinator.openFolderBrowser(host, initialPath)
+    fun navigateFolder(path: String) = hostProjectsCoordinator.navigateFolder(path)
+    fun closeFolderBrowser() = hostProjectsCoordinator.closeFolderBrowser()
+    fun pinAndOpenFolder(host: RemoteHostRecord, label: String, path: String) = hostProjectsCoordinator.pinAndOpenFolder(host, label, path)
+    fun deletePinnedProject(projectId: String) = hostProjectsCoordinator.deletePinnedProject(projectId)
+    fun pinCloudProject(label: String, projectName: String) = hostProjectsCoordinator.pinCloudProject(label, projectName)
 
     fun openPinnedProject(project: PinnedProjectRecord) {
         if (project.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
-            viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch(ioDispatcher) {
                 remoteHostStore.touchProject(project.projectId)
                 refreshRemoteData()
                 startCloudProjectChat(project.workspacePath, project.projectId)
@@ -1206,7 +1176,7 @@ class AgyntViewModel internal constructor(
             return
         }
         val hostId = project.hostId ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val host = remoteHostStore.getHost(hostId) ?: return@launch
             remoteHostStore.touchProject(project.projectId)
             refreshRemoteData()
@@ -1216,33 +1186,6 @@ class AgyntViewModel internal constructor(
                 attachMode = RemoteAttachMode.fromStorage(project.defaultAttachMode),
                 projectId = project.projectId,
             )
-        }
-    }
-
-    fun pinCloudProject(label: String, projectName: String) {
-        val cleanName = projectName.trim()
-        val cleanLabel = label.trim().ifEmpty { cleanName }
-        if (cleanLabel.isEmpty()) {
-            _statusMessage.value = "Enter a display label or remote project ID."
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val proj = PinnedProjectRecord(
-                    projectId = "cproj_${UUID.randomUUID().toString().take(8)}",
-                    targetType = PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT,
-                    hostId = null,
-                    label = cleanLabel,
-                    workspacePath = cleanName,
-                    defaultAttachMode = PinnedProjectRecord.ATTACH_ACP_DIRECT,
-                    lastUsedAt = ConversationStore.nowIso(),
-                )
-                remoteHostStore.upsertProject(proj)
-                refreshRemoteData()
-                _statusMessage.value = "Pinned cloud project $cleanLabel."
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Could not pin cloud project."
-            }
         }
     }
 
@@ -1269,27 +1212,29 @@ class AgyntViewModel internal constructor(
             updatedAt = now,
             createdAt = now,
         )
-        _activeConversationId.value = convId
-        _activeConversationMode.value = ConversationRecord.MODE_PROJECT_CLOUD
-        _activeHostId.value = null
-        _activeHostLabel.value = cleanProject ?: "default"
-        _activeWorkspacePath.value = cleanProject ?: "default"
-        _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-        _projectMemoryEnabled.value = preferences.cloudShareMemoryByDefault.value
-        _pendingMemoryFacts.value = emptyList()
-        refreshProjectMemoryBrief()
-        _activeDraft.value = ""
+        setActiveConversationState(
+            conversationId = convId,
+            mode = ConversationRecord.MODE_PROJECT_CLOUD,
+            hostId = null,
+            hostLabel = cleanProject ?: "default",
+            workspacePath = cleanProject ?: "default",
+            attachMode = RemoteAttachMode.ACP_DIRECT,
+        )
+        mindMemoryCoordinator.setProjectMemoryEnabled(preferences.cloudShareMemoryByDefault.value)
+        mindMemoryCoordinator.clearPendingMemoryFacts()
+        mindMemoryCoordinator.refreshProjectMemoryBrief()
+        setActiveDraftState("")
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
-        _remoteFilesError.value = null
+        hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.CloudRemoteAgent(cleanProject),
             title = title,
         )
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.upsertConversation(record)
             refreshAllData()
             if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
@@ -1306,7 +1251,7 @@ class AgyntViewModel internal constructor(
         persistenceScheduler.flushNow(_activeConversationId.value)
         keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = false)
-        val resolvedSlug = resolveAvailablePersonaSlug(personaSlug ?: _activePersonaSlug.value)
+        val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(personaSlug ?: activePersonaSlug.value)
         val ctrl = ensureLocalControllerForPersona(resolvedSlug)
         val convId = "conv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
@@ -1319,26 +1264,28 @@ class AgyntViewModel internal constructor(
             updatedAt = now,
             createdAt = now,
         )
-        _activeConversationId.value = convId
-        _activeConversationMode.value = ConversationRecord.MODE_ASSISTANT_LOCAL
-        _activeHostId.value = null
-        _activeHostLabel.value = null
-        _activeWorkspacePath.value = AgyCliContract.GUEST_WORKSPACE
-        _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-        _activeDraft.value = ""
+        setActiveConversationState(
+            conversationId = convId,
+            mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+            hostId = null,
+            hostLabel = null,
+            workspacePath = AgyCliContract.GUEST_WORKSPACE,
+            attachMode = RemoteAttachMode.ACP_DIRECT,
+        )
+        setActiveDraftState("")
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
         if (initialPrompt.isNullOrBlank()) {
-            _stackedSkills.value = emptyList()
+            mindMemoryCoordinator.clearStackedSkills()
         }
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
-        _remoteFilesError.value = null
+        hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
         ctrl.restoreCachedView(null, initialTitle, emptyList())
         _sessionState.value = ctrl.state.value
 
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.upsertConversation(record)
             refreshAllData()
             if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
@@ -1347,10 +1294,10 @@ class AgyntViewModel internal constructor(
 
     fun switchPersona(targetSlug: String) {
         if (isLocalSessionBusy()) {
-            _statusMessage.value = "Finish or stop the current response before switching personas."
+            noticeChannel.emit(NoticeScope.CHAT, "Finish or stop the current response before switching personas.", NoticeSeverity.ERROR)
             return
         }
-        val resolvedSlug = resolveAvailablePersonaSlug(targetSlug)
+        val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(targetSlug)
         startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
     }
 
@@ -1368,7 +1315,7 @@ class AgyntViewModel internal constructor(
         val beforeConnect: () -> Unit = {
             app.syncPersonasToWorkspace()
             app.syncMcpConfig()
-            _mcpConfigDirty.value = false
+            mcpDiagnosticsCoordinator.setMcpConfigDirty(false)
         }
         return localTransportFactory?.invoke(agentSlug, beforeConnect) ?: LocalProotAcpTransport(
             runtimeManager = runtimeManager,
@@ -1401,22 +1348,9 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun resolveAvailablePersonaSlug(requestedSlug: String?): String {
-        val clean = requestedSlug?.trim()?.takeIf { it.isNotEmpty() } ?: BuiltinPersonas.SLUG_AGYNT
-        val known = _personas.value
-        if (known.isEmpty()) return clean
-        return known.firstOrNull { it.slug == clean }?.slug ?: BuiltinPersonas.SLUG_AGYNT
-    }
-
-    private fun applyActivePersonaScope(slug: String) {
-        _activePersonaSlug.value = slug
-        val persona = _personas.value.firstOrNull { it.slug == slug }
-        app.activePersonaToolGroups = persona?.enabledToolGroups
-    }
-
     private fun ensureLocalControllerForPersona(agentSlug: String): AcpSessionController {
-        val resolved = resolveAvailablePersonaSlug(agentSlug)
-        applyActivePersonaScope(resolved)
+        val resolved = mindMemoryCoordinator.resolveAvailablePersonaSlug(agentSlug)
+        mindMemoryCoordinator.applyActivePersonaScope(resolved)
         if (localAgentSlug == resolved) {
             return localController
         }
@@ -1429,7 +1363,7 @@ class AgyntViewModel internal constructor(
         localController = nextController
         observeLocalController(nextController)
         _runtimeAwake.value = false
-        _mcpConfigDirty.value = false
+        mcpDiagnosticsCoordinator.setMcpConfigDirty(false)
         app.appScope.launch(ioDispatcher + NonCancellable) {
             runCatching { oldController.disconnectPreservingView() }
         }
@@ -1437,8 +1371,8 @@ class AgyntViewModel internal constructor(
     }
 
     private suspend fun applyPersonaDefaults(ctrl: AcpSessionController, agentSlug: String) {
-        val persona = _personas.value.firstOrNull { it.slug == agentSlug }
-            ?: withContext(Dispatchers.IO) { personaStore.getPersonaBySlug(agentSlug) }
+        val persona = personas.value.firstOrNull { it.slug == agentSlug }
+            ?: withContext(ioDispatcher) { personaStore.getPersonaBySlug(agentSlug) }
             ?: return
         persona.defaultModelId?.takeIf { it.isNotBlank() }?.let { modelId ->
             runCatching { ctrl.setConfigOption("model", modelId) }
@@ -1454,6 +1388,7 @@ class AgyntViewModel internal constructor(
         attachMode: RemoteAttachMode,
         projectId: String? = null,
         initialPrompt: String? = null,
+        parentConversationId: String? = null,
     ) {
         persistenceScheduler.flushNow(_activeConversationId.value)
         keystrokeCoordinator.flushDraft(_activeConversationId.value)
@@ -1468,35 +1403,86 @@ class AgyntViewModel internal constructor(
             projectId = projectId,
             workspacePath = workspacePath,
             title = folderName,
+            parentConversationId = parentConversationId,
             updatedAt = now,
             createdAt = now,
         )
-        _activeConversationId.value = convId
-        _activeConversationMode.value = ConversationRecord.MODE_PROJECT_SSH
-        _activeHostId.value = host.hostId
-        _activeHostLabel.value = host.label
-        _activeWorkspacePath.value = workspacePath
-        _activeAttachMode.value = attachMode
-        _projectMemoryEnabled.value = host.shareMemoryByDefault
-        _pendingMemoryFacts.value = emptyList()
-        refreshProjectMemoryBrief()
-        _activeDraft.value = ""
+        setActiveConversationState(
+            conversationId = convId,
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = host.hostId,
+            hostLabel = host.label,
+            workspacePath = workspacePath,
+            attachMode = attachMode,
+        )
+        mindMemoryCoordinator.setProjectMemoryEnabled(host.shareMemoryByDefault)
+        mindMemoryCoordinator.clearPendingMemoryFacts()
+        mindMemoryCoordinator.refreshProjectMemoryBrief()
+        setActiveDraftState("")
         _activeAttachments.value = emptyList()
         _composerNotice.value = null
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _chatRecoveryState.value = null
-        _remoteFilesError.value = null
+        hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
         _sessionState.value = SessionUiState(
             target = ExecutionTarget.RemoteSsh(host.hostId, workspacePath, attachMode),
             title = folderName,
         )
 
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.upsertConversation(record)
             refreshAllData()
             if (!initialPrompt.isNullOrBlank()) sendPrompt(initialPrompt)
         }
+    }
+
+    /**
+     * Manual "Hand off to Project" action from an Assistant chat (`ARCH-14`).
+     * Supports either running detached in the background (with an inline HandoffCard)
+     * or opening an interactive Project Mode session linked back to the current chat.
+     */
+    fun handOffActiveChatToProject(
+        host: RemoteHostRecord,
+        workspacePath: String,
+        prompt: String,
+        background: Boolean,
+        projectId: String? = null,
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (background) {
+            val taskPrompt = cleanPrompt.ifEmpty {
+                "Inspect the workspace at $workspacePath and summarize the current state."
+            }
+            viewModelScope.launch(ioDispatcher) {
+                val msg = handleMcpRemoteDispatch(host.hostId, workspacePath, taskPrompt, background = true)
+                noticeChannel.emit(NoticeScope.CHAT, msg, NoticeSeverity.INFO)
+            }
+            return
+        }
+        val parentConvId = _activeConversationId.value
+        val attachMode = RemoteAttachMode.ACP_DIRECT
+        startHostChat(
+            host = host,
+            workspacePath = workspacePath,
+            attachMode = attachMode,
+            projectId = projectId,
+            initialPrompt = cleanPrompt.takeIf { it.isNotEmpty() },
+            parentConversationId = parentConvId,
+        )
+    }
+
+    fun handOffActiveChatToCloud(
+        projectName: String?,
+        prompt: String,
+        projectId: String? = null,
+    ) {
+        val cleanPrompt = prompt.trim().takeIf { it.isNotEmpty() }
+        startCloudProjectChat(
+            projectName = projectName,
+            projectId = projectId,
+            initialPrompt = cleanPrompt,
+        )
     }
 
     private fun handleMcpRemoteDispatch(
@@ -1529,7 +1515,7 @@ class AgyntViewModel internal constructor(
         val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
         val handoffWirePrompt = if (host.shareMemoryByDefault) {
             val brief = runCatching {
-                workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value)
+                workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value)
             }.getOrNull()
             ProjectMemoryPromptAssembler.prependBriefIfNeeded(
                 rawPrompt = prompt,
@@ -1544,7 +1530,6 @@ class AgyntViewModel internal constructor(
             conversationStore.replaceMessages(newConvId, listOf(userMsg))
         }
 
-        // Insert linked Project Mode card inside the active Assistant chat
         if (parentConvId != null && _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
             localController.appendExternalItem(
                 TimelineItem.HandoffCard(
@@ -1559,102 +1544,22 @@ class AgyntViewModel internal constructor(
         }
 
         if (background) {
-            detachedJob?.cancel()
-            detachedConvId = newConvId
-            detachedJob = viewModelScope.launch(Dispatchers.IO) {
-                refreshAllData()
-                val auth = loadAuthForHost(host)
-                if (auth == null) {
-                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
-                    conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
-                    conversationStore.getConversation(newConvId)?.let { existing ->
-                        conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                    }
-                    if (_activeConversationId.value == newConvId) {
-                        _sessionState.value = _sessionState.value.copy(items = listOf(userMsg, errItem), status = "error", errorMessage = errItem.message)
-                    }
-                    localController.updateHandoffCardStatus(newConvId, "error")
-                    refreshAllData()
-                    return@launch
-                }
-
-                var outText = ""
-                var convSid: String? = null
-                val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
-                val outcome = runCatching {
-                    sshClient.runDetachedServerTurn(
-                        host = host,
-                        auth = auth,
-                        workspacePath = workspacePath,
-                        acpSessionId = null,
-                        prompt = handoffWirePrompt,
-                        onTextDelta = { chunk ->
-                            outText += chunk
-                            if (_activeConversationId.value == newConvId) {
-                                _sessionState.value = _sessionState.value.copy(
-                                    sessionId = convSid,
-                                    items = listOf(userMsg, TimelineItem.AssistantMessage(assistantId, outText)),
-                                    status = "streaming",
-                                )
-                            }
-                        },
-                        onSessionId = { convSid = it },
-                    )
-                }
-                val finalItems = mutableListOf<TimelineItem>(userMsg)
-                if (outText.isNotBlank()) finalItems.add(TimelineItem.AssistantMessage(assistantId, outText))
-                var finalStatus = "idle"
-                outcome.onSuccess { res ->
-                    if (res.exitCode != 0 && outText.isBlank()) {
-                        finalStatus = "error"
-                        finalItems.add(
-                            TimelineItem.SystemNotice(
-                                "err_${UUID.randomUUID().toString().take(6)}",
-                                res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" },
-                                isError = true,
-                            ),
-                        )
-                    }
-                }.onFailure { t ->
-                    if (t is CancellationException) throw t
-                    finalStatus = "error"
-                    finalItems.add(
-                        TimelineItem.SystemNotice(
-                            "err_${UUID.randomUUID().toString().take(6)}",
-                            t.message ?: "Detached SSH error",
-                            isError = true,
-                        ),
-                    )
-                }
-                conversationStore.replaceMessages(newConvId, finalItems)
-                conversationStore.getConversation(newConvId)?.let { existing ->
-                    conversationStore.upsertConversation(
-                        existing.copy(
-                            acpSessionId = convSid ?: existing.acpSessionId,
-                            preview = outText.take(120).ifBlank { existing.preview },
-                            status = finalStatus,
-                            updatedAt = ConversationStore.nowIso(),
-                        ),
-                    )
-                }
-                if (_activeConversationId.value == newConvId) {
-                    _sessionState.value = _sessionState.value.copy(
-                        sessionId = convSid,
-                        items = finalItems,
-                        status = finalStatus,
-                    )
-                }
-                localController.updateHandoffCardStatus(newConvId, if (finalStatus == "error") "error" else "completed")
-                refreshAllData()
-            }
+            detachedTurnCoordinator.runBackgroundHandoffTurn(
+                conversationId = newConvId,
+                host = host,
+                workspace = workspacePath,
+                prompt = prompt,
+                wirePrompt = handoffWirePrompt,
+                userMessage = userMsg,
+            )
         } else {
             remoteHandoffJob?.cancel()
             remoteHandoffJob = viewModelScope.launch {
-                withContext(Dispatchers.IO) { refreshAllData() }
-                val auth = loadAuthForHost(host)
+                withContext(ioDispatcher) { refreshAllData() }
+                val auth = hostProjectsCoordinator.loadAuthForHost(host)
                 if (auth == null) {
                     val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
                         conversationStore.getConversation(newConvId)?.let { existing ->
                             conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
@@ -1681,7 +1586,7 @@ class AgyntViewModel internal constructor(
                     ctrl.initialize()
                     val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspacePath
                     val sid = ctrl.attachOrResume(null, resolvedCwd)
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         conversationStore.getConversation(newConvId)?.let { existing ->
                             conversationStore.upsertConversation(
                                 existing.copy(
@@ -1694,6 +1599,7 @@ class AgyntViewModel internal constructor(
                     }
                     if (_activeConversationId.value == newConvId) {
                         _activeWorkspacePath.value = resolvedCwd
+                        savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
                     }
                     ctrl.sendPrompt(text = prompt, wirePromptText = handoffWirePrompt)
                 } catch (t: Throwable) {
@@ -1707,7 +1613,7 @@ class AgyntViewModel internal constructor(
                         ctrl.appendExternalItem(errItem)
                         persistRemoteBackgroundSnapshot(newConvId, host.hostId, workspacePath, ctrl.state.value.copy(status = "error", errorMessage = errMsg))
                     } else {
-                        withContext(Dispatchers.IO) {
+                        withContext(ioDispatcher) {
                             conversationStore.replaceMessages(newConvId, listOf(userMsg, errItem))
                             conversationStore.getConversation(newConvId)?.let { existing ->
                                 conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
@@ -1728,6 +1634,7 @@ class AgyntViewModel internal constructor(
     fun setChatModeFilter(filter: ChatModeFilter) {
         if (_chatModeFilter.value == filter) return
         _chatModeFilter.value = filter
+        savedStateHandle[STATE_CHAT_MODE_FILTER] = filter.name
         if (_chatSearchQuery.value.isNotBlank()) {
             runChatSearch(_chatSearchQuery.value, filter)
         }
@@ -1735,6 +1642,7 @@ class AgyntViewModel internal constructor(
 
     fun setChatSearchQuery(query: String) {
         _chatSearchQuery.value = query
+        savedStateHandle[STATE_CHAT_SEARCH_QUERY] = query
         if (query.isBlank()) {
             chatSearchJob?.cancel()
             _chatSearchResults.value = emptyList()
@@ -1745,7 +1653,7 @@ class AgyntViewModel internal constructor(
 
     private fun runChatSearch(query: String, filter: ChatModeFilter) {
         chatSearchJob?.cancel()
-        chatSearchJob = viewModelScope.launch(Dispatchers.IO) {
+        chatSearchJob = viewModelScope.launch(ioDispatcher) {
             delay(80)
             _chatSearchResults.value = conversationStore.searchConversations(query, filter)
         }
@@ -1764,7 +1672,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun requestExportConversation(conversationId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val record = conversationStore.getConversation(conversationId)
             if (record != null) {
                 _exportTargetConversation.value = record
@@ -1782,7 +1690,7 @@ class AgyntViewModel internal constructor(
         uri: Uri,
     ) {
         _exportTargetConversation.value = null
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 val (record, items) = loadConversationForExport(conversationId)
                     ?: throw IllegalStateException("Conversation not found.")
@@ -1790,9 +1698,13 @@ class AgyntViewModel internal constructor(
                 app.contentResolver.openOutputStream(uri)?.use { stream ->
                     stream.write(payload.toByteArray(Charsets.UTF_8))
                 } ?: throw IllegalStateException("Could not open export destination.")
-                _statusMessage.value = "Saved ${ConversationExporter.suggestFilename(record.title, options.format)}"
+                noticeChannel.emit(
+                    NoticeScope.CHAT,
+                    "Saved ${ConversationExporter.suggestFilename(record.title, options.format)}",
+                    NoticeSeverity.SUCCESS,
+                )
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Export failed."
+                noticeChannel.emit(NoticeScope.CHAT, err.message ?: "Export failed.", NoticeSeverity.ERROR)
             }
         }
     }
@@ -1803,13 +1715,12 @@ class AgyntViewModel internal constructor(
         onReady: (File, ExportFormat) -> Unit,
     ) {
         _exportTargetConversation.value = null
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 val (record, items) = loadConversationForExport(conversationId)
                     ?: throw IllegalStateException("Conversation not found.")
                 val payload = ConversationExporter.export(record, items, options)
                 val exportDir = File(app.cacheDir, "exports").apply { mkdirs() }
-                // Clean up stale cached exports older than 1 hour
                 val cutoff = System.currentTimeMillis() - 3_600_000L
                 exportDir.listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach { it.delete() }
                 val fileName = ConversationExporter.suggestFilename(record.title, options.format)
@@ -1819,7 +1730,7 @@ class AgyntViewModel internal constructor(
                     onReady(outFile, options.format)
                 }
             }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Could not prepare share file."
+                noticeChannel.emit(NoticeScope.CHAT, err.message ?: "Could not prepare share file.", NoticeSeverity.ERROR)
             }
         }
     }
@@ -1847,7 +1758,11 @@ class AgyntViewModel internal constructor(
                 _pendingScrollToMessageSeq.value = targetMessageSeq
                 _pendingInitialFindQuery.value = cleanFindQuery
             } else {
-                _statusMessage.value = "Finish or stop the current response before switching conversations."
+                noticeChannel.emit(
+                    NoticeScope.CHAT,
+                    "Finish or stop the current response before switching conversations.",
+                    NoticeSeverity.ERROR,
+                )
             }
             return
         }
@@ -1855,7 +1770,7 @@ class AgyntViewModel internal constructor(
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _composerNotice.value = null
         _chatRecoveryState.value = null
-        _remoteFilesError.value = null
+        hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
         val previousActiveId = _activeConversationId.value
         val draftFlushJob = previousActiveId?.let { keystrokeCoordinator.flushDraft(it) }
@@ -1864,7 +1779,7 @@ class AgyntViewModel internal constructor(
         }
         viewModelScope.launch {
             draftFlushJob?.join()
-            val (record, messages, draft) = withContext(Dispatchers.IO) {
+            val (record, messages, draft) = withContext(ioDispatcher) {
                 Triple(
                     conversationStore.getConversation(conversationId),
                     conversationStore.loadMessages(conversationId),
@@ -1875,37 +1790,47 @@ class AgyntViewModel internal constructor(
 
             if (record.mode == ConversationRecord.MODE_PROJECT_SSH && record.hostId != null) {
                 detachCloudController()
-                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(record.hostId) }
-                _projectMemoryEnabled.value = host?.shareMemoryByDefault ?: true
-                _pendingMemoryFacts.value = emptyList()
-                refreshProjectMemoryBrief()
-                if (remoteControllerConvId == record.conversationId && remoteController != null) {
-                    _activeConversationId.value = record.conversationId
-                    _activeConversationMode.value = record.mode
-                    _activeHostId.value = host?.hostId ?: record.hostId
-                    _activeHostLabel.value = host?.label ?: "Remote"
-                    _activeWorkspacePath.value = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: record.workspacePath
-                    _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                    _activeDraft.value = draft.text
+                val host = withContext(ioDispatcher) { remoteHostStore.getHost(record.hostId) }
+                mindMemoryCoordinator.setProjectMemoryEnabled(host?.shareMemoryByDefault ?: true)
+                mindMemoryCoordinator.clearPendingMemoryFacts()
+                mindMemoryCoordinator.refreshProjectMemoryBrief()
+                val activeRemote = remoteController
+                if (remoteControllerConvId == record.conversationId && activeRemote != null) {
+                    val resolvedWs = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: record.workspacePath
+                    setActiveConversationState(
+                        conversationId = record.conversationId,
+                        mode = record.mode,
+                        hostId = host?.hostId ?: record.hostId,
+                        hostLabel = host?.label ?: "Remote",
+                        workspacePath = resolvedWs,
+                        attachMode = RemoteAttachMode.ACP_DIRECT,
+                    )
+                    setActiveDraftState(draft.text)
                     _activeAttachments.value = draft.attachments
-                    _sessionState.value = remoteController!!.state.value
+                    _sessionState.value = activeRemote.state.value
                 } else {
                     detachRemoteController(force = true)
-                    _activeConversationId.value = record.conversationId
-                    _activeConversationMode.value = record.mode
-                    _activeHostId.value = host?.hostId ?: record.hostId
-                    _activeHostLabel.value = host?.label ?: "Remote"
-                    _activeWorkspacePath.value = record.workspacePath
-                    _activeAttachMode.value = if (detachedJob?.isActive == true && detachedConvId == record.conversationId) {
-                        RemoteAttachMode.SERVER_DETACHED
-                    } else {
-                        RemoteAttachMode.ACP_DIRECT
+                    val pinnedDefault = record.projectId?.let { pid ->
+                        pinnedProjects.value.firstOrNull { it.projectId == pid }?.defaultAttachMode
                     }
-                    _activeDraft.value = draft.text
+                    val attachMode = when {
+                        detachedTurnCoordinator.isDetachedTurnActive(record.conversationId) -> RemoteAttachMode.SERVER_DETACHED
+                        pinnedDefault != null -> RemoteAttachMode.fromStorage(pinnedDefault)
+                        else -> RemoteAttachMode.ACP_DIRECT
+                    }
+                    setActiveConversationState(
+                        conversationId = record.conversationId,
+                        mode = record.mode,
+                        hostId = host?.hostId ?: record.hostId,
+                        hostLabel = host?.label ?: "Remote",
+                        workspacePath = record.workspacePath,
+                        attachMode = attachMode,
+                    )
+                    setActiveDraftState(draft.text)
                     _activeAttachments.value = draft.attachments
                     _sessionState.value = SessionUiState(
                         sessionId = record.acpSessionId,
-                        target = ExecutionTarget.RemoteSsh(record.hostId, record.workspacePath, _activeAttachMode.value),
+                        target = ExecutionTarget.RemoteSsh(record.hostId, record.workspacePath, attachMode),
                         title = record.title,
                         items = messages,
                     )
@@ -1915,16 +1840,18 @@ class AgyntViewModel internal constructor(
                 if (cloudControllerConvId != record.conversationId) {
                     detachCloudController()
                 }
-                _projectMemoryEnabled.value = preferences.cloudShareMemoryByDefault.value
-                _pendingMemoryFacts.value = emptyList()
-                refreshProjectMemoryBrief()
-                _activeConversationId.value = record.conversationId
-                _activeConversationMode.value = record.mode
-                _activeHostId.value = null
-                _activeHostLabel.value = record.workspacePath
-                _activeWorkspacePath.value = record.workspacePath
-                _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
-                _activeDraft.value = draft.text
+                mindMemoryCoordinator.setProjectMemoryEnabled(preferences.cloudShareMemoryByDefault.value)
+                mindMemoryCoordinator.clearPendingMemoryFacts()
+                mindMemoryCoordinator.refreshProjectMemoryBrief()
+                setActiveConversationState(
+                    conversationId = record.conversationId,
+                    mode = record.mode,
+                    hostId = null,
+                    hostLabel = record.workspacePath,
+                    workspacePath = record.workspacePath,
+                    attachMode = RemoteAttachMode.ACP_DIRECT,
+                )
+                setActiveDraftState(draft.text)
                 _activeAttachments.value = draft.attachments
                 _sessionState.value = cloudController?.state?.value ?: SessionUiState(
                     sessionId = record.acpSessionId,
@@ -1935,19 +1862,22 @@ class AgyntViewModel internal constructor(
             } else {
                 detachRemoteController(force = false)
                 detachCloudController()
-                val resolvedSlug = resolveAvailablePersonaSlug(record.agentId)
+                val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
-                _activeConversationId.value = record.conversationId
-                _activeConversationMode.value = record.mode
-                _activeWorkspacePath.value = record.workspacePath
-                _activeDraft.value = draft.text
+                setActiveConversationState(
+                    conversationId = record.conversationId,
+                    mode = record.mode,
+                    hostId = null,
+                    hostLabel = null,
+                    workspacePath = record.workspacePath,
+                    attachMode = RemoteAttachMode.ACP_DIRECT,
+                )
+                setActiveDraftState(draft.text)
                 _activeAttachments.value = draft.attachments
-                _stackedSkills.value = emptyList()
-                _activeHostId.value = null
-                _activeHostLabel.value = null
+                mindMemoryCoordinator.clearStackedSkills()
                 ctrl.restoreCachedView(record.acpSessionId, record.title, messages)
                 _sessionState.value = ctrl.state.value
-                refreshSkills()
+                mindMemoryCoordinator.refreshSkills()
             }
             _pendingScrollToMessageSeq.value = targetMessageSeq
             _pendingInitialFindQuery.value = cleanFindQuery
@@ -1969,9 +1899,9 @@ class AgyntViewModel internal constructor(
         _composerNotice.value = null
         detachRemoteController(force = false)
         _chatRecoveryState.value = null
-        _remoteFilesError.value = null
+        hostProjectsCoordinator.clearRemoteFilesError()
         lastFailedPrompt = null
-        _activeConversationId.value = null
+        setActiveConversationState(conversationId = null)
         _pendingScrollToMessageSeq.value = null
         _pendingInitialFindQuery.value = null
     }
@@ -1985,7 +1915,7 @@ class AgyntViewModel internal constructor(
             ChatRecoveryAction.RECONNECT -> reconnectRemote()
             ChatRecoveryAction.RETRY_SEND -> {
                 val prompt = _activeDraft.value.trim().ifEmpty { lastFailedPrompt.orEmpty() }
-                if (prompt.isNotEmpty() || _activeAttachments.value.isNotEmpty() || _stackedSkills.value.isNotEmpty()) {
+                if (prompt.isNotEmpty() || _activeAttachments.value.isNotEmpty() || stackedSkills.value.isNotEmpty()) {
                     sendPrompt(prompt)
                 } else {
                     _chatRecoveryState.value = null
@@ -1993,8 +1923,9 @@ class AgyntViewModel internal constructor(
             }
             ChatRecoveryAction.SWITCH_TO_BACKGROUND -> {
                 _activeAttachMode.value = RemoteAttachMode.SERVER_DETACHED
+                savedStateHandle[STATE_ACTIVE_ATTACH_MODE] = RemoteAttachMode.SERVER_DETACHED.storageValue
                 _chatRecoveryState.value = null
-                _statusMessage.value = "Switched to Background (agy server) mode."
+                noticeChannel.emit(NoticeScope.CHAT, "Switched to Background (agy server) mode.", NoticeSeverity.SUCCESS)
             }
             ChatRecoveryAction.OPEN_PROJECTS -> {
                 backToHub()
@@ -2016,7 +1947,7 @@ class AgyntViewModel internal constructor(
     ) {
         if (_activeConversationId.value == conversationId) {
             if (_activeDraft.value.trim() == sentPrompt.trim()) {
-                _activeDraft.value = ""
+                setActiveDraftState("")
             }
             if (sentAttachments.isNotEmpty()) {
                 val sentIds = sentAttachments.map { it.id }.toSet()
@@ -2024,7 +1955,7 @@ class AgyntViewModel internal constructor(
             }
             if (sentSkills.isNotEmpty()) {
                 val sentSlugs = sentSkills.map { it.slug }.toSet()
-                _stackedSkills.update { cur -> cur.filterNot { it.slug in sentSlugs } }
+                mindMemoryCoordinator.setStackedSkills(stackedSkills.value.filterNot { it.slug in sentSlugs })
             }
         }
         _chatRecoveryState.value = null
@@ -2042,16 +1973,16 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         prompt: String,
         attachments: List<ComposerAttachment> = if (_activeConversationId.value == conversationId) _activeAttachments.value else emptyList(),
-        skills: List<SkillEntry> = if (_activeConversationId.value == conversationId) _stackedSkills.value else emptyList(),
+        skills: List<SkillEntry> = if (_activeConversationId.value == conversationId) stackedSkills.value else emptyList(),
     ) {
         lastFailedPrompt = prompt
         if (_activeConversationId.value == conversationId) {
-            if (_activeDraft.value.isBlank()) _activeDraft.value = prompt
+            if (_activeDraft.value.isBlank()) setActiveDraftState(prompt)
             if (_activeAttachments.value.isEmpty() && attachments.isNotEmpty()) {
                 _activeAttachments.value = attachments
             }
-            if (_stackedSkills.value.isEmpty() && skills.isNotEmpty()) {
-                _stackedSkills.value = skills
+            if (stackedSkills.value.isEmpty() && skills.isNotEmpty()) {
+                mindMemoryCoordinator.setStackedSkills(skills)
             }
         }
         val toPersist = if (_activeConversationId.value == conversationId) {
@@ -2066,7 +1997,7 @@ class AgyntViewModel internal constructor(
         if (voiceEngine.state.value.isDictating) {
             dictationBaseDraft = text
         }
-        _activeDraft.value = text
+        setActiveDraftState(text)
         val activeId = _activeConversationId.value ?: return
         keystrokeCoordinator.scheduleDraftSave(activeId, text, _activeAttachments.value)
     }
@@ -2079,11 +2010,11 @@ class AgyntViewModel internal constructor(
         if (uris.isEmpty()) return
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode."
-            viewModelScope.launch(Dispatchers.IO) { cleanupTemporaryCameraFiles(uris) }
+            viewModelScope.launch(ioDispatcher) { cleanupTemporaryCameraFiles(uris) }
             return
         }
         val activeId = _activeConversationId.value
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val added = mutableListOf<ComposerAttachment>()
             val errors = mutableListOf<String>()
             uris.forEach { uri ->
@@ -2136,7 +2067,7 @@ class AgyntViewModel internal constructor(
         _activeAttachments.value = updated
         val activeId = _activeConversationId.value
         val saveJob = activeId?.let { keystrokeCoordinator.saveDraftNow(it, _activeDraft.value, updated) }
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             saveJob?.join()
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
         }
@@ -2156,8 +2087,8 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch(ioDispatcher) {
             val outcome = runCatching {
                 val created = workspaceManager.createNote(cleanTitle, "# $cleanTitle\n\n$cleanBody\n")
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Saved note to ${created.relativePath}"
+                mindMemoryCoordinator.setMemoryFiles(workspaceManager.listFiles())
+                noticeChannel.emit(NoticeScope.CHAT, "Saved note to ${created.relativePath}", NoticeSeverity.SUCCESS)
                 created
             }
             withContext(Dispatchers.Main.immediate) {
@@ -2173,20 +2104,8 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun addStackedSkill(skill: SkillEntry) {
-        if (!skill.enabled) return
-        val current = _stackedSkills.value
-        if (current.any { it.slug == skill.slug }) return
-        if (current.size >= SlashPromptBuilder.MAX_STACKED_SKILLS) {
-            _statusMessage.value = "You can stack up to ${SlashPromptBuilder.MAX_STACKED_SKILLS} skills per message."
-            return
-        }
-        _stackedSkills.value = SlashPromptBuilder.addStackedSkill(current, skill)
-    }
-
-    fun removeStackedSkill(slug: String) {
-        _stackedSkills.value = SlashPromptBuilder.removeStackedSkill(_stackedSkills.value, slug)
-    }
+    fun addStackedSkill(skill: SkillEntry) = mindMemoryCoordinator.addStackedSkill(skill)
+    fun removeStackedSkill(slug: String) = mindMemoryCoordinator.removeStackedSkill(slug)
 
     fun sendPrompt(text: String) {
         if (voiceEngine.state.value.isDictating) {
@@ -2195,7 +2114,7 @@ class AgyntViewModel internal constructor(
         val trimmed = text.trim()
         val attachments = _activeAttachments.value
         val isLocalMode = _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
-        val selectedSkills = if (isLocalMode) _stackedSkills.value else emptyList()
+        val selectedSkills = if (isLocalMode) stackedSkills.value else emptyList()
         if (trimmed.isEmpty() && attachments.isEmpty() && selectedSkills.isEmpty()) return
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
@@ -2230,8 +2149,8 @@ class AgyntViewModel internal constructor(
         val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
         val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
         viewModelScope.launch {
-            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) }
-            val resolvedSlug = resolveAvailablePersonaSlug(record?.agentId ?: _activePersonaSlug.value)
+            val record = withContext(ioDispatcher) { conversationStore.getConversation(activeId) }
+            val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record?.agentId ?: activePersonaSlug.value)
             val ctrl = ensureLocalControllerForPersona(resolvedSlug)
             val existingSessionId = record?.acpSessionId
             val existingItems = _sessionState.value.items
@@ -2262,7 +2181,7 @@ class AgyntViewModel internal constructor(
                 if (isFreshSession) {
                     applyPersonaDefaults(ctrl, resolvedSlug)
                 }
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.getConversation(activeId)?.let { existing ->
                         if (existing.acpSessionId != sid || existing.agentId != resolvedSlug) {
                             conversationStore.upsertConversation(
@@ -2341,7 +2260,7 @@ class AgyntViewModel internal constructor(
         }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
 
         persistenceScheduler.cancel(activeId)
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             conversationStore.replaceMessages(activeId, updated)
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
             conversationStore.getConversation(activeId)?.let { existing ->
@@ -2354,7 +2273,7 @@ class AgyntViewModel internal constructor(
             }
             refreshAllData()
         }
-        _statusMessage.value = "Message deleted."
+        noticeChannel.emit(NoticeScope.CHAT, "Message deleted.", NoticeSeverity.SUCCESS)
     }
 
     fun editAndResendMessage(messageId: String, newText: String) {
@@ -2369,7 +2288,7 @@ class AgyntViewModel internal constructor(
         if (isTurnBusy()) return
         val plan = MessageActionsHelper.computeRegenerateRewind(_sessionState.value.items, messageId)
             ?: run {
-                _statusMessage.value = "No preceding prompt found to regenerate."
+                noticeChannel.emit(NoticeScope.CHAT, "No preceding prompt found to regenerate.", NoticeSeverity.WARNING)
                 return
             }
         executeRewindAndSend(plan)
@@ -2387,7 +2306,7 @@ class AgyntViewModel internal constructor(
             val hostId = _activeHostId.value ?: return
             val workspace = _activeWorkspacePath.value ?: "~"
             viewModelScope.launch {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.replaceMessages(activeId, plan.retainedItems)
                     conversationStore.getConversation(activeId)?.let { existing ->
                         conversationStore.upsertConversation(
@@ -2395,12 +2314,12 @@ class AgyntViewModel internal constructor(
                         )
                     }
                 }
-                val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
-                    _statusMessage.value = "Remote host no longer exists."
+                val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) } ?: run {
+                    noticeChannel.emit(NoticeScope.CHAT, "Remote host no longer exists.", NoticeSeverity.ERROR)
                     return@launch
                 }
-                val auth = loadAuthForHost(host) ?: run {
-                    _statusMessage.value = "SSH key not found in vault."
+                val auth = hostProjectsCoordinator.loadAuthForHost(host) ?: run {
+                    noticeChannel.emit(NoticeScope.CHAT, "SSH key not found in vault.", NoticeSeverity.ERROR)
                     return@launch
                 }
                 if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
@@ -2408,7 +2327,7 @@ class AgyntViewModel internal constructor(
                         sessionId = null,
                         items = plan.retainedItems,
                     )
-                    runDetachedPrompt(
+                    detachedTurnCoordinator.runInteractiveDetachedTurn(
                         conversationId = activeId,
                         host = host,
                         auth = auth,
@@ -2426,7 +2345,7 @@ class AgyntViewModel internal constructor(
                     }
                     val resolvedCwd = (remoteTransport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
                     val sid = ctrl.startFreshSessionWithItems(resolvedCwd, currentTitle, plan.retainedItems)
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         conversationStore.getConversation(activeId)?.let { existing ->
                             conversationStore.upsertConversation(
                                 existing.copy(
@@ -2439,7 +2358,7 @@ class AgyntViewModel internal constructor(
                     }
                     ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
                 } catch (t: Throwable) {
-                    _statusMessage.value = t.message ?: "SSH session reset failed."
+                    noticeChannel.emit(NoticeScope.CHAT, t.message ?: "SSH session reset failed.", NoticeSeverity.ERROR)
                 }
             }
             return
@@ -2449,7 +2368,7 @@ class AgyntViewModel internal constructor(
             val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             viewModelScope.launch {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.replaceMessages(activeId, plan.retainedItems)
                     conversationStore.getConversation(activeId)?.let { existing ->
                         conversationStore.upsertConversation(
@@ -2460,7 +2379,7 @@ class AgyntViewModel internal constructor(
                 try {
                     val ctrl = ensureCloudController(activeId, projectName, agyVer, null)
                     val sid = ctrl.startFreshSessionWithItems(projectName ?: "default", currentTitle, plan.retainedItems)
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         conversationStore.getConversation(activeId)?.let { existing ->
                             conversationStore.upsertConversation(
                                 existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
@@ -2472,7 +2391,7 @@ class AgyntViewModel internal constructor(
                     } finally {
                         val updatedSid = ctrl.state.value.sessionId
                         if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
-                            withContext(Dispatchers.IO + NonCancellable) {
+                            withContext(ioDispatcher + NonCancellable) {
                                 conversationStore.getConversation(activeId)?.let { existing ->
                                     if (existing.acpSessionId != updatedSid) {
                                         conversationStore.upsertConversation(
@@ -2484,7 +2403,7 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 } catch (t: Throwable) {
-                    _statusMessage.value = t.message ?: "Cloud session reset failed."
+                    noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Cloud session reset failed.", NoticeSeverity.ERROR)
                 }
             }
             return
@@ -2492,7 +2411,7 @@ class AgyntViewModel internal constructor(
 
         viewModelScope.launch {
             localController.replaceTimelineItems(plan.retainedItems)
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 conversationStore.replaceMessages(activeId, plan.retainedItems)
                 conversationStore.getConversation(activeId)?.let { existing ->
                     conversationStore.upsertConversation(
@@ -2501,7 +2420,7 @@ class AgyntViewModel internal constructor(
                 }
             }
             try {
-                val resolvedSlug = resolveAvailablePersonaSlug(_activePersonaSlug.value)
+                val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(activePersonaSlug.value)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
                 val sid = ctrl.startFreshSessionWithItems(
                     cwd = AgyCliContract.GUEST_WORKSPACE,
@@ -2509,7 +2428,7 @@ class AgyntViewModel internal constructor(
                     retainedItems = plan.retainedItems,
                 )
                 applyPersonaDefaults(ctrl, resolvedSlug)
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.getConversation(activeId)?.let { existing ->
                         conversationStore.upsertConversation(
                             existing.copy(
@@ -2522,7 +2441,7 @@ class AgyntViewModel internal constructor(
                 }
                 ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
             } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Failed to re-seed local agy session."
+                noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Failed to re-seed local agy session.", NoticeSeverity.ERROR)
             }
         }
     }
@@ -2537,7 +2456,7 @@ class AgyntViewModel internal constructor(
         val currentWorkspace = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE
 
         viewModelScope.launch {
-            val newConvId = withContext(Dispatchers.IO) {
+            val newConvId = withContext(ioDispatcher) {
                 val existing = conversationStore.getConversation(activeId)
                 val idPrefix = when (existing?.mode ?: currentMode) {
                     ConversationRecord.MODE_PROJECT_SSH -> "pconv"
@@ -2580,14 +2499,14 @@ class AgyntViewModel internal constructor(
                 forkedId
             }
             openConversation(newConvId)
-            _statusMessage.value = "Forked to new chat."
+            noticeChannel.emit(NoticeScope.CHAT, "Forked to new chat.", NoticeSeverity.SUCCESS)
         }
     }
 
     fun saveMessageToMemory(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 workspaceManager.seedIfMissing()
                 val existing = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
@@ -2597,10 +2516,10 @@ class AgyntViewModel internal constructor(
                     timestampIso = ConversationStore.nowIso(),
                 )
                 workspaceManager.writeFile("MEMORY.md", updated)
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Saved to MEMORY.md"
+                mindMemoryCoordinator.setMemoryFiles(workspaceManager.listFiles())
+                noticeChannel.emit(NoticeScope.CHAT, "Saved to MEMORY.md", NoticeSeverity.SUCCESS)
             }.onFailure {
-                _statusMessage.value = it.message ?: "Could not save to MEMORY.md."
+                noticeChannel.emit(NoticeScope.CHAT, it.message ?: "Could not save to MEMORY.md.", NoticeSeverity.ERROR)
             }
         }
     }
@@ -2609,13 +2528,13 @@ class AgyntViewModel internal constructor(
         val clean = text.trim()
         if (clean.isEmpty()) return
         val resolvedTitle = title.trim().ifEmpty { MessageActionsHelper.deriveNoteTitle(clean) }
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             runCatching {
                 val created = workspaceManager.createNote(resolvedTitle, clean)
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Saved to ${created.relativePath}"
+                mindMemoryCoordinator.setMemoryFiles(workspaceManager.listFiles())
+                noticeChannel.emit(NoticeScope.CHAT, "Saved to ${created.relativePath}", NoticeSeverity.SUCCESS)
             }.onFailure {
-                _statusMessage.value = it.message ?: "Could not save note."
+                noticeChannel.emit(NoticeScope.CHAT, it.message ?: "Could not save note.", NoticeSeverity.ERROR)
             }
         }
     }
@@ -2628,7 +2547,7 @@ class AgyntViewModel internal constructor(
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
         viewModelScope.launch {
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) } ?: run {
+            val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) } ?: run {
                 preserveDraftOnFailure(conversationId, prompt, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "Remote host no longer exists.",
@@ -2641,7 +2560,7 @@ class AgyntViewModel internal constructor(
                 }
                 return@launch
             }
-            val auth = loadAuthForHost(host) ?: run {
+            val auth = hostProjectsCoordinator.loadAuthForHost(host) ?: run {
                 preserveDraftOnFailure(conversationId, prompt, attachments)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "SSH key not found in vault.",
@@ -2654,15 +2573,15 @@ class AgyntViewModel internal constructor(
                 }
                 return@launch
             }
-            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
+            val record = withContext(ioDispatcher) { conversationStore.getConversation(conversationId) }
             val existingItems = _sessionState.value.items
             val isFirstTurn = record?.acpSessionId.isNullOrBlank() &&
                 existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
-            val memoryEnabled = _projectMemoryEnabled.value
+            val memoryEnabled = projectMemoryEnabled.value
             val compiledBrief = if (isFirstTurn && memoryEnabled) {
-                withContext(Dispatchers.IO) {
-                    runCatching { workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value) }.getOrNull()
+                withContext(ioDispatcher) {
+                    runCatching { workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value) }.getOrNull()
                 }
             } else {
                 null
@@ -2680,7 +2599,15 @@ class AgyntViewModel internal constructor(
             }
 
             if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
-                runDetachedPrompt(conversationId, host, auth, workspace, record?.acpSessionId, prompt, wirePrompt)
+                detachedTurnCoordinator.runInteractiveDetachedTurn(
+                    conversationId = conversationId,
+                    host = host,
+                    auth = auth,
+                    workspace = workspace,
+                    existingSid = record?.acpSessionId,
+                    prompt = prompt,
+                    wirePrompt = wirePrompt,
+                )
                 return@launch
             }
 
@@ -2701,7 +2628,7 @@ class AgyntViewModel internal constructor(
                 } else {
                     ctrl.attachOrResume(targetSid, resolvedCwd)
                 }
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
                         if (existing.acpSessionId != sid || existing.workspacePath != resolvedCwd) {
                             conversationStore.upsertConversation(
@@ -2716,6 +2643,7 @@ class AgyntViewModel internal constructor(
                 }
                 if (_activeConversationId.value == conversationId) {
                     _activeWorkspacePath.value = resolvedCwd
+                    savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
                 }
                 ctrl.sendPrompt(
                     text = prompt,
@@ -2743,102 +2671,9 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun runDetachedPrompt(
-        conversationId: String,
-        host: RemoteHostRecord,
-        auth: SshAuthConfig,
-        workspace: String,
-        existingSid: String?,
-        prompt: String,
-        wirePrompt: String = prompt,
-    ) {
-        detachedJob?.cancel()
-        detachedConvId = conversationId
-        clearDraftAfterDispatch(conversationId, prompt)
-        val userItem = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(8)}", prompt)
-        val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
-        _sessionState.value = _sessionState.value.copy(
-            items = _sessionState.value.items + userItem,
-            status = "streaming",
-            errorMessage = null,
-        )
-        detachedJob = viewModelScope.launch {
-            var accum = ""
-            var sid = existingSid
-            runCatching {
-                sshClient.runDetachedServerTurn(
-                    host = host,
-                    auth = auth,
-                    workspacePath = workspace,
-                    acpSessionId = existingSid,
-                    prompt = wirePrompt,
-                    onSessionId = { sid = it },
-                    onTextDelta = { chunk ->
-                        accum += chunk
-                        val cur = _sessionState.value.items.filterNot { it.id == assistantId }
-                        _sessionState.value = _sessionState.value.copy(
-                            sessionId = sid,
-                            items = cur + TimelineItem.AssistantMessage(assistantId, accum),
-                        )
-                    },
-                )
-            }.onSuccess { res ->
-                val notice = if (res.exitCode != 0 && accum.isBlank()) {
-                    preserveDraftOnFailure(conversationId, prompt)
-                    val mapped = ChatErrorMapper.mapRecoveryError(
-                        rawMessage = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" },
-                        mode = ConversationRecord.MODE_PROJECT_SSH,
-                        hasDraft = true,
-                    )
-                    _chatRecoveryState.value = mapped
-                    listOf(
-                        TimelineItem.SystemNotice(
-                            id = "err_${UUID.randomUUID().toString().take(6)}",
-                            message = mapped.summary,
-                            isError = true,
-                            recoveryAction = "resend",
-                            failedPrompt = prompt,
-                            technicalDetail = mapped.technicalDetail,
-                        ),
-                    )
-                } else emptyList()
-                _sessionState.value = _sessionState.value.copy(
-                    sessionId = sid,
-                    items = _sessionState.value.items + notice,
-                    status = "idle",
-                )
-                if (preferences.autoDistillProjectSessions.value && accum.isNotBlank() && _activeConversationId.value == conversationId) {
-                    distillActiveSessionToDailyLog(silent = true)
-                }
-            }.onFailure { t ->
-                if (t is CancellationException) throw t
-                if (accum.isBlank()) {
-                    preserveDraftOnFailure(conversationId, prompt)
-                }
-                val mapped = ChatErrorMapper.mapRecoveryError(
-                    throwable = t,
-                    mode = ConversationRecord.MODE_PROJECT_SSH,
-                    hasDraft = accum.isBlank(),
-                )
-                _chatRecoveryState.value = mapped
-                _sessionState.value = _sessionState.value.copy(
-                    items = _sessionState.value.items + TimelineItem.SystemNotice(
-                        id = "err_${UUID.randomUUID().toString().take(6)}",
-                        message = mapped.summary,
-                        isError = true,
-                        recoveryAction = "resend",
-                        failedPrompt = prompt,
-                        technicalDetail = mapped.technicalDetail,
-                    ),
-                    status = "error",
-                )
-            }
-        }
-    }
-
     private fun isRemoteSessionBusy(): Boolean {
         val st = remoteController?.state?.value?.status
-        return st == "connecting" || st == "streaming" || st == "awaiting_approval" || detachedJob?.isActive == true
+        return st == "connecting" || st == "streaming" || st == "awaiting_approval" || detachedTurnCoordinator.isDetachedTurnActive()
     }
 
     internal fun ensureRemoteController(
@@ -2986,9 +2821,9 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             _isReconnecting.value = true
             _chatRecoveryState.value = null
-            val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(hostId) }
-            val auth = host?.let { loadAuthForHost(it) }
-            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(convId) }
+            val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
+            val auth = host?.let { hostProjectsCoordinator.loadAuthForHost(it) }
+            val record = withContext(ioDispatcher) { conversationStore.getConversation(convId) }
             if (host == null) {
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "Remote host no longer exists.",
@@ -3011,8 +2846,9 @@ class AgyntViewModel internal constructor(
                     val sid = ctrl.attachOrResume(record?.acpSessionId, resolvedCwd)
                     if (_activeConversationId.value == convId) {
                         _activeWorkspacePath.value = resolvedCwd
+                        savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
                     }
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         conversationStore.getConversation(convId)?.let { existing ->
                             conversationStore.upsertConversation(
                                 existing.copy(acpSessionId = sid, workspacePath = resolvedCwd, updatedAt = ConversationStore.nowIso()),
@@ -3035,135 +2871,21 @@ class AgyntViewModel internal constructor(
     }
 
     fun toggleAttachMode() {
-        _activeAttachMode.value = if (_activeAttachMode.value == RemoteAttachMode.ACP_DIRECT) {
+        val next = if (_activeAttachMode.value == RemoteAttachMode.ACP_DIRECT) {
             RemoteAttachMode.SERVER_DETACHED
         } else {
             RemoteAttachMode.ACP_DIRECT
         }
+        _activeAttachMode.value = next
+        savedStateHandle[STATE_ACTIVE_ATTACH_MODE] = next.storageValue
     }
 
-    fun fetchRemoteDiff() {
-        val hostId = _activeHostId.value ?: return
-        val workspace = _activeWorkspacePath.value ?: return
-        remoteDiffJob?.cancel()
-        _remoteDiffState.value = _remoteDiffState.value.copy(
-            isLoading = true,
-            errorMessage = null,
-        )
-        remoteDiffJob = viewModelScope.launch {
-            val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
-            val auth = host?.let { loadAuthForHost(it) }
-            if (host == null || auth == null) {
-                _remoteDiffState.value = _remoteDiffState.value.copy(
-                    isLoading = false,
-                    errorMessage = "Host or SSH key unavailable.",
-                )
-                return@launch
-            }
-            runCatching { remoteDiffFetcher(host, auth, workspace) }
-                .onSuccess { rawDiff ->
-                    val parsed = withContext(defaultDispatcher) {
-                        DiffParser.parseToState(rawDiff)
-                    }
-                    _remoteDiffState.value = DiffUiState(
-                        parsed = parsed,
-                        isLoading = false,
-                        errorMessage = null,
-                    )
-                }
-                .onFailure { t ->
-                    if (t is CancellationException) throw t
-                    _remoteDiffState.value = _remoteDiffState.value.copy(
-                        isLoading = false,
-                        errorMessage = if (t is MissingSshCredentialsException) {
-                            "Host or SSH key unavailable."
-                        } else {
-                            t.message
-                        },
-                    )
-                }
-        }
-    }
-
-    fun stageRemoteFile(relativePath: String) {
-        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
-            sshClient.stageFile(host, auth, workspace, relativePath)
-        }
-    }
-
-    fun unstageRemoteFile(relativePath: String) {
-        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
-            sshClient.unstageFile(host, auth, workspace, relativePath)
-        }
-    }
-
-    fun revertRemoteFile(relativePath: String) {
-        runRemoteGitFileAction(relativePath) { host, auth, workspace ->
-            sshClient.revertFile(host, auth, workspace, relativePath)
-        }
-    }
-
-    private fun runRemoteGitFileAction(
-        relativePath: String,
-        action: suspend (RemoteHostRecord, SshAuthConfig, String) -> Unit,
-    ) {
-        val hostId = _activeHostId.value ?: return
-        val workspace = _activeWorkspacePath.value ?: return
-        if (_remoteDiffActionBusyPath.value != null) return
-        _remoteDiffActionBusyPath.value = relativePath
-        _remoteDiffState.value = _remoteDiffState.value.copy(errorMessage = null)
-        viewModelScope.launch {
-            try {
-                val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
-                val auth = host?.let { loadAuthForHost(it) }
-                if (host == null || auth == null) {
-                    _remoteDiffState.value = _remoteDiffState.value.copy(
-                        errorMessage = "Host or SSH key unavailable.",
-                    )
-                    return@launch
-                }
-                runCatching {
-                    action(host, auth, workspace)
-                    remoteDiffFetcher(host, auth, workspace)
-                }.onSuccess { refreshedDiff ->
-                    val parsed = withContext(defaultDispatcher) {
-                        DiffParser.parseToState(refreshedDiff)
-                    }
-                    _remoteDiffState.value = DiffUiState(
-                        parsed = parsed,
-                        isLoading = false,
-                        errorMessage = null,
-                    )
-                }.onFailure { t ->
-                    if (t is CancellationException) throw t
-                    _remoteDiffState.value = _remoteDiffState.value.copy(
-                        errorMessage = t.message ?: "Git action failed.",
-                    )
-                }
-            } finally {
-                _remoteDiffActionBusyPath.value = null
-            }
-        }
-    }
-
-    fun fetchRemoteFiles(query: String) {
-        fetchRemoteFiles(query = query, forceRefresh = false)
-    }
-
-    fun fetchRemoteFiles(query: String, forceRefresh: Boolean) {
-        val hostId = _activeHostId.value ?: return
-        val workspace = _activeWorkspacePath.value ?: return
-        remoteFilesCacheController.query(
-            hostId = hostId,
-            workspacePath = workspace,
-            query = query,
-            forceRefresh = forceRefresh,
-        )
-    }
-
-    private fun clearRemoteFilesCacheForHost(hostId: String) {
-        remoteFilesCacheController.invalidateHost(hostId)
-    }
+    fun fetchRemoteDiff() = hostProjectsCoordinator.fetchRemoteDiff()
+    fun stageRemoteFile(relativePath: String) = hostProjectsCoordinator.stageRemoteFile(relativePath)
+    fun unstageRemoteFile(relativePath: String) = hostProjectsCoordinator.unstageRemoteFile(relativePath)
+    fun revertRemoteFile(relativePath: String) = hostProjectsCoordinator.revertRemoteFile(relativePath)
+    fun fetchRemoteFiles(query: String) = hostProjectsCoordinator.fetchRemoteFiles(query, forceRefresh = false)
+    fun fetchRemoteFiles(query: String, forceRefresh: Boolean) = hostProjectsCoordinator.fetchRemoteFiles(query, forceRefresh)
 
     private fun detachRemoteController(
         force: Boolean = true,
@@ -3191,7 +2913,7 @@ class AgyntViewModel internal constructor(
 
     fun cancelTurn() {
         actionGuardBroker.cancelAll()
-        detachedJob?.cancel()
+        detachedTurnCoordinator.cancelActiveTurn()
         viewModelScope.launch { currentController().cancelTurn() }
         if (voiceEngine.state.value.isActive && voiceEngine.state.value.phase == VoiceModePhase.PROCESSING) {
             wasStreamingForVoice = false
@@ -3205,7 +2927,7 @@ class AgyntViewModel internal constructor(
                 val ctrl = currentController()
                 if (ctrl.state.value.transportState !is TransportState.Connected) {
                     val activeId = _activeConversationId.value
-                    val record = if (activeId != null) withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) } else null
+                    val record = if (activeId != null) withContext(ioDispatcher) { conversationStore.getConversation(activeId) } else null
                     val cwd = if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
                         _activeWorkspacePath.value ?: "~"
                     } else AgyCliContract.GUEST_WORKSPACE
@@ -3213,7 +2935,7 @@ class AgyntViewModel internal constructor(
                 }
                 ctrl.setConfigOption(configId, value)
             } catch (t: Throwable) {
-                _statusMessage.value = ChatErrorMapper.mapConfigError(t)
+                noticeChannel.emit(NoticeScope.CHAT, ChatErrorMapper.mapConfigError(t), NoticeSeverity.ERROR)
             }
         }
     }
@@ -3249,7 +2971,7 @@ class AgyntViewModel internal constructor(
             conversationStore.deleteConversation(conversationId)
             attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
             if (_activeConversationId.value == conversationId) {
-                _activeConversationId.value = null
+                setActiveConversationState(conversationId = null)
                 _activeAttachments.value = emptyList()
             }
             refreshConversationLists()
@@ -3268,18 +2990,15 @@ class AgyntViewModel internal constructor(
     fun resolveActionGuard(requestId: String, decision: ActionGuardDecision) {
         actionGuardBroker.resolve(requestId, decision)
         if (decision == ActionGuardDecision.ALLOW_ALWAYS) {
-            viewModelScope.launch(Dispatchers.IO) { refreshPermissionRules() }
+            viewModelScope.launch(ioDispatcher) { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() }
         }
     }
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
 
-    // ── Persona Management ───────────────────────────────────────────────────
+    // ── Persona, Memory & Skills (Delegated) ─────────────────────────────────
 
-    suspend fun readPersonaInstructions(slug: String): String = withContext(ioDispatcher) {
-        runCatching { workspaceManager.readPersonaInstructions(slug) }.getOrDefault("")
-    }
-
+    suspend fun readPersonaInstructions(slug: String): String = mindMemoryCoordinator.readPersonaInstructions(slug)
     fun savePersona(
         existingPersonaId: String?,
         displayName: String,
@@ -3291,538 +3010,46 @@ class AgyntViewModel internal constructor(
         enabledToolGroups: Set<PhoneToolGroup>,
         instructions: String,
         switchAfterCreate: Boolean = false,
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val existing = existingPersonaId?.let { personaStore.getPersonaById(it) }
-                val existingSlugs = personaStore.listPersonas().map { it.slug }.toSet()
-                val resolvedSlug = if (existing != null) {
-                    existing.slug
-                } else {
-                    val requested = slugInput.trim()
-                    if (requested.isNotEmpty()) {
-                        val valid = PersonaSlugValidator.requireValid(requested)
-                        if (valid in existingSlugs) {
-                            throw IllegalArgumentException("A persona with slug '$valid' already exists.")
-                        }
-                        valid
-                    } else {
-                        PersonaSlugValidator.uniqueSlug(displayName, existingSlugs)
-                    }
-                }
-                val now = ConversationStore.nowIso()
-                val record = PersonaRecord(
-                    personaId = existing?.personaId ?: "persona_${UUID.randomUUID().toString().take(8)}",
-                    slug = resolvedSlug,
-                    displayName = displayName.trim().ifEmpty { resolvedSlug },
-                    description = description.trim(),
-                    iconKey = iconKey.ifBlank { PersonaRecord.ICON_AUTO_AWESOME },
-                    defaultModelId = defaultModelId?.trim()?.takeIf { it.isNotEmpty() },
-                    defaultThoughtLevel = defaultThoughtLevel?.trim()?.takeIf { it.isNotEmpty() },
-                    enabledToolGroups = enabledToolGroups,
-                    promptFilePath = "personas/$resolvedSlug.md",
-                    isBuiltin = existing?.isBuiltin ?: false,
-                    updatedAt = now,
-                    createdAt = existing?.createdAt ?: now,
-                )
-                val saved = personaStore.upsertPersona(record)
-                workspaceManager.writePersonaAndSyncAgent(saved, instructions)
-                refreshPersonasSync()
-                if (saved.slug == _activePersonaSlug.value) {
-                    app.activePersonaToolGroups = saved.enabledToolGroups
-                }
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = if (existing == null) {
-                    "Created persona \"${saved.displayName}\"."
-                } else {
-                    "Updated persona \"${saved.displayName}\"."
-                }
-                if (existing == null && switchAfterCreate) {
-                    withContext(Dispatchers.Main) {
-                        switchPersona(saved.slug)
-                    }
-                }
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Failed to save persona."
-            }
-        }
-    }
-
-    fun duplicatePersona(personaId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val source = personaStore.getPersonaById(personaId)
-                    ?: throw IllegalArgumentException("Persona not found.")
-                val sourceInstructions = workspaceManager.readPersonaInstructions(source.slug)
-                val duplicated = personaStore.duplicatePersona(personaId)
-                    ?: throw IllegalStateException("Could not duplicate persona.")
-                workspaceManager.writePersonaAndSyncAgent(duplicated, sourceInstructions)
-                refreshPersonasSync()
-                _statusMessage.value = "Duplicated as \"${duplicated.displayName}\"."
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Could not duplicate persona."
-            }
-        }
-    }
-
-    fun deletePersona(personaId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val target = personaStore.getPersonaById(personaId) ?: return@runCatching
-                personaStore.deletePersona(personaId)
-                workspaceManager.deletePersonaFiles(target.slug)
-                refreshPersonasSync()
-                if (_activePersonaSlug.value == target.slug) {
-                    withContext(Dispatchers.Main) {
-                        ensureLocalControllerForPersona(BuiltinPersonas.SLUG_AGYNT)
-                    }
-                }
-                _statusMessage.value = "Deleted persona \"${target.displayName}\"."
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Could not delete persona."
-            }
-        }
-    }
-
-    fun refreshPersonas() {
-        viewModelScope.launch(ioDispatcher) { refreshPersonasSync() }
-    }
-
-    private fun refreshPersonasSync() {
-        val list = runCatching { personaStore.listPersonas() }.getOrDefault(emptyList())
-        _personas.value = list
-        val currentSlug = _activePersonaSlug.value
-        val active = list.firstOrNull { it.slug == currentSlug }
-            ?: list.firstOrNull { it.isDefaultAgynt }
-        if (active != null) {
-            app.activePersonaToolGroups = active.enabledToolGroups
-        }
-    }
-
-    fun revokePermissionRule(ruleId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            permissionRuleStore.deleteRule(ruleId)
-            refreshPermissionRules()
-            _statusMessage.value = "Permission rule revoked."
-        }
-    }
-
-    fun refreshMemoryFiles() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _memoryFiles.value = runCatching { workspaceManager.listFiles() }.getOrDefault(emptyList())
-            val available = runCatching { workspaceManager.listSelectableBriefFiles() }.getOrDefault(emptyList())
-            _projectMemoryAvailableFiles.value = available
-            val selected = _projectMemorySelectedFiles.value.filter { path ->
-                available.any { it.relativePath == path }
-            }.toSet()
-            _projectMemoryBrief.value = runCatching {
-                workspaceManager.compileMemoryBrief(selected)
-            }.getOrElse {
-                CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false)
-            }
-        }
-    }
-
-    /**
-     * Distills the active Project Mode conversation on-device using the local `proot`
-     * runtime and appends a timestamped entry to `/root/agynt/daily/YYYY-MM-DD.md`.
-     * Any durable facts suggested for `MEMORY.md` are surfaced in `pendingMemoryFacts`
-     * for explicit user approval and are NEVER written silently.
-     */
-    fun distillActiveSessionToDailyLog(silent: Boolean = false) {
-        if (_isDistillingSession.value) return
-        val items = _sessionState.value.items
-        if (items.none { it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage }) {
-            if (!silent) {
-                _statusMessage.value = "Send at least one message before saving to daily memory."
-            }
-            return
-        }
-        val title = _sessionState.value.title
-        val mode = _activeConversationMode.value
-        val targetLabel = when (mode) {
-            ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud · ${_activeWorkspacePath.value ?: "default"}"
-            ConversationRecord.MODE_PROJECT_SSH -> {
-                val folder = _activeWorkspacePath.value?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
-                "${_activeHostLabel.value ?: "Remote"} · $folder"
-            }
-            else -> "On Device"
-        }
-
-        _isDistillingSession.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val prompt = SessionDistillationEngine.buildDistillationPrompt(
-                    title = title,
-                    targetLabel = targetLabel,
-                    items = items,
-                )
-                val execResult = runCatching {
-                    runtimeManager.runProotOneShot(
-                        command = SessionDistillationEngine.buildCommand(prompt),
-                        guestCwd = AgyCliContract.GUEST_WORKSPACE,
-                        timeoutMs = 120_000L,
-                    )
-                }.getOrNull()
-
-                val parsed = execResult
-                    ?.takeIf { !it.timedOut && it.stdout.isNotBlank() }
-                    ?.let { SessionDistillationEngine.parseDistillationOutput(it.stdout) }
-                    ?: SessionDistillationEngine.buildFallbackDistillation(title, items)
-
-                val dateStr = SessionDistillationEngine.todayDateStr()
-                val heading = SessionDistillationEngine.currentTimeHeading(title, targetLabel)
-                val entry = workspaceManager.appendDailyLog(
-                    dateStr = dateStr,
-                    heading = heading,
-                    bodyMarkdown = parsed.dailySummaryMarkdown,
-                )
-                _memoryFiles.value = workspaceManager.listFiles()
-
-                if (parsed.suggestedMemoryFacts.isNotEmpty()) {
-                    val existingPending = _pendingMemoryFacts.value
-                    val newFacts = parsed.suggestedMemoryFacts.map { factText ->
-                        PendingMemoryFact(
-                            id = "fact_${UUID.randomUUID().toString().take(8)}",
-                            text = factText,
-                            sourceTitle = title,
-                        )
-                    }
-                    _pendingMemoryFacts.value = existingPending + newFacts
-                }
-                if (!silent) {
-                    val factHint = if (parsed.suggestedMemoryFacts.isNotEmpty()) {
-                        " · ${parsed.suggestedMemoryFacts.size} suggested fact(s) to review"
-                    } else {
-                        ""
-                    }
-                    _statusMessage.value = "Saved session summary to ${entry.relativePath}$factHint"
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                if (!silent) {
-                    _statusMessage.value = t.message ?: "Could not distill session to daily log."
-                }
-            } finally {
-                _isDistillingSession.value = false
-            }
-        }
-    }
-
-    fun approvePendingMemoryFact(factId: String, editedText: String) {
-        val clean = editedText.trim()
-        _pendingMemoryFacts.value = _pendingMemoryFacts.value.filterNot { it.id == factId }
-        if (clean.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                workspaceManager.appendFactToMemory(clean)
-                _memoryFiles.value = workspaceManager.listFiles()
-                refreshProjectMemoryBrief()
-                _statusMessage.value = "Added to MEMORY.md"
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Could not append to MEMORY.md."
-            }
-        }
-    }
-
-    fun dismissPendingMemoryFact(factId: String) {
-        _pendingMemoryFacts.value = _pendingMemoryFacts.value.filterNot { it.id == factId }
-    }
-
-    fun dismissAllPendingMemoryFacts() {
-        _pendingMemoryFacts.value = emptyList()
-    }
-
-    suspend fun readMemoryFile(relativePath: String): String = withContext(ioDispatcher) {
-        runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
-    }
-
-    fun saveMemoryFile(relativePath: String, content: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                workspaceManager.writeFile(relativePath, content)
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Saved $relativePath"
-            }.onFailure { _statusMessage.value = it.message ?: "Save failed." }
-        }
-    }
-
-    fun createNote(title: String, content: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val created = workspaceManager.createNote(title, content)
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Created ${created.relativePath}"
-            }.onFailure { _statusMessage.value = it.message ?: "Could not create note." }
-        }
-    }
-
-    fun deleteMemoryFile(relativePath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                workspaceManager.deleteFile(relativePath)
-                _memoryFiles.value = workspaceManager.listFiles()
-                _statusMessage.value = "Deleted $relativePath"
-            }.onFailure { _statusMessage.value = it.message ?: "Could not delete file." }
-        }
-    }
-
-    fun searchMemory(query: String) {
-        keystrokeCoordinator.submitMemorySearch(query)
-    }
-
-    fun exportMemoryZip(uri: Uri) {
-        if (_memoryZipExporting.value) return
-        _memoryZipExporting.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                runCatching {
-                    val count = app.contentResolver.openOutputStream(uri)?.use { workspaceManager.exportZip(it) }
-                        ?: throw IllegalStateException("Could not open export destination.")
-                    _statusMessage.value = "Exported $count memory file(s)."
-                }.onFailure { _statusMessage.value = it.message ?: "Export failed." }
-            } finally {
-                _memoryZipExporting.value = false
-            }
-        }
-    }
-
-    fun importMemoryZip(uri: Uri) {
-        if (_memoryZipImporting.value) return
-        _memoryZipImporting.value = true
-        viewModelScope.launch(ioDispatcher) {
-            try {
-                runCatching {
-                    val result = app.contentResolver.openInputStream(uri)?.use { workspaceManager.importZipDetailed(it) }
-                        ?: throw IllegalStateException("Could not open selected zip file.")
-                    _memoryFiles.value = workspaceManager.listFiles()
-                    syncSkillsList()
-                    if (result.includesSoul) {
-                        val soulContent = runCatching { workspaceManager.readFile("SOUL.md") }.getOrNull()
-                        if (soulContent != null) {
-                            val agyntPersona = personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
-                                ?: BuiltinPersonas.defaults().first()
-                            runCatching { workspaceManager.writePersonaAndSyncAgent(agyntPersona, soulContent) }
-                        }
-                        app.syncPersonasToWorkspace()
-                        refreshPersonasSync()
-                        _backupSoulRestoreCount.value += 1
-                    }
-                    _statusMessage.value = "Imported ${result.fileCount} memory file(s)."
-                }.onFailure { _statusMessage.value = it.message ?: "Import failed." }
-            } finally {
-                _memoryZipImporting.value = false
-            }
-        }
-    }
-
-    fun completePersonalization() {
-        preferences.setPersonalizationCompleted(true)
-        _backupSoulRestoreCount.value = 0
-        _statusMessage.value = null
-    }
-
-    private var checkedReturningUserPersonalization = false
-
-    fun applyPersonalization(
-        assistantName: String,
-        tone: AssistantTone,
-        preserveRestoredSoul: Boolean = false,
-    ) {
-        viewModelScope.launch(ioDispatcher) {
-            val saved = if (preserveRestoredSoul) {
-                true
-            } else {
-                runCatching {
-                    val soulMarkdown = AssistantWorkspaceManager.buildSoulMarkdown(assistantName, tone)
-                    val cleanName = assistantName.trim().ifEmpty { "Agynt" }
-                    val existingAgynt = personaStore.getPersonaById("builtin_agynt")
-                        ?: personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
-                    if (existingAgynt != null) {
-                        val updatedAgynt = existingAgynt.copy(displayName = cleanName)
-                        personaStore.upsertPersona(updatedAgynt)
-                        workspaceManager.writePersonaAndSyncAgent(updatedAgynt, soulMarkdown)
-                        refreshPersonasSync()
-                    } else {
-                        workspaceManager.writeFile("SOUL.md", soulMarkdown)
-                    }
-                    _memoryFiles.value = workspaceManager.listFiles()
-                }.onFailure {
-                    _statusMessage.value = it.message ?: "Could not save SOUL.md."
-                }.isSuccess
-            }
-            if (saved) {
-                preferences.setPersonalizationCompleted(true)
-                _backupSoulRestoreCount.value = 0
-                _statusMessage.value = null
-            }
-        }
-    }
-
-    // ── Portable SKILL.md Manager ────────────────────────────────────────────
-
-    fun refreshSkills() {
-        viewModelScope.launch(ioDispatcher) {
-            syncSkillsList()
-        }
-    }
-
-    private fun syncSkillsList() {
-        val list = runCatching { workspaceManager.listSkills() }.getOrDefault(emptyList())
-        _skills.value = list
-        val enabledBySlug = list.filter { it.enabled }.associateBy { it.slug }
-        _stackedSkills.value = _stackedSkills.value.mapNotNull { enabledBySlug[it.slug] }
-    }
-
-    suspend fun readSkill(slug: String): String = withContext(ioDispatcher) {
-        runCatching { workspaceManager.readSkill(slug) }.getOrDefault("")
-    }
-
-    fun createSkill(name: String, description: String, instructions: String = "") {
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                val created = workspaceManager.createSkill(name, description, instructions)
-                syncSkillsList()
-                _statusMessage.value = "Created skill /${created.slug}"
-            }.onFailure { _statusMessage.value = it.message ?: "Could not create skill." }
-        }
-    }
-
-    fun saveSkill(slug: String, markdown: String) {
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                val saved = workspaceManager.saveSkill(slug, markdown)
-                syncSkillsList()
-                _statusMessage.value = "Saved skill /${saved.slug}"
-            }.onFailure { _statusMessage.value = it.message ?: "Could not save skill." }
-        }
-    }
-
-    fun setSkillEnabled(slug: String, enabled: Boolean) {
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                workspaceManager.setSkillEnabled(slug, enabled)
-                syncSkillsList()
-            }.onFailure { _statusMessage.value = it.message ?: "Could not update skill." }
-        }
-    }
-
-    fun deleteSkill(slug: String) {
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                workspaceManager.deleteSkill(slug)
-                syncSkillsList()
-                _statusMessage.value = "Deleted skill /$slug"
-            }.onFailure { _statusMessage.value = it.message ?: "Could not delete skill." }
-        }
-    }
-
-    fun importSkillMarkdown(markdown: String) {
-        viewModelScope.launch(ioDispatcher) {
-            _skillImporting.value = true
-            try {
-                val imported = workspaceManager.importSkillMarkdown(markdown)
-                syncSkillsList()
-                _statusMessage.value = "Imported skill /${imported.slug}"
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Skill import failed."
-            } finally {
-                _skillImporting.value = false
-            }
-        }
-    }
-
-    fun importSkillFile(uri: Uri) {
-        viewModelScope.launch(ioDispatcher) {
-            _skillImporting.value = true
-            val tempFile = java.io.File.createTempFile("agynt_skill_saf_", ".tmp", app.cacheDir)
-            try {
-                val displayName = queryUriDisplayName(uri)
-                val magic = ByteArray(4)
-                var magicLen = 0
-                var total = 0L
-                app.contentResolver.openInputStream(uri)?.use { input ->
-                    tempFile.outputStream().use { out ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > AssistantWorkspaceManager.MAX_ZIP_TOTAL_BYTES) {
-                                throw IOException("Selected file exceeds safety size limit (${AssistantWorkspaceManager.MAX_ZIP_TOTAL_BYTES / (1024 * 1024)} MiB).")
-                            }
-                            if (magicLen < 4) {
-                                val copyLen = minOf(4 - magicLen, n)
-                                System.arraycopy(buf, 0, magic, magicLen, copyLen)
-                                magicLen += copyLen
-                            }
-                            out.write(buf, 0, n)
-                        }
-                    }
-                } ?: throw IllegalStateException("Could not open selected skill file.")
-
-                val isZip = displayName?.endsWith(".zip", ignoreCase = true) == true ||
-                    (magicLen == 4 && SkillGitHubImporter.isZipMagic(magic))
-                if (isZip) {
-                    val imported = workspaceManager.importSkillZipFile(tempFile)
-                    syncSkillsList()
-                    _statusMessage.value = if (imported.size == 1) {
-                        "Imported skill /${imported.first().slug}"
-                    } else {
-                        "Imported ${imported.size} skills"
-                    }
-                } else {
-                    if (total > AssistantWorkspaceManager.MAX_FILE_BYTES) {
-                        throw IOException("SKILL.md exceeds 2 MiB size limit.")
-                    }
-                    val fallbackName = displayName?.removeSuffix(".md")?.removeSuffix(".markdown")
-                    val imported = workspaceManager.importSkillMarkdown(
-                        markdown = tempFile.readText(Charsets.UTF_8),
-                        fallbackName = fallbackName,
-                    )
-                    syncSkillsList()
-                    _statusMessage.value = "Imported skill /${imported.slug}"
-                }
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Skill file import failed."
-            } finally {
-                tempFile.delete()
-                _skillImporting.value = false
-            }
-        }
-    }
-
-    fun importSkillFromGitHub(url: String) {
-        viewModelScope.launch(ioDispatcher) {
-            _skillImporting.value = true
-            var downloadedFile: java.io.File? = null
-            try {
-                val downloaded = skillGitHubImporter.downloadToTempFile(url)
-                downloadedFile = downloaded.file
-                if (downloaded.isZip) {
-                    val imported = workspaceManager.importSkillZipFile(downloaded.file)
-                    syncSkillsList()
-                    _statusMessage.value = if (imported.size == 1) {
-                        "Imported skill /${imported.first().slug} from GitHub"
-                    } else {
-                        "Imported ${imported.size} skills from GitHub"
-                    }
-                } else {
-                    val imported = workspaceManager.importSkillMarkdown(
-                        markdown = downloaded.file.readText(Charsets.UTF_8),
-                        fallbackName = downloaded.suggestedName,
-                    )
-                    syncSkillsList()
-                    _statusMessage.value = "Imported skill /${imported.slug} from GitHub"
-                }
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "GitHub skill import failed."
-            } finally {
-                downloadedFile?.delete()
-                _skillImporting.value = false
-            }
-        }
-    }
+    ) = mindMemoryCoordinator.savePersona(
+        existingPersonaId,
+        displayName,
+        slugInput,
+        description,
+        iconKey,
+        defaultModelId,
+        defaultThoughtLevel,
+        enabledToolGroups,
+        instructions,
+        switchAfterCreate,
+    )
+    fun duplicatePersona(personaId: String) = mindMemoryCoordinator.duplicatePersona(personaId)
+    fun deletePersona(personaId: String) = mindMemoryCoordinator.deletePersona(personaId)
+    fun refreshPersonas() = mindMemoryCoordinator.refreshPersonas()
+    fun revokePermissionRule(ruleId: String) = mcpDiagnosticsCoordinator.revokePermissionRule(ruleId)
+    fun refreshMemoryFiles() = mindMemoryCoordinator.refreshMemoryFiles()
+    fun distillActiveSessionToDailyLog(silent: Boolean = false) = mindMemoryCoordinator.distillActiveSessionToDailyLog(silent)
+    fun approvePendingMemoryFact(factId: String, editedText: String) = mindMemoryCoordinator.approvePendingMemoryFact(factId, editedText)
+    fun dismissPendingMemoryFact(factId: String) = mindMemoryCoordinator.dismissPendingMemoryFact(factId)
+    fun dismissAllPendingMemoryFacts() = mindMemoryCoordinator.dismissAllPendingMemoryFacts()
+    suspend fun readMemoryFile(relativePath: String): String = mindMemoryCoordinator.readMemoryFile(relativePath)
+    fun saveMemoryFile(relativePath: String, content: String) = mindMemoryCoordinator.saveMemoryFile(relativePath, content)
+    fun createNote(title: String, content: String) = mindMemoryCoordinator.createNote(title, content)
+    fun deleteMemoryFile(relativePath: String) = mindMemoryCoordinator.deleteMemoryFile(relativePath)
+    fun searchMemory(query: String) = mindMemoryCoordinator.searchMemory(query)
+    fun exportMemoryZip(uri: Uri) = mindMemoryCoordinator.exportMemoryZip(uri)
+    fun importMemoryZip(uri: Uri) = mindMemoryCoordinator.importMemoryZip(uri)
+    fun completePersonalization() = mindMemoryCoordinator.completePersonalization()
+    fun applyPersonalization(assistantName: String, tone: AssistantTone, preserveRestoredSoul: Boolean = false) =
+        mindMemoryCoordinator.applyPersonalization(assistantName, tone, preserveRestoredSoul)
+    fun refreshSkills() = mindMemoryCoordinator.refreshSkills()
+    suspend fun readSkill(slug: String): String = mindMemoryCoordinator.readSkill(slug)
+    fun createSkill(name: String, description: String, instructions: String = "") = mindMemoryCoordinator.createSkill(name, description, instructions)
+    fun saveSkill(slug: String, markdown: String) = mindMemoryCoordinator.saveSkill(slug, markdown)
+    fun setSkillEnabled(slug: String, enabled: Boolean) = mindMemoryCoordinator.setSkillEnabled(slug, enabled)
+    fun deleteSkill(slug: String) = mindMemoryCoordinator.deleteSkill(slug)
+    fun importSkillMarkdown(markdown: String) = mindMemoryCoordinator.importSkillMarkdown(markdown)
+    fun importSkillFile(uri: Uri) = mindMemoryCoordinator.importSkillFile(uri)
+    fun importSkillFromGitHub(url: String) = mindMemoryCoordinator.importSkillFromGitHub(url)
 
     private fun queryUriDisplayName(uri: Uri): String? = runCatching {
         app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -3830,15 +3057,7 @@ class AgyntViewModel internal constructor(
         }
     }.getOrNull()
 
-    // ── Encrypted Full-Workspace Backup, WebDAV Sync & Snapshots ────────────
-
-    private fun sameWebDavOrigin(a: String, b: String): Boolean {
-        val urlA = a.trim().trimEnd('/').toHttpUrlOrNull() ?: return false
-        val urlB = b.trim().trimEnd('/').toHttpUrlOrNull() ?: return false
-        return urlA.scheme.equals(urlB.scheme, ignoreCase = true) &&
-            urlA.host.equals(urlB.host, ignoreCase = true) &&
-            urlA.port == urlB.port
-    }
+    // ── Encrypted Full-Workspace Backup, WebDAV Sync & Snapshots (Delegated) ─
 
     fun saveWebDavConfig(
         serverUrl: String,
@@ -3848,635 +3067,33 @@ class AgyntViewModel internal constructor(
         backupPassphrase: String?,
         autoSyncEnabled: Boolean,
         syncIntervalHours: Int,
-    ) {
-        viewModelScope.launch(ioDispatcher) {
-            runCatching {
-                // Explicit disconnect / forget when serverUrl is blank
-                if (serverUrl.isBlank()) {
-                    sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
-                    preferences.clearWebDavConfig()
-                    if (backupPassphrase != null) {
-                        if (backupPassphrase.isBlank()) {
-                            sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
-                        } else {
-                            sshKeyVault.storeKey(
-                                keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
-                                privateKeyPem = backupPassphrase,
-                            )
-                        }
-                    }
-                    BackupSyncScheduler.syncSchedule(app, preferences)
-                    _backupUiState.update {
-                        it.copy(
-                            webdavConnectionStatus = WebDavConnectionStatus.UNCONFIGURED,
-                            webdavConnectionMessage = null,
-                            webdavLastVerifiedAtMs = 0L,
-                        )
-                    }
-                    refreshBackupState()
-                    _backupUiState.update {
-                        it.copy(
-                            configSaveSequence = it.configSaveSequence + 1L,
-                            configSaveError = null,
-                        )
-                    }
-                    _statusMessage.value = "Disconnected WebDAV and forgot saved credentials."
-                    return@runCatching
-                }
-
-                val cleanUrl = WebDavClient.normalizeBaseUrl(serverUrl)
-                val existingPassphrase = loadSavedBackupPassphrase()
-                val forgetPassphrase = backupPassphrase != null && backupPassphrase.isBlank()
-                val effectivePassphrase = when {
-                    backupPassphrase == null -> existingPassphrase
-                    backupPassphrase.isBlank() -> null
-                    else -> backupPassphrase
-                }
-                if (autoSyncEnabled && effectivePassphrase.isNullOrBlank()) {
-                    throw IllegalArgumentException("Enter a backup passphrase to enable scheduled sync.")
-                }
-
-                val sameOrigin = sameWebDavOrigin(cleanUrl, preferences.webdavServerUrl.value)
-                val existingCreds = if (sameOrigin) loadWebDavCredentials() else null
-                val forgetPassword = password != null && password.isBlank()
-                val effectivePassword = when {
-                    password == null -> existingCreds?.password.orEmpty()
-                    password.isBlank() -> ""
-                    else -> password
-                }
-                val effectiveAutoSync = if (forgetPassword || forgetPassphrase || effectivePassword.isBlank()) {
-                    false
-                } else {
-                    autoSyncEnabled
-                }
-
-                preferences.setWebDavConfig(
-                    serverUrl = cleanUrl,
-                    remotePath = remotePath,
-                    autoSyncEnabled = effectiveAutoSync,
-                    syncIntervalHours = syncIntervalHours,
-                )
-
-                if (forgetPassword) {
-                    sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
-                } else if (username.isNotBlank() && effectivePassword.isNotBlank()) {
-                    val encoded = backupJson.encodeToString(
-                        WebDavCredentials(username = username.trim(), password = effectivePassword),
-                    )
-                    sshKeyVault.storeKey(
-                        keyRef = AgyntPreferences.WEBDAV_VAULT_KEY_REF,
-                        privateKeyPem = encoded,
-                    )
-                } else if (!sameOrigin) {
-                    sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)
-                }
-
-                if (forgetPassphrase) {
-                    sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
-                } else if (!backupPassphrase.isNullOrBlank()) {
-                    sshKeyVault.storeKey(
-                        keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
-                        privateKeyPem = backupPassphrase,
-                    )
-                }
-
-                BackupSyncScheduler.syncSchedule(app, preferences)
-                if (!sameOrigin || forgetPassword || password != null) {
-                    _backupUiState.update {
-                        it.copy(
-                            webdavConnectionStatus = WebDavConnectionStatus.CONFIGURED_UNTESTED,
-                            webdavConnectionMessage = null,
-                            webdavLastVerifiedAtMs = 0L,
-                        )
-                    }
-                }
-                refreshBackupState()
-                _backupUiState.update {
-                    it.copy(
-                        configSaveSequence = it.configSaveSequence + 1L,
-                        configSaveError = null,
-                    )
-                }
-                _statusMessage.value = when {
-                    forgetPassphrase -> "Forgot saved backup passphrase."
-                    forgetPassword -> "Forgot saved WebDAV password."
-                    else -> "WebDAV backup settings saved."
-                }
-            }.onFailure { err ->
-                val msg = err.message ?: "Could not save WebDAV settings."
-                _backupUiState.update {
-                    it.copy(
-                        configSaveSequence = it.configSaveSequence + 1L,
-                        configSaveError = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            }
-        }
-    }
-
-    fun testWebDavConnection(
-        serverUrl: String,
-        remotePath: String,
-        username: String,
-        password: String?,
-    ) {
-        viewModelScope.launch(ioDispatcher) {
-            _backupUiState.update {
-                it.copy(
-                    busy = true,
-                    busyLabel = "Testing WebDAV...",
-                    webdavConnectionStatus = WebDavConnectionStatus.CHECKING,
-                    webdavConnectionMessage = null,
-                )
-            }
-            try {
-                val sameOrigin = sameWebDavOrigin(serverUrl, preferences.webdavServerUrl.value)
-                val effectivePassword = password?.takeIf { it.isNotBlank() }
-                    ?: (if (sameOrigin) loadWebDavCredentials()?.password else null)
-                    ?: throw IllegalStateException("Enter your WebDAV password to test connection.")
-                val res = webDavClient.testConnection(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    username = username,
-                    password = effectivePassword,
-                )
-                res.onSuccess {
-                    val now = System.currentTimeMillis()
-                    _backupUiState.update {
-                        it.copy(
-                            webdavConnectionStatus = WebDavConnectionStatus.VERIFIED,
-                            webdavConnectionMessage = "WebDAV connection succeeded.",
-                            webdavLastVerifiedAtMs = now,
-                        )
-                    }
-                    _statusMessage.value = "WebDAV connection succeeded."
-                }.onFailure { err ->
-                    val msg = err.message ?: "WebDAV connection failed."
-                    _backupUiState.update {
-                        it.copy(
-                            webdavConnectionStatus = WebDavConnectionStatus.FAILED,
-                            webdavConnectionMessage = msg,
-                        )
-                    }
-                    _statusMessage.value = msg
-                }
-            } catch (t: Throwable) {
-                val msg = t.message ?: "WebDAV connection failed."
-                _backupUiState.update {
-                    it.copy(
-                        webdavConnectionStatus = WebDavConnectionStatus.FAILED,
-                        webdavConnectionMessage = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            } finally {
-                _backupUiState.update { it.copy(busy = false, busyLabel = null) }
-            }
-        }
-    }
-
-    fun backupNowToWebDav(passphraseOverride: String? = null) {
-        if (_backupUiState.value.busy) return
-        viewModelScope.launch(ioDispatcher) {
-            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Encrypting & uploading...")
-            try {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("Configure WebDAV server credentials first.")
-                val passphrase = passphraseOverride?.takeIf { it.isNotBlank() }
-                    ?: loadSavedBackupPassphrase()
-                    ?: throw IllegalStateException("Enter a backup passphrase.")
-
-                val (encrypted, stats) = backupManager.createEncryptedBackupBytes(passphrase)
-                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
-                val fileName = "agynt-backup-$stamp-$nonce${WebDavClient.BACKUP_EXTENSION}"
-                webDavClient.uploadBackup(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    fileName = fileName,
-                    data = encrypted,
-                    username = creds.username,
-                    password = creds.password,
-                )
-                preferences.markBackupSynced(System.currentTimeMillis())
-                refreshBackupState()
-                _statusMessage.value = "Encrypted backup uploaded ($fileName · ${stats.conversationCount} chats, ${stats.memoryFileCount} memory files)."
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "WebDAV backup failed."
-            } finally {
-                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
-            }
-        }
-    }
-
-    fun refreshRemoteBackups() {
-        viewModelScope.launch(ioDispatcher) {
-            _backupUiState.value = _backupUiState.value.copy(
-                remoteBackupsLoading = true,
-                remoteBackupsError = null,
-            )
-            runCatching {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("WebDAV credentials not configured.")
-                webDavClient.listBackups(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    username = creds.username,
-                    password = creds.password,
-                )
-            }.onSuccess { list ->
-                _backupUiState.value = _backupUiState.value.copy(
-                    remoteBackups = list,
-                    remoteBackupsLoading = false,
-                    remoteBackupsError = null,
-                )
-            }.onFailure { err ->
-                _backupUiState.value = _backupUiState.value.copy(
-                    remoteBackupsLoading = false,
-                    remoteBackupsError = err.message ?: "Could not list WebDAV backups.",
-                )
-            }
-        }
-    }
-
-    fun restoreFromWebDav(
-        entry: RemoteBackupEntry,
-        passphrase: String,
-        mode: RestoreMode,
-    ) {
-        if (_backupUiState.value.busy) return
-        viewModelScope.launch {
-            _backupUiState.value = _backupUiState.value.copy(
-                busy = true,
-                busyLabel = "Checking ${entry.name}...",
-                pendingSecurityReview = null,
-                lastSkippedSecurityNotice = null,
-            )
-            try {
-                val (bytes, effectivePass, diff) = withContext(ioDispatcher) {
-                    val serverUrl = preferences.webdavServerUrl.value
-                    val remotePath = preferences.webdavRemotePath.value
-                    val creds = loadWebDavCredentials()
-                        ?: throw IllegalStateException("WebDAV credentials not configured.")
-                    val pass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
-                    val downloaded = webDavClient.downloadBackup(
-                        serverUrl = serverUrl,
-                        remotePath = remotePath,
-                        fileName = entry.name,
-                        username = creds.username,
-                        password = creds.password,
-                    )
-                    val inspected = backupManager.inspectBackupSecurityDiff(downloaded, pass)
-                    Triple(downloaded, pass, inspected)
-                }
-                handleInspectedRestore(
-                    bytes = bytes,
-                    passphrase = effectivePass,
-                    mode = mode,
-                    sourceLabel = entry.name,
-                    diff = diff,
-                )
-            } catch (e: WrongPassphraseException) {
-                val msg = e.message ?: "Incorrect backup passphrase."
-                _backupUiState.update {
-                    it.copy(
-                        busy = false,
-                        busyLabel = null,
-                        restoreSequence = it.restoreSequence + 1L,
-                        restoreError = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            } catch (t: Throwable) {
-                val msg = t.message ?: "Restore failed."
-                _backupUiState.update {
-                    it.copy(
-                        busy = false,
-                        busyLabel = null,
-                        restoreSequence = it.restoreSequence + 1L,
-                        restoreError = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            }
-        }
-    }
-
-    fun exportEncryptedBackup(uri: Uri, passphrase: String) {
-        if (_backupUiState.value.busy) return
-        viewModelScope.launch(ioDispatcher) {
-            _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Encrypting archive...")
-            try {
-                val stats = app.contentResolver.openOutputStream(uri)?.use { out ->
-                    backupManager.exportEncryptedBackup(out, passphrase)
-                } ?: throw IllegalStateException("Could not open export destination.")
-                _statusMessage.value = "Exported encrypted backup (${stats.conversationCount} chats, ${stats.memoryFileCount} memory files)."
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Encrypted export failed."
-            } finally {
-                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
-            }
-        }
-    }
-
-    fun restoreFromLocalUri(
-        uri: Uri,
-        passphrase: String?,
-        mode: RestoreMode,
-    ) {
-        if (_backupUiState.value.busy) return
-        viewModelScope.launch {
-            _backupUiState.value = _backupUiState.value.copy(
-                busy = true,
-                busyLabel = "Checking backup...",
-                pendingSecurityReview = null,
-                lastSkippedSecurityNotice = null,
-            )
-            try {
-                val sourceName = queryUriDisplayName(uri) ?: "selected backup"
-                val (bytes, diff) = withContext(ioDispatcher) {
-                    val raw = app.contentResolver.openInputStream(uri)?.use { input ->
-                        backupManager.readBoundedBackupBytes(input)
-                    } ?: throw IllegalStateException("Could not open selected backup file.")
-                    val inspected = backupManager.inspectBackupSecurityDiff(raw, passphrase)
-                    raw to inspected
-                }
-                handleInspectedRestore(
-                    bytes = bytes,
-                    passphrase = passphrase,
-                    mode = mode,
-                    sourceLabel = sourceName,
-                    diff = diff,
-                )
-            } catch (e: WrongPassphraseException) {
-                val msg = e.message ?: "Incorrect backup passphrase."
-                _backupUiState.update {
-                    it.copy(
-                        busy = false,
-                        busyLabel = null,
-                        restoreSequence = it.restoreSequence + 1L,
-                        restoreError = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            } catch (t: Throwable) {
-                val msg = t.message ?: "Restore failed."
-                _backupUiState.update {
-                    it.copy(
-                        busy = false,
-                        busyLabel = null,
-                        restoreSequence = it.restoreSequence + 1L,
-                        restoreError = msg,
-                    )
-                }
-                _statusMessage.value = msg
-            }
-        }
-    }
-
+    ) = backupCoordinator.saveWebDavConfig(
+        serverUrl,
+        remotePath,
+        username,
+        password,
+        backupPassphrase,
+        autoSyncEnabled,
+        syncIntervalHours,
+    )
+    fun testWebDavConnection(serverUrl: String, remotePath: String, username: String, password: String?) =
+        backupCoordinator.testWebDavConnection(serverUrl, remotePath, username, password)
+    fun backupNowToWebDav(passphraseOverride: String? = null) = backupCoordinator.backupNowToWebDav(passphraseOverride)
+    fun refreshRemoteBackups() = backupCoordinator.refreshRemoteBackups()
+    fun restoreFromWebDav(entry: RemoteBackupEntry, passphrase: String, mode: RestoreMode) =
+        backupCoordinator.restoreFromWebDav(entry, passphrase, mode)
+    fun exportEncryptedBackup(uri: Uri, passphrase: String) = backupCoordinator.exportEncryptedBackup(uri, passphrase)
+    fun restoreFromLocalUri(uri: Uri, passphrase: String?, mode: RestoreMode) =
+        backupCoordinator.restoreFromLocalUri(uri, passphrase, mode)
     internal suspend fun handleInspectedRestore(
         bytes: ByteArray,
         passphrase: String?,
         mode: RestoreMode,
         sourceLabel: String,
         diff: BackupSecurityDiff,
-    ) {
-        if (diff.hasWidening) {
-            _backupUiState.value = _backupUiState.value.copy(
-                busy = false,
-                busyLabel = null,
-                pendingSecurityReview = RestoreSecurityReview(
-                    sourceLabel = sourceLabel,
-                    mode = mode,
-                    addedAllowRules = diff.addedAllowRules,
-                    addedToolGroups = diff.addedToolGroups,
-                    addedMcpServers = diff.addedMcpServers,
-                    onConfirmKeepLocal = {
-                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
-                        viewModelScope.launch {
-                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
-                                backupManager.restoreFromBytesWithReport(
-                                    rawBytes = bytes,
-                                    passphrase = passphrase,
-                                    mode = mode,
-                                    applySecurityWidening = false,
-                                )
-                            }
-                        }
-                    },
-                    onConfirmApplySecurity = {
-                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
-                        viewModelScope.launch {
-                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
-                                backupManager.restoreFromBytesWithReport(
-                                    rawBytes = bytes,
-                                    passphrase = passphrase,
-                                    mode = mode,
-                                    applySecurityWidening = true,
-                                )
-                            }
-                        }
-                    },
-                    onCancel = {
-                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
-                        _statusMessage.value = "Backup restore cancelled."
-                    },
-                ),
-            )
-            return
-        }
-        runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
-            backupManager.restoreFromBytesWithReport(
-                rawBytes = bytes,
-                passphrase = passphrase,
-                mode = mode,
-                applySecurityWidening = false,
-            )
-        }
-    }
-
-    fun rollbackToSnapshot(snapshotId: String) {
-        if (_backupUiState.value.busy) return
-        viewModelScope.launch {
-            runWorkspaceRestoreLocked("Rolling back snapshot...") {
-                RestoreWithSecurityReport(
-                    result = backupManager.rollbackToSnapshot(snapshotId),
-                    securityDiff = BackupSecurityDiff(),
-                )
-            }
-        }
-    }
-
-    fun dismissRestoredSshNotice() {
-        _backupUiState.value = _backupUiState.value.copy(hostsNeedingSshKeys = emptyList())
-    }
-
-    private suspend fun runWorkspaceRestoreLocked(
-        busyLabel: String,
-        action: () -> RestoreWithSecurityReport,
-    ) {
-        isRestoringWorkspace = true
-        _backupUiState.value = _backupUiState.value.copy(
-            busy = true,
-            busyLabel = busyLabel,
-            pendingSecurityReview = null,
-        )
-        try {
-            // Pause active sessions and flush/cancel queued DB writers before modifying live DB and workspace files.
-            idleReaper.cancel()
-            actionGuardBroker.cancelAll()
-            persistenceScheduler.cancelAllAndJoin()
-            detachRemoteController(force = true)
-            detachCloudController()
-            localController.disconnectPreservingView()
-            AgyntSessionService.stop(app)
-            _activeConversationId.value = null
-            _activeAttachments.value = emptyList()
-            _composerNotice.value = null
-            _stackedSkills.value = emptyList()
-            _activeDraft.value = ""
-            _runtimeAwake.value = false
-
-            val report = withContext(ioDispatcher) {
-                val restoreReport = action()
-                conversationStore.clearCaches()
-                restoreReport
-            }
-            val result = report.result
-            val securityDiff = report.securityDiff
-
-            // Reload all stores, sync personas/MCP/skills, prune orphaned staging files, and reschedule alarms.
-            withContext(ioDispatcher) {
-                if (result.restoredSoul) {
-                    if (result.isLegacyMemoryZip) {
-                        val soulContent = runCatching { workspaceManager.readFile("SOUL.md") }.getOrNull()
-                        if (soulContent != null) {
-                            val agyntPersona = personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT)
-                                ?: BuiltinPersonas.defaults().first()
-                            runCatching { workspaceManager.writePersonaAndSyncAgent(agyntPersona, soulContent) }
-                        }
-                    }
-                    _backupSoulRestoreCount.value += 1
-                }
-                app.syncPersonasToWorkspace()
-                app.syncMcpConfig()
-                refreshAllData()
-                refreshPersonasSync()
-                syncSkillsList()
-                refreshMcpServers()
-                attachmentStagingManager.cleanupUnreferencedFiles(conversationStore.listReferencedAttachmentPaths())
-                ReminderScheduler.rescheduleAllPending(app, reminderStore)
-                RoutineScheduler.rescheduleAllEnabled(app, routineStore)
-                BackupSyncScheduler.syncSchedule(app, preferences)
-                ntfySubscriber.syncWithPreferences()
-                refreshBackupState()
-            }
-
-            val skippedNotice = if (securityDiff.hasSkippedWidening) {
-                buildString {
-                    append("Kept local security settings (skipped ")
-                    val parts = mutableListOf<String>()
-                    if (securityDiff.skippedAllowRules.isNotEmpty()) {
-                        parts.add("${securityDiff.skippedAllowRules.size} auto-allow rule(s)")
-                    }
-                    if (securityDiff.skippedToolGroups.isNotEmpty()) {
-                        parts.add("${securityDiff.skippedToolGroups.size} tool group(s)")
-                    }
-                    if (securityDiff.skippedMcpServers.isNotEmpty()) {
-                        parts.add("${securityDiff.skippedMcpServers.size} external MCP server(s)")
-                    }
-                    append(parts.joinToString(", "))
-                    append(").")
-                }
-            } else {
-                null
-            }
-
-            _backupUiState.update {
-                it.copy(
-                    hostsNeedingSshKeys = result.hostsNeedingSshKeys,
-                    lastSkippedSecurityNotice = skippedNotice,
-                    restoreSequence = it.restoreSequence + 1L,
-                    restoreError = null,
-                )
-            }
-            val mcpNote = if (result.mcpServersNeedingCredentials.isNotEmpty()) {
-                " Re-enter secrets for MCP server(s): ${result.mcpServersNeedingCredentials.joinToString(", ")}."
-            } else {
-                ""
-            }
-            val securityNote = skippedNotice?.let { " $it" }.orEmpty()
-            _statusMessage.value = when {
-                result.isLegacyMemoryZip ->
-                    "Imported ${result.restoredMemoryFiles} memory file(s) from legacy archive (pre-restore snapshot saved)."
-                result.snapshotCreated == null ->
-                    "Rolled back workspace to pre-restore snapshot.$mcpNote"
-                else -> {
-                    val modeLabel = if (result.mode == RestoreMode.MERGE) "Merged" else "Restored"
-                    val chatCount = result.stats?.conversationCount ?: _conversations.value.size
-                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files).$securityNote$mcpNote"
-                }
-            }
-        } catch (e: WrongPassphraseException) {
-            val msg = e.message ?: "Incorrect backup passphrase."
-            _backupUiState.update { it.copy(restoreSequence = it.restoreSequence + 1L, restoreError = msg) }
-            _statusMessage.value = msg
-        } catch (t: Throwable) {
-            val msg = t.message ?: "Restore failed."
-            _backupUiState.update { it.copy(restoreSequence = it.restoreSequence + 1L, restoreError = msg) }
-            _statusMessage.value = msg
-        } finally {
-            isRestoringWorkspace = false
-            _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
-        }
-    }
-
-    private fun refreshBackupState() {
-        val summary = runCatching { backupManager.computeSummary() }.getOrDefault(_backupUiState.value.summary)
-        val snapshots = runCatching { backupManager.listSnapshots() }.getOrDefault(emptyList())
-        val creds = loadWebDavCredentials()
-        val hasPassphrase = !loadSavedBackupPassphrase().isNullOrBlank()
-        val url = preferences.webdavServerUrl.value
-        val username = creds?.username.orEmpty()
-        val hasPassword = !creds?.password.isNullOrBlank()
-        val configured = url.isNotBlank() && username.isNotBlank() && hasPassword
-        val prevStatus = _backupUiState.value.webdavConnectionStatus
-        val nextStatus = when {
-            !configured -> WebDavConnectionStatus.UNCONFIGURED
-            prevStatus == WebDavConnectionStatus.VERIFIED ||
-                prevStatus == WebDavConnectionStatus.FAILED ||
-                prevStatus == WebDavConnectionStatus.CHECKING -> prevStatus
-            else -> WebDavConnectionStatus.CONFIGURED_UNTESTED
-        }
-        _backupUiState.value = _backupUiState.value.copy(
-            summary = summary,
-            webdavServerUrl = url,
-            webdavRemotePath = preferences.webdavRemotePath.value,
-            webdavUsername = username,
-            hasWebdavPassword = hasPassword,
-            hasSavedPassphrase = hasPassphrase,
-            webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
-            webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
-            lastSyncedAtMs = preferences.lastBackupSyncedAtMs.value,
-            snapshots = snapshots,
-            webdavConnectionStatus = nextStatus,
-        )
-    }
-
-    private fun loadWebDavCredentials(): WebDavCredentials? = runCatching {
-        val raw = sshKeyVault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem ?: return null
-        backupJson.decodeFromString<WebDavCredentials>(raw)
-    }.getOrNull()
-
-    private fun loadSavedBackupPassphrase(): String? = runCatching {
-        sshKeyVault.loadKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)?.privateKeyPem
-            ?.takeIf { it.isNotBlank() }
-    }.getOrNull()
+    ) = backupCoordinator.handleInspectedRestore(bytes, passphrase, mode, sourceLabel, diff)
+    fun rollbackToSnapshot(snapshotId: String) = backupCoordinator.rollbackToSnapshot(snapshotId)
+    fun dismissRestoredSshNotice() = backupCoordinator.dismissRestoredSshNotice()
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
 
@@ -4493,336 +3110,23 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun sleepRuntimeNow() {
-        viewModelScope.launch {
-            idleReaper.cancel()
-            actionGuardBroker.cancelAll()
-            localController.disconnectPreservingView()
-            AgyntSessionService.stop(app)
-            _runtimeAwake.value = false
-            _mcpConfigDirty.value = false
-            _statusMessage.value = "Local runtime put to sleep."
-        }
-    }
+    // ── MCP Servers, Diagnostics & Maintenance (Delegated) ───────────────────
 
-    fun reloadRuntimeForMcp() {
-        viewModelScope.launch {
-            idleReaper.cancel()
-            actionGuardBroker.cancelAll()
-            localController.disconnectPreservingView()
-            AgyntSessionService.stop(app)
-            _runtimeAwake.value = false
-            _mcpConfigDirty.value = false
-            _statusMessage.value = "Runtime reloaded. Next turn will apply updated MCP servers."
-        }
-    }
-
-    suspend fun loadMcpServerSecret(serverId: String): StoredMcpSecret = withContext(ioDispatcher) {
-        val record = mcpServerStore.getServer(serverId) ?: return@withContext StoredMcpSecret()
-        val keyRef = record.vaultKeyRef ?: return@withContext StoredMcpSecret()
-        runCatching { mcpSecretVault.loadSecret(keyRef) }.getOrNull() ?: StoredMcpSecret()
-    }
-
-    fun saveMcpServer(draft: McpServerDraft) {
-        val cleanName = draft.name.trim()
-        if (cleanName.isEmpty()) {
-            _statusMessage.value = "Server name is required."
-            return
-        }
-        if (McpConfigRegistrar.isReservedServerName(cleanName)) {
-            _statusMessage.value = "'${McpConfigRegistrar.SERVER_NAME}' is reserved for built-in Phone Tools."
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val existing = draft.serverId?.let { mcpServerStore.getServer(it) }
-                val conflicting = mcpServerStore.getServerByName(cleanName)
-                if (conflicting != null && conflicting.serverId != existing?.serverId) {
-                    _statusMessage.value = "An MCP server named '$cleanName' already exists."
-                    return@runCatching
-                }
-
-                val now = ConversationStore.nowIso()
-                val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
-                val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
-
-                val cleanedHeaders = draft.headers
-                    .mapKeys { it.key.trim() }
-                    .filterKeys { it.isNotEmpty() }
-                val cleanedEnv = draft.env
-                    .mapKeys { it.key.trim() }
-                    .filterKeys { it.isNotEmpty() }
-                val cleanBearer = draft.bearerToken.trim().ifEmpty { null }
-
-                val secret = StoredMcpSecret(
-                    bearerToken = if (draft.transport == McpTransport.STDIO) null else cleanBearer,
-                    headers = if (draft.transport == McpTransport.STDIO) emptyMap() else cleanedHeaders,
-                    env = if (draft.transport == McpTransport.STDIO) cleanedEnv else emptyMap(),
-                )
-                val storedVaultRef = if (secret.isEmpty()) {
-                    mcpSecretVault.deleteSecret(vaultKeyRef)
-                    null
-                } else {
-                    mcpSecretVault.storeSecret(vaultKeyRef, secret)
-                    vaultKeyRef
-                }
-
-                val testResult = draft.lastTestResult
-                val record = McpServerRecord(
-                    serverId = serverId,
-                    name = cleanName,
-                    transport = draft.transport,
-                    endpointUrl = if (draft.transport == McpTransport.STDIO) null else draft.endpointUrl.trim(),
-                    command = if (draft.transport == McpTransport.STDIO) draft.command.trim() else null,
-                    args = if (draft.transport == McpTransport.STDIO) draft.args else emptyList(),
-                    headerKeys = if (draft.transport == McpTransport.STDIO) emptyList() else cleanedHeaders.keys.toList(),
-                    envKeys = if (draft.transport == McpTransport.STDIO) cleanedEnv.keys.toList() else emptyList(),
-                    vaultKeyRef = storedVaultRef,
-                    enabled = draft.enabled,
-                    lastTestStatus = when {
-                        testResult != null -> if (testResult.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR
-                        else -> existing?.lastTestStatus
-                    },
-                    lastTestMessage = testResult?.message ?: existing?.lastTestMessage,
-                    toolCount = if (testResult != null) testResult.toolCount else existing?.toolCount,
-                    lastTestedAt = if (testResult != null) now else existing?.lastTestedAt,
-                    createdAt = existing?.createdAt ?: now,
-                    updatedAt = now,
-                )
-
-                val removedNames = if (existing != null && !existing.name.equals(cleanName, ignoreCase = true)) {
-                    setOf(existing.name)
-                } else {
-                    emptySet()
-                }
-                mcpServerStore.upsertServer(record)
-                app.syncMcpConfig(removedNames = removedNames)
-                refreshMcpServers()
-                if (_runtimeAwake.value) {
-                    _mcpConfigDirty.value = true
-                }
-                _statusMessage.value = if (existing == null) "Added MCP server '$cleanName'." else "Updated MCP server '$cleanName'."
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Could not save MCP server."
-            }
-        }
-    }
-
-    fun toggleMcpServerEnabled(serverId: String, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = mcpServerStore.getServer(serverId) ?: return@launch
-            mcpServerStore.setEnabled(serverId, enabled)
-            app.syncMcpConfig()
-            refreshMcpServers()
-            if (_runtimeAwake.value) {
-                _mcpConfigDirty.value = true
-            }
-            _statusMessage.value = if (enabled) {
-                "Enabled '${existing.name}'."
-            } else {
-                "Disabled '${existing.name}'."
-            }
-        }
-    }
-
-    fun deleteMcpServer(serverId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = mcpServerStore.getServer(serverId) ?: return@launch
-            existing.vaultKeyRef?.let { mcpSecretVault.deleteSecret(it) }
-            mcpServerStore.deleteServer(serverId)
-            app.syncMcpConfig(removedNames = setOf(existing.name))
-            refreshMcpServers()
-            if (_runtimeAwake.value) {
-                _mcpConfigDirty.value = true
-            }
-            _statusMessage.value = "Removed MCP server '${existing.name}'."
-        }
-    }
-
-    fun testMcpServerConnection(draft: McpServerDraft) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _mcpTestInProgress.value = true
-            _mcpTestResult.value = null
-            val config = ManagedMcpServerConfig(
-                name = draft.name.trim().ifEmpty { "test" },
-                transport = draft.transport,
-                enabled = true,
-                endpointUrl = draft.endpointUrl.trim().ifEmpty { null },
-                command = draft.command.trim().ifEmpty { null },
-                args = draft.args,
-                bearerToken = draft.bearerToken.trim().ifEmpty { null },
-                headers = draft.headers,
-                env = draft.env,
-            )
-            val result = mcpConnectionTester.test(config)
-            _mcpTestResult.value = result
-            _mcpTestInProgress.value = false
-
-            val existingId = draft.serverId
-            if (existingId != null && mcpServerStore.getServer(existingId) != null) {
-                mcpServerStore.updateTestResult(
-                    serverId = existingId,
-                    status = if (result.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR,
-                    message = result.message,
-                    toolCount = result.toolCount,
-                )
-                refreshMcpServers()
-            }
-        }
-    }
-
-    fun clearMcpTestResult() {
-        _mcpTestResult.value = null
-    }
-
-    fun importMcpServers(parsedServers: List<ParsedMcpServer>) {
-        if (parsedServers.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            var importedCount = 0
-            val now = ConversationStore.nowIso()
-            for (parsed in parsedServers) {
-                val cleanName = parsed.name.trim()
-                if (cleanName.isEmpty() || McpConfigRegistrar.isReservedServerName(cleanName)) continue
-                val existing = mcpServerStore.getServerByName(cleanName)
-                val serverId = existing?.serverId ?: "mcp_${UUID.randomUUID().toString().take(8)}"
-                val vaultKeyRef = existing?.vaultKeyRef ?: "mcp_vault_$serverId"
-
-                val secret = StoredMcpSecret(
-                    bearerToken = if (parsed.transport == McpTransport.STDIO) null else parsed.bearerToken,
-                    headers = if (parsed.transport == McpTransport.STDIO) emptyMap() else parsed.headers,
-                    env = if (parsed.transport == McpTransport.STDIO) parsed.env else emptyMap(),
-                )
-                val storedVaultRef = if (secret.isEmpty()) {
-                    mcpSecretVault.deleteSecret(vaultKeyRef)
-                    null
-                } else {
-                    mcpSecretVault.storeSecret(vaultKeyRef, secret)
-                    vaultKeyRef
-                }
-
-                val record = McpServerRecord(
-                    serverId = serverId,
-                    name = cleanName,
-                    transport = parsed.transport,
-                    endpointUrl = parsed.endpointUrl,
-                    command = parsed.command,
-                    args = parsed.args,
-                    headerKeys = parsed.headers.keys.toList(),
-                    envKeys = parsed.env.keys.toList(),
-                    vaultKeyRef = storedVaultRef,
-                    enabled = existing?.enabled ?: true,
-                    lastTestStatus = existing?.lastTestStatus,
-                    lastTestMessage = existing?.lastTestMessage,
-                    toolCount = existing?.toolCount,
-                    lastTestedAt = existing?.lastTestedAt,
-                    createdAt = existing?.createdAt ?: now,
-                    updatedAt = now,
-                )
-                mcpServerStore.upsertServer(record)
-                importedCount++
-            }
-            app.syncMcpConfig()
-            refreshMcpServers()
-            if (importedCount > 0 && _runtimeAwake.value) {
-                _mcpConfigDirty.value = true
-            }
-            _statusMessage.value = "Imported $importedCount MCP server(s) with Keystore-encrypted credentials."
-        }
-    }
-
-    fun refreshStorageUsageIfNeeded(force: Boolean = false) {
-        if (!force && storageRefreshJob?.isActive == true) return
-        if (force) {
-            storageRefreshJob?.cancel()
-        }
-        storageRefreshJob = viewModelScope.launch(ioDispatcher) {
-            runtimeManager.refreshStorageUsage(force = force)
-        }
-    }
-
-    fun updateAgyCli() {
-        if (_updatingAgyCli.value) return
-        _updatingAgyCli.value = true
-        viewModelScope.launch {
-            try {
-                _statusMessage.value = "Updating Antigravity CLI..."
-                localController.disconnectPreservingView()
-                val res = runtimeManager.updateAgyCli()
-                refreshStorageUsageIfNeeded(force = true)
-                _statusMessage.value = if (res.exitCode == 0) "Antigravity CLI updated." else "Update exited ${res.exitCode}."
-            } finally {
-                _updatingAgyCli.value = false
-            }
-        }
-    }
-
-    fun pruneOldBackups() {
-        if (_pruningBackups.value) return
-        _pruningBackups.value = true
-        viewModelScope.launch {
-            try {
-                val removed = runtimeManager.pruneOldBackups()
-                refreshStorageUsageIfNeeded(force = true)
-                _statusMessage.value = "Pruned $removed old backup file(s)."
-            } finally {
-                _pruningBackups.value = false
-            }
-        }
-    }
-
-    fun runSystemDoctor() {
-        if (_doctorRunning.value) return
-        doctorJob?.cancel()
-        doctorJob = viewModelScope.launch {
-            _doctorRunning.value = true
-            try {
-                app.mcpInitJob.join()
-                _doctorReport.value = systemDoctor.runChecks()
-            } finally {
-                _doctorRunning.value = false
-            }
-        }
-    }
-
-    fun buildRedactedDiagnosticsBundle(): String {
-        val bState = bootstrapState.value
-        val sState = sessionState.value
-        val agyVer = (bState as? BootstrapState.Ready)?.agyVersion ?: _doctorReport.value?.agyVersion
-        val stateSummary = when (bState) {
-            is BootstrapState.Ready -> "Ready (agy ${bState.agyVersion})"
-            is BootstrapState.Failed -> "Failed at ${bState.step}: ${bState.message}"
-            is BootstrapState.AwaitingConsent -> if (bState.isPartialInstall) "AwaitingConsent (partial)" else "AwaitingConsent (fresh)"
-            else -> bState::class.java.simpleName
-        }
-        return SystemDoctor.buildRedactedBundle(
-            report = _doctorReport.value,
-            bootstrapStateSummary = stateSummary,
-            agyVersion = agyVer,
-            acpServerVersion = sState.agyServerVersion,
-            stderrTail = sState.stderrTail,
-            bootstrapLogs = bootstrapLogs.value,
-            appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-            deviceSummary = "Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}, ABIs: ${Build.SUPPORTED_ABIS.joinToString()})",
-        )
-    }
-
-    fun compactConversations() {
-        if (_compactingConversations.value) return
-        _compactingConversations.value = true
-        viewModelScope.launch {
-            try {
-                val res = runCatching { runtimeManager.compactConversations() }
-                res.onSuccess {
-                    refreshStorageUsageIfNeeded(force = true)
-                    _statusMessage.value = if (it.exitCode == 0) "Conversations compacted." else "Compaction exited ${it.exitCode}."
-                }.onFailure { err ->
-                    _statusMessage.value = "Compaction failed: ${err.message ?: "unknown error"}"
-                }
-            } finally {
-                _compactingConversations.value = false
-            }
-        }
-    }
+    fun sleepRuntimeNow() = mcpDiagnosticsCoordinator.sleepRuntimeNow()
+    fun reloadRuntimeForMcp() = mcpDiagnosticsCoordinator.reloadRuntimeForMcp()
+    suspend fun loadMcpServerSecret(serverId: String): StoredMcpSecret = mcpDiagnosticsCoordinator.loadMcpServerSecret(serverId)
+    fun saveMcpServer(draft: McpServerDraft) = mcpDiagnosticsCoordinator.saveMcpServer(draft)
+    fun toggleMcpServerEnabled(serverId: String, enabled: Boolean) = mcpDiagnosticsCoordinator.toggleMcpServerEnabled(serverId, enabled)
+    fun deleteMcpServer(serverId: String) = mcpDiagnosticsCoordinator.deleteMcpServer(serverId)
+    fun testMcpServerConnection(draft: McpServerDraft) = mcpDiagnosticsCoordinator.testMcpServerConnection(draft)
+    fun clearMcpTestResult() = mcpDiagnosticsCoordinator.clearMcpTestResult()
+    fun importMcpServers(parsedServers: List<ParsedMcpServer>) = mcpDiagnosticsCoordinator.importMcpServers(parsedServers)
+    fun refreshStorageUsageIfNeeded(force: Boolean = false) = mcpDiagnosticsCoordinator.refreshStorageUsageIfNeeded(force)
+    fun updateAgyCli() = mcpDiagnosticsCoordinator.updateAgyCli()
+    fun pruneOldBackups() = mcpDiagnosticsCoordinator.pruneOldBackups()
+    fun runSystemDoctor() = mcpDiagnosticsCoordinator.runSystemDoctor()
+    fun buildRedactedDiagnosticsBundle(): String = mcpDiagnosticsCoordinator.buildRedactedDiagnosticsBundle()
+    fun compactConversations() = mcpDiagnosticsCoordinator.compactConversations()
 
     fun signOut() {
         viewModelScope.launch {
@@ -4831,55 +3135,31 @@ class AgyntViewModel internal constructor(
             detachRemoteController(force = true)
             AgyntSessionService.stop(app)
             localController.closeSession()
-            _activeConversationId.value = null
+            setActiveConversationState(conversationId = null)
             authFlow.cancel()
             runtimeManager.signOut()
         }
     }
 
-    fun clearStatusMessage() { _statusMessage.value = null }
+    fun clearStatusMessage() = noticeChannel.clearLegacyStatus()
 
     val hasPromptedNotifications: Boolean
         get() = preferences.hasPromptedNotifications
 
     fun markNotificationsPrompted() = preferences.markNotificationsPrompted()
 
-    private suspend fun resolveDraftAuth(
-        draft: HostDraftRequest,
-        existingHost: RemoteHostRecord? = null,
-    ): SshAuthConfig? = withContext(Dispatchers.IO) {
-        val matchingHost = existingHost?.takeIf { it.authType == draft.authType }
-        when (draft.authType) {
-            RemoteHostRecord.AUTH_TAILSCALE_SSH -> SshAuthConfig.TailscaleSsh
-            RemoteHostRecord.AUTH_ED25519_GENERATED ->
-                draft.generatedKeypair?.let { SshAuthConfig.KeyAuth(it.privateKeyPem) }
-                    ?: matchingHost?.let { loadAuthForHost(it) }
-            RemoteHostRecord.AUTH_IMPORTED_KEY ->
-                draft.importedPrivateKeyPem?.let { SshAuthConfig.KeyAuth(it, draft.importedPassphrase) }
-                    ?: matchingHost?.let { loadAuthForHost(it) }
-            else -> null
-        }
-    }
-
-    private suspend fun loadAuthForHost(host: RemoteHostRecord): SshAuthConfig? = withContext(ioDispatcher) {
-        if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) return@withContext SshAuthConfig.TailscaleSsh
-        val ref = host.vaultKeyRef ?: return@withContext null
-        val cred = sshKeyVault.loadKey(ref) ?: return@withContext null
-        SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
-    }
-
     private fun sendCloudPrompt(conversationId: String, prompt: String) {
         val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
         viewModelScope.launch {
-            val record = withContext(Dispatchers.IO) { conversationStore.getConversation(conversationId) }
+            val record = withContext(ioDispatcher) { conversationStore.getConversation(conversationId) }
             val existingItems = _sessionState.value.items
             val isFirstTurn = record?.acpSessionId.isNullOrBlank() &&
                 existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
-            val memoryEnabled = _projectMemoryEnabled.value
+            val memoryEnabled = projectMemoryEnabled.value
             val compiledBrief = if (isFirstTurn && memoryEnabled) {
-                withContext(Dispatchers.IO) {
-                    runCatching { workspaceManager.compileMemoryBrief(_projectMemorySelectedFiles.value) }.getOrNull()
+                withContext(ioDispatcher) {
+                    runCatching { workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value) }.getOrNull()
                 }
             } else {
                 null
@@ -4909,7 +3189,7 @@ class AgyntViewModel internal constructor(
                 } else {
                     ctrl.attachOrResume(targetSid, projectName ?: "default")
                 }
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
                         if (existing.acpSessionId != sid) {
                             conversationStore.upsertConversation(existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()))
@@ -4923,7 +3203,7 @@ class AgyntViewModel internal constructor(
                 } finally {
                     val updatedSid = ctrl.state.value.sessionId
                     if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
-                        withContext(Dispatchers.IO + NonCancellable) {
+                        withContext(ioDispatcher + NonCancellable) {
                             conversationStore.getConversation(conversationId)?.let { existing ->
                                 if (existing.acpSessionId != updatedSid) {
                                     conversationStore.upsertConversation(
@@ -5024,7 +3304,7 @@ class AgyntViewModel internal constructor(
     ) {
         _voiceRecoveryBanner.value = null
         if (isolateLocalSession) {
-            _currentTab.value = AgyntTab.CHAT
+            setCurrentTabState(AgyntTab.CHAT)
             val alreadyInIsolatedLocal = _activeConversationId.value != null &&
                 _activeConversationId.value == isolatedVoiceConversationId &&
                 _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
@@ -5035,7 +3315,7 @@ class AgyntViewModel internal constructor(
             voiceEngine.setSessionScope(VoiceSessionScope.LOCAL_ISOLATED, "Local Voice · Isolated")
         } else {
             if (_activeConversationId.value == null) {
-                _currentTab.value = AgyntTab.CHAT
+                setCurrentTabState(AgyntTab.CHAT)
                 startNewConversation()
             }
             val (scope, label) = resolveVoiceSessionScope()
@@ -5197,12 +3477,12 @@ class AgyntViewModel internal constructor(
     internal fun voiceEngineForTesting(): AndroidVoiceEngine = voiceEngine
 
     private fun handleDictationPartial(partial: String) {
-        _activeDraft.value = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial)
+        setActiveDraftState(VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial))
     }
 
     private fun handleDictationFinal(finalText: String) {
         val merged = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, finalText)
-        _activeDraft.value = merged
+        setActiveDraftState(merged)
         dictationBaseDraft = merged
         val activeId = _activeConversationId.value ?: return
         keystrokeCoordinator.saveDraftNow(activeId, merged, _activeAttachments.value)
@@ -5273,232 +3553,24 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun saveRoutine(draft: RoutineDraft) {
-        val cleanTitle = draft.title.trim().ifEmpty {
-            _statusMessage.value = "Enter a routine title."
-            return
-        }
-        val cleanPrompt = draft.prompt.trim().ifEmpty {
-            _statusMessage.value = "Enter instructions for this routine."
-            return
-        }
-        val cleanSchedule = draft.schedule.trim()
-        val validationError = RoutineSchedule.validate(cleanSchedule)
-        if (validationError != null) {
-            _statusMessage.value = validationError
-            return
-        }
-        val cleanProjectId = if (draft.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
-            draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-                _statusMessage.value = "Select a pinned SSH project for remote routines."
-                return
-            }
-        } else {
-            null
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val existing = draft.routineId?.let { routineStore.getRoutine(it) }
-                val rec = RoutineRecord(
-                    routineId = existing?.routineId ?: "rt_${UUID.randomUUID().toString().take(8)}",
-                    title = cleanTitle,
-                    prompt = cleanPrompt,
-                    targetMode = draft.targetMode,
-                    projectId = cleanProjectId,
-                    cronOrSchedule = cleanSchedule,
-                    enabled = existing?.enabled ?: true,
-                    requireWifi = draft.requireWifi,
-                    requireCharging = draft.requireCharging,
-                    silentUnlessNotable = draft.silentUnlessNotable,
-                    lastRunAt = existing?.lastRunAt,
-                    lastStatus = existing?.lastStatus,
-                    lastSummary = existing?.lastSummary,
-                    lastConversationId = existing?.lastConversationId,
-                    createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
-                )
-                routineStore.upsertRoutine(rec)
-                if (rec.enabled) {
-                    RoutineScheduler.scheduleRoutine(app, rec)
-                } else {
-                    RoutineScheduler.cancelRoutine(app, rec.routineId)
-                }
-                refreshRoutineData()
-                _statusMessage.value = if (existing != null) "Updated \"$cleanTitle\"." else "Scheduled \"$cleanTitle\"."
-            }.onFailure { t ->
-                _statusMessage.value = t.message ?: "Could not save routine."
-            }
-        }
-    }
-
-    fun loadRoutineRuns(routineId: String) {
-        if (activeHistoryRoutineId != routineId) {
-            _activeRoutineRuns.value = emptyList()
-        }
-        activeHistoryRoutineId = routineId
-        viewModelScope.launch(Dispatchers.IO) {
-            val runs = routineStore.listRoutineRuns(routineId)
-            if (activeHistoryRoutineId == routineId) {
-                _activeRoutineRuns.value = runs
-            }
-        }
-    }
-
-    fun clearRoutineRunsHistory() {
-        activeHistoryRoutineId = null
-        _activeRoutineRuns.value = emptyList()
-    }
-
-    fun toggleRoutineEnabled(routineId: String, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.setRoutineEnabled(routineId, enabled)
-            val rec = routineStore.getRoutine(routineId)
-            if (rec != null) {
-                if (enabled) RoutineScheduler.scheduleRoutine(app, rec)
-                else RoutineScheduler.cancelRoutine(app, routineId)
-            }
-            refreshRoutineData()
-        }
-    }
-
-    fun deleteRoutine(routineId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            RoutineScheduler.cancelRoutine(app, routineId)
-            routineStore.deleteRoutine(routineId)
-            refreshRoutineData()
-        }
-    }
-
-    fun runRoutineNow(routineId: String) {
-        _runningRoutineIds.value = _runningRoutineIds.value + routineId
-        val title = _routines.value.firstOrNull { it.routineId == routineId }?.title ?: "Routine"
-        RoutineRunnerService.triggerNow(app, routineId)
-        _statusMessage.value = "Running \"$title\" in background..."
-    }
-
-    fun markInboxRead(itemId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.markInboxRead(itemId)
-            refreshRoutineData()
-        }
-    }
-
-    fun markAllInboxRead() {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.markAllInboxRead()
-            refreshRoutineData()
-        }
-    }
-
-    fun deleteInboxItem(itemId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.deleteInboxItem(itemId)
-            refreshRoutineData()
-        }
-    }
-
-    fun openInboxItem(item: InboxItemRecord) {
-        viewModelScope.launch(Dispatchers.IO) {
-            routineStore.markInboxRead(item.itemId)
-            refreshRoutineData()
-        }
-        if (!item.conversationId.isNullOrBlank()) {
-            _currentTab.value = AgyntTab.CHAT
-            openConversation(item.conversationId)
-        } else {
-            _currentTab.value = AgyntTab.CHAT
-            startNewConversation("Follow up on this alert:\n\n**${item.title}**\n${item.summaryMarkdown}")
-        }
-    }
-
-    fun saveNtfyConfig(enabled: Boolean, serverUrl: String, topic: String, bearerToken: String?) {
-        viewModelScope.launch(Dispatchers.IO) {
-            preferences.setNtfyConfig(enabled, serverUrl, topic)
-            val forgotToken = bearerToken != null && bearerToken.trim().isEmpty()
-            if (bearerToken != null) {
-                val trimmed = bearerToken.trim()
-                if (trimmed.isNotEmpty()) {
-                    sshKeyVault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, trimmed)
-                } else {
-                    sshKeyVault.deleteKey(AgyntPreferences.NTFY_VAULT_KEY_REF)
-                }
-            }
-            _hasNtfyToken.value = runCatching {
-                !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
-            }.getOrDefault(false)
-            ntfySubscriber.syncWithPreferences()
-            _statusMessage.value = when {
-                forgotToken -> "Forgot saved ntfy token."
-                enabled -> "ntfy push alerts updated."
-                else -> "ntfy push alerts disabled."
-            }
-        }
-    }
-
-    fun sendTestNtfyAlert() {
-        viewModelScope.launch {
-            val res = ntfySubscriber.sendTestAlert()
-            _statusMessage.value = res.getOrElse { it.message ?: "Test alert failed." }
-        }
-    }
-
-    fun refreshPushDistributor() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _detectedPushDistributor.value = runCatching {
-                UnifiedPushManager.detectDistributors(app).firstOrNull()
-            }.getOrNull()
-        }
-    }
-
-    fun autoConfigureWithNtfy() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val distributor = runCatching {
-                UnifiedPushManager.detectDistributors(app).firstOrNull()
-            }.getOrNull()
-            _detectedPushDistributor.value = distributor
-            if (distributor == null) {
-                _statusMessage.value = "No ntfy or UnifiedPush app detected on this device."
-                return@launch
-            }
-            UnifiedPushManager.register(app, distributor.packageName, preferences)
-            _statusMessage.value = "Requesting push topic from ${distributor.label}..."
-        }
-    }
-
-    fun disconnectUnifiedPush() {
-        viewModelScope.launch(Dispatchers.IO) {
-            UnifiedPushManager.unregister(app, preferences, dismissAutoConfig = true)
-            ntfySubscriber.syncWithPreferences()
-            _statusMessage.value = "Disconnected from UnifiedPush."
-        }
-    }
-
-    fun refreshQuotaUsage() {
-        if (_quotaRefreshing.value) return
-        _quotaRefreshing.value = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val res = runtimeManager.runProotOneShot(
-                    command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
-                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
-                    timeoutMs = 25_000L,
-                )
-                val nowIso = ConversationStore.nowIso()
-                val parsed = if (res.exitCode == 0) AgyQuotaParser.parse(res.stdout, nowIso) else null
-                if (parsed != null) {
-                    preferences.saveQuotaSnapshot(res.stdout, nowIso)
-                    _quotaSnapshot.value = parsed
-                    AgyntWidgets.refreshAll(app)
-                    _statusMessage.value = "Quota refreshed."
-                } else {
-                    _statusMessage.value = res.stderr.trim().take(160).ifBlank { "Could not read quota usage." }
-                }
-            } catch (t: Throwable) {
-                _statusMessage.value = t.message ?: "Quota refresh failed."
-            } finally {
-                _quotaRefreshing.value = false
-            }
-        }
-    }
+    // Routines, Inbox, Push & Quota (Delegated)
+    fun saveRoutine(draft: RoutineDraft) = routinePushCoordinator.saveRoutine(draft)
+    fun loadRoutineRuns(routineId: String) = routinePushCoordinator.loadRoutineRuns(routineId)
+    fun clearRoutineRunsHistory() = routinePushCoordinator.clearRoutineRunsHistory()
+    fun toggleRoutineEnabled(routineId: String, enabled: Boolean) = routinePushCoordinator.toggleRoutineEnabled(routineId, enabled)
+    fun deleteRoutine(routineId: String) = routinePushCoordinator.deleteRoutine(routineId)
+    fun runRoutineNow(routineId: String) = routinePushCoordinator.runRoutineNow(routineId)
+    fun markInboxRead(itemId: String) = routinePushCoordinator.markInboxRead(itemId)
+    fun markAllInboxRead() = routinePushCoordinator.markAllInboxRead()
+    fun deleteInboxItem(itemId: String) = routinePushCoordinator.deleteInboxItem(itemId)
+    fun openInboxItem(item: InboxItemRecord) = routinePushCoordinator.openInboxItem(item)
+    fun saveNtfyConfig(enabled: Boolean, serverUrl: String, topic: String, bearerToken: String?) =
+        routinePushCoordinator.saveNtfyConfig(enabled, serverUrl, topic, bearerToken)
+    fun sendTestNtfyAlert() = routinePushCoordinator.sendTestNtfyAlert()
+    fun refreshPushDistributor() = routinePushCoordinator.refreshPushDistributor()
+    fun autoConfigureWithNtfy() = routinePushCoordinator.autoConfigureWithNtfy()
+    fun disconnectUnifiedPush() = routinePushCoordinator.disconnectUnifiedPush()
+    fun refreshQuotaUsage() = routinePushCoordinator.refreshQuotaUsage()
 
     private suspend fun refreshAllData() = withContext(ioDispatcher) {
         runCatching {
@@ -5510,10 +3582,10 @@ class AgyntViewModel internal constructor(
         _conversations.value = allConvos
         rerunActiveChatSearch()
         app.mcpInitJob.join()
-        refreshPersonasSync()
+        mindMemoryCoordinator.refreshPersonasSync()
         if (!checkedReturningUserPersonalization) {
             checkedReturningUserPersonalization = true
-            if (!preferences.hasCompletedPersonalization.value && _backupSoulRestoreCount.value == 0) {
+            if (!preferences.hasCompletedPersonalization.value && backupSoulRestoreCount.value == 0) {
                 val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
                 if (
                     PersonalizationRules.shouldAutoCompleteForReturningUser(
@@ -5527,47 +3599,23 @@ class AgyntViewModel internal constructor(
             }
         }
         refreshRemoteData()
-        refreshRoutineData(refreshWidgets = false)
-        refreshMemoryFiles()
-        refreshSkills()
-        refreshPermissionRules()
-        refreshMcpServers()
-        refreshPushDistributor()
-        _hasNtfyToken.value = runCatching {
-            !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
-        }.getOrDefault(false)
-        refreshBackupState()
+        routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)
+        mindMemoryCoordinator.refreshMemoryFilesSync()
+        mindMemoryCoordinator.syncSkillsList()
+        mcpDiagnosticsCoordinator.refreshPermissionRulesSync()
+        mcpDiagnosticsCoordinator.refreshMcpServersSync()
+        routinePushCoordinator.refreshPushDistributorSync()
+        routinePushCoordinator.refreshNtfyTokenStatusSync()
+        backupCoordinator.refreshBackupState()
         AgyntWidgets.refreshAll(app)
     }
 
     private suspend fun refreshRemoteData() = withContext(ioDispatcher) {
-        _remoteHosts.value = remoteHostStore.listHosts()
-        _pinnedProjects.value = remoteHostStore.listProjects()
+        hostProjectsCoordinator.refreshHostAndProjectListsSync()
         val sshConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_SSH)
         val cloudConvos = conversationStore.listConversations(ConversationRecord.MODE_PROJECT_CLOUD)
         _projectConversations.value = (sshConvos + cloudConvos)
             .sortedWith(compareByDescending<ConversationRecord> { it.isPinned }.thenByDescending { it.updatedAt })
-    }
-
-    private suspend fun refreshRoutineData(refreshWidgets: Boolean = true) = withContext(ioDispatcher) {
-        _routines.value = routineStore.listRoutines()
-        _routineRunCounts.value = routineStore.listRoutineRunCounts()
-        activeHistoryRoutineId?.let { id ->
-            _activeRoutineRuns.value = routineStore.listRoutineRuns(id)
-        }
-        _inboxItems.value = routineStore.listInboxItems(limit = 50)
-        _unreadInboxCount.value = routineStore.unreadCount()
-        if (refreshWidgets) {
-            AgyntWidgets.refreshAll(app)
-        }
-    }
-
-    private suspend fun refreshMcpServers() = withContext(ioDispatcher) {
-        _mcpServers.value = mcpServerStore.listServers()
-    }
-
-    private suspend fun refreshPermissionRules() = withContext(ioDispatcher) {
-        _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
     }
 
     private suspend fun refreshConversationLists() = withContext(ioDispatcher) {
@@ -5591,7 +3639,7 @@ class AgyntViewModel internal constructor(
     }
 
     private fun persistActiveConversation(conversationId: String, st: SessionUiState) {
-        if (isRestoringWorkspace) return
+        if (backupCoordinator.isRestoringWorkspace) return
         val activeMode = _activeConversationMode.value
         persistenceScheduler.schedule(
             ConversationPersistSnapshot(
@@ -5599,7 +3647,7 @@ class AgyntViewModel internal constructor(
                 mode = activeMode,
                 hostId = _activeHostId.value,
                 workspacePath = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
-                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) _activePersonaSlug.value else null,
+                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) activePersonaSlug.value else null,
                 state = st,
                 fallbackTitle = "New Chat",
                 deriveTitleFromFirstUserMessage = true,
@@ -5621,9 +3669,7 @@ class AgyntViewModel internal constructor(
         voiceEngine.release()
         idleReaper.cancel()
         actionGuardBroker.cancelAll()
-        navigateFolderJob?.cancel()
-        remoteDiffJob?.cancel()
-        remoteFilesCacheController.cancel()
+        hostProjectsCoordinator.cancelOngoingWork()
         detachLocalControllerForCleared(teardownScope = app.appScope)
         detachRemoteController(force = true, teardownScope = app.appScope)
         detachCloudController(teardownScope = app.appScope)
@@ -5631,6 +3677,22 @@ class AgyntViewModel internal constructor(
         AgyntSessionService.stop(app)
         authFlow.cancel()
         super.onCleared()
+    }
+
+    internal companion object {
+        const val STATE_SELECTED_TAB = "agynt_selected_tab"
+        const val STATE_SELECTED_MIND_SECTION = "agynt_selected_mind_section"
+        const val STATE_ACTIVE_CONVERSATION_ID = "agynt_active_conversation_id"
+        const val STATE_ACTIVE_CONVERSATION_MODE = "agynt_active_conversation_mode"
+        const val STATE_ACTIVE_HOST_ID = "agynt_active_host_id"
+        const val STATE_ACTIVE_HOST_LABEL = "agynt_active_host_label"
+        const val STATE_ACTIVE_WORKSPACE_PATH = "agynt_active_workspace_path"
+        const val STATE_ACTIVE_ATTACH_MODE = "agynt_active_attach_mode"
+        const val STATE_ACTIVE_PERSONA_SLUG = "agynt_active_persona_slug"
+        const val STATE_ACTIVE_DRAFT = "agynt_active_draft"
+        const val STATE_CHAT_MODE_FILTER = "agynt_chat_mode_filter"
+        const val STATE_CHAT_SEARCH_QUERY = "agynt_chat_search_query"
+        const val STATE_PENDING_SHARE_ID = "agynt_pending_share_id"
     }
 }
 

@@ -54,7 +54,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        handleIncomingIntent(intent)
+        if (savedInstanceState != null) {
+            restorePendingIntentState(savedInstanceState)
+        } else {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val bootstrapState by vm.bootstrapState.collectAsState()
@@ -276,6 +280,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingLaunchAction?.let { outState.putString(STATE_PENDING_LAUNCH_ACTION, it) }
+        pendingOpenConversationId?.let { outState.putString(STATE_PENDING_OPEN_CONVERSATION_ID, it) }
+        pendingSaveExport?.let { (convId, options) ->
+            outState.putString(STATE_PENDING_EXPORT_CONV_ID, convId)
+            outState.putString(STATE_PENDING_EXPORT_FORMAT, options.format.name)
+            outState.putBoolean(STATE_PENDING_EXPORT_REASONING, options.includeReasoningAndTools)
+        }
+        pendingAudioMode?.let { outState.putString(STATE_PENDING_AUDIO_MODE, it.name) }
+    }
+
+    private fun restorePendingIntentState(savedInstanceState: Bundle) {
+        pendingLaunchAction = savedInstanceState.getString(STATE_PENDING_LAUNCH_ACTION)
+        pendingOpenConversationId = savedInstanceState.getString(STATE_PENDING_OPEN_CONVERSATION_ID)
+        val exportConvId = savedInstanceState.getString(STATE_PENDING_EXPORT_CONV_ID)
+        if (!exportConvId.isNullOrBlank()) {
+            val formatName = savedInstanceState.getString(STATE_PENDING_EXPORT_FORMAT)
+            val format = ExportFormat.entries.firstOrNull { it.name == formatName } ?: ExportFormat.MARKDOWN
+            val includeReasoning = savedInstanceState.getBoolean(STATE_PENDING_EXPORT_REASONING, true)
+            pendingSaveExport = exportConvId to ExportOptions(
+                format = format,
+                includeReasoningAndTools = includeReasoning,
+            )
+        }
+        val audioModeName = savedInstanceState.getString(STATE_PENDING_AUDIO_MODE)
+        if (!audioModeName.isNullOrBlank()) {
+            pendingAudioMode = VoiceRecoveryMode.entries.firstOrNull { it.name == audioModeName }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -318,5 +353,12 @@ class MainActivity : ComponentActivity() {
         const val LAUNCH_ACTION_VOICE = "voice"
         const val LAUNCH_ACTION_AMBIENT_VOICE = "ambient_voice"
         const val LAUNCH_ACTION_INBOX = "inbox"
+
+        internal const val STATE_PENDING_LAUNCH_ACTION = "agynt_pending_launch_action"
+        internal const val STATE_PENDING_OPEN_CONVERSATION_ID = "agynt_pending_open_conversation_id"
+        internal const val STATE_PENDING_EXPORT_CONV_ID = "agynt_pending_export_conv_id"
+        internal const val STATE_PENDING_EXPORT_FORMAT = "agynt_pending_export_format"
+        internal const val STATE_PENDING_EXPORT_REASONING = "agynt_pending_export_reasoning"
+        internal const val STATE_PENDING_AUDIO_MODE = "agynt_pending_audio_mode"
     }
 }

@@ -78,6 +78,12 @@ class QuotaRefreshReceiverTest {
         assertFalse("QuotaRefreshReceiver must not be exported", receiverInfo.exported)
     }
 
+    private fun awaitTestScopeIdle() {
+        runBlocking {
+            testScope.coroutineContext[Job]?.children?.toList()?.joinAll()
+        }
+    }
+
     @Test
     fun quotaGaugeWidgetProviderIgnoresRefreshQuotaBroadcast() {
         addQuotaGaugeWidget()
@@ -88,7 +94,7 @@ class QuotaRefreshReceiverTest {
         }
 
         QuotaGaugeWidgetProvider().onReceive(app, Intent(AgyntWidgets.ACTION_REFRESH_QUOTA))
-        Thread.sleep(100)
+        awaitTestScopeIdle()
 
         assertEquals(0, invocations.get())
     }
@@ -102,7 +108,7 @@ class QuotaRefreshReceiverTest {
         }
 
         QuotaRefreshReceiver().onReceive(app, Intent(AgyntWidgets.ACTION_REFRESH_QUOTA))
-        Thread.sleep(100)
+        awaitTestScopeIdle()
 
         assertEquals(0, invocations.get())
     }
@@ -144,17 +150,18 @@ class QuotaRefreshReceiverTest {
         // Complete the first refresh and verify cooldown still suppresses an immediate retry.
         releaseFirst.countDown()
         assertTrue("First refresh should finish", firstFinished.await(5, TimeUnit.SECONDS))
-        Thread.sleep(100)
+        awaitTestScopeIdle()
 
         nowMs.addAndGet(QuotaRefreshReceiver.COOLDOWN_MS - 1L)
         receiver.onReceive(app, intent)
-        Thread.sleep(100)
+        awaitTestScopeIdle()
         assertEquals(1, invocations.get())
 
         // Advance past cooldown and verify a subsequent refresh is allowed.
         nowMs.addAndGet(1L)
         receiver.onReceive(app, intent)
         assertTrue("Second refresh should run after cooldown", secondFinished.await(5, TimeUnit.SECONDS))
+        awaitTestScopeIdle()
         assertEquals(2, invocations.get())
     }
 
@@ -183,7 +190,7 @@ class QuotaRefreshReceiverTest {
 
         receiver.onReceive(app, intent)
         assertTrue("First refresh should attempt", firstAttempt.await(5, TimeUnit.SECONDS))
-        Thread.sleep(100)
+        awaitTestScopeIdle()
 
         nowMs.addAndGet(QuotaRefreshReceiver.COOLDOWN_MS)
         receiver.onReceive(app, intent)

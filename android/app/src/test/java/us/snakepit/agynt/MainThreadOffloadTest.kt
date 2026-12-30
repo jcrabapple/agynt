@@ -12,8 +12,10 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -238,7 +240,7 @@ class MainThreadOffloadTest {
         shadowOf(manager).createWidgets(QuickAskWidgetProvider::class.java, R.layout.widget_quick_ask, 1)
         shadowOf(manager).createWidgets(ActiveTasksWidgetProvider::class.java, R.layout.widget_active_tasks, 1)
         // Wait for async onUpdate calls triggered by createWidgets() to settle.
-        Thread.sleep(200)
+        runBlocking { app.appScope.coroutineContext[Job]?.children?.toList()?.joinAll() }
 
         app.conversationStore.upsertConversation(
             ConversationRecord(
@@ -272,7 +274,7 @@ class MainThreadOffloadTest {
         // Install only ActiveTasksWidgetProvider
         app.dbHelper.onDbAccess = null
         shadowOf(manager).createWidgets(ActiveTasksWidgetProvider::class.java, R.layout.widget_active_tasks, 1)
-        Thread.sleep(200)
+        runBlocking { app.appScope.coroutineContext[Job]?.children?.toList()?.joinAll() }
 
         app.conversationStore.upsertConversation(
             ConversationRecord(

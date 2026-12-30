@@ -2542,9 +2542,9 @@ fun MindScreen(
                     minLines = 12,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (!sheetInlineError.isNullOrBlank()) {
+                sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
                     Text(
-                        text = sheetInlineError!!,
+                        text = errText,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.signalCrimson,
                     )
@@ -2617,9 +2617,9 @@ fun MindScreen(
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!sheetInlineError.isNullOrBlank()) {
+                    sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
                         Text(
-                            text = sheetInlineError!!,
+                            text = errText,
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.signalCrimson,
                         )
@@ -2726,8 +2726,8 @@ fun MindScreen(
                             minLines = 8,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        if (!sheetInlineError.isNullOrBlank()) {
-                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
+                            Text(errText, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
                         }
                         Button(
                             onClick = {
@@ -2754,8 +2754,8 @@ fun MindScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
-                        if (!sheetInlineError.isNullOrBlank()) {
-                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
+                            Text(errText, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
                         }
                         Button(
                             onClick = {
@@ -2802,8 +2802,8 @@ fun MindScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
-                        if (!sheetInlineError.isNullOrBlank()) {
-                            Text(sheetInlineError!!, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
+                            Text(errText, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
                         }
                         Button(
                             onClick = {
@@ -2913,9 +2913,9 @@ fun MindScreen(
                     minLines = 10,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (!sheetInlineError.isNullOrBlank()) {
+                sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
                     Text(
-                        text = sheetInlineError!!,
+                        text = errText,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.signalCrimson,
                     )
@@ -3015,9 +3015,9 @@ fun MindScreen(
                         minLines = 4,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (!sheetInlineError.isNullOrBlank()) {
+                    sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
                         Text(
-                            text = sheetInlineError!!,
+                            text = errText,
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.signalCrimson,
                         )
