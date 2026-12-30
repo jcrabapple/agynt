@@ -21,12 +21,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -39,6 +43,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,14 +61,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
@@ -91,6 +102,29 @@ data class RestoreSecurityReview(
     val onCancel: () -> Unit,
 )
 
+enum class WebDavConnectionStatus {
+    UNCONFIGURED,
+    CONFIGURED_UNTESTED,
+    CHECKING,
+    VERIFIED,
+    FAILED,
+}
+
+internal enum class WebDavStatusTone {
+    POSITIVE,
+    WARNING,
+    ERROR,
+    INFO,
+    NEUTRAL,
+}
+
+internal data class WebDavStatusDisplay(
+    val text: String,
+    val tone: WebDavStatusTone,
+)
+
+internal val DEFAULT_RESTORE_MODE: RestoreMode = RestoreMode.MERGE
+
 data class BackupUiState(
     val summary: WorkspaceBackupSummary = WorkspaceBackupSummary(),
     val webdavServerUrl: String = "",
@@ -110,9 +144,62 @@ data class BackupUiState(
     val hostsNeedingSshKeys: List<String> = emptyList(),
     val pendingSecurityReview: RestoreSecurityReview? = null,
     val lastSkippedSecurityNotice: String? = null,
+    val webdavConnectionStatus: WebDavConnectionStatus = WebDavConnectionStatus.UNCONFIGURED,
+    val webdavConnectionMessage: String? = null,
+    val webdavLastVerifiedAtMs: Long = 0L,
+    val configSaveSequence: Long = 0L,
+    val configSaveError: String? = null,
+    val restoreSequence: Long = 0L,
+    val restoreError: String? = null,
 ) {
     val isWebDavConfigured: Boolean
         get() = webdavServerUrl.isNotBlank() && webdavUsername.isNotBlank() && hasWebdavPassword
+}
+
+internal fun resolveWebDavStatusDisplay(
+    state: BackupUiState,
+    nowMs: Long = System.currentTimeMillis(),
+): WebDavStatusDisplay = when {
+    state.busy && !state.busyLabel.isNullOrBlank() ->
+        WebDavStatusDisplay(state.busyLabel, WebDavStatusTone.INFO)
+    !state.isWebDavConfigured ->
+        WebDavStatusDisplay("Local backups ready · WebDAV not configured", WebDavStatusTone.NEUTRAL)
+    state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING ->
+        WebDavStatusDisplay("Testing WebDAV connection...", WebDavStatusTone.INFO)
+    state.webdavConnectionStatus == WebDavConnectionStatus.FAILED ->
+        WebDavStatusDisplay(
+            "WebDAV check failed · ${state.webdavConnectionMessage ?: "Check settings"}",
+            WebDavStatusTone.ERROR,
+        )
+    state.lastSyncedAtMs > 0L ->
+        WebDavStatusDisplay(
+            "WebDAV synced · Last synced ${formatRelativeSyncAge(state.lastSyncedAtMs, nowMs)}",
+            WebDavStatusTone.POSITIVE,
+        )
+    state.webdavConnectionStatus == WebDavConnectionStatus.VERIFIED && state.webdavLastVerifiedAtMs > 0L ->
+        WebDavStatusDisplay(
+            "WebDAV verified · ${formatRelativeSyncAge(state.webdavLastVerifiedAtMs, nowMs)}",
+            WebDavStatusTone.POSITIVE,
+        )
+    else ->
+        WebDavStatusDisplay("WebDAV configured · Not yet tested", WebDavStatusTone.WARNING)
+}
+
+internal fun buildRemoteRestoreConfirmationCopy(
+    entry: RemoteBackupEntry,
+    mode: RestoreMode,
+): String {
+    val sizeAndDate = "${formatArchiveSize(entry.sizeBytes)} · ${formatSnapshotTimestamp(entry.lastModifiedMs)}"
+    return when (mode) {
+        RestoreMode.MERGE ->
+            "Merge backup \"${entry.name}\" ($sizeAndDate)?\n\n" +
+                "Adds missing chats, routines, hosts, and memory files while keeping newer local entries.\n\n" +
+                "A local pre-restore snapshot is automatically saved first so you can roll back."
+        RestoreMode.OVERWRITE ->
+            "Overwrite workspace with \"${entry.name}\" ($sizeAndDate)?\n\n" +
+                "Replaces your current local database, memory files, and preferences with this backup.\n\n" +
+                "A local pre-restore snapshot is automatically saved first so you can roll back."
+    }
 }
 
 /**
@@ -142,15 +229,17 @@ fun BackupSyncCard(
 ) {
     val colors = AgyntTheme.colors
 
-    var showConfigSheet by remember { mutableStateOf(false) }
-    var showRestoreSheet by remember { mutableStateOf(false) }
-    var showBackupPassphraseDialog by remember { mutableStateOf(false) }
-    var showExportPassphraseDialog by remember { mutableStateOf(false) }
+    var showConfigSheet by rememberSaveable { mutableStateOf(false) }
+    var showRestoreSheet by rememberSaveable { mutableStateOf(false) }
+    var showBackupPassphraseDialog by rememberSaveable { mutableStateOf(false) }
+    var showExportPassphraseDialog by rememberSaveable { mutableStateOf(false) }
     var pendingExportPassphrase by remember { mutableStateOf("") }
-    var pendingLocalRestoreMode by remember { mutableStateOf(RestoreMode.OVERWRITE) }
+    var pendingLocalRestoreModeName by rememberSaveable { mutableStateOf(DEFAULT_RESTORE_MODE.name) }
+    val pendingLocalRestoreMode = RestoreMode.entries.firstOrNull { it.name == pendingLocalRestoreModeName }
+        ?: DEFAULT_RESTORE_MODE
     var pendingLocalRestoreUri by remember { mutableStateOf<Uri?>(null) }
-    var showLocalRestorePassphraseDialog by remember { mutableStateOf(false) }
-    var showRollbackDialog by remember { mutableStateOf(false) }
+    var showLocalRestorePassphraseDialog by rememberSaveable { mutableStateOf(false) }
+    var showRollbackDialog by rememberSaveable { mutableStateOf(false) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -185,7 +274,16 @@ fun BackupSyncCard(
                 text = "Backup & Sync",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
+            val statusDisplay = resolveWebDavStatusDisplay(state)
+            val statusColor = when (statusDisplay.tone) {
+                WebDavStatusTone.POSITIVE -> colors.signalEmerald
+                WebDavStatusTone.WARNING -> colors.signalAmber
+                WebDavStatusTone.ERROR -> colors.signalCrimson
+                WebDavStatusTone.INFO -> colors.signalSky
+                WebDavStatusTone.NEUTRAL -> colors.inkMuted
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -194,21 +292,12 @@ fun BackupSyncCard(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (state.isWebDavConfigured) colors.signalEmerald else colors.inkMuted,
-                        ),
+                        .background(statusColor),
                 )
-                val statusText = when {
-                    state.busy && !state.busyLabel.isNullOrBlank() -> state.busyLabel
-                    state.isWebDavConfigured && state.lastSyncedAtMs > 0L ->
-                        "WebDAV connected · Last synced ${formatRelativeSyncAge(state.lastSyncedAtMs)}"
-                    state.isWebDavConfigured -> "WebDAV connected · Ready to sync"
-                    else -> "Local backups ready · WebDAV not configured"
-                }
                 Text(
-                    text = statusText,
+                    text = statusDisplay.text,
                     style = AgyntTextStyles.monoMicro,
-                    color = if (state.isWebDavConfigured) colors.signalEmerald else colors.inkSecondary,
+                    color = if (statusDisplay.tone == WebDavStatusTone.NEUTRAL) colors.inkSecondary else statusColor,
                 )
             }
         }
@@ -241,7 +330,7 @@ fun BackupSyncCard(
                     text = "Full Workspace Archive",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -452,10 +541,8 @@ fun BackupSyncCard(
         WebDavConfigSheet(
             state = state,
             onTestConnection = onTestWebDavConnection,
-            onSave = { url, path, user, pass, backupPass, autoSync, intervalHours ->
-                onSaveWebDavConfig(url, path, user, pass, backupPass, autoSync, intervalHours)
-                showConfigSheet = false
-            },
+            onSave = onSaveWebDavConfig,
+            onSavedAndDismiss = { showConfigSheet = false },
             onDismiss = { showConfigSheet = false },
         )
     }
@@ -465,12 +552,10 @@ fun BackupSyncCard(
         RestoreBackupSheet(
             state = state,
             onRefreshRemote = onRefreshRemoteBackups,
-            onRestoreRemote = { entry, passphrase, mode ->
-                showRestoreSheet = false
-                onRestoreFromWebDav(entry, passphrase, mode)
-            },
+            onRestoreRemote = onRestoreFromWebDav,
+            onRestoreCompleted = { showRestoreSheet = false },
             onPickLocalFile = { mode ->
-                pendingLocalRestoreMode = mode
+                pendingLocalRestoreModeName = mode.name
                 showRestoreSheet = false
                 openLocalRestoreLauncher.launch(arrayOf("application/octet-stream", "application/zip", "*/*"))
             },
@@ -583,33 +668,60 @@ fun BackupSyncCard(
     }
 }
 
+private enum class ForgetCredentialAction {
+    WEBDAV_PASSWORD,
+    BACKUP_PASSPHRASE,
+    DISCONNECT_WEBDAV,
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WebDavConfigSheet(
     state: BackupUiState,
     onTestConnection: (String, String, String, String?) -> Unit,
     onSave: (String, String, String, String?, String?, Boolean, Int) -> Unit,
+    onSavedAndDismiss: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var serverUrl by remember(state.webdavServerUrl) { mutableStateOf(state.webdavServerUrl) }
-    var remotePath by remember(state.webdavRemotePath) { mutableStateOf(state.webdavRemotePath) }
-    var username by remember(state.webdavUsername) { mutableStateOf(state.webdavUsername) }
-    val passwordState = rememberTextFieldState()
-    val backupPassphraseState = rememberTextFieldState()
+    var serverUrl by rememberSaveable(state.webdavServerUrl) { mutableStateOf(state.webdavServerUrl) }
+    var remotePath by rememberSaveable(state.webdavRemotePath) { mutableStateOf(state.webdavRemotePath) }
+    var username by rememberSaveable(state.webdavUsername) { mutableStateOf(state.webdavUsername) }
+    val passwordState = remember { TextFieldState() }
+    val backupPassphraseState = remember { TextFieldState() }
     val password = passwordState.text.toString()
     val backupPassphrase = backupPassphraseState.text.toString()
-    var autoSyncEnabled by remember(state.webdavAutoSyncEnabled) { mutableStateOf(state.webdavAutoSyncEnabled) }
-    var intervalHours by remember(state.webdavSyncIntervalHours) { mutableIntStateOf(state.webdavSyncIntervalHours) }
-    var showSecrets by remember { mutableStateOf(false) }
-    var configError by remember { mutableStateOf<String?>(null) }
+    var autoSyncEnabled by rememberSaveable(state.webdavAutoSyncEnabled) { mutableStateOf(state.webdavAutoSyncEnabled) }
+    var intervalHours by rememberSaveable(state.webdavSyncIntervalHours) { mutableIntStateOf(state.webdavSyncIntervalHours) }
+    var showSecrets by rememberSaveable { mutableStateOf(false) }
+    var configError by rememberSaveable { mutableStateOf<String?>(null) }
+    var savingPending by remember { mutableStateOf(false) }
+    var closeAfterSave by remember { mutableStateOf(true) }
+    var targetSaveSeq by remember { mutableLongStateOf(state.configSaveSequence) }
+    var pendingForgetAction by rememberSaveable { mutableStateOf<ForgetCredentialAction?>(null) }
 
-    LaunchedEffect(backupPassphrase) {
-        if (backupPassphrase.isNotEmpty()) configError = null
+    LaunchedEffect(backupPassphrase, serverUrl, username) {
+        if (configError != null) configError = null
+    }
+
+    LaunchedEffect(state.configSaveSequence) {
+        if (savingPending && state.configSaveSequence > targetSaveSeq) {
+            savingPending = false
+            val err = state.configSaveError
+            if (err == null) {
+                passwordState.clearText()
+                backupPassphraseState.clearText()
+                if (closeAfterSave) {
+                    onSavedAndDismiss()
+                }
+            } else {
+                configError = err
+            }
+        }
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!savingPending) onDismiss() },
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -630,6 +742,7 @@ private fun WebDavConfigSheet(
                 text = "WebDAV & Encryption Setup",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
                 text = "Credentials and saved backup passphrase are encrypted in Android KeyStore and never exported.",
@@ -663,7 +776,11 @@ private fun WebDavConfigSheet(
             OutlinedSecureTextField(
                 state = passwordState,
                 label = {
-                    Text(if (state.hasWebdavPassword) "Password / App Token (leave blank to keep)" else "Password / App Token")
+                    Text(
+                        stringResource(
+                            if (state.hasWebdavPassword) R.string.backup_password_label_saved else R.string.backup_password_label,
+                        ),
+                    )
                 },
                 textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                 trailingIcon = {
@@ -684,13 +801,24 @@ private fun WebDavConfigSheet(
                 label = {
                     Text(
                         if (state.hasSavedPassphrase) {
-                            "Backup Passphrase (leave blank to keep)"
+                            "Backup Passphrase (blank keeps saved)"
                         } else {
                             "Backup Passphrase (for 1-tap & scheduled backup)"
                         },
                     )
                 },
                 textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showSecrets = !showSecrets },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = "Toggle passphrase visibility",
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -729,6 +857,20 @@ private fun WebDavConfigSheet(
                 }
             }
 
+            if (state.webdavConnectionStatus == WebDavConnectionStatus.VERIFIED && !state.webdavConnectionMessage.isNullOrBlank()) {
+                Text(
+                    text = state.webdavConnectionMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalEmerald,
+                )
+            } else if (state.webdavConnectionStatus == WebDavConnectionStatus.FAILED && !state.webdavConnectionMessage.isNullOrBlank()) {
+                Text(
+                    text = state.webdavConnectionMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalCrimson,
+                )
+            }
+
             if (!configError.isNullOrBlank()) {
                 Text(
                     text = configError!!,
@@ -743,6 +885,19 @@ private fun WebDavConfigSheet(
             ) {
                 OutlinedButton(
                     onClick = {
+                        if (serverUrl.isBlank()) {
+                            configError = "Enter a WebDAV server URL to test."
+                            return@OutlinedButton
+                        }
+                        if (username.isBlank()) {
+                            configError = "Enter a WebDAV username to test."
+                            return@OutlinedButton
+                        }
+                        if (password.isBlank() && !state.hasWebdavPassword) {
+                            configError = "Enter a WebDAV password to test connection."
+                            return@OutlinedButton
+                        }
+                        configError = null
                         onTestConnection(
                             serverUrl.trim(),
                             remotePath.trim(),
@@ -750,21 +905,37 @@ private fun WebDavConfigSheet(
                             password.ifBlank { null },
                         )
                     },
-                    enabled = serverUrl.isNotBlank() && username.isNotBlank() && (password.isNotBlank() || state.hasWebdavPassword),
+                    enabled = !savingPending && !state.busy,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text("Test")
+                    Text(
+                        stringResource(
+                            if (state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING) {
+                                R.string.action_testing
+                            } else {
+                                R.string.action_test
+                            },
+                        ),
+                    )
                 }
                 Button(
                     onClick = {
+                        if (serverUrl.isBlank()) {
+                            configError = "Enter a WebDAV server URL."
+                            return@Button
+                        }
                         val hasPassphrase = backupPassphrase.isNotBlank() || state.hasSavedPassphrase
                         if (autoSyncEnabled && !hasPassphrase) {
                             configError = "Enter a backup passphrase to enable scheduled sync."
                             return@Button
                         }
+                        configError = null
+                        closeAfterSave = true
+                        targetSaveSeq = state.configSaveSequence
+                        savingPending = true
                         onSave(
                             serverUrl.trim(),
                             remotePath.trim(),
@@ -775,17 +946,158 @@ private fun WebDavConfigSheet(
                             intervalHours,
                         )
                     },
-                    enabled = serverUrl.isNotBlank(),
+                    enabled = !savingPending && !state.busy,
                     shape = AgyntShapes.pill,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text("Save")
+                    Text(stringResource(if (savingPending) R.string.action_saving else R.string.action_save))
+                }
+            }
+
+            if (state.hasWebdavPassword || state.hasSavedPassphrase || state.webdavServerUrl.isNotBlank()) {
+                HorizontalDivider(color = colors.hairline)
+                Text(
+                    text = stringResource(R.string.backup_saved_credentials_heading),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkSecondary,
+                )
+                if (state.hasSavedPassphrase) {
+                    OutlinedButton(
+                        onClick = { pendingForgetAction = ForgetCredentialAction.BACKUP_PASSPHRASE },
+                        enabled = !savingPending && !state.busy,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.backup_forget_passphrase_action), color = colors.signalAmber)
+                    }
+                }
+                if (state.hasWebdavPassword) {
+                    OutlinedButton(
+                        onClick = { pendingForgetAction = ForgetCredentialAction.WEBDAV_PASSWORD },
+                        enabled = !savingPending && !state.busy,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.backup_forget_webdav_password_action), color = colors.signalAmber)
+                    }
+                }
+                if (state.webdavServerUrl.isNotBlank() || state.hasWebdavPassword) {
+                    TextButton(
+                        onClick = { pendingForgetAction = ForgetCredentialAction.DISCONNECT_WEBDAV },
+                        enabled = !savingPending && !state.busy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.backup_disconnect_webdav_action), color = colors.signalCrimson)
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    pendingForgetAction?.let { action ->
+        val (titleRes, bodyRes, confirmRes) = when (action) {
+            ForgetCredentialAction.BACKUP_PASSPHRASE -> Triple(
+                R.string.backup_forget_passphrase_title,
+                R.string.backup_forget_passphrase_body,
+                R.string.backup_forget_passphrase_confirm,
+            )
+            ForgetCredentialAction.WEBDAV_PASSWORD -> Triple(
+                R.string.backup_forget_webdav_password_title,
+                R.string.backup_forget_webdav_password_body,
+                R.string.backup_forget_webdav_password_confirm,
+            )
+            ForgetCredentialAction.DISCONNECT_WEBDAV -> Triple(
+                R.string.backup_disconnect_webdav_title,
+                R.string.backup_disconnect_webdav_body,
+                R.string.backup_disconnect_webdav_confirm,
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { pendingForgetAction = null },
+            containerColor = colors.stratumRaised,
+            title = { Text(stringResource(titleRes), color = colors.inkPrimary) },
+            text = { Text(stringResource(bodyRes), color = colors.inkSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingForgetAction = null
+                        configError = null
+                        targetSaveSeq = state.configSaveSequence
+                        savingPending = true
+                        when (action) {
+                            ForgetCredentialAction.BACKUP_PASSPHRASE -> {
+                                autoSyncEnabled = false
+                                closeAfterSave = false
+                                onSave(
+                                    serverUrl.trim().ifBlank { state.webdavServerUrl },
+                                    remotePath.trim().ifBlank { state.webdavRemotePath },
+                                    username.trim().ifBlank { state.webdavUsername },
+                                    null,
+                                    "",
+                                    false,
+                                    intervalHours,
+                                )
+                            }
+                            ForgetCredentialAction.WEBDAV_PASSWORD -> {
+                                autoSyncEnabled = false
+                                closeAfterSave = false
+                                onSave(
+                                    serverUrl.trim().ifBlank { state.webdavServerUrl },
+                                    remotePath.trim().ifBlank { state.webdavRemotePath },
+                                    username.trim().ifBlank { state.webdavUsername },
+                                    "",
+                                    null,
+                                    false,
+                                    intervalHours,
+                                )
+                            }
+                            ForgetCredentialAction.DISCONNECT_WEBDAV -> {
+                                serverUrl = ""
+                                remotePath = PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH
+                                username = ""
+                                autoSyncEnabled = false
+                                closeAfterSave = true
+                                onSave(
+                                    "",
+                                    PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
+                                    "",
+                                    "",
+                                    null,
+                                    false,
+                                    intervalHours,
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(confirmRes), color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingForgetAction = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
+                }
+            },
+        )
     }
 }
 
@@ -795,22 +1107,42 @@ private fun RestoreBackupSheet(
     state: BackupUiState,
     onRefreshRemote: () -> Unit,
     onRestoreRemote: (RemoteBackupEntry, String, RestoreMode) -> Unit,
+    onRestoreCompleted: () -> Unit,
     onPickLocalFile: (RestoreMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var mode by remember { mutableStateOf(RestoreMode.OVERWRITE) }
-    val passphraseState = rememberTextFieldState()
+    var modeName by rememberSaveable { mutableStateOf(DEFAULT_RESTORE_MODE.name) }
+    val mode = RestoreMode.entries.firstOrNull { it.name == modeName } ?: DEFAULT_RESTORE_MODE
+    val passphraseState = remember { TextFieldState() }
     val passphrase = passphraseState.text.toString()
-    var showPass by remember { mutableStateOf(false) }
-    var passphraseError by remember { mutableStateOf<String?>(null) }
+    var showPass by rememberSaveable { mutableStateOf(false) }
+    var passphraseError by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingConfirmEntry by remember { mutableStateOf<RemoteBackupEntry?>(null) }
+    var awaitingRestore by remember { mutableStateOf(false) }
+    var targetRestoreSeq by remember { mutableLongStateOf(state.restoreSequence) }
 
     LaunchedEffect(passphrase) {
         if (passphrase.isNotEmpty()) passphraseError = null
     }
 
+    LaunchedEffect(state.restoreSequence, state.pendingSecurityReview) {
+        if (awaitingRestore && state.pendingSecurityReview != null) {
+            awaitingRestore = false
+            onRestoreCompleted()
+        } else if (awaitingRestore && state.restoreSequence > targetRestoreSeq) {
+            awaitingRestore = false
+            val err = state.restoreError
+            if (err == null) {
+                onRestoreCompleted()
+            } else {
+                passphraseError = err
+            }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!state.busy) onDismiss() },
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -831,6 +1163,7 @@ private fun RestoreBackupSheet(
                 text = "Restore Workspace",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
                 text = "A local pre-restore snapshot is automatically saved before any data is modified.",
@@ -838,18 +1171,18 @@ private fun RestoreBackupSheet(
                 color = colors.inkSecondary,
             )
 
-            // Mode selector: Overwrite vs Merge
+            // Mode selector: Merge (safe default) vs Overwrite
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
-                    selected = mode == RestoreMode.OVERWRITE,
-                    onClick = { mode = RestoreMode.OVERWRITE },
-                    label = { Text("Overwrite") },
+                    selected = mode == RestoreMode.MERGE,
+                    onClick = { modeName = RestoreMode.MERGE.name },
+                    label = { Text(stringResource(R.string.backup_restore_mode_merge)) },
                     modifier = Modifier.heightIn(min = 48.dp),
                 )
                 FilterChip(
-                    selected = mode == RestoreMode.MERGE,
-                    onClick = { mode = RestoreMode.MERGE },
-                    label = { Text("Merge (keep newer)") },
+                    selected = mode == RestoreMode.OVERWRITE,
+                    onClick = { modeName = RestoreMode.OVERWRITE.name },
+                    label = { Text(stringResource(R.string.backup_restore_mode_overwrite)) },
                     modifier = Modifier.heightIn(min = 48.dp),
                 )
             }
@@ -857,6 +1190,7 @@ private fun RestoreBackupSheet(
             // Local file import button
             OutlinedButton(
                 onClick = { onPickLocalFile(mode) },
+                enabled = !state.busy,
                 shape = AgyntShapes.pill,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -878,10 +1212,11 @@ private fun RestoreBackupSheet(
                         text = "WebDAV Backups",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.inkPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     TextButton(
                         onClick = onRefreshRemote,
-                        enabled = !state.remoteBackupsLoading,
+                        enabled = !state.remoteBackupsLoading && !state.busy,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -920,7 +1255,7 @@ private fun RestoreBackupSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (state.remoteBackupsLoading) {
+                if (state.remoteBackupsLoading || (state.busy && awaitingRestore)) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 } else if (!state.remoteBackupsError.isNullOrBlank()) {
                     Text(
@@ -943,12 +1278,13 @@ private fun RestoreBackupSheet(
                                     .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
                                     .background(colors.stratumRaised)
-                                    .clickable {
+                                    .clickable(enabled = !state.busy) {
                                         if (passphrase.isBlank() && !state.hasSavedPassphrase) {
                                             passphraseError = "Enter your backup passphrase to restore."
                                             return@clickable
                                         }
-                                        onRestoreRemote(entry, passphrase, mode)
+                                        passphraseError = null
+                                        pendingConfirmEntry = entry
                                     }
                                     .padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -981,6 +1317,59 @@ private fun RestoreBackupSheet(
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    pendingConfirmEntry?.let { entry ->
+        val isOverwrite = mode == RestoreMode.OVERWRITE
+        AlertDialog(
+            onDismissRequest = { pendingConfirmEntry = null },
+            containerColor = colors.stratumRaised,
+            title = {
+                Text(
+                    text = stringResource(
+                        if (isOverwrite) R.string.backup_confirm_overwrite_title else R.string.backup_confirm_merge_title,
+                    ),
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = buildRemoteRestoreConfirmationCopy(entry, mode),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingConfirmEntry = null
+                        targetRestoreSeq = state.restoreSequence
+                        awaitingRestore = true
+                        onRestoreRemote(entry, passphrase, mode)
+                    },
+                    shape = AgyntShapes.pill,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isOverwrite) colors.signalCrimson else colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        stringResource(
+                            if (isOverwrite) R.string.backup_confirm_overwrite_action else R.string.backup_confirm_merge_action,
+                        ),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingConfirmEntry = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
+                }
+            },
+        )
     }
 }
 
