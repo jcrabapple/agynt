@@ -214,6 +214,90 @@ class ShareAttachmentIngestorTest {
     }
 
     @Test
+    fun cleansPartialTargetFileOnRenameCopyFailureAndCleansStaleTempDirs() {
+        val workspace = Files.createTempDirectory("agynt-share-cleanup").toFile()
+        try {
+            val sharedRoot = File(workspace, "shared").apply { mkdirs() }
+            // Stale temp file and stale empty share dir (older than 24h) should be cleaned
+            val staleTempFile = File(sharedRoot, ".agynt_share_orphan.tmp").apply {
+                writeText("stale")
+                setLastModified(1_000L)
+            }
+            val staleEmptyDir = File(sharedRoot, "shr_old_empty").apply {
+                mkdirs()
+                setLastModified(1_000L)
+            }
+            // Active/recent non-empty share dir must be preserved
+            val recentValidDir = File(sharedRoot, "shr_recent_valid").apply { mkdirs() }
+            val recentAttachment = File(recentValidDir, "keep.txt").apply { writeText("keep") }
+
+            val uri = FakeShareContentProvider.register(
+                id = "partial",
+                displayName = "broken.txt",
+                mimeType = "text/plain",
+                bytes = "hello world".toByteArray(),
+            )
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val ingestor = ShareAttachmentIngestor(
+                workspaceDir = workspace,
+                clockMs = { 100L * 60L * 60L * 1000L },
+            )
+            // Simulate partial write to targetFile followed by I/O failure during move/copy fallback
+            ingestor.moveTempToTarget = { _, target ->
+                target.writeText("partial-corrupt")
+                throw java.io.IOException("Simulated disk full")
+            }
+
+            val result = ingestor.ingest(
+                contentResolver = context.contentResolver,
+                shareId = "shr_fail123",
+                uris = listOf(uri),
+            )
+
+            assertTrue(result.attachments.isEmpty())
+            assertEquals(1, result.warnings.size)
+            assertTrue(result.warnings.first().contains("Simulated disk full"))
+            assertFalse("Partial targetFile must be deleted on failure", File(sharedRoot, "shr_fail123/broken.txt").exists())
+            assertFalse("Failed shareDir must be deleted when empty", File(sharedRoot, "shr_fail123").exists())
+            assertFalse("Stale temp file must be removed", staleTempFile.exists())
+            assertFalse("Stale empty dir must be removed", staleEmptyDir.exists())
+            assertTrue("Recent valid attachment must be preserved", recentAttachment.exists())
+        } finally {
+            workspace.deleteRecursively()
+            providerRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun symlinkedSharedRootReturnsWarningInsteadOfThrowingUncaught() {
+        val workspace = Files.createTempDirectory("agynt-share-sym").toFile()
+        val outside = Files.createTempDirectory("agynt-share-outside").toFile()
+        try {
+            Files.createSymbolicLink(File(workspace, "shared").toPath(), outside.toPath())
+            val uri = FakeShareContentProvider.register(
+                id = "sym1",
+                displayName = "note.txt",
+                mimeType = "text/plain",
+                bytes = "hello".toByteArray(),
+            )
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val ingestor = ShareAttachmentIngestor(workspaceDir = workspace)
+            val result = ingestor.ingest(
+                contentResolver = context.contentResolver,
+                shareId = "shr_sym123",
+                uris = listOf(uri),
+            )
+            assertTrue(result.attachments.isEmpty())
+            assertEquals(1, result.warnings.size)
+            assertTrue(result.warnings.first().contains("blocked", ignoreCase = true))
+        } finally {
+            workspace.deleteRecursively()
+            outside.deleteRecursively()
+            providerRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun formatsAskPromptAndNoteMarkdownWithWorkspacePathsAndZeroContentUris() {
         val payload = PendingSharePayload(
             shareId = "shr_11223344",

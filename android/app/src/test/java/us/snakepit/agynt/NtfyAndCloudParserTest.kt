@@ -116,6 +116,72 @@ class NtfyAndCloudParserTest {
     }
 
     @Test
+    fun parsesMultilineQuotaJsonAndNeverFabricatesZeroPercentOnMissingFields() {
+        val multilineWithPrefix = """
+            [agy-cli] checking quota... {ignored brace}
+            {
+              "command": {
+                "name": "usage",
+                "data": {
+                  "groups": [
+                    {
+                      "name": "Gemini Models",
+                      "buckets": [
+                        {
+                          "id": "gemini-5h",
+                          "name": "Five Hour",
+                          "window": "five_hour",
+                          "remaining_fraction": 0.72
+                        },
+                        {
+                          "id": "gemini-weekly",
+                          "name": "Weekly",
+                          "window": "weekly",
+                          "remaining_percent": 0.0
+                        }
+                      ]
+                    },
+                    {
+                      "name": "Claude and GPT models",
+                      "buckets": [
+                        {
+                          "id": "3p-5h",
+                          "name": "Five Hour",
+                          "window": "5h"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val snap = AgyQuotaParser.parse(multilineWithPrefix, fetchedAtIso = "2026-12-29T15:00:00Z")
+        assertNotNull(snap)
+        assertEquals("72%", AgyQuotaParser.formatPercent(snap!!.geminiFiveHour!!.remainingPercent))
+        // Explicit 0.0 is still CRITICAL
+        assertEquals(QuotaTier.CRITICAL, snap.geminiWeekly!!.tier)
+        // Missing remaining_fraction / remaining_percent must NOT fabricate 0.0% CRITICAL
+        assertNull(snap.thirdPartyFiveHour)
+
+        // When all buckets lack remaining values, return null (unavailable)
+        val allMissing = """
+            {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    { "id": "gemini-5h", "window": "5h", "remaining_fraction": null },
+                    { "id": "gemini-weekly", "window": "weekly", "remaining": "n/a" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(AgyQuotaParser.parse(allMissing))
+    }
+
+    @Test
     fun parsesUnifiedPushEndpointsAndPayloadsAndGeneratesSnippet() {
         val publicEp = UnifiedPushEndpointParser.parse("https://ntfy.sh/upAbCd123?up=1")
         assertNotNull(publicEp)

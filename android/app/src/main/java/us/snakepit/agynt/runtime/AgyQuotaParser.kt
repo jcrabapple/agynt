@@ -51,11 +51,7 @@ object AgyQuotaParser {
     fun parse(rawJson: String, fetchedAtIso: String? = null): AgyQuotaSnapshot? {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return null
-        val jsonLine = trimmed.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("{") }
-            ?: return null
-        val root = runCatching { json.parseToJsonElement(jsonLine).jsonObject }.getOrNull() ?: return null
+        val root = extractJsonObject(trimmed) ?: return null
         val data = ((root["command"] as? JsonObject)?.get("data") as? JsonObject) ?: root
         val groups = data["groups"] as? JsonArray ?: return null
 
@@ -76,9 +72,13 @@ object AgyQuotaParser {
                 val id = b["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val name = b["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val window = b["window"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase(Locale.US)
-                val fraction = b["remaining_fraction"]?.jsonPrimitive?.doubleOrNull
-                val pct = (if (fraction != null) fraction * 100.0 else b["remaining_percent"]?.jsonPrimitive?.doubleOrNull ?: 0.0)
-                    .coerceIn(0.0, 100.0)
+                val fraction = b["remaining_fraction"]?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() }
+                val rawPercent = b["remaining_percent"]?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() }
+                val pct = when {
+                    fraction != null -> (fraction * 100.0).coerceIn(0.0, 100.0)
+                    rawPercent != null -> rawPercent.coerceIn(0.0, 100.0)
+                    else -> continue
+                }
                 val resetIso = b["reset_time"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 val snap = QuotaBucketSnapshot(
                     id = id,
@@ -89,13 +89,15 @@ object AgyQuotaParser {
                     tier = tierFor(pct),
                 )
                 val idLower = id.lowercase(Locale.US)
-                val is5h = window == "5h" || idLower.endsWith("-5h")
-                val isWeekly = window == "weekly" || idLower.endsWith("-weekly")
+                val is5h = window == "5h" || window == "five_hour" || window == "5_hour" || window == "five-hour" || idLower.endsWith("-5h")
+                val isWeekly = window == "weekly" || window == "7d" || idLower.endsWith("-weekly")
+                val bucketGemini = idLower.startsWith("gemini-") || (isGemini && !idLower.startsWith("3p-"))
+                val bucketThirdParty = idLower.startsWith("3p-") || isThirdParty
                 when {
-                    (isGemini || idLower.startsWith("gemini-")) && is5h -> if (gemini5h == null) gemini5h = snap
-                    (isGemini || idLower.startsWith("gemini-")) && isWeekly -> if (geminiWeekly == null) geminiWeekly = snap
-                    (isThirdParty || idLower.startsWith("3p-")) && is5h -> if (thirdParty5h == null) thirdParty5h = snap
-                    (isThirdParty || idLower.startsWith("3p-")) && isWeekly -> if (thirdPartyWeekly == null) thirdPartyWeekly = snap
+                    bucketGemini && is5h && gemini5h == null -> gemini5h = snap
+                    bucketGemini && isWeekly && geminiWeekly == null -> geminiWeekly = snap
+                    bucketThirdParty && is5h && thirdParty5h == null -> thirdParty5h = snap
+                    bucketThirdParty && isWeekly && thirdPartyWeekly == null -> thirdPartyWeekly = snap
                 }
             }
         }
@@ -110,6 +112,58 @@ object AgyQuotaParser {
             thirdPartyWeekly = thirdPartyWeekly,
             fetchedAtIso = fetchedAtIso,
         )
+    }
+
+    private fun extractJsonObject(trimmed: String): JsonObject? {
+        runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()?.let { return it }
+
+        var fallback: JsonObject? = null
+        var start = trimmed.indexOf('{')
+        while (start >= 0) {
+            val end = findMatchingBrace(trimmed, start)
+            if (end > start) {
+                val candidate = trimmed.substring(start, end + 1)
+                val obj = runCatching { json.parseToJsonElement(candidate).jsonObject }.getOrNull()
+                if (obj != null) {
+                    if (obj.containsKey("groups") || obj.containsKey("command")) {
+                        return obj
+                    }
+                    if (fallback == null) {
+                        fallback = obj
+                    }
+                }
+            }
+            start = trimmed.indexOf('{', start + 1)
+        }
+        return fallback
+    }
+
+    private fun findMatchingBrace(text: String, openIndex: Int): Int {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in openIndex until text.length) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return -1
     }
 
     fun formatPercent(pct: Double): String {

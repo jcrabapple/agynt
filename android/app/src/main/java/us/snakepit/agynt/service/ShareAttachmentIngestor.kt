@@ -51,7 +51,12 @@ class ShareAttachmentIngestor(
     private val maxFileBytes: Long = DEFAULT_MAX_FILE_BYTES,
     private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_SHARE_BYTES,
     private val ownAuthority: String? = null,
+    private val staleTempMaxAgeMs: Long = DEFAULT_STALE_TEMP_MAX_AGE_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
+    @Volatile
+    internal var moveTempToTarget: ((temp: File, target: File) -> Unit)? = null
+
     fun ingest(
         contentResolver: ContentResolver,
         shareId: String,
@@ -61,12 +66,37 @@ class ShareAttachmentIngestor(
         if (uris.isEmpty()) {
             return ShareIngestionResult(emptyList(), emptyList())
         }
-        val safeShareId = validateShareId(shareId)
-        val root = workspaceDir.canonicalFile
-        val sharedRoot = File(root, SHARED_DIR_NAME)
-        val shareDir = File(sharedRoot, safeShareId)
-        ensureNoSymlinkEscape(root, shareDir)
-        shareDir.mkdirs()
+        val safeShareId: String
+        val root: File
+        val sharedRoot: File
+        val shareDir: File
+        try {
+            safeShareId = validateShareId(shareId)
+            root = workspaceDir.canonicalFile
+            sharedRoot = File(root, SHARED_DIR_NAME)
+            if (Files.isSymbolicLink(sharedRoot.toPath())) {
+                throw SecurityException("Refusing to traverse symlink in shared workspace: ${sharedRoot.toPath()}")
+            }
+            cleanupStaleShareTemps(sharedRoot, currentShareId = safeShareId)
+            shareDir = File(sharedRoot, safeShareId)
+            ensureNoSymlinkEscape(root, shareDir)
+            if (!shareDir.exists() && !shareDir.mkdirs()) {
+                return ShareIngestionResult(
+                    emptyList(),
+                    listOf("Could not create shared attachment directory."),
+                )
+            }
+        } catch (se: SecurityException) {
+            return ShareIngestionResult(
+                emptyList(),
+                listOf("Share blocked: ${se.message ?: "security policy rejected destination"}."),
+            )
+        } catch (e: Exception) {
+            return ShareIngestionResult(
+                emptyList(),
+                listOf("Could not prepare shared directory: ${e.message ?: "I/O error"}."),
+            )
+        }
 
         val attachments = mutableListOf<SharedAttachment>()
         val warnings = mutableListOf<String>()
@@ -79,53 +109,49 @@ class ShareAttachmentIngestor(
                 return@forEachIndexed
             }
 
-            val meta = queryOpenableMetadata(contentResolver, uri)
-            val resolvedMime = resolveMimeType(
-                resolverMime = runCatching { contentResolver.getType(uri) }.getOrNull(),
-                rawDisplayName = meta.displayName,
-                fallbackMimeType = fallbackMimeType,
-            )
-            val sanitizedBase = sanitizeFilename(
-                rawName = meta.displayName,
-                mimeType = resolvedMime,
-                index = index,
-            )
-            val displayLabel = sanitizedBase
+            var displayLabel = "attachment-${index + 1}"
+            var tempFile: File? = null
+            var targetFile: File? = null
+            var committed = false
 
-            if (meta.sizeBytes != null && meta.sizeBytes > maxFileBytes) {
-                warnings.add(
-                    "Skipped $displayLabel: exceeds ${formatFileSize(maxFileBytes)} per-file limit.",
-                )
-                return@forEachIndexed
-            }
-            if (meta.sizeBytes != null && totalCopiedBytes + meta.sizeBytes > maxTotalBytes) {
-                warnings.add(
-                    "Skipped $displayLabel: exceeds ${formatFileSize(maxTotalBytes)} total share limit.",
-                )
-                return@forEachIndexed
-            }
-
-            val uniqueFileName = deduplicateFileName(sanitizedBase, shareDir, usedNames)
-            val targetFile = File(shareDir, uniqueFileName)
-            ensureNoSymlinkEscape(root, targetFile)
-
-            val tempFile = File.createTempFile(".agynt_share_", ".tmp", shareDir)
             try {
-                val inputStream = try {
-                    contentResolver.openInputStream(uri)
-                } catch (se: SecurityException) {
-                    warnings.add("Could not access $displayLabel: permission denied.")
-                    tempFile.delete()
+                val meta = queryOpenableMetadata(contentResolver, uri)
+                val resolvedMime = resolveMimeType(
+                    resolverMime = runCatching { contentResolver.getType(uri) }.getOrNull(),
+                    rawDisplayName = meta.displayName,
+                    fallbackMimeType = fallbackMimeType,
+                )
+                val sanitizedBase = sanitizeFilename(
+                    rawName = meta.displayName,
+                    mimeType = resolvedMime,
+                    index = index,
+                )
+                displayLabel = sanitizedBase
+
+                if (meta.sizeBytes != null && meta.sizeBytes > maxFileBytes) {
+                    warnings.add(
+                        "Skipped $displayLabel: exceeds ${formatFileSize(maxFileBytes)} per-file limit.",
+                    )
                     return@forEachIndexed
-                } catch (e: Exception) {
-                    warnings.add("Could not open $displayLabel: ${e.message ?: "unreadable file"}.")
-                    tempFile.delete()
+                }
+                if (meta.sizeBytes != null && totalCopiedBytes + meta.sizeBytes > maxTotalBytes) {
+                    warnings.add(
+                        "Skipped $displayLabel: exceeds ${formatFileSize(maxTotalBytes)} total share limit.",
+                    )
                     return@forEachIndexed
                 }
 
+                val uniqueFileName = deduplicateFileName(sanitizedBase, shareDir, usedNames)
+                val resolvedTarget = File(shareDir, uniqueFileName)
+                ensureNoSymlinkEscape(root, resolvedTarget)
+                targetFile = resolvedTarget
+
+                val createdTemp = File.createTempFile(TEMP_FILE_PREFIX, ".tmp", shareDir)
+                tempFile = createdTemp
+
+                val inputStream = contentResolver.openInputStream(uri)
                 if (inputStream == null) {
                     warnings.add("Could not open $displayLabel: stream unavailable.")
-                    tempFile.delete()
                     return@forEachIndexed
                 }
 
@@ -134,7 +160,7 @@ class ShareAttachmentIngestor(
                 var limitExceededMessage: String? = null
 
                 inputStream.use { input ->
-                    tempFile.outputStream().use { out ->
+                    createdTemp.outputStream().use { out ->
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
@@ -155,17 +181,25 @@ class ShareAttachmentIngestor(
                 }
 
                 if (limitExceededMessage != null) {
-                    tempFile.delete()
                     warnings.add(limitExceededMessage)
                     return@forEachIndexed
                 }
 
-                if (!tempFile.renameTo(targetFile)) {
-                    tempFile.copyTo(targetFile, overwrite = true)
-                    tempFile.delete()
+                val mover = moveTempToTarget
+                if (mover != null) {
+                    mover(createdTemp, resolvedTarget)
+                } else if (!createdTemp.renameTo(resolvedTarget)) {
+                    try {
+                        createdTemp.copyTo(resolvedTarget, overwrite = true)
+                    } catch (t: Throwable) {
+                        resolvedTarget.delete()
+                        throw t
+                    }
                 }
+
                 usedNames.add(uniqueFileName.lowercase(Locale.ROOT))
                 totalCopiedBytes += fileBytes
+                committed = true
 
                 attachments.add(
                     SharedAttachment(
@@ -175,17 +209,73 @@ class ShareAttachmentIngestor(
                         sizeBytes = fileBytes,
                     ),
                 )
+            } catch (_: SecurityException) {
+                warnings.add("Could not access $displayLabel: permission denied.")
+            } catch (_: OutOfMemoryError) {
+                warnings.add("Skipped $displayLabel: file too large for available memory.")
             } catch (e: Exception) {
-                tempFile.delete()
                 warnings.add("Failed to import $displayLabel: ${e.message ?: "I/O error"}.")
+            } finally {
+                tempFile?.delete()
+                if (!committed) {
+                    targetFile?.delete()
+                }
             }
         }
 
+        cleanupLeftoverTempFiles(shareDir)
         if (attachments.isEmpty() && shareDir.isDirectory && shareDir.list().isNullOrEmpty()) {
             shareDir.delete()
         }
 
         return ShareIngestionResult(attachments = attachments, warnings = warnings)
+    }
+
+    private fun cleanupStaleShareTemps(sharedRoot: File, currentShareId: String) {
+        if (!sharedRoot.isDirectory || Files.isSymbolicLink(sharedRoot.toPath())) return
+        val cutoffMs = clockMs() - staleTempMaxAgeMs
+        val children = sharedRoot.listFiles() ?: return
+        for (entry in children) {
+            if (Files.isSymbolicLink(entry.toPath())) continue
+            if (entry.isFile) {
+                if (entry.name.startsWith(TEMP_FILE_PREFIX) && entry.lastModified() <= cutoffMs) {
+                    entry.delete()
+                }
+                continue
+            }
+            if (!entry.isDirectory) continue
+            if (entry.name.startsWith(TEMP_FILE_PREFIX)) {
+                if (entry.lastModified() <= cutoffMs) {
+                    entry.deleteRecursively()
+                }
+                continue
+            }
+            if (entry.name == currentShareId) continue
+            val inner = entry.listFiles()
+            if (inner != null) {
+                for (child in inner) {
+                    if (!Files.isSymbolicLink(child.toPath()) &&
+                        child.isFile &&
+                        child.name.startsWith(TEMP_FILE_PREFIX) &&
+                        child.lastModified() <= cutoffMs
+                    ) {
+                        child.delete()
+                    }
+                }
+            }
+            if (entry.list().isNullOrEmpty() && entry.lastModified() <= cutoffMs) {
+                entry.delete()
+            }
+        }
+    }
+
+    private fun cleanupLeftoverTempFiles(shareDir: File) {
+        if (!shareDir.isDirectory || Files.isSymbolicLink(shareDir.toPath())) return
+        shareDir.listFiles()?.forEach { child ->
+            if (!Files.isSymbolicLink(child.toPath()) && child.isFile && child.name.startsWith(TEMP_FILE_PREFIX)) {
+                child.delete()
+            }
+        }
     }
 
     private data class OpenableMetadata(
@@ -261,6 +351,8 @@ class ShareAttachmentIngestor(
         const val SHARED_DIR_NAME = "shared"
         const val DEFAULT_MAX_FILE_BYTES = 20L * 1024 * 1024 // 20 MiB
         const val DEFAULT_MAX_TOTAL_SHARE_BYTES = 50L * 1024 * 1024 // 50 MiB
+        internal const val TEMP_FILE_PREFIX = ".agynt_share_"
+        internal const val DEFAULT_STALE_TEMP_MAX_AGE_MS = 24L * 60L * 60L * 1000L
         private const val MAX_FILENAME_LENGTH = 80
         private val SHARE_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,64}$""")
 

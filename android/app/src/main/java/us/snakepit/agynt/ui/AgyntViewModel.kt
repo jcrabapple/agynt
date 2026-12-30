@@ -778,7 +778,12 @@ class AgyntViewModel internal constructor(
                 }
         }
         viewModelScope.launch {
+            var wasInForeground = false
             foregroundTracker.isInForeground.collect { inForeground ->
+                if (wasInForeground && !inForeground) {
+                    onAppBackgrounded()
+                }
+                wasInForeground = inForeground
                 if (!inForeground) {
                     persistenceScheduler.flushAllNow()
                 }
@@ -4601,6 +4606,18 @@ class AgyntViewModel internal constructor(
         val activeId = _activeConversationId.value ?: return
         keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, _activeAttachments.value)
     }
+
+    fun onAppBackgrounded() {
+        wasStreamingForVoice = false
+        val wasDictating = voiceEngine.state.value.isDictating
+        voiceEngine.onAppBackgrounded()
+        if (wasDictating) {
+            val activeId = _activeConversationId.value ?: return
+            keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, _activeAttachments.value)
+        }
+    }
+
+    internal fun voiceEngineForTesting(): AndroidVoiceEngine = voiceEngine
 
     private fun handleDictationPartial(partial: String) {
         _activeDraft.value = VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial)

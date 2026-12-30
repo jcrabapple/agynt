@@ -258,6 +258,13 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            vm.onAppBackgrounded()
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val share = ShareIntentParser.extract(intent, ownAuthority = "$packageName.fileprovider")

@@ -3,10 +3,14 @@ package us.snakepit.agynt.service
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +41,10 @@ import java.nio.charset.StandardCharsets
 import java.util.LinkedHashSet
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 data class NtfyAlertEvent(
     val id: String,
@@ -99,13 +108,30 @@ class NtfyPushSubscriber(
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
     private val seenIds = LinkedHashSet<String>()
+    private val streamLock = Any()
+    private val streamGeneration = AtomicLong(0L)
+    private val activeCall = AtomicReference<Call?>(null)
     private var streamJob: Job? = null
 
+    @Volatile
+    internal var initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS
+
     fun syncWithPreferences() {
-        streamJob?.cancel()
-        streamJob = null
-        _isConnected.value = false
+        val myGen: Long
+        val prevJob: Job?
+        synchronized(streamLock) {
+            myGen = streamGeneration.incrementAndGet()
+            prevJob = streamJob
+            streamJob = null
+            _isConnected.value = false
+            _lastError.value = null
+        }
+        activeCall.getAndSet(null)?.cancel()
+        prevJob?.cancel()
 
         // When UnifiedPush is active, let the installed distributor app deliver messages instead of opening a duplicate SSE stream.
         if (!preferences.upEndpoint.value.isNullOrBlank()) return
@@ -117,9 +143,14 @@ class NtfyPushSubscriber(
         }
         val url = "$server/$topic/json"
 
-        streamJob = scope.launch {
-            var backoffMs = 3_000L
+        val launched = scope.launch {
+            var backoffMs = initialBackoffMs.coerceAtLeast(10L)
             while (true) {
+                coroutineContext.ensureActive()
+                if (streamGeneration.get() != myGen) return@launch
+                var call: Call? = null
+                val callDone = AtomicBoolean(false)
+                var permanentStop = false
                 try {
                     val token = runCatching {
                         sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem
@@ -129,29 +160,91 @@ class NtfyPushSubscriber(
                     if (token != null) {
                         reqBuilder.header("Authorization", "Bearer $token")
                     }
-                    client.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException("ntfy HTTP ${resp.code}")
-                        }
-                        _isConnected.value = true
-                        backoffMs = 3_000L
-                        val body = resp.body
-                        BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
-                            while (true) {
-                                val line = reader.readLine() ?: break
-                                val alert = NtfyPushParser.parseLine(line) ?: continue
-                                recordIncomingAlert(alert)
+                    val newCall = client.newCall(reqBuilder.build())
+                    call = newCall
+                    activeCall.getAndSet(newCall)?.cancel()
+                    if (streamGeneration.get() != myGen) {
+                        newCall.cancel()
+                        return@launch
+                    }
+
+                    coroutineScope {
+                        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                if (!callDone.get()) {
+                                    activeCall.compareAndSet(newCall, null)
+                                    newCall.cancel()
+                                }
                             }
                         }
+                        try {
+                            newCall.execute().use { resp ->
+                                if (!resp.isSuccessful) {
+                                    if (isPermanentClientError(resp.code)) {
+                                        _isConnected.value = false
+                                        if (streamGeneration.get() == myGen) {
+                                            _lastError.value = permanentErrorMessage(resp.code)
+                                        }
+                                        permanentStop = true
+                                        return@coroutineScope
+                                    }
+                                    throw IllegalStateException("ntfy HTTP ${resp.code}")
+                                }
+                                if (streamGeneration.get() != myGen) {
+                                    permanentStop = true
+                                    return@coroutineScope
+                                }
+                                _lastError.value = null
+                                _isConnected.value = true
+                                backoffMs = initialBackoffMs.coerceAtLeast(10L)
+                                val body = resp.body
+                                BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8)).use { reader ->
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        if (streamGeneration.get() != myGen) {
+                                            permanentStop = true
+                                            return@coroutineScope
+                                        }
+                                        val line = reader.readLine() ?: break
+                                        coroutineContext.ensureActive()
+                                        if (streamGeneration.get() != myGen) {
+                                            permanentStop = true
+                                            return@coroutineScope
+                                        }
+                                        val alert = NtfyPushParser.parseLine(line) ?: continue
+                                        recordIncomingAlert(alert)
+                                    }
+                                }
+                            }
+                            callDone.set(true)
+                        } finally {
+                            cancelWatcher.cancel()
+                        }
                     }
+                    if (permanentStop) return@launch
                 } catch (c: CancellationException) {
                     throw c
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
                     _isConnected.value = false
+                    if (streamGeneration.get() == myGen) {
+                        _lastError.value = SecretRedactor.redact(t.message ?: "ntfy connection error")
+                    }
+                } finally {
+                    call?.let { activeCall.compareAndSet(it, null) }
                 }
                 _isConnected.value = false
+                if (streamGeneration.get() != myGen) return@launch
                 delay(backoffMs)
-                backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
+                backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
+            }
+        }
+        synchronized(streamLock) {
+            if (streamGeneration.get() == myGen) {
+                streamJob = launched
+            } else {
+                launched.cancel()
             }
         }
     }
@@ -216,9 +309,15 @@ class NtfyPushSubscriber(
     }
 
     fun stop() {
-        streamJob?.cancel()
-        streamJob = null
-        _isConnected.value = false
+        val prevJob: Job?
+        synchronized(streamLock) {
+            streamGeneration.incrementAndGet()
+            prevJob = streamJob
+            streamJob = null
+            _isConnected.value = false
+        }
+        activeCall.getAndSet(null)?.cancel()
+        prevJob?.cancel()
     }
 
     private fun recordIncomingAlert(alert: NtfyAlertEvent) {
@@ -246,7 +345,7 @@ class NtfyPushSubscriber(
         )
         AgyntNotifications.safeNotify(
             context = context,
-            id = 40_000 + ((alert.id.hashCode() and 0x7fffffff) % 40_000),
+            id = notificationIdFor(alert.id),
             notification = AgyntNotifications.buildInboxNotification(
                 context = context,
                 title = alert.title,
@@ -256,5 +355,24 @@ class NtfyPushSubscriber(
         )
         AgyntWidgets.refreshAll(context)
         onInboxUpdated()
+    }
+
+    companion object {
+        internal const val NTFY_NOTIF_ID_BASE = 40_000
+        internal const val NTFY_NOTIF_ID_SPAN = 30_000
+        private const val DEFAULT_INITIAL_BACKOFF_MS = 3_000L
+        private const val MAX_BACKOFF_MS = 30_000L
+
+        internal fun notificationIdFor(alertId: String): Int =
+            NTFY_NOTIF_ID_BASE + ((alertId.hashCode() and 0x7fffffff) % NTFY_NOTIF_ID_SPAN)
+
+        internal fun isPermanentClientError(httpCode: Int): Boolean =
+            httpCode in 400..499 && httpCode != 408 && httpCode != 429
+
+        private fun permanentErrorMessage(httpCode: Int): String = when (httpCode) {
+            401, 403 -> "ntfy authentication failed (HTTP $httpCode). Check your token."
+            404 -> "ntfy topic not found (HTTP 404)."
+            else -> "ntfy request rejected (HTTP $httpCode)."
+        }
     }
 }

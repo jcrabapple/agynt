@@ -420,4 +420,53 @@ class AgyntViewModelConcurrencyTest {
         assertTrue("Cloud transport should receive session/close", cloudTransport.closeRpcSent)
         assertTrue(cloudTransport.state.value is TransportState.Disconnected)
     }
+
+    @Test
+    fun appBackgroundingViaForegroundTrackerStopsActiveVoiceAndDictation() {
+        setBootstrapStateReady()
+        val store = ViewModelStore()
+        val vm = ViewModelProvider(
+            store,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    AgyntViewModel(app, ioDispatcher = Dispatchers.IO) as T
+            },
+        )[AgyntViewModel::class.java]
+
+        val engine = vm.voiceEngineForTesting()
+        engine.speechAvailabilityChecker = { true }
+        engine.speechRecognizerFactory = { android.speech.SpeechRecognizer.createSpeechRecognizer(app) }
+
+        // Simulate Activity entering foreground
+        val activity = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).create().get()
+        app.foregroundTracker.onActivityStarted(activity)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        vm.startVoiceMode()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(vm.voiceState.value.isActive)
+
+        // Simulate Activity backgrounding (onActivityStopped)
+        app.foregroundTracker.onActivityStopped(activity)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        // Wait briefly for coroutine flow collector on main dispatcher
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (vm.voiceState.value.isActive && System.currentTimeMillis() < deadline) {
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertFalse("Voice mode must stop when app backgrounds", vm.voiceState.value.isActive)
+
+        // Also verify direct vm.onAppBackgrounded() stops active dictation
+        vm.startDictation()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(vm.voiceState.value.isDictating)
+
+        vm.onAppBackgrounded()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("Dictation must stop on onAppBackgrounded()", vm.voiceState.value.isDictating)
+
+        store.clear()
+    }
 }

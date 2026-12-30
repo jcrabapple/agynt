@@ -43,6 +43,12 @@ object TarXzExtractor {
         val symlinks: Int,
         val hardLinks: Int,
         val bytesWritten: Long,
+        val unresolvedHardLinks: Int = 0,
+    )
+
+    private data class DeferredHardLink(
+        val outFile: File,
+        val targetRel: String,
     )
 
     fun extract(
@@ -64,7 +70,7 @@ object TarXzExtractor {
         var bytesWritten = 0L
         var lastReportedPct = -1
 
-        val deferredHardLinks = mutableListOf<Pair<File, String>>()
+        val deferredHardLinks = mutableListOf<DeferredHardLink>()
 
         XZCompressorInputStream(countingStream).use { xzIn ->
             TarArchiveInputStream(xzIn).use { tarIn ->
@@ -97,12 +103,17 @@ object TarXzExtractor {
                                 ?: throw SecurityException("Unsafe hard link target: ${entry.linkName}")
                             ensureSafeParentDirs(destRoot, outFile)
                             val targetFile = resolveContainedFile(destRoot, targetRel)
-                            if (targetFile.exists() && !Files.isSymbolicLink(targetFile.toPath())) {
+                            val targetPath = targetFile.toPath()
+                            if (
+                                Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
+                                !Files.isSymbolicLink(targetPath) &&
+                                !Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)
+                            ) {
                                 linkOrCopy(outFile, targetFile, destRoot, symlinkOps)
+                                hardLinks++
                             } else {
-                                deferredHardLinks.add(outFile to targetRel)
+                                deferredHardLinks.add(DeferredHardLink(outFile, targetRel))
                             }
-                            hardLinks++
                         }
 
                         entry.isFile -> {
@@ -135,15 +146,36 @@ object TarXzExtractor {
             }
         }
 
-        for ((outFile, targetRel) in deferredHardLinks) {
-            val targetFile = resolveContainedFile(destRoot, targetRel)
-            if (targetFile.exists()) {
-                linkOrCopy(outFile, targetFile, destRoot, symlinkOps)
+        val pendingHardLinks = deferredHardLinks.toMutableList()
+        while (pendingHardLinks.isNotEmpty()) {
+            var madeProgress = false
+            val iter = pendingHardLinks.iterator()
+            while (iter.hasNext()) {
+                val deferred = iter.next()
+                val targetFile = resolveContainedFile(destRoot, deferred.targetRel)
+                val targetPath = targetFile.toPath()
+                if (!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    continue
+                }
+                if (Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                    throw java.io.IOException("Hard link target is a directory: ${deferred.targetRel}")
+                }
+                ensureSafeParentDirs(destRoot, deferred.outFile)
+                if (Files.isSymbolicLink(targetPath)) {
+                    linkToSymlinkOrCopy(deferred.outFile, targetFile, symlinkOps)
+                } else {
+                    linkOrCopy(deferred.outFile, targetFile, destRoot, symlinkOps)
+                }
+                hardLinks++
+                iter.remove()
+                madeProgress = true
             }
+            if (!madeProgress) break
         }
+        val unresolvedHardLinks = pendingHardLinks.size
 
         onProgress?.invoke(totalBytes, totalBytes)
-        return ExtractStats(files, dirs, symlinks, hardLinks, bytesWritten)
+        return ExtractStats(files, dirs, symlinks, hardLinks, bytesWritten, unresolvedHardLinks)
     }
 
     internal fun normalizeEntryPath(rawName: String, stripTopLevelDir: Boolean): String? {
@@ -196,6 +228,19 @@ object TarXzExtractor {
         }
     }
 
+    private fun linkToSymlinkOrCopy(outFile: File, targetSymlink: File, symlinkOps: SymlinkOps) {
+        val outPath = outFile.toPath()
+        if (Files.exists(outPath, LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(outPath)
+        }
+        try {
+            Files.createLink(outPath, targetSymlink.toPath())
+        } catch (_: Throwable) {
+            val guestTarget = Files.readSymbolicLink(targetSymlink.toPath()).toString()
+            symlinkOps.createSymlink(outFile, guestTarget)
+        }
+    }
+
     private fun linkOrCopy(outFile: File, targetFile: File, destRoot: File, symlinkOps: SymlinkOps) {
         val outPath = outFile.toPath()
         if (Files.exists(outPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -206,7 +251,9 @@ object TarXzExtractor {
         } catch (_: Throwable) {
             // Android filesystems / proot environments may disallow hard links;
             // copy regular file contents cleanly inside the rootfs.
-            if (targetFile.isFile && targetFile.canonicalPath.startsWith(destRoot.canonicalPath)) {
+            val targetCanonical = targetFile.canonicalFile.toPath()
+            val rootCanonical = destRoot.canonicalFile.toPath()
+            if (targetFile.isFile && targetCanonical.startsWith(rootCanonical)) {
                 targetFile.copyTo(outFile, overwrite = true)
                 outFile.setExecutable(targetFile.canExecute(), false)
             } else {

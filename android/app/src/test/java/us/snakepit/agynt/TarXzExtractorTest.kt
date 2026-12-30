@@ -74,6 +74,73 @@ class TarXzExtractorTest {
         }
     }
 
+    @Test
+    fun extractsDeferredAndChainedHardlinksWithoutHostSymlinkEscape() {
+        val workDir = Files.createTempDirectory("agynt-tarxz-hardlink").toFile()
+        try {
+            val archive = File(workDir, "hardlinks.tar.xz")
+            createTarXz(archive) { tar ->
+                putDir(tar, "root/")
+                putDir(tar, "root/bin/")
+                // Chained deferred hardlinks appearing BEFORE target file
+                putHardLink(tar, "root/bin/tool-alias2", "root/bin/tool-alias1")
+                putHardLink(tar, "root/bin/tool-alias1", "root/bin/tool-real")
+                // Deferred hardlink to a symlink defined later
+                putHardLink(tar, "root/bin/sh-hard", "root/bin/sh")
+                // Actual targets appear afterwards
+                putFile(tar, "root/bin/tool-real", "real-binary-bytes", 0b111_101_101)
+                putSymlink(tar, "root/bin/sh", "/usr/bin/dash")
+                // Immediate hardlink where target already exists
+                putHardLink(tar, "root/bin/tool-alias3", "root/bin/tool-real")
+            }
+
+            val dest = File(workDir, "out")
+            val stats = TarXzExtractor.extract(archive, dest, stripTopLevelDir = true)
+
+            assertEquals("real-binary-bytes", File(dest, "bin/tool-real").readText())
+            assertEquals("real-binary-bytes", File(dest, "bin/tool-alias1").readText())
+            assertEquals("real-binary-bytes", File(dest, "bin/tool-alias2").readText())
+            assertEquals("real-binary-bytes", File(dest, "bin/tool-alias3").readText())
+            assertTrue(Files.exists(File(dest, "bin/sh-hard").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertEquals(4, stats.hardLinks)
+            assertEquals(0, stats.unresolvedHardLinks)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingHardlinkTargetIsCountedAsUnresolvedAndNotHardLinked() {
+        val workDir = Files.createTempDirectory("agynt-tarxz-missing-hl").toFile()
+        try {
+            val archive = File(workDir, "missing-hl.tar.xz")
+            createTarXz(archive) { tar ->
+                putDir(tar, "root/")
+                putHardLink(tar, "root/orphan", "root/does-not-exist")
+            }
+            val dest = File(workDir, "out")
+            val stats = TarXzExtractor.extract(archive, dest, stripTopLevelDir = true)
+            assertEquals(0, stats.hardLinks)
+            assertEquals(1, stats.unresolvedHardLinks)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test(expected = SecurityException::class)
+    fun rejectsHardlinkTraversalTarget() {
+        val workDir = Files.createTempDirectory("agynt-tarxz-bad-hl").toFile()
+        try {
+            val archive = File(workDir, "evil-hl.tar.xz")
+            createTarXz(archive) { tar ->
+                putHardLink(tar, "root/link", "root/../../etc/passwd")
+            }
+            TarXzExtractor.extract(archive, File(workDir, "out"), stripTopLevelDir = true)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     private fun createTarXz(dest: File, block: (TarArchiveOutputStream) -> Unit) {
         FileOutputStream(dest).use { fos ->
             XZCompressorOutputStream(fos).use { xz ->
@@ -104,6 +171,13 @@ class TarXzExtractorTest {
 
     private fun putSymlink(tar: TarArchiveOutputStream, name: String, target: String) {
         val entry = TarArchiveEntry(name, TarArchiveEntry.LF_SYMLINK)
+        entry.linkName = target
+        tar.putArchiveEntry(entry)
+        tar.closeArchiveEntry()
+    }
+
+    private fun putHardLink(tar: TarArchiveOutputStream, name: String, target: String) {
+        val entry = TarArchiveEntry(name, TarArchiveEntry.LF_LINK)
         entry.linkName = target
         tar.putArchiveEntry(entry)
         tar.closeArchiveEntry()

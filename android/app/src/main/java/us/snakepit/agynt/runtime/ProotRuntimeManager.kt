@@ -4,10 +4,20 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
 import android.system.Os
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +27,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 data class StorageMetrics(
     val rootfsBytes: Long,
@@ -134,6 +146,9 @@ class ProotRuntimeManager(private val context: Context) {
     val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
 
     private val resolvConfLock = Any()
+    private val bootstrapLock = Any()
+    private val bootstrapMutex = Mutex()
+    private var inFlightBootstrap: CompletableDeferred<Unit>? = null
 
     @Volatile
     private var lastResolvConfContent: String? = null
@@ -153,6 +168,18 @@ class ProotRuntimeManager(private val context: Context) {
 
     @Volatile
     internal var prootRunner: ((command: List<String>, guestCwd: String, timeoutMs: Long) -> ProcessResult)? = null
+
+    @Volatile
+    internal var processStarterOverride: ((command: List<String>, guestCwd: String) -> Process)? = null
+
+    @Volatile
+    internal var installerProcessStarter: (() -> Process)? = null
+
+    @Volatile
+    internal var installerTimeoutMs: Long = DEFAULT_INSTALLER_TIMEOUT_MS
+
+    @Volatile
+    internal var usableSpaceProvider: (() -> Long)? = null
 
     @Volatile
     internal var onResolvConfWritten: ((File, String) -> Unit)? = null
@@ -272,45 +299,104 @@ class ProotRuntimeManager(private val context: Context) {
         }
     }
 
-    suspend fun bootstrap(): Unit = withContext(Dispatchers.IO) {
+    suspend fun bootstrap() {
+        val (deferred, isOwner) = synchronized(bootstrapLock) {
+            val existing = inFlightBootstrap
+            if (existing != null && existing.isActive) {
+                existing to false
+            } else {
+                val created = CompletableDeferred<Unit>()
+                inFlightBootstrap = created
+                created to true
+            }
+        }
+        if (!isOwner) {
+            deferred.await()
+            return
+        }
+        try {
+            bootstrapMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    bootstrapInternal()
+                }
+            }
+            deferred.complete(Unit)
+        } catch (c: CancellationException) {
+            deferred.cancel(c)
+            throw c
+        } catch (t: Throwable) {
+            deferred.completeExceptionally(t)
+            throw t
+        } finally {
+            synchronized(bootstrapLock) {
+                if (inFlightBootstrap === deferred) {
+                    inFlightBootstrap = null
+                }
+            }
+        }
+    }
+
+    private suspend fun bootstrapInternal() {
         val startedAt = System.currentTimeMillis()
         var currentStep = "checking"
         try {
+            coroutineContext.ensureActive()
             _state.value = BootstrapState.Checking
             appendLog("Starting runtime check (ABIs: ${Build.SUPPORTED_ABIS.joinToString()}).")
 
             currentStep = "native_libs"
             prepareNativeSymlinks()
+            coroutineContext.ensureActive()
 
             if (!rootfsMarker.isFile) {
                 currentStep = "download_rootfs"
+                val freeBeforeDownload = usableSpaceProvider?.invoke() ?: usableStorageBytes()
+                if (freeBeforeDownload < MIN_BOOTSTRAP_FREE_BYTES) {
+                    throw IOException(
+                        "Insufficient free storage (${freeBeforeDownload / (1024 * 1024)} MB available; at least ${MIN_BOOTSTRAP_FREE_BYTES / (1024 * 1024)} MB required).",
+                    )
+                }
                 val spec = AgyCliContract.rootfsForAbis(Build.SUPPORTED_ABIS)
                     ?: throw IOException("Unsupported CPU ABI: ${Build.SUPPORTED_ABIS.joinToString()}. Requires arm64-v8a or x86_64.")
                 val archive = File(context.cacheDir, "rootfs.tar.xz.part")
-                downloadAndVerifyRootfs(spec, archive)
+                try {
+                    downloadAndVerifyRootfs(spec, archive)
+                    coroutineContext.ensureActive()
 
-                currentStep = "extract_rootfs"
-                _state.value = BootstrapState.ExtractingRootfs(0f)
-                appendLog("Extracting ${spec.distroName}...")
-                val stats = TarXzExtractor.extract(
-                    archiveFile = archive,
-                    destDir = paths.rootfsDir,
-                    stripTopLevelDir = spec.stripTopLevelDir,
-                    symlinkOps = androidSymlinkOps,
-                    onProgress = { read, total ->
-                        _state.value = BootstrapState.ExtractingRootfs(
-                            (read.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                    currentStep = "extract_rootfs"
+                    val freeBeforeExtract = usableSpaceProvider?.invoke() ?: usableStorageBytes()
+                    val requiredExtractBytes = maxOf(archive.length() * 3L, MIN_EXTRACT_FREE_BYTES)
+                    if (freeBeforeExtract < requiredExtractBytes) {
+                        throw IOException(
+                            "Insufficient free storage for rootfs extraction (${freeBeforeExtract / (1024 * 1024)} MB available; ${requiredExtractBytes / (1024 * 1024)} MB required).",
                         )
-                    },
-                )
-                archive.delete()
-                rootfsMarker.writeText("${spec.distroName}\nsha256=${spec.sha256}\n")
-                appendLog("Extracted ${stats.files} files, ${stats.directories} dirs, ${stats.symlinks} symlinks.")
+                    }
+                    _state.value = BootstrapState.ExtractingRootfs(0f)
+                    appendLog("Extracting ${spec.distroName}...")
+                    val stats = TarXzExtractor.extract(
+                        archiveFile = archive,
+                        destDir = paths.rootfsDir,
+                        stripTopLevelDir = spec.stripTopLevelDir,
+                        symlinkOps = androidSymlinkOps,
+                        onProgress = { read, total ->
+                            _state.value = BootstrapState.ExtractingRootfs(
+                                (read.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                            )
+                        },
+                    )
+                    coroutineContext.ensureActive()
+                    rootfsMarker.writeText("${spec.distroName}\nsha256=${spec.sha256}\n")
+                    appendLog("Extracted ${stats.files} files, ${stats.directories} dirs, ${stats.symlinks} symlinks.")
+                } finally {
+                    archive.delete()
+                }
             }
 
             currentStep = "rootfs_prereqs"
+            coroutineContext.ensureActive()
             syncResolvConf()
             ensureCurlAndCerts()
+            coroutineContext.ensureActive()
 
             currentStep = "install_agy"
             val initialProbe = if (agyBinary.isFile && agyBinary.length() > 0L) {
@@ -338,6 +424,7 @@ class ProotRuntimeManager(private val context: Context) {
             }
 
             currentStep = "seed_workspace"
+            coroutineContext.ensureActive()
             _state.value = BootstrapState.SeedingWorkspace
             seedWorkspaceAndAgent()
 
@@ -357,6 +444,8 @@ class ProotRuntimeManager(private val context: Context) {
                 _state.value = BootstrapState.AwaitingSignIn
                 appendLog("Runtime ready; waiting for Google sign-in.")
             }
+        } catch (c: CancellationException) {
+            throw c
         } catch (t: Throwable) {
             val msg = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
             appendLog("FAILED [$currentStep]: $msg")
@@ -459,17 +548,32 @@ class ProotRuntimeManager(private val context: Context) {
             guestCwd = AgyCliContract.GUEST_HOME,
             timeoutMs = 180_000L,
         )
+        val updateSucceeded = res.exitCode == 0 && !res.timedOut
         val verifiedVer = readAgyVersion()
-        if (verifiedVer != null) {
+        if (updateSucceeded && verifiedVer != null) {
             val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
             appendLog("agy update finished (version $verifiedVer, pruned $pruned backup(s)).")
             if (_state.value is BootstrapState.Ready) {
                 _state.value = BootstrapState.Ready(verifiedVer, _storageMetrics.value, lastBootstrapElapsedMs)
             }
+            res
         } else {
-            appendLog("agy update exited ${res.exitCode}: ${SecretRedactor.redact(res.stderr.takeLast(200))}")
+            val reason = when {
+                res.timedOut -> "agy update timed out"
+                res.exitCode != 0 -> "agy update failed (exit ${res.exitCode})"
+                else -> "agy update exited 0 but agy --version failed"
+            }
+            val detail = SecretRedactor.redact((res.stderr.ifBlank { res.stdout }).takeLast(200))
+            appendLog(if (detail.isNotBlank()) "$reason: $detail" else reason)
+            if (verifiedVer != null && _state.value is BootstrapState.Ready) {
+                _state.value = BootstrapState.Ready(verifiedVer, _storageMetrics.value, lastBootstrapElapsedMs)
+            }
+            if (res.exitCode == 0 && verifiedVer == null) {
+                res.copy(exitCode = -1)
+            } else {
+                res
+            }
         }
-        res
     }
 
     suspend fun compactConversations(): ProcessResult = withContext(Dispatchers.IO) {
@@ -487,50 +591,72 @@ class ProotRuntimeManager(private val context: Context) {
         res
     }
 
-    private fun downloadAndVerifyRootfs(spec: AgyCliContract.RootfsSpec, destFile: File) {
+    private suspend fun downloadAndVerifyRootfs(spec: AgyCliContract.RootfsSpec, destFile: File) {
         _state.value = BootstrapState.DownloadingRootfs(0f, spec.distroName)
         appendLog("Downloading ${spec.distroName}...")
         val req = Request.Builder().url(spec.url).build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Rootfs download failed: HTTP ${resp.code}")
-            }
-            val body = resp.body
-            val total = body.contentLength()
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var lastPct = -1
-
-            body.byteStream().use { input ->
-                FileOutputStream(destFile).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        digest.update(buf, 0, n)
-                        downloaded += n
-                        if (total > 0) {
-                            val pct = ((downloaded * 100L) / total).toInt()
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                _state.value = BootstrapState.DownloadingRootfs(
-                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f),
-                                    spec.distroName,
-                                )
-                            }
-                        }
+        val call = httpClient.newCall(req)
+        val downloadDone = AtomicBoolean(false)
+        try {
+            coroutineScope {
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!downloadDone.get()) call.cancel()
                     }
                 }
+                try {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("Rootfs download failed: HTTP ${resp.code}")
+                        }
+                        val body = resp.body
+                        val total = body.contentLength()
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var downloaded = 0L
+                        var lastPct = -1
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(destFile).use { output ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    coroutineContext.ensureActive()
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    output.write(buf, 0, n)
+                                    digest.update(buf, 0, n)
+                                    downloaded += n
+                                    if (total > 0) {
+                                        val pct = ((downloaded * 100L) / total).toInt()
+                                        if (pct != lastPct) {
+                                            lastPct = pct
+                                            _state.value = BootstrapState.DownloadingRootfs(
+                                                (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                                spec.distroName,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (!actualHex.equals(spec.sha256, ignoreCase = true)) {
+                            destFile.delete()
+                            throw SecurityException(
+                                "Rootfs SHA-256 mismatch: expected ${spec.sha256}, got $actualHex",
+                            )
+                        }
+                        appendLog("Rootfs downloaded and SHA-256 verified ($downloaded bytes).")
+                    }
+                    downloadDone.set(true)
+                } finally {
+                    cancelWatcher.cancel()
+                }
             }
-            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualHex.equals(spec.sha256, ignoreCase = true)) {
-                destFile.delete()
-                throw SecurityException(
-                    "Rootfs SHA-256 mismatch: expected ${spec.sha256}, got $actualHex",
-                )
-            }
-            appendLog("Rootfs downloaded and SHA-256 verified ($downloaded bytes).")
+        } catch (t: Throwable) {
+            destFile.delete()
+            throw t
         }
     }
 
@@ -555,30 +681,80 @@ class ProotRuntimeManager(private val context: Context) {
         }
     }
 
-    private fun installAgyCli() {
+    private fun destroyProcessForcibly(proc: Process?) {
+        if (proc == null) return
+        runCatching {
+            proc.destroy()
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+        runCatching { proc.outputStream.close() }
+    }
+
+    internal suspend fun installAgyCli() {
         _state.value = BootstrapState.InstallingAgy("Downloading official Antigravity CLI...")
         appendLog("Running official installer: ${AgyCliContract.AGY_INSTALLER_URL}")
         val cmd = "curl -fsSL ${AgyCliContract.AGY_INSTALLER_URL} | bash"
-        val pb = ProotCommandBuilder.createProcessBuilder(
-            paths = paths,
-            config = ProotLaunchConfig(
-                guestCommand = listOf("/bin/bash", "-lc", cmd),
-                guestCwd = AgyCliContract.GUEST_HOME,
-                disableSeccomp = disableSeccomp,
-            ),
-        )
-        pb.redirectErrorStream(true)
-        val proc = pb.start()
+        val proc = installerProcessStarter?.invoke() ?: run {
+            val pb = ProotCommandBuilder.createProcessBuilder(
+                paths = paths,
+                config = ProotLaunchConfig(
+                    guestCommand = listOf("/bin/bash", "-lc", cmd),
+                    guestCwd = AgyCliContract.GUEST_HOME,
+                    disableSeccomp = disableSeccomp,
+                ),
+            )
+            pb.redirectErrorStream(true)
+            pb.start()
+        }
+        val timedOut = AtomicBoolean(false)
+        val finishedNormally = AtomicBoolean(false)
         val lines = mutableListOf<String>()
-        proc.inputStream.bufferedReader().useLines { seq ->
-            for (line in seq) {
-                val clean = SecretRedactor.redact(line)
-                lines.add(clean)
-                appendLog(clean)
-                _state.value = BootstrapState.InstallingAgy(lines.takeLast(8).joinToString("\n"))
+        try {
+            coroutineScope {
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!finishedNormally.get()) destroyProcessForcibly(proc)
+                    }
+                }
+                val watchdog = launch {
+                    delay(installerTimeoutMs)
+                    timedOut.set(true)
+                    destroyProcessForcibly(proc)
+                }
+                try {
+                    proc.inputStream.bufferedReader().useLines { seq ->
+                        for (line in seq) {
+                            coroutineContext.ensureActive()
+                            val clean = SecretRedactor.redact(line)
+                            lines.add(clean)
+                            if (lines.size > 200) lines.removeAt(0)
+                            appendLog(clean)
+                            _state.value = BootstrapState.InstallingAgy(lines.takeLast(8).joinToString("\n"))
+                        }
+                    }
+                    coroutineContext.ensureActive()
+                    val finished = proc.waitFor(5_000L, TimeUnit.MILLISECONDS)
+                    if (!finished) {
+                        timedOut.set(true)
+                        destroyProcessForcibly(proc)
+                    }
+                    finishedNormally.set(true)
+                } finally {
+                    watchdog.cancel()
+                    cancelWatcher.cancel()
+                }
+            }
+        } finally {
+            if (proc.isAlive) {
+                destroyProcessForcibly(proc)
             }
         }
-        val rc = proc.waitFor()
+        if (timedOut.get()) {
+            throw IOException("Official agy installer timed out after ${installerTimeoutMs / 1000L}s.")
+        }
+        val rc = proc.exitValue()
         if (rc != 0) {
             throw IOException("Official agy installer failed (exit $rc): ${lines.takeLast(8).joinToString("\n")}")
         }
@@ -598,49 +774,75 @@ class ProotRuntimeManager(private val context: Context) {
         prootRunner?.let { runner ->
             return runner(command, guestCwd, timeoutMs)
         }
-        val pb = ProotCommandBuilder.createProcessBuilder(
-            paths = paths,
-            config = ProotLaunchConfig(
-                guestCommand = command,
-                guestCwd = guestCwd,
-                disableSeccomp = disableSeccomp,
-            ),
-        )
-        val proc = pb.start()
-        val stdoutBuf = StringBuilder()
-        val stderrBuf = StringBuilder()
+        val proc = processStarterOverride?.invoke(command, guestCwd) ?: run {
+            val pb = ProotCommandBuilder.createProcessBuilder(
+                paths = paths,
+                config = ProotLaunchConfig(
+                    guestCommand = command,
+                    guestCwd = guestCwd,
+                    disableSeccomp = disableSeccomp,
+                ),
+            )
+            pb.start()
+        }
+        val stdoutBuf = BoundedOutputBuffer(MAX_ONESHOT_OUTPUT_CHARS)
+        val stderrBuf = BoundedOutputBuffer(MAX_ONESHOT_OUTPUT_CHARS)
 
-        val stdoutThread = Thread {
-            proc.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach {
-                    if (stdoutBuf.length < 256 * 1024) {
-                        stdoutBuf.append(it).append('\n')
-                    }
+        val stdoutThread = Thread({
+            runCatching {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { stdoutBuf.appendLine(it) }
                 }
             }
-        }
-        val stderrThread = Thread {
-            proc.errorStream.bufferedReader().useLines { lines ->
-                lines.forEach {
-                    if (stderrBuf.length < 256 * 1024) {
-                        stderrBuf.append(it).append('\n')
-                    }
+        }, "agynt-proot-stdout").apply { isDaemon = true }
+
+        val stderrThread = Thread({
+            runCatching {
+                proc.errorStream.bufferedReader().useLines { lines ->
+                    lines.forEach { stderrBuf.appendLine(it) }
                 }
             }
-        }
+        }, "agynt-proot-stderr").apply { isDaemon = true }
+
         stdoutThread.start()
         stderrThread.start()
 
         val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
         if (!finished) {
-            proc.destroyForcibly()
+            destroyProcessForcibly(proc)
+            runCatching { proc.waitFor(500, TimeUnit.MILLISECONDS) }
             stdoutThread.join(1000)
             stderrThread.join(1000)
-            return ProcessResult(-1, stdoutBuf.toString(), stderrBuf.toString(), timedOut = true)
+            return ProcessResult(-1, stdoutBuf.snapshot(), stderrBuf.snapshot(), timedOut = true)
         }
         stdoutThread.join(2000)
         stderrThread.join(2000)
-        return ProcessResult(proc.exitValue(), stdoutBuf.toString(), stderrBuf.toString())
+        if (stdoutThread.isAlive || stderrThread.isAlive) {
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            stdoutThread.join(500)
+            stderrThread.join(500)
+        }
+        return ProcessResult(proc.exitValue(), stdoutBuf.snapshot(), stderrBuf.snapshot())
+    }
+
+    private class BoundedOutputBuffer(private val maxChars: Int) {
+        private val sb = StringBuilder()
+
+        @Synchronized
+        fun appendLine(line: String) {
+            if (sb.length >= maxChars) return
+            val remaining = maxChars - sb.length
+            if (line.length + 1 <= remaining) {
+                sb.append(line).append('\n')
+            } else {
+                sb.append(line, 0, (remaining - 1).coerceAtLeast(0))
+                if (sb.length < maxChars) sb.append('\n')
+            }
+        }
+
+        @Synchronized
+        fun snapshot(): String = sb.toString()
     }
 
     fun probeInstallState(): InstallProbeResult =
@@ -695,5 +897,9 @@ class ProotRuntimeManager(private val context: Context) {
 
     companion object {
         private const val STORAGE_FRESHNESS_MS = 30_000L
+        private const val DEFAULT_INSTALLER_TIMEOUT_MS = 180_000L
+        private const val MAX_ONESHOT_OUTPUT_CHARS = 256 * 1024
+        internal const val MIN_BOOTSTRAP_FREE_BYTES = 500L * 1024L * 1024L
+        internal const val MIN_EXTRACT_FREE_BYTES = 350L * 1024L * 1024L
     }
 }
