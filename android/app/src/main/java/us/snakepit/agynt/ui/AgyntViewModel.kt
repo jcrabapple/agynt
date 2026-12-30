@@ -145,6 +145,7 @@ private data class GuardNotificationState(
     val guard: PendingActionGuard?,
     val inForeground: Boolean,
     val overlayShowing: Boolean,
+    val runningCloudConversationId: String?,
 )
 
 class AgyntViewModel internal constructor(
@@ -476,6 +477,9 @@ class AgyntViewModel internal constructor(
     val cloudShareMemoryByDefault: StateFlow<Boolean> = preferences.cloudShareMemoryByDefault
     val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
 
+    private val _runningCloudConversationId = MutableStateFlow<String?>(null)
+    val runningCloudConversationId: StateFlow<String?> = _runningCloudConversationId.asStateFlow()
+
     private val _isDistillingSession = MutableStateFlow(false)
     val isDistillingSession: StateFlow<Boolean> = _isDistillingSession.asStateFlow()
 
@@ -679,18 +683,22 @@ class AgyntViewModel internal constructor(
                 pendingActionGuard,
                 foregroundTracker.isInForeground,
                 us.snakepit.agynt.accessibility.AgyntAccessibilityService.isOverlayShowing,
-            ) { st, guard, inForeground, overlayShowing ->
+                _runningCloudConversationId,
+            ) { st, guard, inForeground, overlayShowing, runningCloudId ->
                 GuardNotificationState(
                     session = st,
                     guard = guard,
                     inForeground = inForeground,
                     overlayShowing = overlayShowing,
+                    runningCloudConversationId = runningCloudId,
                 )
             }
-                .collect { (st, guard, inForeground, overlayShowing) ->
+                .collect { (st, guard, inForeground, overlayShowing, runningCloudId) ->
                     val activeId = _activeConversationId.value
                     val needsApproval = guard != null || st.status == "awaiting_approval"
-                    val busy = needsApproval || st.status == "streaming" || st.status == "connecting"
+                    val foregroundBusy = needsApproval || st.status == "streaming" || st.status == "connecting"
+                    val cloudBackgroundBusy = runningCloudId != null
+                    val busy = foregroundBusy || cloudBackgroundBusy
                     val inlineFallback = if (guard != null && !inForeground && !overlayShowing) {
                         us.snakepit.agynt.service.InlineActionGuardPrompt(
                             requestId = guard.requestId,
@@ -739,13 +747,24 @@ class AgyntViewModel internal constructor(
                     app.isSessionActive = busy
                     if (busy && preferences.keepaliveEnabled.value) {
                         idleReaper.markBusy()
+                        val notifTitle = if (!foregroundBusy && cloudBackgroundBusy) {
+                            cloudController?.state?.value?.title?.ifBlank { "Cloud Agent" } ?: "Cloud Agent"
+                        } else {
+                            st.title.ifBlank { "Agynt" }
+                        }
+                        val notifSubtitle = when {
+                            needsApproval -> "Waiting for your approval"
+                            !foregroundBusy && cloudBackgroundBusy -> "Working in Cloud..."
+                            else -> "Working..."
+                        }
+                        val notifConvId = if (!foregroundBusy && cloudBackgroundBusy) runningCloudId else activeId
                         AgyntSessionService.startOrUpdate(
                             context = app,
-                            title = st.title.ifBlank { "Agynt" },
-                            subtitle = if (needsApproval) "Waiting for your approval" else "Working...",
+                            title = notifTitle,
+                            subtitle = notifSubtitle,
                             needsAttention = needsApproval,
                             inlineGuard = inlineFallback,
-                            conversationId = activeId,
+                            conversationId = notifConvId,
                         )
                     } else if (inlineFallback != null) {
                         idleReaper.markBusy()
@@ -1223,8 +1242,8 @@ class AgyntViewModel internal constructor(
     ) {
         persistenceScheduler.flushNow(_activeConversationId.value)
         keystrokeCoordinator.flushDraft(_activeConversationId.value)
-        detachRemoteController(force = true)
-        detachCloudController()
+        detachRemoteController(force = false)
+        detachCloudController(force = false)
         val cleanProject = projectName?.trim()?.takeIf { it.isNotEmpty() }
         val convId = "cconv_${UUID.randomUUID().toString().take(12)}"
         val now = ConversationStore.nowIso()
@@ -1272,6 +1291,7 @@ class AgyntViewModel internal constructor(
         persistenceScheduler.flushNow(_activeConversationId.value)
         keystrokeCoordinator.flushDraft(_activeConversationId.value)
         detachRemoteController(force = false)
+        detachCloudController(force = false)
         val resolvedSlug = resolveAvailablePersonaSlug(personaSlug ?: _activePersonaSlug.value)
         val ctrl = ensureLocalControllerForPersona(resolvedSlug)
         val convId = "conv_${UUID.randomUUID().toString().take(12)}"
@@ -1827,7 +1847,7 @@ class AgyntViewModel internal constructor(
             if (record == null) return@launch
 
             if (record.mode == ConversationRecord.MODE_PROJECT_SSH && record.hostId != null) {
-                detachCloudController()
+                detachCloudController(force = false)
                 val host = withContext(Dispatchers.IO) { remoteHostStore.getHost(record.hostId) }
                 _projectMemoryEnabled.value = host?.shareMemoryByDefault ?: true
                 _pendingMemoryFacts.value = emptyList()
@@ -1866,7 +1886,7 @@ class AgyntViewModel internal constructor(
             } else if (record.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
                 detachRemoteController(force = false)
                 if (cloudControllerConvId != record.conversationId) {
-                    detachCloudController()
+                    detachCloudController(force = false)
                 }
                 _projectMemoryEnabled.value = preferences.cloudShareMemoryByDefault.value
                 _pendingMemoryFacts.value = emptyList()
@@ -1879,15 +1899,19 @@ class AgyntViewModel internal constructor(
                 _activeAttachMode.value = RemoteAttachMode.ACP_DIRECT
                 _activeDraft.value = draft.text
                 _activeAttachments.value = draft.attachments
-                _sessionState.value = cloudController?.state?.value ?: SessionUiState(
-                    sessionId = record.acpSessionId,
-                    target = ExecutionTarget.CloudRemoteAgent(record.workspacePath.takeUnless { it == "default" }),
-                    title = record.title,
-                    items = messages,
-                )
+                _sessionState.value = if (cloudControllerConvId == record.conversationId && cloudController != null) {
+                    cloudController!!.state.value
+                } else {
+                    SessionUiState(
+                        sessionId = record.acpSessionId,
+                        target = ExecutionTarget.CloudRemoteAgent(record.workspacePath.takeUnless { it == "default" }),
+                        title = record.title,
+                        items = messages,
+                    )
+                }
             } else {
                 detachRemoteController(force = false)
-                detachCloudController()
+                detachCloudController(force = false)
                 val resolvedSlug = resolveAvailablePersonaSlug(record.agentId)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
                 _activeConversationId.value = record.conversationId
@@ -1921,6 +1945,7 @@ class AgyntViewModel internal constructor(
         }
         _composerNotice.value = null
         detachRemoteController(force = false)
+        detachCloudController(force = false)
         _chatRecoveryState.value = null
         _remoteFilesError.value = null
         lastFailedPrompt = null
@@ -3180,6 +3205,9 @@ class AgyntViewModel internal constructor(
     }
 
     fun deleteConversation(conversationId: String) {
+        if (cloudControllerConvId == conversationId) {
+            detachCloudController(force = true)
+        }
         persistenceScheduler.cancel(conversationId)
         keystrokeCoordinator.cancelDraft(conversationId)
         viewModelScope.launch(ioDispatcher) {
@@ -4580,6 +4608,11 @@ class AgyntViewModel internal constructor(
         }
     }
 
+    internal fun isCloudSessionBusy(): Boolean {
+        val st = cloudController?.state?.value?.status
+        return st == "connecting" || st == "streaming" || st == "awaiting_approval"
+    }
+
     internal fun ensureCloudController(
         conversationId: String,
         projectName: String?,
@@ -4588,7 +4621,8 @@ class AgyntViewModel internal constructor(
     ): AcpSessionController {
         val existing = cloudController
         if (existing != null && cloudControllerConvId == conversationId) return existing
-        detachCloudController()
+        detachCloudController(force = true)
+        val workspaceLabel = projectName?.trim()?.takeIf { it.isNotEmpty() } ?: "default"
         val transport = cloudTransportFactory?.invoke(projectName, agyVersion) ?: CloudRemoteAgentTransport(
             runtimeManager = runtimeManager,
             projectName = projectName,
@@ -4614,22 +4648,56 @@ class AgyntViewModel internal constructor(
         cloudStateObserverJob?.cancel()
         cloudStateObserverJob = viewModelScope.launch {
             ctrl.state.collect { st ->
-                if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD &&
+                val isViewingThis = _activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD &&
                     _activeConversationId.value == conversationId
-                ) {
+                if (isViewingThis) {
                     _sessionState.value = st
+                }
+                if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
+                    persistCloudBackgroundSnapshot(conversationId, workspaceLabel, st)
+                }
+                val isRunning = st.status == "connecting" || st.status == "streaming" || st.status == "awaiting_approval"
+                if (isRunning) {
+                    _runningCloudConversationId.value = conversationId
+                } else if (_runningCloudConversationId.value == conversationId) {
+                    _runningCloudConversationId.value = null
                 }
             }
         }
         return ctrl
     }
 
-    private fun detachCloudController(teardownScope: CoroutineScope = app.appScope) {
+    private fun persistCloudBackgroundSnapshot(
+        conversationId: String,
+        workspacePath: String,
+        st: SessionUiState,
+    ) {
+        val fallbackTitle = workspacePath.takeUnless { it == "default" || it.isBlank() } ?: "Cloud Agent"
+        persistenceScheduler.schedule(
+            ConversationPersistSnapshot(
+                conversationId = conversationId,
+                mode = ConversationRecord.MODE_PROJECT_CLOUD,
+                hostId = null,
+                workspacePath = workspacePath,
+                agentId = null,
+                state = st,
+                fallbackTitle = fallbackTitle,
+                deriveTitleFromFirstUserMessage = false,
+            ),
+        )
+    }
+
+    private fun detachCloudController(
+        force: Boolean = true,
+        teardownScope: CoroutineScope = app.appScope,
+    ) {
+        if (!force && isCloudSessionBusy()) return
         cloudStateObserverJob?.cancel()
         cloudStateObserverJob = null
         val old = cloudController
         cloudController = null
         cloudControllerConvId = null
+        _runningCloudConversationId.value = null
         if (old != null) {
             teardownScope.launch(ioDispatcher + NonCancellable) { runCatching { old.disconnectPreservingView() } }
         }

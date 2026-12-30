@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -94,6 +95,7 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -805,8 +807,7 @@ internal fun ChatConsoleScreenContent(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val dotColor = when {
-                            isCloudMode && sessionState.transportState is TransportState.Connected -> colors.signalViolet
-                            isCloudMode -> colors.signalSky
+                            isCloudMode -> colors.signalViolet
                             isProjectMode && isReconnecting -> colors.signalAmber
                             isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
                             isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
@@ -814,7 +815,12 @@ internal fun ChatConsoleScreenContent(
                             else -> colors.inkMuted
                         }
                         val subtitleText = when {
-                            isCloudMode -> "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"}"
+                            isCloudMode -> {
+                                val repo = projectWorkspacePath?.ifBlank { "default" } ?: "default"
+                                val isSynced = !sessionState.sessionId.isNullOrBlank() &&
+                                    !sessionState.sessionId.startsWith("cloud_")
+                                if (isSynced) "Cloud · $repo · Synced" else "Cloud · $repo"
+                            }
                             else -> {
                                 val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
                                 val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
@@ -1226,21 +1232,54 @@ internal fun ChatConsoleScreenContent(
                                 highlightTerms = activeHighlightTerms,
                                 forceExpanded = isActiveMatch,
                             )
-                            is TimelineItem.ToolCallBlock -> ChatExpandableChip(
-                                icon = {
-                                    Icon(
-                                        Icons.Rounded.Build,
-                                        contentDescription = null,
-                                        tint = colors.signalSky,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                },
-                                label = "${item.title} · ${item.status}",
-                                body = item.detail.ifBlank { "kind: ${item.kind}" },
-                                mono = true,
-                                highlightTerms = activeHighlightTerms,
-                                forceExpanded = isActiveMatch,
-                            )
+                            is TimelineItem.ToolCallBlock -> {
+                                val normalizedStatus = item.status.lowercase(Locale.US)
+                                val isToolRunning = normalizedStatus in setOf("running", "active", "pending", "in_progress")
+                                val isToolDone = normalizedStatus in setOf("completed", "done")
+                                val isToolFailed = normalizedStatus in setOf("failed", "error", "cancelled")
+                                val statusDisplay = when {
+                                    isToolRunning -> "Running"
+                                    isToolDone -> "Completed"
+                                    normalizedStatus == "cancelled" -> "Cancelled"
+                                    isToolFailed -> "Failed"
+                                    else -> item.status.replaceFirstChar { it.titlecase(Locale.US) }
+                                }
+                                ChatExpandableChip(
+                                    icon = {
+                                        when {
+                                            isToolRunning -> CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = colors.signalViolet,
+                                                trackColor = colors.signalVioletDim,
+                                            )
+                                            isToolDone -> Icon(
+                                                Icons.Rounded.CheckCircle,
+                                                contentDescription = "Completed",
+                                                tint = colors.signalEmerald,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            isToolFailed -> Icon(
+                                                Icons.Rounded.ErrorOutline,
+                                                contentDescription = statusDisplay,
+                                                tint = colors.signalCrimson,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            else -> Icon(
+                                                Icons.Rounded.Build,
+                                                contentDescription = null,
+                                                tint = if (isCloudMode) colors.signalViolet else colors.signalSky,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    },
+                                    label = "${item.title} · $statusDisplay",
+                                    body = item.detail.ifBlank { "kind: ${item.kind}" },
+                                    mono = true,
+                                    highlightTerms = activeHighlightTerms,
+                                    forceExpanded = isActiveMatch,
+                                )
+                            }
                             is TimelineItem.SystemNotice -> ChatNoticeBanner(
                                 notice = item,
                                 isProjectMode = isProjectMode,
@@ -1266,12 +1305,30 @@ internal fun ChatConsoleScreenContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(vertical = 4.dp),
                     ) {
-                        LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
-                        Text(
-                            text = if (sessionState.status == "connecting") "Starting assistant..." else "Thinking...",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkMuted,
-                        )
+                        if (isCloudMode) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.signalViolet),
+                            )
+                            Text(
+                                text = if (sessionState.status == "connecting") {
+                                    "Connecting to Cloud..."
+                                } else {
+                                    "Working in Cloud · safe to switch tabs"
+                                },
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.inkSecondary,
+                            )
+                        } else {
+                            LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
+                            Text(
+                                text = if (sessionState.status == "connecting") "Starting assistant..." else "Thinking...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
                     }
                 }
             }
