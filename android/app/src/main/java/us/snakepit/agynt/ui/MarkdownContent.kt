@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -54,39 +57,60 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import us.snakepit.agynt.theme.AgyntColors
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+
+enum class TableAlignment {
+    LEFT,
+    CENTER,
+    RIGHT,
+}
 
 @Immutable
 sealed interface AgyntMdBlock {
     data class Heading(val level: Int, val text: String) : AgyntMdBlock
     data class Paragraph(val text: String) : AgyntMdBlock
     data class CodeFence(val language: String, val code: String, val isClosed: Boolean) : AgyntMdBlock
-    data class ListBlock(val ordered: Boolean, val items: List<String>, val startNumber: Int = 1) : AgyntMdBlock
+    data class ListBlock(
+        val ordered: Boolean,
+        val items: List<String>,
+        val startNumber: Int = 1,
+        val itemDepths: List<Int> = List(items.size) { 0 },
+        val itemOrdered: List<Boolean> = List(items.size) { ordered },
+    ) : AgyntMdBlock
+    data class Table(
+        val headers: List<String>,
+        val rows: List<List<String>>,
+        val alignments: List<TableAlignment> = List(headers.size) { TableAlignment.LEFT },
+    ) : AgyntMdBlock
     data class BlockQuote(val text: String) : AgyntMdBlock
     data object Rule : AgyntMdBlock
 }
 
 /**
- * Pure JVM Markdown block parser supporting headings (H1..H4), paragraphs,
- * closed and unclosed streaming code fences, ordered/unordered lists,
- * blockquotes, and horizontal rules.
+ * Pure JVM Markdown block parser supporting headings (H1..H6), paragraphs,
+ * closed and unclosed streaming code fences, nested ordered/unordered lists,
+ * GFM pipe tables, blockquotes, and horizontal rules.
  */
 object AgyntMarkdownParser {
-    private val headingRegex = Regex("""^(#{1,4})\s+(.+)$""")
-    private val unorderedRegex = Regex("""^\s*[-*+]\s+(.+)$""")
-    private val orderedRegex = Regex("""^\s*(\d+)\.\s+(.+)$""")
+    private val headingRegex = Regex("""^(#{1,6})\s+(.+)$""")
+    private val unorderedRegex = Regex("""^([ \t]*)[-*+]\s+(.+)$""")
+    private val orderedRegex = Regex("""^([ \t]*)(\d+)\.\s+(.+)$""")
     private val hrRegex = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
     private val previewLinkRegex = Regex("""\[([^\]\n]+)\]\(([^\s)]+)\)""")
     private val previewBoldRegex = Regex("""\*\*([^*\n]+)\*\*|__([^_\n]+)__""")
@@ -125,7 +149,7 @@ object AgyntMarkdownParser {
                     (markdown[firstNonWs] == '`' && markdown[firstNonWs + 1] == '`' && markdown[firstNonWs + 2] == '`') ||
                         (markdown[firstNonWs] == '~' && markdown[firstNonWs + 1] == '~' && markdown[firstNonWs + 2] == '~')
                     )
-                if (!isFence) {
+                if (!isFence && !isTableSeparatorRange(markdown, firstNonWs, lineEnd)) {
                     val remaining = maxChars - out.length
                     // Bound giant single-line inputs to a safe window past the remaining preview budget
                     val windowLimit = maxOf(remaining * 4, 512)
@@ -196,6 +220,15 @@ object AgyntMarkdownParser {
                 var ws = afterMarker
                 while (ws < line.length && line[ws].isWhitespace()) ws++
                 line = "• " + line.substring(ws)
+            }
+        }
+        if (line.contains('|')) {
+            val trimmedPipe = line.trim()
+            if (trimmedPipe.startsWith('|') || trimmedPipe.endsWith('|') || trimmedPipe.contains(" | ")) {
+                val cells = splitTableRow(trimmedPipe).filter { it.isNotEmpty() }
+                if (cells.isNotEmpty()) {
+                    line = cells.joinToString(" · ")
+                }
             }
         }
         if (line.contains("**") || line.contains("__")) {
@@ -383,22 +416,50 @@ object AgyntMarkdownParser {
             }
 
             if (isUnorderedCandidate(trimmed)) {
-                unorderedRegex.matchEntire(line)?.let {
+                unorderedRegex.matchEntire(line)?.let { first ->
                     val blockStart = lineObj.startOffset
                     val firstTerminated = lineObj.hasCompleteTerminator
+                    val baseIndent = computeIndentWidth(first.groupValues[1])
                     val items = mutableListOf<String>()
+                    val depths = mutableListOf<Int>()
+                    val orderedFlags = mutableListOf<Boolean>()
                     var lastLine = lineObj
                     while (i < lines.size) {
-                        val m = unorderedRegex.matchEntire(lines[i].text) ?: break
-                        lastLine = lines[i]
-                        items.add(m.groupValues[1].trim())
-                        i++
+                        val curText = lines[i].text
+                        val uMatch = unorderedRegex.matchEntire(curText)
+                        if (uMatch != null) {
+                            val indent = computeIndentWidth(uMatch.groupValues[1])
+                            lastLine = lines[i]
+                            items.add(uMatch.groupValues[2].trim())
+                            depths.add(((indent - baseIndent).coerceAtLeast(0) / 2).coerceAtMost(4))
+                            orderedFlags.add(false)
+                            i++
+                            continue
+                        }
+                        val oMatch = orderedRegex.matchEntire(curText)
+                        if (oMatch != null) {
+                            val indent = computeIndentWidth(oMatch.groupValues[1])
+                            if (indent > baseIndent) {
+                                lastLine = lines[i]
+                                items.add(oMatch.groupValues[3].trim())
+                                depths.add(((indent - baseIndent) / 2).coerceIn(1, 4))
+                                orderedFlags.add(true)
+                                i++
+                                continue
+                            }
+                        }
+                        break
                     }
                     val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
                     i = afterBlank.nextIndex
                     spans.add(
                         ParsedBlockSpan(
-                            block = AgyntMdBlock.ListBlock(ordered = false, items = items),
+                            block = AgyntMdBlock.ListBlock(
+                                ordered = false,
+                                items = items,
+                                itemDepths = depths,
+                                itemOrdered = orderedFlags,
+                            ),
                             startOffset = blockStart,
                             endOffset = lastLine.nextOffset,
                             firstLineTerminated = firstTerminated,
@@ -415,20 +476,49 @@ object AgyntMarkdownParser {
                 orderedRegex.matchEntire(line)?.let { first ->
                     val blockStart = lineObj.startOffset
                     val firstTerminated = lineObj.hasCompleteTerminator
-                    val startNum = first.groupValues[1].toIntOrNull() ?: 1
+                    val baseIndent = computeIndentWidth(first.groupValues[1])
+                    val startNum = first.groupValues[2].toIntOrNull() ?: 1
                     val items = mutableListOf<String>()
+                    val depths = mutableListOf<Int>()
+                    val orderedFlags = mutableListOf<Boolean>()
                     var lastLine = lineObj
                     while (i < lines.size) {
-                        val m = orderedRegex.matchEntire(lines[i].text) ?: break
-                        lastLine = lines[i]
-                        items.add(m.groupValues[2].trim())
-                        i++
+                        val curText = lines[i].text
+                        val oMatch = orderedRegex.matchEntire(curText)
+                        if (oMatch != null) {
+                            val indent = computeIndentWidth(oMatch.groupValues[1])
+                            lastLine = lines[i]
+                            items.add(oMatch.groupValues[3].trim())
+                            depths.add(((indent - baseIndent).coerceAtLeast(0) / 2).coerceAtMost(4))
+                            orderedFlags.add(true)
+                            i++
+                            continue
+                        }
+                        val uMatch = unorderedRegex.matchEntire(curText)
+                        if (uMatch != null) {
+                            val indent = computeIndentWidth(uMatch.groupValues[1])
+                            if (indent > baseIndent) {
+                                lastLine = lines[i]
+                                items.add(uMatch.groupValues[2].trim())
+                                depths.add(((indent - baseIndent) / 2).coerceIn(1, 4))
+                                orderedFlags.add(false)
+                                i++
+                                continue
+                            }
+                        }
+                        break
                     }
                     val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
                     i = afterBlank.nextIndex
                     spans.add(
                         ParsedBlockSpan(
-                            block = AgyntMdBlock.ListBlock(ordered = true, items = items, startNumber = startNum),
+                            block = AgyntMdBlock.ListBlock(
+                                ordered = true,
+                                items = items,
+                                startNumber = startNum,
+                                itemDepths = depths,
+                                itemOrdered = orderedFlags,
+                            ),
                             startOffset = blockStart,
                             endOffset = lastLine.nextOffset,
                             firstLineTerminated = firstTerminated,
@@ -439,6 +529,56 @@ object AgyntMarkdownParser {
                     )
                     continue
                 }
+            }
+
+            // GFM pipe table (header row + delimiter row + 0..N body rows)
+            val tableHeaderAndAlign = matchTableStart(lines, i)
+            if (tableHeaderAndAlign != null) {
+                val (headers, alignments) = tableHeaderAndAlign
+                val blockStart = lineObj.startOffset
+                val firstTerminated = lineObj.hasCompleteTerminator
+                var lastLine = lines[i + 1]
+                i += 2
+                val rows = mutableListOf<List<String>>()
+                while (i < lines.size) {
+                    val rowText = lines[i].text
+                    val rowTrim = rowText.trimStart()
+                    if (rowTrim.isBlank() ||
+                        !rowText.contains('|') ||
+                        rowTrim.startsWith("```") ||
+                        rowTrim.startsWith("~~~") ||
+                        rowTrim.startsWith(">") ||
+                        (isHrCandidate(rowTrim) && hrRegex.matches(rowText)) ||
+                        (isHeadingCandidate(rowTrim) && headingRegex.matches(rowTrim)) ||
+                        (isUnorderedCandidate(rowTrim) && unorderedRegex.matches(rowText)) ||
+                        (isOrderedCandidate(rowTrim) && orderedRegex.matches(rowText))
+                    ) {
+                        break
+                    }
+                    val rawCells = splitTableRow(rowText)
+                    val normalized = List(headers.size) { col -> rawCells.getOrElse(col) { "" } }
+                    rows.add(normalized)
+                    lastLine = lines[i]
+                    i++
+                }
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.Table(
+                            headers = headers,
+                            rows = rows,
+                            alignments = alignments,
+                        ),
+                        startOffset = blockStart,
+                        endOffset = lastLine.nextOffset,
+                        firstLineTerminated = firstTerminated,
+                        lastLineTerminated = lastLine.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
+                    ),
+                )
+                continue
             }
 
             // Paragraph until blank line or next structural token
@@ -456,7 +596,8 @@ object AgyntMarkdownParser {
                     (isHrCandidate(curTrim) && hrRegex.matches(cur)) ||
                     (isHeadingCandidate(curTrim) && headingRegex.matches(curTrim)) ||
                     (isUnorderedCandidate(curTrim) && unorderedRegex.matches(cur)) ||
-                    (isOrderedCandidate(curTrim) && orderedRegex.matches(cur))
+                    (isOrderedCandidate(curTrim) && orderedRegex.matches(cur)) ||
+                    (cur.contains('|') && matchTableStart(lines, i) != null)
                 ) {
                     break
                 }
@@ -496,6 +637,113 @@ object AgyntMarkdownParser {
 
     private fun isOrderedCandidate(trimmed: String): Boolean =
         trimmed.length >= 3 && trimmed[0] in '0'..'9'
+
+    private fun computeIndentWidth(leadingWhitespace: String): Int {
+        var width = 0
+        for (ch in leadingWhitespace) {
+            width += if (ch == '\t') 2 else 1
+        }
+        return width
+    }
+
+    private fun matchTableStart(
+        lines: List<ParsedLine>,
+        index: Int,
+    ): Pair<List<String>, List<TableAlignment>>? {
+        if (index + 1 >= lines.size) return null
+        val headerLine = lines[index].text
+        val sepLine = lines[index + 1].text
+        if (!headerLine.contains('|') || !sepLine.contains('|') || !sepLine.contains('-')) {
+            return null
+        }
+        val headers = splitTableRow(headerLine)
+        val trimmedHeader = headerLine.trim()
+        val hasOuterPipes = trimmedHeader.startsWith('|') && trimmedHeader.endsWith('|')
+        if (headers.isEmpty() || (headers.size < 2 && !hasOuterPipes)) {
+            return null
+        }
+        val alignments = parseTableSeparator(sepLine, headers.size) ?: return null
+        return headers to alignments
+    }
+
+    private fun parseTableSeparator(line: String, expectedCols: Int): List<TableAlignment>? {
+        val cells = splitTableRow(line)
+        if (cells.size != expectedCols) return null
+        val alignments = ArrayList<TableAlignment>(cells.size)
+        for (raw in cells) {
+            if (raw.isEmpty()) return null
+            val startsColon = raw.startsWith(':')
+            val endsColon = raw.endsWith(':')
+            val dashStart = if (startsColon) 1 else 0
+            val dashEnd = if (endsColon) raw.length - 1 else raw.length
+            if (dashEnd <= dashStart) return null
+            for (idx in dashStart until dashEnd) {
+                if (raw[idx] != '-') return null
+            }
+            alignments.add(
+                when {
+                    startsColon && endsColon -> TableAlignment.CENTER
+                    endsColon -> TableAlignment.RIGHT
+                    else -> TableAlignment.LEFT
+                },
+            )
+        }
+        return alignments
+    }
+
+    private fun isTableSeparatorRange(text: String, start: Int, end: Int): Boolean {
+        var hasPipe = false
+        var hasDash = false
+        for (idx in start until end) {
+            when (text[idx]) {
+                '|' -> hasPipe = true
+                '-' -> hasDash = true
+                ':', ' ', '\t' -> Unit
+                else -> return false
+            }
+        }
+        return hasPipe && hasDash
+    }
+
+    private fun splitTableRow(line: String): List<String> {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val startIdx = if (trimmed.startsWith('|')) 1 else 0
+        val endIdx = if (trimmed.length > startIdx && trimmed.endsWith('|') && !isEscapedPipe(trimmed, trimmed.lastIndex)) {
+            trimmed.length - 1
+        } else {
+            trimmed.length
+        }
+        val cells = mutableListOf<String>()
+        val current = StringBuilder()
+        var idx = startIdx
+        while (idx < endIdx) {
+            val ch = trimmed[idx]
+            if (ch == '\\' && idx + 1 < endIdx && trimmed[idx + 1] == '|') {
+                current.append('|')
+                idx += 2
+            } else if (ch == '|') {
+                cells.add(current.toString().trim())
+                current.setLength(0)
+                idx++
+            } else {
+                current.append(ch)
+                idx++
+            }
+        }
+        cells.add(current.toString().trim())
+        return cells
+    }
+
+    private fun isEscapedPipe(text: String, pipeIndex: Int): Boolean {
+        var backslashes = 0
+        var i = pipeIndex - 1
+        while (i >= 0 && text[i] == '\\') {
+            backslashes++
+            i--
+        }
+        return backslashes % 2 == 1
+    }
 
     private data class TrailingBlanks(
         val nextIndex: Int,
@@ -760,6 +1008,48 @@ private fun hasInlineMarkdownTrigger(text: String): Boolean {
     return false
 }
 
+internal fun headingTextStyleForLevel(level: Int): TextStyle = when (level) {
+    1 -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.3).sp,
+    )
+    2 -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
+        letterSpacing = (-0.25).sp,
+    )
+    3 -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.15).sp,
+    )
+    4 -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 17.sp,
+        lineHeight = 23.sp,
+    )
+    5 -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+    )
+    else -> TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+    )
+}
+
 @Composable
 fun MarkdownContent(
     markdown: String,
@@ -774,18 +1064,14 @@ fun MarkdownContent(
             for (block in blocks) {
                 when (block) {
                     is AgyntMdBlock.Heading -> {
-                        val style = when (block.level) {
-                            1 -> MaterialTheme.typography.titleLarge
-                            2 -> MaterialTheme.typography.titleMedium
-                            else -> MaterialTheme.typography.labelLarge
-                        }
+                        val style = remember(block.level) { headingTextStyleForLevel(block.level) }
                         val annotatedText = remember(block.text, colors) {
                             buildInlineAnnotatedString(block.text, colors)
                         }
                         Text(
                             text = annotatedText,
                             style = style,
-                            color = colors.inkPrimary,
+                            color = if (block.level >= 6) colors.inkSecondary else colors.inkPrimary,
                             modifier = Modifier.semantics { heading() },
                         )
                     }
@@ -801,19 +1087,39 @@ fun MarkdownContent(
                     }
                     is AgyntMdBlock.ListBlock -> {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val depthCounters = IntArray(5)
                             block.items.forEachIndexed { idx, item ->
-                                val prefix = if (block.ordered) "${block.startNumber + idx}." else "•"
+                                val depth = block.itemDepths.getOrElse(idx) { 0 }.coerceIn(0, 4)
+                                val isOrderedItem = block.itemOrdered.getOrElse(idx) { block.ordered }
+                                for (d in (depth + 1) until depthCounters.size) {
+                                    depthCounters[d] = 0
+                                }
+                                val prefix = if (isOrderedItem) {
+                                    val nextNum = if (depth == 0 && depthCounters[0] == 0) {
+                                        block.startNumber
+                                    } else {
+                                        depthCounters[depth] + 1
+                                    }
+                                    depthCounters[depth] = nextNum
+                                    "$nextNum."
+                                } else {
+                                    when (depth) {
+                                        0 -> "•"
+                                        1 -> "◦"
+                                        else -> "▪"
+                                    }
+                                }
                                 val annotatedItem = remember(item, colors) {
                                     buildInlineAnnotatedString(item, colors)
                                 }
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.padding(start = 4.dp),
+                                    modifier = Modifier.padding(start = (4 + depth * 16).dp),
                                 ) {
                                     Text(
                                         text = prefix,
                                         style = AgyntTextStyles.bodyProse,
-                                        color = colors.inkSecondary,
+                                        color = if (depth > 0) colors.inkMuted else colors.inkSecondary,
                                     )
                                     Text(
                                         text = annotatedItem,
@@ -825,6 +1131,7 @@ fun MarkdownContent(
                             }
                         }
                     }
+                    is AgyntMdBlock.Table -> MarkdownTableCard(block = block, colors = colors)
                     is AgyntMdBlock.BlockQuote -> {
                         val annotatedText = remember(block.text, colors) {
                             buildInlineAnnotatedString(block.text, colors)
@@ -876,6 +1183,169 @@ internal fun launchCodeFenceCopyReset(
 }
 
 @Composable
+private fun MarkdownTableCard(
+    block: AgyntMdBlock.Table,
+    colors: AgyntColors,
+) {
+    val columnCount = block.headers.size
+    if (columnCount == 0) return
+    val rowCount = 1 + block.rows.size
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Layout(
+            content = {
+                // Header background strip
+                Box(modifier = Modifier.background(colors.stratumWell))
+                // Row dividers (between header and each body row)
+                for (r in 1 until rowCount) {
+                    HorizontalDivider(color = colors.hairline)
+                }
+                // Header cells
+                for (c in 0 until columnCount) {
+                    val headerText = block.headers[c]
+                    val alignment = block.alignments.getOrElse(c) { TableAlignment.LEFT }
+                    val annotated = remember(headerText, colors) {
+                        buildInlineAnnotatedString(headerText, colors)
+                    }
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = when (alignment) {
+                            TableAlignment.CENTER -> Alignment.Center
+                            TableAlignment.RIGHT -> Alignment.CenterEnd
+                            TableAlignment.LEFT -> Alignment.CenterStart
+                        },
+                    ) {
+                        Text(
+                            text = annotated,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.inkSecondary,
+                            textAlign = when (alignment) {
+                                TableAlignment.CENTER -> TextAlign.Center
+                                TableAlignment.RIGHT -> TextAlign.End
+                                TableAlignment.LEFT -> TextAlign.Start
+                            },
+                        )
+                    }
+                }
+                // Body cells
+                for (row in block.rows) {
+                    for (c in 0 until columnCount) {
+                        val cellText = row.getOrElse(c) { "" }
+                        val alignment = block.alignments.getOrElse(c) { TableAlignment.LEFT }
+                        val annotated = remember(cellText, colors) {
+                            buildInlineAnnotatedString(cellText, colors)
+                        }
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            contentAlignment = when (alignment) {
+                                TableAlignment.CENTER -> Alignment.Center
+                                TableAlignment.RIGHT -> Alignment.CenterEnd
+                                TableAlignment.LEFT -> Alignment.CenterStart
+                            },
+                        ) {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                                textAlign = when (alignment) {
+                                    TableAlignment.CENTER -> TextAlign.Center
+                                    TableAlignment.RIGHT -> TextAlign.End
+                                    TableAlignment.LEFT -> TextAlign.Start
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+        ) { measurables, constraints ->
+            val headerBgMeasurable = measurables[0]
+            val dividerCount = (rowCount - 1).coerceAtLeast(0)
+            val dividerMeasurables = measurables.subList(1, 1 + dividerCount)
+            val cellMeasurables = measurables.subList(1 + dividerCount, measurables.size)
+
+            val minColWidthPx = 84.dp.roundToPx()
+            val maxColWidthPx = 220.dp.roundToPx()
+            val dividerHeightPx = 1.dp.roundToPx().coerceAtLeast(1)
+
+            // First pass: measure cells up to maxColWidthPx to determine natural column widths
+            val probeConstraints = Constraints(minWidth = 0, maxWidth = maxColWidthPx)
+            val colWidths = IntArray(columnCount) { minColWidthPx }
+            for (r in 0 until rowCount) {
+                for (c in 0 until columnCount) {
+                    val m = cellMeasurables[r * columnCount + c]
+                    val naturalWidth = m.maxIntrinsicWidth(Constraints.Infinity)
+                    val clamped = naturalWidth.coerceIn(minColWidthPx, maxColWidthPx)
+                    if (clamped > colWidths[c]) {
+                        colWidths[c] = clamped
+                    }
+                }
+            }
+
+            val totalWidth = colWidths.sum().coerceAtLeast(constraints.minWidth)
+            // Distribute any extra width proportionally if the table is narrower than minWidth
+            val naturalSum = colWidths.sum()
+            if (totalWidth > naturalSum && columnCount > 0) {
+                val extraPerCol = (totalWidth - naturalSum) / columnCount
+                for (c in 0 until columnCount) {
+                    colWidths[c] += extraPerCol
+                }
+                colWidths[columnCount - 1] += (totalWidth - colWidths.sum())
+            }
+
+            // Second pass: measure each cell with its exact column width
+            val cellPlaceables = Array(rowCount) { r ->
+                Array(columnCount) { c ->
+                    val cellConstraints = probeConstraints.copy(
+                        minWidth = colWidths[c],
+                        maxWidth = colWidths[c],
+                    )
+                    cellMeasurables[r * columnCount + c].measure(cellConstraints)
+                }
+            }
+
+            val rowHeights = IntArray(rowCount) { r ->
+                cellPlaceables[r].maxOfOrNull { it.height } ?: 0
+            }
+
+            val headerBgPlaceable = headerBgMeasurable.measure(
+                Constraints.fixed(totalWidth, rowHeights[0].coerceAtLeast(0)),
+            )
+            val dividerPlaceables = dividerMeasurables.map {
+                it.measure(Constraints.fixed(totalWidth, dividerHeightPx))
+            }
+
+            val totalHeight = rowHeights.sum() + dividerCount * dividerHeightPx
+            layout(totalWidth, totalHeight) {
+                headerBgPlaceable.placeRelative(0, 0)
+                var y = 0
+                for (r in 0 until rowCount) {
+                    if (r > 0) {
+                        dividerPlaceables[r - 1].placeRelative(0, y)
+                        y += dividerHeightPx
+                    }
+                    var x = 0
+                    val rowH = rowHeights[r]
+                    for (c in 0 until columnCount) {
+                        val p = cellPlaceables[r][c]
+                        val yOffset = (rowH - p.height) / 2
+                        p.placeRelative(x, y + yOffset)
+                        x += colWidths[c]
+                    }
+                    y += rowH
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun CodeFenceCard(language: String, code: String) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
@@ -899,13 +1369,14 @@ internal fun CodeFenceCard(language: String, code: String) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
-            .background(colors.stratumWell),
+            .background(colors.stratumWell)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.stratumRaised)
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -914,7 +1385,7 @@ internal fun CodeFenceCard(language: String, code: String) {
                 style = AgyntTextStyles.monoMicro,
                 color = colors.inkSecondary,
             )
-            Row(
+            Box(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(AgyntShapes.pill)
@@ -930,22 +1401,37 @@ internal fun CodeFenceCard(language: String, code: String) {
                         resetJob = launchCodeFenceCopyReset(scope, resetJob) {
                             copied = false
                         }
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    contentDescription = null,
-                    tint = if (copied) colors.signalEmerald else colors.inkSecondary,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = if (copied) copiedLabel else copyLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (copied) colors.signalEmerald else colors.inkSecondary,
-                )
+                Row(
+                    modifier = Modifier
+                        .clip(AgyntShapes.pill)
+                        .then(
+                            if (copied) {
+                                Modifier
+                                    .background(colors.signalEmeraldDim)
+                                    .border(1.dp, colors.signalEmerald.copy(alpha = 0.4f), AgyntShapes.pill)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = if (copied) colors.signalEmerald else colors.inkSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (copied) copiedLabel else copyLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (copied) colors.signalEmerald else colors.inkSecondary,
+                    )
+                }
             }
         }
         Box(

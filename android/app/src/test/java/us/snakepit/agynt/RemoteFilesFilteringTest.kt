@@ -218,4 +218,66 @@ class RemoteFilesFilteringTest {
             sshd.stop(true)
         }
     }
+
+    @Test
+    fun forceRefreshFetchesAgainAndRetryRecoversFromError() = runBlocking {
+        val fetchCount = AtomicInteger(0)
+        val shouldFail = AtomicBoolean(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val latestFiles = AtomicReference<List<String>>(emptyList())
+        val isLoading = AtomicBoolean(false)
+        val lastError = AtomicReference<Throwable?>(null)
+
+        val cacheController = RemoteWorkspaceFileCache(
+            scope = scope,
+            fetchAllFiles = { _, _ ->
+                fetchCount.incrementAndGet()
+                if (shouldFail.get()) {
+                    throw IllegalStateException("SSH timed out")
+                }
+                listOf("README.md", "src/App.kt")
+            },
+            onState = { files, loading, error ->
+                isLoading.set(loading)
+                lastError.set(error)
+                if (!loading) {
+                    latestFiles.set(files)
+                }
+            },
+        )
+
+        try {
+            // 1. Initial fetch fails and surfaces error
+            cacheController.query("host1", "/workspace", "")
+            val failDeadline = System.currentTimeMillis() + 3_000L
+            while ((isLoading.get() || lastError.get() == null) && System.currentTimeMillis() < failDeadline) {
+                Thread.sleep(10)
+            }
+            assertEquals("SSH timed out", lastError.get()?.message)
+            assertEquals(1, fetchCount.get())
+
+            // 2. Retry succeeds and populates cache
+            shouldFail.set(false)
+            cacheController.query("host1", "/workspace", "app", forceRefresh = true)
+            val okDeadline = System.currentTimeMillis() + 3_000L
+            while ((isLoading.get() || latestFiles.get().isEmpty()) && System.currentTimeMillis() < okDeadline) {
+                Thread.sleep(10)
+            }
+            assertNull(lastError.get())
+            assertEquals(listOf("src/App.kt"), latestFiles.get())
+            assertEquals(2, fetchCount.get())
+
+            // 3. Explicit manual refresh forces a fresh remote fetch
+            cacheController.query("host1", "/workspace", "", forceRefresh = true)
+            val refreshDeadline = System.currentTimeMillis() + 3_000L
+            while ((isLoading.get() || fetchCount.get() < 3) && System.currentTimeMillis() < refreshDeadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(3, fetchCount.get())
+            assertEquals(listOf("README.md", "src/App.kt"), latestFiles.get())
+        } finally {
+            cacheController.cancel()
+            scope.cancel()
+        }
+    }
 }

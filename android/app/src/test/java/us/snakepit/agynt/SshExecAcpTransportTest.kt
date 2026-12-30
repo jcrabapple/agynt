@@ -986,4 +986,33 @@ class SshExecAcpTransportTest {
         assertEquals(3, attempts)
         assertEquals(2, cleanups)
     }
+
+    @Test
+    fun listDirectoryReturnsCanonicalResolvedPathAndComputesParentFromHome() = runBlocking {
+        val sftpDir = tempFolder.newFolder("sftp_home_test")
+        File(sftpDir, "src").mkdirs()
+        File(sftpDir, "README.md").writeText("# Agynt")
+        val (sshd, expectedFp) = startEmbeddedSshd(allowNoneAuth = true, sftpRoot = sftpDir)
+        val client = SshClientManager()
+        try {
+            val host = hostRecord(sshd.port, pinnedFp = expectedFp, RemoteHostRecord.AUTH_TAILSCALE_SSH)
+            val homeListing = client.listDirectory(host, SshAuthConfig.TailscaleSsh, "~")
+            assertTrue("Expected resolvedPath to start with '/': ${homeListing.resolvedPath}", homeListing.resolvedPath.startsWith("/"))
+            assertFalse("Expected resolvedPath not to remain '~'", homeListing.resolvedPath == "~")
+            assertEquals(2, homeListing.entries.size)
+
+            val subListing = client.listDirectory(host, SshAuthConfig.TailscaleSsh, "~/src")
+            assertTrue("Expected resolvedPath to end with '/src': ${subListing.resolvedPath}", subListing.resolvedPath.endsWith("/src"))
+            assertEquals(homeListing.resolvedPath, us.snakepit.agynt.ui.computeRemoteParentPath(subListing.resolvedPath))
+
+            // Verify computeRemoteParentPath handles canonical paths and root cleanly
+            assertEquals("/home", us.snakepit.agynt.ui.computeRemoteParentPath("/home/alice"))
+            assertEquals("/home", us.snakepit.agynt.ui.computeRemoteParentPath("/home/alice/"))
+            assertEquals("/", us.snakepit.agynt.ui.computeRemoteParentPath("/home"))
+            assertEquals("/", us.snakepit.agynt.ui.computeRemoteParentPath("/"))
+        } finally {
+            client.closeAll()
+            sshd.stop(true)
+        }
+    }
 }

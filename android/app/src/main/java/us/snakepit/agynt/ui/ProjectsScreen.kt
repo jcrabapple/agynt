@@ -1547,7 +1547,13 @@ private fun ProbeLegRow(label: String, state: ProbeLegState) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal fun computeRemoteParentPath(currentPath: String): String {
+    val norm = currentPath.trim().trimEnd('/')
+    if (norm.isEmpty() || norm == "/" || norm == "~") return "/"
+    return norm.substringBeforeLast('/').ifEmpty { "/" }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun RemoteFolderPickerSheet(
     host: RemoteHostRecord,
@@ -1560,10 +1566,8 @@ private fun RemoteFolderPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    val parentPath = remember(currentPath) {
-        val norm = currentPath.trimEnd('/')
-        if (norm.isEmpty() || norm == "/" || norm == "~") "/" else norm.substringBeforeLast('/').ifEmpty { "/" }
-    }
+    val parentPath = remember(currentPath) { computeRemoteParentPath(currentPath) }
+    val canNavigateUp = !isLoading && currentPath.trim().trimEnd('/').let { it.isNotEmpty() && it != "/" }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1580,11 +1584,16 @@ private fun RemoteFolderPickerSheet(
             Text("${host.label} · Browse", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
             Text(currentPath, style = AgyntTextStyles.monoMicro, color = colors.signalSky)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { onNavigate(parentPath) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                OutlinedButton(
+                    onClick = { onNavigate(parentPath) },
+                    enabled = canNavigateUp,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Up")
                 }
                 Button(
                     onClick = { onPinAndOpen(currentPath) },
+                    enabled = !isLoading,
                     shape = AgyntShapes.pill,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.signalEmerald, contentColor = colors.inkInverse),
@@ -1593,8 +1602,68 @@ private fun RemoteFolderPickerSheet(
                 }
             }
             when {
-                isLoading -> Text("Loading via SFTP...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
-                !errorMessage.isNullOrBlank() -> Text(errorMessage, style = MaterialTheme.typography.bodyMedium, color = colors.signalCrimson)
+                isLoading -> Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LoadingIndicator(modifier = Modifier.size(20.dp), color = colors.signalSky)
+                    Text("Loading via SFTP...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                }
+                !errorMessage.isNullOrBlank() -> Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalCrimsonDim)
+                        .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = colors.signalCrimson,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Button(
+                        onClick = { onNavigate(currentPath) },
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalCrimson,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text("Retry")
+                    }
+                }
+                entries.isEmpty() -> Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "This folder is empty.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                }
                 else -> Column(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -629,6 +629,7 @@ private fun ChatConsoleRoute(
         onUnstageRemoteFile = vm::unstageRemoteFile,
         onRevertRemoteFile = vm::revertRemoteFile,
         onFetchRemoteFiles = vm::fetchRemoteFiles,
+        onRefreshRemoteFiles = { query -> vm.fetchRemoteFiles(query = query, forceRefresh = true) },
         onSelectConfigOption = vm::selectConfigOption,
         onResolvePermission = vm::resolvePermission,
         onResolveQuestion = vm::resolveQuestion,

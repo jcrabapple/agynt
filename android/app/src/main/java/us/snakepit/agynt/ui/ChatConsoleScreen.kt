@@ -11,6 +11,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -58,6 +62,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
@@ -266,6 +271,22 @@ fun filterSlashCommands(
 
 fun applySlashCommand(command: AvailableCommand): String =
     "/${command.name.removePrefix("/")} "
+
+internal fun isLazyListPinnedToBottom(
+    totalItemsCount: Int,
+    lastVisibleIndex: Int?,
+    lastVisibleItemEndOffset: Int?,
+    viewportEndOffset: Int,
+    thresholdPx: Int = 120,
+): Boolean {
+    if (totalItemsCount <= 0 || lastVisibleIndex == null || lastVisibleItemEndOffset == null) {
+        return true
+    }
+    if (lastVisibleIndex < totalItemsCount - 1) {
+        return false
+    }
+    return lastVisibleItemEndOffset <= viewportEndOffset + thresholdPx
+}
 
 internal enum class ChatDockPanel {
     ACTION_GUARD,
@@ -621,6 +642,7 @@ internal fun ChatConsoleScreenContent(
     onUnstageRemoteFile: (String) -> Unit = {},
     onRevertRemoteFile: (String) -> Unit = {},
     onFetchRemoteFiles: (String) -> Unit,
+    onRefreshRemoteFiles: (String) -> Unit = { onFetchRemoteFiles(it) },
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
@@ -868,7 +890,19 @@ internal fun ChatConsoleScreenContent(
         ) {
             programmaticScrollActive = true
             try {
-                listState.animateScrollToItem(displayEntries.lastIndex)
+                val layout = listState.layoutInfo
+                val lastIndex = (layout.totalItemsCount - 1).coerceAtLeast(displayEntries.lastIndex)
+                if (isStreaming) {
+                    val lastVisible = layout.visibleItemsInfo.lastOrNull()
+                    val scrollOffset = if (lastVisible != null && lastVisible.index == lastIndex) {
+                        (lastVisible.size - (layout.viewportEndOffset - layout.viewportStartOffset)).coerceAtLeast(0)
+                    } else {
+                        0
+                    }
+                    listState.scrollToItem(lastIndex, scrollOffset)
+                } else {
+                    listState.animateScrollToItem(lastIndex)
+                }
             } finally {
                 programmaticScrollActive = false
             }
@@ -895,7 +929,6 @@ internal fun ChatConsoleScreenContent(
             transientInfoBanner = null
         }
     }
-
     val copyToClipboard: (String) -> Unit = { text ->
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("message", text))
@@ -1318,9 +1351,11 @@ internal fun ChatConsoleScreenContent(
                                     )
                                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
                                         is TimelineItem.UserMessage -> ChatUserBubble(
+                                            messageId = item.id,
                                             text = item.text,
                                             attachments = item.attachments,
                                             highlightTerms = activeHighlightTerms,
+                                            onCopy = { copyToClipboard(item.text) },
                                             onLongPress = {
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                 actionSheetItemId = item.id
@@ -1833,12 +1868,30 @@ internal fun ChatConsoleScreenContent(
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    stringResource(R.string.chat_insert_at_file),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = colors.inkPrimary,
-                    modifier = Modifier.semantics { heading() },
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_insert_at_file),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    IconButton(
+                        onClick = { onRefreshRemoteFiles(fileFilter) },
+                        enabled = !remoteFilesLoading,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh remote files",
+                            tint = if (remoteFilesLoading) colors.inkMuted else colors.signalSky,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = fileFilter,
                     onValueChange = {
@@ -1888,7 +1941,7 @@ internal fun ChatConsoleScreenContent(
                             )
                         }
                         Button(
-                            onClick = { onFetchRemoteFiles(fileFilter) },
+                            onClick = { onRefreshRemoteFiles(fileFilter) },
                             shape = AgyntShapes.pill,
                             modifier = Modifier.heightIn(min = 48.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -2335,7 +2388,7 @@ private fun AssistantMessageActionRow(
 
     LaunchedEffect(copied) {
         if (copied) {
-            delay(1_800L)
+            delay(2_000L)
             copied = false
         }
     }
@@ -2347,18 +2400,28 @@ private fun AssistantMessageActionRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        IconButton(
-            onClick = {
-                onCopy()
-                copied = true
-            },
-            modifier = Modifier.size(48.dp),
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(AgyntShapes.pill)
+                .clickable {
+                    onCopy()
+                    copied = true
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
                 imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                contentDescription = if (copied) "Copied" else "Copy",
+                contentDescription = if (copied) "Copied message" else "Copy message",
                 tint = if (copied) colors.signalEmerald else colors.inkSecondary,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = if (copied) "Copied" else "Copy",
+                style = MaterialTheme.typography.labelLarge,
+                color = if (copied) colors.signalEmerald else colors.inkSecondary,
             )
         }
         IconButton(
@@ -3233,15 +3296,26 @@ private fun ModelOptionsSheet(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatUserBubble(
+    messageId: String = "",
     text: String,
     attachments: List<ComposerAttachment> = emptyList(),
     highlightTerms: List<String> = emptyList(),
+    onCopy: (() -> Unit)? = null,
     onLongPress: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    var copied by remember(messageId, text) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2_000L)
+            copied = false
+        }
+    }
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
+        horizontalAlignment = Alignment.End,
     ) {
         Column(
             modifier = Modifier
@@ -3273,6 +3347,32 @@ private fun ChatUserBubble(
                     ),
                     style = AgyntTextStyles.bodyProse,
                     color = colors.inkPrimary,
+                )
+            }
+        }
+        if (text.isNotBlank() && onCopy != null) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.pill)
+                    .clickable {
+                        onCopy()
+                        copied = true
+                    }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = if (copied) "Copied message" else "Copy message",
+                    tint = if (copied) colors.signalEmerald else colors.inkMuted,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = if (copied) "Copied" else "Copy",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (copied) colors.signalEmerald else colors.inkMuted,
                 )
             }
         }

@@ -614,7 +614,7 @@ class SshClientManager(
         host: RemoteHostRecord,
         auth: SshAuthConfig,
         path: String,
-    ): List<RemoteDirEntry> = listDirectory(
+    ): RemoteDirListing = listDirectory(
         host = host,
         authProvider = { auth },
         path = path,
@@ -624,21 +624,25 @@ class SshClientManager(
         host: RemoteHostRecord,
         authProvider: suspend () -> SshAuthConfig?,
         path: String,
-    ): List<RemoteDirEntry> = withContext(Dispatchers.IO) {
+    ): RemoteDirListing = withContext(Dispatchers.IO) {
         withPooledSession(host, authProvider) { session ->
             var sftp: ChannelSftp? = null
             try {
                 val ch = session.openChannel("sftp") as ChannelSftp
                 sftp = ch
                 ch.connect(15_000)
-                val resolved = when {
+                val requested = when {
                     path.isBlank() || path == "~" -> ch.home
                     path.startsWith("~/") -> "${ch.home}/${path.removePrefix("~/")}"
                     else -> path
                 }
+                val resolved = runCatching { ch.realpath(requested) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: requested
                 @Suppress("UNCHECKED_CAST")
                 val raw = ch.ls(resolved) as VectorLike
-                raw.filterIsInstance<ChannelSftp.LsEntry>()
+                val entries = raw.filterIsInstance<ChannelSftp.LsEntry>()
                     .filter { it.filename != "." && it.filename != ".." }
                     .map { entry ->
                         val base = resolved.trimEnd('/')
@@ -650,6 +654,7 @@ class SshClientManager(
                         )
                     }
                     .sortedWith(compareByDescending<RemoteDirEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
+                RemoteDirListing(resolvedPath = resolved, entries = entries)
             } finally {
                 runCatching { sftp?.disconnect() }
             }

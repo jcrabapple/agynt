@@ -1,5 +1,6 @@
 package us.snakepit.agynt
 
+import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,7 +9,10 @@ import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.AgyntMarkdownParser
 import us.snakepit.agynt.ui.AgyntMdBlock
 import us.snakepit.agynt.ui.IncrementalMarkdownParser
+import us.snakepit.agynt.ui.TableAlignment
 import us.snakepit.agynt.ui.buildInlineAnnotatedString
+import us.snakepit.agynt.ui.headingTextStyleForLevel
+import us.snakepit.agynt.ui.isLazyListPinnedToBottom
 
 class AgyntMarkdownParserTest {
 
@@ -258,6 +262,16 @@ class AgyntMarkdownParserTest {
                         is AgyntMdBlock.BlockQuote -> inlineCache.getOrPut(block.text) {
                             buildInlineAnnotatedString(block.text, colors)
                         }
+                        is AgyntMdBlock.Table -> {
+                            for (h in block.headers) {
+                                inlineCache.getOrPut(h) { buildInlineAnnotatedString(h, colors) }
+                            }
+                            for (row in block.rows) {
+                                for (cell in row) {
+                                    inlineCache.getOrPut(cell) { buildInlineAnnotatedString(cell, colors) }
+                                }
+                            }
+                        }
                         is AgyntMdBlock.CodeFence, AgyntMdBlock.Rule -> Unit
                     }
                 }
@@ -341,5 +355,140 @@ class AgyntMarkdownParserTest {
             .replace(Regex("""\s+"""), " ")
             .trim()
         return cleaned.take(maxChars)
+    }
+
+    @Test
+    fun parsesGfmPipeTablesWithAlignmentsEscapedPipesAndStreamingPrefixes() {
+        val md = """
+            Intro paragraph before table
+            | Option | SSH calls | Latency |
+            | :--- | :---: | ---: |
+            | Local cache | 1 per open | Instant |
+            | Pooled \| SFTP | Reused | Low |
+
+            After table
+        """.trimIndent()
+
+        val blocks = AgyntMarkdownParser.parseBlocks(md)
+        assertEquals(3, blocks.size)
+        assertEquals(AgyntMdBlock.Paragraph("Intro paragraph before table"), blocks[0])
+        assertEquals(
+            AgyntMdBlock.Table(
+                headers = listOf("Option", "SSH calls", "Latency"),
+                rows = listOf(
+                    listOf("Local cache", "1 per open", "Instant"),
+                    listOf("Pooled | SFTP", "Reused", "Low"),
+                ),
+                alignments = listOf(TableAlignment.LEFT, TableAlignment.CENTER, TableAlignment.RIGHT),
+            ),
+            blocks[1],
+        )
+        assertEquals(AgyntMdBlock.Paragraph("After table"), blocks[2])
+
+        // Incremental parser must match full parse on every streaming character prefix of the table
+        val incremental = IncrementalMarkdownParser()
+        for (end in 1..md.length) {
+            val prefix = md.substring(0, end)
+            assertEquals(
+                "Incremental mismatch at len=$end",
+                AgyntMarkdownParser.parseBlocks(prefix),
+                incremental.update(prefix),
+            )
+        }
+    }
+
+    @Test
+    fun parsesH1ThroughH6HeadingsAndMaintainsMinimumBodyProseSize() {
+        val md = """
+            # H1 Title
+            ## H2 Section
+            ### H3 Subsection
+            #### H4 Topic
+            ##### H5 Subtopic
+            ###### H6 Detail
+        """.trimIndent()
+
+        val blocks = AgyntMarkdownParser.parseBlocks(md)
+        assertEquals(6, blocks.size)
+        for (level in 1..6) {
+            val heading = blocks[level - 1] as AgyntMdBlock.Heading
+            assertEquals(level, heading.level)
+            val style = headingTextStyleForLevel(level)
+            assertTrue(
+                "Heading H$level fontSize (${style.fontSize}) must be >= 16.sp",
+                style.fontSize >= 16.sp,
+            )
+        }
+        assertTrue(headingTextStyleForLevel(1).fontSize >= headingTextStyleForLevel(2).fontSize)
+        assertTrue(headingTextStyleForLevel(2).fontSize >= headingTextStyleForLevel(3).fontSize)
+        assertTrue(headingTextStyleForLevel(3).fontSize >= headingTextStyleForLevel(4).fontSize)
+        assertTrue(headingTextStyleForLevel(4).fontSize >= headingTextStyleForLevel(5).fontSize)
+        assertTrue(headingTextStyleForLevel(5).fontSize >= headingTextStyleForLevel(6).fontSize)
+    }
+
+    @Test
+    fun parsesNestedUnorderedOrderedAndMixedLists() {
+        val md = """
+            - Local cache
+              - Ideal for rapid file switching
+              - Requires explicit invalidation
+                - Deeper child
+            - Pooled SFTP
+
+            1. First step
+              - Nested bullet under ordered
+            2. Second step
+        """.trimIndent()
+
+        val blocks = AgyntMarkdownParser.parseBlocks(md)
+        assertEquals(2, blocks.size)
+
+        val unordered = blocks[0] as AgyntMdBlock.ListBlock
+        assertFalse(unordered.ordered)
+        assertEquals(
+            listOf(
+                "Local cache",
+                "Ideal for rapid file switching",
+                "Requires explicit invalidation",
+                "Deeper child",
+                "Pooled SFTP",
+            ),
+            unordered.items,
+        )
+        assertEquals(listOf(0, 1, 1, 2, 0), unordered.itemDepths)
+
+        val ordered = blocks[1] as AgyntMdBlock.ListBlock
+        assertTrue(ordered.ordered)
+        assertEquals(listOf("First step", "Nested bullet under ordered", "Second step"), ordered.items)
+        assertEquals(listOf(0, 1, 0), ordered.itemDepths)
+        assertEquals(listOf(true, false, true), ordered.itemOrdered)
+    }
+
+    @Test
+    fun stripsGfmTablePipesAndSeparatorsInPlainPreviews() {
+        val md = """
+            | Option | SSH calls | Latency |
+            | --- | :---: | ---: |
+            | **Local cache** | 1 per open | `Instant` |
+        """.trimIndent()
+
+        val preview = AgyntMarkdownParser.toPlainPreview(md, 160)
+        assertFalse("Preview should not contain raw pipe characters: $preview", preview.contains("|"))
+        assertFalse("Preview should not contain table separator dashes: $preview", preview.contains("---"))
+        assertTrue(preview.contains("Option"))
+        assertTrue(preview.contains("Local cache"))
+        assertTrue(preview.contains("Instant"))
+    }
+
+    @Test
+    fun isLazyListPinnedToBottomTracksViewportAndTallStreamingItems() {
+        // Empty list is pinned
+        assertTrue(isLazyListPinnedToBottom(0, null, null, 800))
+        // Last item visible and within threshold
+        assertTrue(isLazyListPinnedToBottom(5, 4, 820, 800, thresholdPx = 120))
+        // User scrolled up to earlier items
+        assertFalse(isLazyListPinnedToBottom(5, 2, 750, 800, thresholdPx = 120))
+        // Last item is tall and extends far below viewport (user scrolled up inside long reply)
+        assertFalse(isLazyListPinnedToBottom(5, 4, 1200, 800, thresholdPx = 120))
     }
 }
