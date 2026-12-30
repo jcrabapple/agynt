@@ -199,6 +199,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV4(db)
         upgradeToV5(db)
         upgradeToV6(db)
+        upgradeToV7(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -545,6 +546,50 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    private fun upgradeToV7(db: SQLiteDatabase) {
+        if (tableExists(db, "routines")) {
+            if (!hasColumn(db, "routines", "quota_policy")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN quota_policy TEXT NOT NULL DEFAULT 'defer_critical'",
+                )
+            }
+            if (!hasColumn(db, "routines", "deferred_until_iso")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN deferred_until_iso TEXT",
+                )
+            }
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS queued_prompts (
+                prompt_id            TEXT PRIMARY KEY,
+                conversation_id      TEXT NOT NULL,
+                conversation_title   TEXT NOT NULL,
+                mode                 TEXT NOT NULL DEFAULT 'assistant_local',
+                host_id              TEXT,
+                project_id           TEXT,
+                workspace_path       TEXT NOT NULL,
+                agent_id             TEXT,
+                model_id             TEXT,
+                target_bucket        TEXT NOT NULL,
+                prompt_text          TEXT NOT NULL,
+                scheduled_for_iso    TEXT,
+                scheduled_for_ms     INTEGER NOT NULL,
+                status               TEXT NOT NULL DEFAULT 'pending',
+                last_error           TEXT,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_queued_prompts_status_sched
+                ON queued_prompts(status, scheduled_for_ms ASC)
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -561,6 +606,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 6) {
             upgradeToV6(db)
         }
+        if (oldVersion < 7) {
+            upgradeToV7(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -570,6 +618,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 6
+        const val SCHEMA_VERSION = 7
     }
 }

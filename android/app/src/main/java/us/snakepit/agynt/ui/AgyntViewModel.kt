@@ -59,6 +59,7 @@ import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
@@ -78,19 +79,26 @@ import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyCliContract
+import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.AndroidSystemDoctorProbe
 import us.snakepit.agynt.runtime.AuthUiState
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.IdleProcessReaper
+import us.snakepit.agynt.runtime.PreFlightQuotaGuardState
+import us.snakepit.agynt.runtime.QuotaBucketFamily
+import us.snakepit.agynt.runtime.QuotaPolicyEngine
 import us.snakepit.agynt.runtime.StorageMetrics
 import us.snakepit.agynt.runtime.SystemDoctor
 import us.snakepit.agynt.security.GeneratedSshKeypair
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.PendingSharePayload
+import us.snakepit.agynt.service.QuotaResetScheduler
+import us.snakepit.agynt.service.QuotaSyncCoordinator
 import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.service.RoutineRunnerService
 import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import us.snakepit.agynt.service.SharePromptFormatter
@@ -170,6 +178,7 @@ class AgyntViewModel internal constructor(
     private val personaStore = app.personaStore
     private val remoteHostStore = app.remoteHostStore
     private val routineStore = app.routineStore
+    private val queuedPromptStore = app.queuedPromptStore
     private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val mcpServerStore = app.mcpServerStore
@@ -254,6 +263,7 @@ class AgyntViewModel internal constructor(
     private val remoteSessionPool = RemoteSessionPool(maxHandles = RemoteSessionPool.DEFAULT_MAX_HANDLES)
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
+    private var wasTurnActiveForQuota: Boolean = false
     private var dictationBaseDraft: String = ""
     private var checkedReturningUserPersonalization = false
 
@@ -304,6 +314,17 @@ class AgyntViewModel internal constructor(
 
     @Volatile
     private var isolatedVoiceConversationId: String? = null
+
+    val quotaAutoSyncEnabled: StateFlow<Boolean> = preferences.quotaAutoSyncEnabled
+    val nextQuotaResetWakeupMs: StateFlow<Long?> = preferences.nextQuotaResetWakeupMs
+
+    private val _queuedPrompts = MutableStateFlow<List<QueuedPromptRecord>>(emptyList())
+    val queuedPrompts: StateFlow<List<QueuedPromptRecord>> = _queuedPrompts.asStateFlow()
+
+    private val _interceptedQuotaPrompt = MutableStateFlow<String?>(null)
+
+    private val _preFlightQuotaGuard = MutableStateFlow<PreFlightQuotaGuardState?>(null)
+    val preFlightQuotaGuard: StateFlow<PreFlightQuotaGuardState?> = _preFlightQuotaGuard.asStateFlow()
 
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
@@ -770,13 +791,71 @@ class AgyntViewModel internal constructor(
                 "ok" -> "$title finished — saved to Inbox."
                 "silent" -> "$title ran: nothing urgent ([SILENT])."
                 "skipped_constraints" -> "$title skipped (Wi-Fi/charging required)."
+                "deferred_quota" -> "$title deferred until quota resets."
                 else -> "$title failed: ${summary.take(120)}"
             }
-            val sev = if (status == "ok" || status == "silent") NoticeSeverity.SUCCESS else NoticeSeverity.ERROR
+            val sev = when (status) {
+                "ok", "silent" -> NoticeSeverity.SUCCESS
+                "deferred_quota", "skipped_constraints" -> NoticeSeverity.INFO
+                else -> NoticeSeverity.ERROR
+            }
             if (_currentTab.value == AgyntTab.MIND) {
                 noticeChannel.emit(NoticeScope.MIND, msg, sev)
             } else if (status != "ok" && status != "silent") {
                 noticeChannel.emit(NoticeScope.MIND, msg, sev)
+            }
+        }
+        app.onQuotaQueueChanged = { convId ->
+            viewModelScope.launch(Dispatchers.IO) {
+                _queuedPrompts.value = queuedPromptStore.listPending()
+                routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)
+                refreshConversationLists()
+                if (convId != null && convId == _activeConversationId.value) {
+                    val st = _sessionState.value
+                    val isBusy = st.status == "streaming" || st.status == "connecting" || st.status == "awaiting_approval"
+                    if (!isBusy) {
+                        val rec = conversationStore.getConversation(convId)
+                        val msgs = conversationStore.loadMessages(convId)
+                        if (rec != null) {
+                            withContext(Dispatchers.Main.immediate) {
+                                currentController().restoreCachedView(rec.acpSessionId, rec.title, msgs)
+                                _sessionState.value = currentController().state.value
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                preferences.cachedQuotaJson,
+                preferences.cachedQuotaFetchedAt,
+            ) { raw, fetchedAt ->
+                raw?.let { AgyQuotaParser.parse(it, fetchedAt) }
+            }.collect { parsed ->
+                routinePushCoordinator.updateQuotaSnapshot(parsed)
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                quotaSnapshot,
+                _sessionState,
+                _activeConversationId,
+                activePersonaSlug,
+                _interceptedQuotaPrompt,
+            ) { snapshot, st, activeId, personaSlug, intercepted ->
+                val convModel = activeId?.let { id -> _conversations.value.firstOrNull { it.conversationId == id }?.modelId }
+                val personaModel = personas.value.firstOrNull { it.slug == personaSlug }?.defaultModelId
+                QuotaPolicyEngine.evaluatePreFlightGuard(
+                    snapshot = snapshot,
+                    configOptions = st.configOptions,
+                    fallbackModelId = convModel ?: personaModel,
+                    nowMs = System.currentTimeMillis(),
+                    interceptedPrompt = intercepted,
+                )
+            }.collect { guardState ->
+                _preFlightQuotaGuard.value = guardState
             }
         }
 
@@ -916,6 +995,18 @@ class AgyntViewModel internal constructor(
 
                     if (activeId != null && (st.items.isNotEmpty() || st.sessionId != null)) {
                         persistActiveConversation(activeId, st)
+                    }
+
+                    val isTurnActive = st.status == "streaming" || st.status == "connecting" || st.status == "awaiting_approval"
+                    if (wasTurnActiveForQuota && st.status == "idle") {
+                        wasTurnActiveForQuota = false
+                        viewModelScope.launch(ioDispatcher) {
+                            QuotaSyncCoordinator.refreshIfEligible(app, force = false)
+                        }
+                    } else if (isTurnActive) {
+                        wasTurnActiveForQuota = true
+                    } else if (st.status == "error") {
+                        wasTurnActiveForQuota = false
                     }
                 }
         }
@@ -2870,6 +2961,144 @@ class AgyntViewModel internal constructor(
     fun removeStackedSkill(slug: String) = mindMemoryCoordinator.removeStackedSkill(slug)
 
     fun sendPrompt(text: String) {
+        sendPromptInternal(text, bypassQuotaGuard = false)
+    }
+
+    fun sendPromptBypassingQuotaGuard(promptText: String) {
+        val effective = promptText.trim().ifEmpty { _interceptedQuotaPrompt.value?.trim().orEmpty() }
+        _interceptedQuotaPrompt.value = null
+        if (effective.isNotEmpty()) {
+            sendPromptInternal(effective, bypassQuotaGuard = true)
+        }
+    }
+
+    fun switchToSiblingQuotaBucket(targetModelValue: String) {
+        val intercepted = _interceptedQuotaPrompt.value
+        _interceptedQuotaPrompt.value = null
+        viewModelScope.launch {
+            try {
+                val ctrl = currentController()
+                if (ctrl.state.value.transportState !is TransportState.Connected) {
+                    val activeId = _activeConversationId.value
+                    val record = if (activeId != null) withContext(Dispatchers.IO) { conversationStore.getConversation(activeId) } else null
+                    val cwd = if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
+                        _activeWorkspacePath.value ?: "~"
+                    } else {
+                        AgyCliContract.GUEST_WORKSPACE
+                    }
+                    ctrl.attachOrResume(record?.acpSessionId, cwd)
+                }
+                ctrl.setConfigOption("model", targetModelValue)
+                if (!intercepted.isNullOrBlank()) {
+                    sendPromptInternal(intercepted, bypassQuotaGuard = true)
+                } else {
+                    noticeChannel.emit(NoticeScope.CHAT, "Switched model to $targetModelValue.", NoticeSeverity.SUCCESS)
+                }
+            } catch (t: Throwable) {
+                noticeChannel.emit(NoticeScope.CHAT, ChatErrorMapper.mapConfigError(t), NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun queuePromptForQuotaReset(promptText: String) {
+        val effective = promptText.trim().ifEmpty { _interceptedQuotaPrompt.value?.trim().orEmpty() }
+        if (effective.isEmpty()) {
+            noticeChannel.emit(NoticeScope.CHAT, "Type a prompt before queueing it for quota reset.", NoticeSeverity.WARNING)
+            return
+        }
+        val activeId = _activeConversationId.value ?: return
+        val guard = evaluateCurrentPreFlightGuard(effective)
+        val nowMs = System.currentTimeMillis()
+        val nowIso = ConversationStore.nowIso()
+        val targetFamily = guard?.activeFamily ?: QuotaBucketFamily.THIRD_PARTY
+        val resetIso = guard?.activeBucket?.resetTimeIso
+        val parsedResetMs = resetIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it) }
+        val scheduledForMs = if (parsedResetMs != null && parsedResetMs > nowMs) {
+            parsedResetMs + QuotaPolicyEngine.RESET_ALARM_BUFFER_MS
+        } else {
+            nowMs + QuotaPolicyEngine.FALLBACK_DEFER_WINDOW_MS
+        }
+
+        _interceptedQuotaPrompt.value = null
+        onDraftChange("")
+
+        viewModelScope.launch(ioDispatcher) {
+            val conv = conversationStore.getConversation(activeId)
+            val activeModelId = QuotaPolicyEngine.resolveActiveModelId(
+                configOptions = _sessionState.value.configOptions,
+                fallbackModelId = conv?.modelId ?: personas.value.firstOrNull { it.slug == activePersonaSlug.value }?.defaultModelId,
+            )
+            val record = QueuedPromptRecord(
+                promptId = "qp_${UUID.randomUUID().toString().take(8)}",
+                conversationId = activeId,
+                conversationTitle = conv?.title?.ifBlank { _sessionState.value.title } ?: _sessionState.value.title.ifBlank { "Chat" },
+                mode = conv?.mode ?: _activeConversationMode.value,
+                hostId = conv?.hostId ?: _activeHostId.value,
+                projectId = conv?.projectId,
+                workspacePath = conv?.workspacePath ?: _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
+                agentId = conv?.agentId ?: activePersonaSlug.value,
+                modelId = activeModelId,
+                targetBucket = targetFamily.storageKey,
+                promptText = effective,
+                scheduledForIso = resetIso,
+                scheduledForMs = scheduledForMs,
+                status = QueuedPromptRecord.STATUS_PENDING,
+                createdAt = nowIso,
+                updatedAt = nowIso,
+            )
+            queuedPromptStore.enqueue(record)
+            _queuedPrompts.value = queuedPromptStore.listPending()
+            QuotaResetScheduler.syncResetAlarm(
+                context = app,
+                snapshot = quotaSnapshot.value,
+                nowMs = nowMs,
+                explicitEarliestMs = scheduledForMs,
+            )
+            val countdown = AgyQuotaParser.formatShortCountdown(resetIso, nowMs)
+            val queueMsg = if (countdown != null) {
+                "Prompt queued — will run automatically in $countdown."
+            } else {
+                "Prompt queued for next quota reset."
+            }
+            noticeChannel.emit(NoticeScope.CHAT, queueMsg, NoticeSeverity.SUCCESS)
+        }
+    }
+
+    fun runQueuedPromptNow(promptId: String) {
+        RoutineRunnerService.runQueuedPromptNow(app, promptId)
+        noticeChannel.emit(NoticeScope.MIND, "Running queued prompt now...", NoticeSeverity.INFO)
+    }
+
+    fun cancelQueuedPrompt(promptId: String) {
+        viewModelScope.launch(ioDispatcher) {
+            queuedPromptStore.deletePrompt(promptId)
+            _queuedPrompts.value = queuedPromptStore.listPending()
+            QuotaResetScheduler.syncFromStoredState(app)
+            noticeChannel.emit(NoticeScope.MIND, "Removed queued prompt.", NoticeSeverity.INFO)
+        }
+    }
+
+    fun setQuotaAutoSyncEnabled(enabled: Boolean) {
+        preferences.setQuotaAutoSyncEnabled(enabled)
+        viewModelScope.launch(ioDispatcher) {
+            QuotaResetScheduler.syncFromStoredState(app)
+        }
+    }
+
+    private fun evaluateCurrentPreFlightGuard(interceptedPrompt: String?): PreFlightQuotaGuardState? {
+        val activeId = _activeConversationId.value
+        val convModel = activeId?.let { id -> _conversations.value.firstOrNull { it.conversationId == id }?.modelId }
+        val personaModel = personas.value.firstOrNull { it.slug == activePersonaSlug.value }?.defaultModelId
+        return QuotaPolicyEngine.evaluatePreFlightGuard(
+            snapshot = quotaSnapshot.value,
+            configOptions = _sessionState.value.configOptions,
+            fallbackModelId = convModel ?: personaModel,
+            nowMs = System.currentTimeMillis(),
+            interceptedPrompt = interceptedPrompt,
+        )
+    }
+
+    private fun sendPromptInternal(text: String, bypassQuotaGuard: Boolean) {
         if (voiceEngine.state.value.isDictating) {
             voiceEngine.stopDictation()
         }
@@ -2896,6 +3125,17 @@ class AgyntViewModel internal constructor(
             startNewConversation(trimmed)
             return
         }
+        if (!bypassQuotaGuard && trimmed.isNotEmpty()) {
+            val guard = evaluateCurrentPreFlightGuard(trimmed)
+            if (guard != null) {
+                _interceptedQuotaPrompt.value = trimmed
+                if (_activeDraft.value.isBlank()) {
+                    onDraftChange(trimmed)
+                }
+                return
+            }
+        }
+        _interceptedQuotaPrompt.value = null
         _composerNotice.value = null
         _chatRecoveryState.value = null
 
@@ -4464,6 +4704,7 @@ class AgyntViewModel internal constructor(
         }
         refreshRemoteData()
         routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)
+        _queuedPrompts.value = queuedPromptStore.listPending()
         mindMemoryCoordinator.refreshMemoryFilesSync()
         mindMemoryCoordinator.syncSkillsList()
         mcpDiagnosticsCoordinator.refreshPermissionRulesSync()
@@ -4530,6 +4771,7 @@ class AgyntViewModel internal constructor(
         app.onPushStateChanged = null
         app.onBackupSyncFinished = null
         app.onRoutineFinished = null
+        app.onQuotaQueueChanged = null
         app.onStopActiveSession = null
         app.isSessionActive = false
         app.isInteractiveChatActive = false

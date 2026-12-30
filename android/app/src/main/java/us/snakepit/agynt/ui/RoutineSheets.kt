@@ -101,6 +101,7 @@ data class RoutineDraft(
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
+    val protectQuota: Boolean = true,
 )
 
 private enum class ScheduleFrequencyTab(val label: String) {
@@ -272,6 +273,9 @@ fun RoutineEditorSheet(
     }
     var silentUnlessNotable by rememberSaveable(draftKey) {
         mutableStateOf(editingRoutine?.silentUnlessNotable ?: false)
+    }
+    var protectQuota by rememberSaveable(draftKey) {
+        mutableStateOf(editingRoutine?.protectsQuota ?: true)
     }
     var showTimePicker by rememberSaveable(draftKey) { mutableStateOf(false) }
     var attemptedSave by rememberSaveable(draftKey) { mutableStateOf(false) }
@@ -721,6 +725,40 @@ fun RoutineEditorSheet(
                             onCheckedChange = { silentUnlessNotable = it },
                         )
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .clickable { protectQuota = !protectQuota }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Protect 5h quota",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "Defer automatic runs until reset when 5h quota is under 15%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = protectQuota,
+                            onCheckedChange = { protectQuota = it },
+                        )
+                    }
                 }
             }
 
@@ -765,6 +803,7 @@ fun RoutineEditorSheet(
                                 requireWifi = requireWifi,
                                 requireCharging = requireCharging,
                                 silentUnlessNotable = silentUnlessNotable,
+                                protectQuota = protectQuota,
                             ),
                         )
                     },

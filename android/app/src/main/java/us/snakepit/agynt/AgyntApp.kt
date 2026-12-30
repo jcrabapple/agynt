@@ -21,6 +21,7 @@ import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.PersonaToolScope
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.QueuedPromptStore
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
@@ -69,6 +70,8 @@ class AgyntApp : Application() {
     lateinit var remoteHostStore: RemoteHostStore
         private set
     lateinit var routineStore: RoutineStore
+        private set
+    lateinit var queuedPromptStore: QueuedPromptStore
         private set
     lateinit var shareInboxStore: ShareInboxStore
         private set
@@ -252,6 +255,9 @@ class AgyntApp : Application() {
     var onRoutineFinished: ((routineId: String, title: String, status: String, summary: String) -> Unit)? = null
 
     @Volatile
+    var onQuotaQueueChanged: ((conversationId: String?) -> Unit)? = null
+
+    @Volatile
     var onStopActiveSession: (() -> Unit)? = null
 
     @Volatile
@@ -286,6 +292,7 @@ class AgyntApp : Application() {
         reminderStore = ReminderStore(dbHelper)
         remoteHostStore = RemoteHostStore(dbHelper)
         routineStore = RoutineStore(dbHelper)
+        queuedPromptStore = QueuedPromptStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         mcpServerStore = McpServerStore(dbHelper)
         sshClientManager = SshClientManager()

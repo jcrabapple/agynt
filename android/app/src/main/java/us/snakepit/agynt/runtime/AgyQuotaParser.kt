@@ -196,6 +196,27 @@ object AgyQuotaParser {
         }
     }
 
+    fun formatShortCountdown(resetTimeIso: String?, nowEpochMillis: Long): String? {
+        val raw = resetTimeIso?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val targetMillis = parseIsoMillisOrNull(raw) ?: return null
+        val remainingSec = (targetMillis - nowEpochMillis) / 1_000L
+        if (remainingSec <= 0L) return null
+
+        val days = remainingSec / 86_400L
+        val hours = (remainingSec % 86_400L) / 3_600L
+        val minutes = (remainingSec % 3_600L) / 60L
+
+        return when {
+            days > 0L && hours > 0L -> "${days}d ${hours}h"
+            days > 0L -> "${days}d"
+            hours > 0L && minutes > 0L -> "${hours}h ${minutes}m"
+            hours > 0L -> "${hours}h"
+            minutes > 0L -> "${minutes}m"
+            else -> "<1m"
+        }
+    }
+
     fun formatRelativeAge(iso: String?, nowEpochMillis: Long): String? {
         val raw = iso?.trim().orEmpty()
         if (raw.isEmpty()) return null
@@ -209,7 +230,7 @@ object AgyQuotaParser {
         }
     }
 
-    private fun parseIsoMillisOrNull(iso: String): Long? =
+    fun parseIsoMillisOrNull(iso: String): Long? =
         runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
             ?: runCatching { OffsetDateTime.parse(iso).toInstant().toEpochMilli() }.getOrNull()
 }

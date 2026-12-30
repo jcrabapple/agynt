@@ -113,6 +113,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -196,6 +197,7 @@ import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
+import us.snakepit.agynt.runtime.PreFlightQuotaGuardState
 import us.snakepit.agynt.runtime.StorageMetrics
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
@@ -690,6 +692,10 @@ internal fun ChatConsoleScreenContent(
     onApprovePendingMemoryFact: (String, String) -> Unit = { _, _ -> },
     onDismissPendingMemoryFact: (String) -> Unit = {},
     onDismissAllPendingMemoryFacts: () -> Unit = {},
+    preFlightQuotaGuard: PreFlightQuotaGuardState? = null,
+    onSwitchQuotaBucket: (String) -> Unit = {},
+    onQueuePromptForReset: (String) -> Unit = {},
+    onSendPromptAnyway: (String) -> Unit = {},
     remoteHosts: List<RemoteHostRecord> = emptyList(),
     pinnedProjects: List<PinnedProjectRecord> = emptyList(),
     onHandOffToProject: (RemoteHostRecord, String, String, Boolean, String?) -> Unit = { _, _, _, _, _ -> },
@@ -1746,6 +1752,20 @@ internal fun ChatConsoleScreenContent(
                                 onToggleEnabled = onSetProjectMemoryEnabled,
                             )
                         }
+                    }
+                    preFlightQuotaGuard?.let { guard ->
+                        PreFlightQuotaGuardCard(
+                            guard = guard,
+                            onSwitchToSibling = { targetModel ->
+                                onSwitchQuotaBucket(targetModel)
+                            },
+                            onQueueForReset = {
+                                onQueuePromptForReset(guard.interceptedPrompt ?: onGetCurrentDraft())
+                            },
+                            onSendAnyway = {
+                                onSendPromptAnyway(guard.interceptedPrompt ?: onGetCurrentDraft())
+                            },
+                        )
                     }
                     composer(
                         isStreaming,
@@ -4889,6 +4909,139 @@ private fun DiagMetricRow(label: String, value: String) {
 }
 
 private fun formatMbDiag(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
+
+@Composable
+private fun PreFlightQuotaGuardCard(
+    guard: PreFlightQuotaGuardState,
+    onSwitchToSibling: (String) -> Unit,
+    onQueueForReset: () -> Unit,
+    onSendAnyway: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.signalCrimson.copy(alpha = 0.55f), AgyntShapes.cardExpressive)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = colors.signalCrimson,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "${guard.activeFamily.displayName} 5h quota low",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "${guard.activePercentLabel} · ${guard.resetCountdownLabel}",
+                style = AgyntTextStyles.monoMicro,
+                color = colors.signalCrimson,
+            )
+        }
+
+        LinearProgressIndicator(
+            progress = { (guard.activeBucket.remainingPercent / 100.0).toFloat().coerceIn(0f, 1f) },
+            color = colors.signalCrimson,
+            trackColor = colors.stratumRaised,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .clip(AgyntShapes.pill),
+        )
+
+        Text(
+            text = guard.siblingNote,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.inkSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        val siblingChoice = guard.siblingModelChoice
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (guard.canSwitchToSibling && siblingChoice != null) {
+                Button(
+                    onClick = { onSwitchToSibling(siblingChoice.value) },
+                    shape = AgyntShapes.pill,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = guard.switchButtonLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onQueueForReset,
+                shape = AgyntShapes.pill,
+                border = BorderStroke(1.dp, colors.hairline),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.stratumRaised,
+                    contentColor = colors.inkPrimary,
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = guard.queueButtonLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+        ) {
+            TextButton(
+                onClick = onSendAnyway,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = "Send anyway",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkSecondary,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun ChatOverflowMenuItems(

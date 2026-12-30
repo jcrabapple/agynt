@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
@@ -21,6 +22,7 @@ import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.NtfyPushSubscriber
+import us.snakepit.agynt.service.QuotaSyncCoordinator
 import us.snakepit.agynt.service.RoutineRunnerService
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduler
@@ -91,6 +93,10 @@ class RoutineAndPushCoordinator(
         _runningRoutineIds.value = _runningRoutineIds.value - routineId
     }
 
+    fun updateQuotaSnapshot(snapshot: AgyQuotaSnapshot?) {
+        _quotaSnapshot.value = snapshot
+    }
+
     fun refreshNtfyTokenStatusSync() {
         _hasNtfyToken.value = runCatching {
             !sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem.isNullOrBlank()
@@ -147,6 +153,12 @@ class RoutineAndPushCoordinator(
                     requireWifi = draft.requireWifi,
                     requireCharging = draft.requireCharging,
                     silentUnlessNotable = draft.silentUnlessNotable,
+                    quotaPolicy = if (draft.protectQuota) {
+                        RoutineRecord.QUOTA_POLICY_DEFER_CRITICAL
+                    } else {
+                        RoutineRecord.QUOTA_POLICY_ALWAYS_RUN
+                    },
+                    deferredUntilIso = existing?.deferredUntilIso,
                     lastRunAt = existing?.lastRunAt,
                     lastStatus = existing?.lastStatus,
                     lastSummary = existing?.lastSummary,
@@ -315,21 +327,37 @@ class RoutineAndPushCoordinator(
         _quotaRefreshing.value = true
         scope.launch(ioDispatcher) {
             try {
-                val res = runtimeManager.runProotOneShot(
-                    command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
-                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
-                    timeoutMs = 25_000L,
-                )
-                val nowIso = ConversationStore.nowIso()
-                val parsed = if (res.exitCode == 0) AgyQuotaParser.parse(res.stdout, nowIso) else null
-                if (parsed != null) {
-                    preferences.saveQuotaSnapshot(res.stdout, nowIso)
-                    _quotaSnapshot.value = parsed
-                    onWidgetsRefresh()
-                    emitNotice(NoticeScope.MIND, "Quota refreshed.", NoticeSeverity.SUCCESS)
+                val agyntApp = app as? AgyntApp
+                if (agyntApp != null) {
+                    val outcome = QuotaSyncCoordinator.refreshIfEligible(agyntApp, force = true)
+                    if (outcome.snapshot != null) {
+                        _quotaSnapshot.value = outcome.snapshot
+                        onWidgetsRefresh()
+                        emitNotice(NoticeScope.MIND, "Quota refreshed.", NoticeSeverity.SUCCESS)
+                    } else {
+                        emitNotice(
+                            NoticeScope.MIND,
+                            outcome.errorMessage ?: "Could not read quota usage.",
+                            NoticeSeverity.ERROR,
+                        )
+                    }
                 } else {
-                    val err = res.stderr.trim().take(160).ifBlank { "Could not read quota usage." }
-                    emitNotice(NoticeScope.MIND, err, NoticeSeverity.ERROR)
+                    val res = runtimeManager.runProotOneShot(
+                        command = listOf(AgyCliContract.GUEST_AGY_BIN, "usage", "--json"),
+                        guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                        timeoutMs = 25_000L,
+                    )
+                    val nowIso = ConversationStore.nowIso()
+                    val parsed = if (res.exitCode == 0) AgyQuotaParser.parse(res.stdout, nowIso) else null
+                    if (parsed != null) {
+                        preferences.saveQuotaSnapshot(res.stdout, nowIso)
+                        _quotaSnapshot.value = parsed
+                        onWidgetsRefresh()
+                        emitNotice(NoticeScope.MIND, "Quota refreshed.", NoticeSeverity.SUCCESS)
+                    } else {
+                        val err = res.stderr.trim().take(160).ifBlank { "Could not read quota usage." }
+                        emitNotice(NoticeScope.MIND, err, NoticeSeverity.ERROR)
+                    }
                 }
             } catch (t: Throwable) {
                 emitNotice(NoticeScope.MIND, t.message ?: "Quota refresh failed.", NoticeSeverity.ERROR)
