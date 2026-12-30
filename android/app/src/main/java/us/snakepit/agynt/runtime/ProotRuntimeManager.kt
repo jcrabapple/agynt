@@ -47,7 +47,7 @@ sealed interface BootstrapState {
     data object AwaitingSignIn : BootstrapState
     data class Ready(
         val agyVersion: String,
-        val storage: StorageMetrics,
+        val storage: StorageMetrics? = null,
         val bootstrapElapsedMs: Long?,
     ) : BootstrapState
     data class Failed(
@@ -127,8 +127,19 @@ class ProotRuntimeManager(private val context: Context) {
     private val _state = MutableStateFlow<BootstrapState>(BootstrapState.NotStarted)
     val state: StateFlow<BootstrapState> = _state.asStateFlow()
 
+    private val _storageMetrics = MutableStateFlow<StorageMetrics?>(null)
+    val storageMetrics: StateFlow<StorageMetrics?> = _storageMetrics.asStateFlow()
+
     private val _logLines = MutableStateFlow<List<String>>(emptyList())
     val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
+
+    private val resolvConfLock = Any()
+
+    @Volatile
+    private var lastResolvConfContent: String? = null
+
+    @Volatile
+    private var lastStorageMeasuredAtMs: Long = 0L
 
     @Volatile
     var disableSeccomp: Boolean = true
@@ -139,6 +150,18 @@ class ProotRuntimeManager(private val context: Context) {
 
     @Volatile
     var onWorkspaceSeeded: (() -> Unit)? = null
+
+    @Volatile
+    internal var prootRunner: ((command: List<String>, guestCwd: String, timeoutMs: Long) -> ProcessResult)? = null
+
+    @Volatile
+    internal var onResolvConfWritten: ((File, String) -> Unit)? = null
+
+    @Volatile
+    internal var onMeasureStorageCalled: (() -> Unit)? = null
+
+    @Volatile
+    internal var prepareNativeSymlinksOverride: (() -> Unit)? = null
 
     private val androidSymlinkOps = object : TarXzExtractor.SymlinkOps {
         override fun createSymlink(link: File, target: String) {
@@ -175,6 +198,11 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     fun prepareNativeSymlinks() {
+        prepareNativeSymlinksOverride?.let {
+            ensureDirectories()
+            it.invoke()
+            return
+        }
         ensureDirectories()
         val missing = AgyCliContract.REQUIRED_NATIVE_LIBS.filterNot {
             File(paths.nativeLibDir, it).isFile
@@ -217,7 +245,19 @@ class ProotRuntimeManager(private val context: Context) {
             dnsServers.add(AgyCliContract.FALLBACK_DNS_SECONDARY)
         }
         val content = dnsServers.distinct().joinToString("\n") { "nameserver $it" } + "\n"
-        File(etcDir, "resolv.conf").writeText(content)
+        val resolvFile = File(etcDir, "resolv.conf")
+        synchronized(resolvConfLock) {
+            if (lastResolvConfContent == content && resolvFile.isFile) {
+                return
+            }
+            if (resolvFile.isFile && runCatching { resolvFile.readText() }.getOrNull() == content) {
+                lastResolvConfContent = content
+                return
+            }
+            resolvFile.writeText(content)
+            lastResolvConfContent = content
+            onResolvConfWritten?.invoke(resolvFile, content)
+        }
     }
 
     suspend fun initializeOnLaunch(): Unit = withContext(Dispatchers.IO) {
@@ -273,15 +313,25 @@ class ProotRuntimeManager(private val context: Context) {
             ensureCurlAndCerts()
 
             currentStep = "install_agy"
-            val existingVersion = readAgyVersion()
-            if (existingVersion == null) {
-                installAgyCli()
+            val initialProbe = if (agyBinary.isFile && agyBinary.length() > 0L) {
+                probeVersionAndAuth()
             } else {
-                appendLog("Found existing agy $existingVersion.")
+                BatchedProbeResult(agyVersion = null, signedIn = false)
             }
 
-            val verifiedVersion = readAgyVersion()
-                ?: throw IOException("agy installation finished, but `agy --version` failed.")
+            val finalProbe = if (initialProbe.agyVersion != null) {
+                appendLog("Found existing agy ${initialProbe.agyVersion}.")
+                initialProbe
+            } else {
+                installAgyCli()
+                val installedProbe = probeVersionAndAuth()
+                if (installedProbe.agyVersion == null) {
+                    throw IOException("agy installation finished, but `agy --version` failed.")
+                }
+                installedProbe
+            }
+
+            val verifiedVersion = finalProbe.agyVersion!!
             val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
             if (pruned > 0) {
                 appendLog("Pruned $pruned old agy backup file(s).")
@@ -292,16 +342,18 @@ class ProotRuntimeManager(private val context: Context) {
             seedWorkspaceAndAgent()
 
             currentStep = "auth_status"
-            val signedIn = checkAuthStatus()
-            lastBootstrapElapsedMs = System.currentTimeMillis() - startedAt
+            val signedIn = finalProbe.signedIn
             if (signedIn) {
+                val elapsed = System.currentTimeMillis() - startedAt
+                lastBootstrapElapsedMs = elapsed
                 _state.value = BootstrapState.Ready(
                     agyVersion = verifiedVersion,
-                    storage = measureStorageUsage(),
-                    bootstrapElapsedMs = lastBootstrapElapsedMs,
+                    storage = _storageMetrics.value,
+                    bootstrapElapsedMs = elapsed,
                 )
-                appendLog("Runtime ready (agy $verifiedVersion) in ${lastBootstrapElapsedMs}ms.")
+                appendLog("Runtime ready (agy $verifiedVersion) in ${elapsed}ms.")
             } else {
+                lastBootstrapElapsedMs = System.currentTimeMillis() - startedAt
                 _state.value = BootstrapState.AwaitingSignIn
                 appendLog("Runtime ready; waiting for Google sign-in.")
             }
@@ -317,21 +369,42 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     suspend fun refreshReadyState(): Unit = withContext(Dispatchers.IO) {
-        val ver = readAgyVersion()
+        val probe = probeVersionAndAuth()
+        val ver = probe.agyVersion
         if (ver == null) {
             _state.value = BootstrapState.NotStarted
             return@withContext
         }
-        val signedIn = checkAuthStatus()
-        if (signedIn) {
+        if (probe.signedIn) {
             _state.value = BootstrapState.Ready(
                 agyVersion = ver,
-                storage = measureStorageUsage(),
+                storage = _storageMetrics.value,
                 bootstrapElapsedMs = lastBootstrapElapsedMs,
             )
         } else {
             _state.value = BootstrapState.AwaitingSignIn
         }
+    }
+
+    suspend fun probeVersionAndAuth(): BatchedProbeResult = withContext(Dispatchers.IO) {
+        if (!agyBinary.isFile) {
+            return@withContext BatchedProbeResult(agyVersion = null, signedIn = false)
+        }
+        val res = runProotOneShot(
+            command = BatchedStartupProbe.buildCommand(AgyCliContract.GUEST_AGY_BIN),
+            guestCwd = AgyCliContract.GUEST_HOME,
+            timeoutMs = 20_000L,
+        )
+        BatchedStartupProbe.parse(res)
+    }
+
+    suspend fun refreshStorageUsage(force: Boolean = false): StorageMetrics = withContext(Dispatchers.IO) {
+        val cached = _storageMetrics.value
+        val ageMs = System.currentTimeMillis() - lastStorageMeasuredAtMs
+        if (!force && cached != null && ageMs < STORAGE_FRESHNESS_MS) {
+            return@withContext cached
+        }
+        measureStorageUsage()
     }
 
     suspend fun checkAuthStatus(): Boolean = withContext(Dispatchers.IO) {
@@ -360,14 +433,11 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     suspend fun pruneOldBackups(): Int = withContext(Dispatchers.IO) {
-        val valid = readAgyVersion() != null
-        val removed = AgyBackupPruner.pruneOldAgyBackups(localBinDir, valid)
+        val ver = readAgyVersion()
+        val removed = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = ver != null)
         appendLog("Manual prune removed $removed backup file(s).")
-        if (valid) {
-            val ver = readAgyVersion() ?: "unknown"
-            if (_state.value is BootstrapState.Ready) {
-                _state.value = BootstrapState.Ready(ver, measureStorageUsage(), lastBootstrapElapsedMs)
-            }
+        if (ver != null && _state.value is BootstrapState.Ready) {
+            _state.value = BootstrapState.Ready(ver, _storageMetrics.value, lastBootstrapElapsedMs)
         }
         removed
     }
@@ -394,7 +464,7 @@ class ProotRuntimeManager(private val context: Context) {
             val pruned = AgyBackupPruner.pruneOldAgyBackups(localBinDir, currentAgyValid = true)
             appendLog("agy update finished (version $verifiedVer, pruned $pruned backup(s)).")
             if (_state.value is BootstrapState.Ready) {
-                _state.value = BootstrapState.Ready(verifiedVer, measureStorageUsage(), lastBootstrapElapsedMs)
+                _state.value = BootstrapState.Ready(verifiedVer, _storageMetrics.value, lastBootstrapElapsedMs)
             }
         } else {
             appendLog("agy update exited ${res.exitCode}: ${SecretRedactor.redact(res.stderr.takeLast(200))}")
@@ -412,7 +482,7 @@ class ProotRuntimeManager(private val context: Context) {
         appendLog("Compaction finished (exit ${res.exitCode}).")
         val ver = readAgyVersion()
         if (ver != null && _state.value is BootstrapState.Ready) {
-            _state.value = BootstrapState.Ready(ver, measureStorageUsage(), lastBootstrapElapsedMs)
+            _state.value = BootstrapState.Ready(ver, _storageMetrics.value, lastBootstrapElapsedMs)
         }
         res
     }
@@ -465,12 +535,7 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     private fun ensureCurlAndCerts() {
-        val check = runProotOneShot(
-            command = listOf("/bin/sh", "-c", "command -v curl >/dev/null 2>&1 && test -f /etc/ssl/certs/ca-certificates.crt"),
-            guestCwd = AgyCliContract.GUEST_HOME,
-            timeoutMs = 15_000L,
-        )
-        if (check.exitCode == 0) {
+        if (RootfsPrereqChecker.hasCurlAndCaCerts(paths.rootfsDir)) {
             appendLog("curl and ca-certificates already present in Debian rootfs.")
             return
         }
@@ -530,6 +595,9 @@ class ProotRuntimeManager(private val context: Context) {
         timeoutMs: Long = 30_000L,
     ): ProcessResult {
         syncResolvConf()
+        prootRunner?.let { runner ->
+            return runner(command, guestCwd, timeoutMs)
+        }
         val pb = ProotCommandBuilder.createProcessBuilder(
             paths = paths,
             config = ProotLaunchConfig(
@@ -592,33 +660,40 @@ class ProotRuntimeManager(private val context: Context) {
     fun usableStorageBytes(): Long = context.filesDir.usableSpace
 
     fun measureStorageUsage(): StorageMetrics {
+        onMeasureStorageCalled?.invoke()
         val agyBytes = if (agyBinary.isFile) agyBinary.length() else 0L
         val oldBackups = localBinDir.listFiles { _, name -> Regex("""^agy\..+\.old$""").matches(name) }
             ?.sumOf { it.length() } ?: 0L
         val rawHomeBytes = dirSize(paths.homeDir)
-        return StorageMetrics(
+        val metrics = StorageMetrics(
             rootfsBytes = dirSize(paths.rootfsDir),
             agyBinaryBytes = agyBytes,
             oldBackupsBytes = oldBackups,
             homeBytes = (rawHomeBytes - agyBytes - oldBackups).coerceAtLeast(0L),
             cacheBytes = dirSize(context.cacheDir),
         )
+        _storageMetrics.value = metrics
+        lastStorageMeasuredAtMs = System.currentTimeMillis()
+        return metrics
     }
 
-    private fun dirSize(root: File): Long {
-        if (!root.exists()) return 0L
-        var total = 0L
-        val stack = ArrayDeque<File>()
-        stack.add(root)
-        while (stack.isNotEmpty()) {
-            val f = stack.removeLast()
-            if (isSymlink(f)) continue
-            if (f.isDirectory) {
-                f.listFiles()?.forEach { stack.add(it) }
-            } else {
-                total += f.length()
-            }
-        }
-        return total
+    private fun androidLstat(file: File): EntryStat? = try {
+        val stat = Os.lstat(file.absolutePath)
+        val mode = stat.st_mode and 0xF000
+        EntryStat(
+            isSymlink = mode == 0xA000,
+            isDirectory = mode == 0x4000,
+            isRegularFile = mode == 0x8000,
+            sizeBytes = if (mode == 0x8000) stat.st_size else 0L,
+        )
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun dirSize(root: File): Long =
+        DirectorySizeCalculator.dirSize(root, ::androidLstat)
+
+    companion object {
+        private const val STORAGE_FRESHNESS_MS = 30_000L
     }
 }

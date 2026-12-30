@@ -128,6 +128,7 @@ import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.QuotaBucketSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
+import us.snakepit.agynt.runtime.StorageMetrics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.IconButton
@@ -154,6 +155,7 @@ fun MindScreen(
     stderrTail: List<String>,
     doctorReport: DoctorReport?,
     doctorRunning: Boolean,
+    storageMetrics: StorageMetrics? = null,
     themePreset: AgyntThemePreset,
     keepaliveEnabled: Boolean,
     idleTimeoutMinutes: Int,
@@ -1747,7 +1749,7 @@ fun MindScreen(
 
         // Runtime & Storage
         item(key = "runtime_storage") {
-            val storage = bootstrapState.storage
+            val storage = storageMetrics ?: bootstrapState.storage
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1770,12 +1772,12 @@ fun MindScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     StorageRow("Assistant version", bootstrapState.agyVersion)
-                    StorageRow("System files", formatMb(storage.rootfsBytes))
-                    StorageRow("Assistant engine", formatMb(storage.agyBinaryBytes))
-                    StorageRow("Old backups", formatMb(storage.oldBackupsBytes))
-                    StorageRow("Home & memory", formatMb(storage.homeBytes))
-                    StorageRow("Cache", formatMb(storage.cacheBytes))
-                    StorageRow("Total", formatMb(storage.totalBytes))
+                    StorageRow("System files", storage?.let { formatMb(it.rootfsBytes) } ?: "Calculating...")
+                    StorageRow("Assistant engine", storage?.let { formatMb(it.agyBinaryBytes) } ?: "Calculating...")
+                    StorageRow("Old backups", storage?.let { formatMb(it.oldBackupsBytes) } ?: "Calculating...")
+                    StorageRow("Home & memory", storage?.let { formatMb(it.homeBytes) } ?: "Calculating...")
+                    StorageRow("Cache", storage?.let { formatMb(it.cacheBytes) } ?: "Calculating...")
+                    StorageRow("Total", storage?.let { formatMb(it.totalBytes) } ?: "Calculating...")
                 }
 
                 Row(

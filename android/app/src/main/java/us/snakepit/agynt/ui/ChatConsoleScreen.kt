@@ -164,6 +164,7 @@ import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
+import us.snakepit.agynt.runtime.StorageMetrics
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -267,6 +268,7 @@ fun ChatConsoleScreen(
     bootstrapLogs: List<String>,
     doctorReport: DoctorReport?,
     doctorRunning: Boolean,
+    storageMetrics: StorageMetrics? = null,
     pendingActionGuard: PendingActionGuard?,
     remoteDiffText: String,
     remoteDiffLoading: Boolean,
@@ -328,6 +330,7 @@ fun ChatConsoleScreen(
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onRunSystemDoctor: () -> Unit = {},
+    onRefreshStorage: () -> Unit = {},
     onBuildRedactedBundle: () -> String = { "" },
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
@@ -348,7 +351,9 @@ fun ChatConsoleScreen(
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
         doctorRunning = doctorRunning,
+        storageMetrics = storageMetrics,
         onRunSystemDoctor = onRunSystemDoctor,
+        onRefreshStorage = onRefreshStorage,
         onBuildRedactedBundle = onBuildRedactedBundle,
         pendingActionGuard = pendingActionGuard,
         remoteDiffText = remoteDiffText,
@@ -467,6 +472,7 @@ internal fun ChatConsoleScreenContent(
     bootstrapLogs: List<String>,
     doctorReport: DoctorReport? = null,
     doctorRunning: Boolean = false,
+    storageMetrics: StorageMetrics? = null,
     personas: List<PersonaRecord> = emptyList(),
     activePersonaSlug: String = "agynt",
     enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
@@ -525,6 +531,7 @@ internal fun ChatConsoleScreenContent(
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
     onRunSystemDoctor: () -> Unit,
+    onRefreshStorage: () -> Unit = {},
     onBuildRedactedBundle: () -> String,
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
@@ -1381,11 +1388,13 @@ internal fun ChatConsoleScreenContent(
         ) {
             ChatDiagnosticsSheet(
                 bootstrapState = bootstrapState,
+                storageMetrics = storageMetrics,
                 sessionState = sessionState,
                 bootstrapLogs = bootstrapLogs,
                 doctorReport = doctorReport,
                 doctorRunning = doctorRunning,
                 onRunSystemDoctor = onRunSystemDoctor,
+                onRefreshStorage = onRefreshStorage,
                 onBuildRedactedBundle = onBuildRedactedBundle,
                 onPruneBackups = onPruneBackups,
                 onSignOut = {
@@ -3670,20 +3679,23 @@ private fun ChatQuestionGateCard(
 @Composable
 private fun ChatDiagnosticsSheet(
     bootstrapState: BootstrapState.Ready,
+    storageMetrics: StorageMetrics? = null,
     sessionState: SessionUiState,
     bootstrapLogs: List<String>,
     doctorReport: DoctorReport?,
     doctorRunning: Boolean,
     onRunSystemDoctor: () -> Unit,
+    onRefreshStorage: () -> Unit = {},
     onBuildRedactedBundle: () -> String,
     onPruneBackups: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    val storage = bootstrapState.storage
+    val storage = storageMetrics ?: bootstrapState.storage
     var showStorageDetails by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        onRefreshStorage()
         if (doctorReport == null && !doctorRunning) {
             onRunSystemDoctor()
         }
@@ -3740,12 +3752,12 @@ private fun ChatDiagnosticsSheet(
                         DiagMetricRow("agy version", bootstrapState.agyVersion)
                         DiagMetricRow("ACP server", sessionState.agyServerVersion ?: "sleeping")
                         DiagMetricRow("Bootstrap time", bootstrapState.bootstrapElapsedMs?.let { "${it} ms" } ?: "—")
-                        DiagMetricRow("Debian rootfs", formatMbDiag(storage.rootfsBytes))
-                        DiagMetricRow("agy binary", formatMbDiag(storage.agyBinaryBytes))
-                        DiagMetricRow("Old agy backups", formatMbDiag(storage.oldBackupsBytes))
-                        DiagMetricRow("Home & memory", formatMbDiag(storage.homeBytes))
-                        DiagMetricRow("Cache", formatMbDiag(storage.cacheBytes))
-                        DiagMetricRow("Total", formatMbDiag(storage.totalBytes))
+                        DiagMetricRow("Debian rootfs", storage?.let { formatMbDiag(it.rootfsBytes) } ?: "Calculating...")
+                        DiagMetricRow("agy binary", storage?.let { formatMbDiag(it.agyBinaryBytes) } ?: "Calculating...")
+                        DiagMetricRow("Old agy backups", storage?.let { formatMbDiag(it.oldBackupsBytes) } ?: "Calculating...")
+                        DiagMetricRow("Home & memory", storage?.let { formatMbDiag(it.homeBytes) } ?: "Calculating...")
+                        DiagMetricRow("Cache", storage?.let { formatMbDiag(it.cacheBytes) } ?: "Calculating...")
+                        DiagMetricRow("Total", storage?.let { formatMbDiag(it.totalBytes) } ?: "Calculating...")
                         DiagMetricRow("Context usage", "${sessionState.usage.used} / ${sessionState.usage.size}")
                     }
                 }
