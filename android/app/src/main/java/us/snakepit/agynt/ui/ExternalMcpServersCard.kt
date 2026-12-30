@@ -127,7 +127,7 @@ fun ExternalMcpServersCard(
                     color = colors.inkPrimary,
                 )
                 Text(
-                    text = "Keystore-encrypted credentials",
+                    text = "Keystore-encrypted · mirrored (0600) while enabled",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkMuted,
                 )
@@ -824,7 +824,7 @@ private fun McpJsonImportSheet(
                 color = colors.inkPrimary,
             )
             Text(
-                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secret headers, bearer tokens, and env values are automatically moved to the Keystore vault.",
+                text = "Paste a mcpServers block from Kelivo, Hermes Agent, or Claude Desktop. Secrets are encrypted in Android Keystore and mirrored (0600) to agy's runtime mcp_config.json only while a server is enabled.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.inkSecondary,
             )
@@ -876,12 +876,37 @@ private fun McpJsonImportSheet(
                     }
                 }
                 if (parsedResult.servers.isNotEmpty()) {
+                    val stdioWarning = stdioImportWarningFor(parsedResult.servers)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "Preview (${parsedResult.servers.size} server${if (parsedResult.servers.size == 1) "" else "s"})",
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.inkPrimary,
                         )
+                        if (stdioWarning != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "Warning",
+                                    tint = colors.signalAmber,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = stdioWarning,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalAmber,
+                                )
+                            }
+                        }
                         parsedResult.servers.forEach { srv ->
                             Column(
                                 modifier = Modifier
@@ -911,6 +936,13 @@ private fun McpJsonImportSheet(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (srv.transport == McpTransport.STDIO) {
+                                    Text(
+                                        text = "Runs local command \"${srv.command.orEmpty()}\" inside Agynt Linux runtime",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.signalAmber,
+                                    )
+                                }
                                 if (srv.secretCount > 0) {
                                     Text(
                                         text = "${srv.secretCount} secret field(s) will be encrypted in Keystore",
@@ -944,6 +976,14 @@ private fun McpJsonImportSheet(
             Spacer(Modifier.height(12.dp))
         }
     }
+}
+
+internal fun stdioImportWarningFor(servers: List<ParsedMcpServer>): String? {
+    val stdioServers = servers.filter { it.transport == McpTransport.STDIO }
+    if (stdioServers.isEmpty()) return null
+    val names = stdioServers.joinToString(", ") { it.name }
+    val verb = if (stdioServers.size == 1) "executes a local program" else "execute local programs"
+    return "Local command execution warning: $names $verb inside the Agynt Linux runtime with access to workspace files and enabled MCP config."
 }
 
 private fun formatCommandArgs(args: List<String>): String =

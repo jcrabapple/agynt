@@ -25,10 +25,12 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.backup.BackupSecurityDiff
 import us.snakepit.agynt.backup.BackupSyncScheduler
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.backup.RestoreResult
+import us.snakepit.agynt.backup.RestoreWithSecurityReport
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WebDavCredentials
 import us.snakepit.agynt.backup.WrongPassphraseException
@@ -1334,12 +1336,14 @@ class AgyntViewModel internal constructor(
         startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
     }
 
-    private fun isLocalSessionBusy(): Boolean {
-        val st = localController.state.value.status
+    internal fun isLocalSessionBusy(): Boolean {
+        val st = localController.state.value
         return pendingActionGuard.value != null ||
-            st == "streaming" ||
-            st == "connecting" ||
-            st == "awaiting_approval"
+            st.pendingPermission != null ||
+            st.pendingQuestion != null ||
+            st.status == "streaming" ||
+            st.status == "connecting" ||
+            st.status == "awaiting_approval"
     }
 
     private fun createLocalTransport(agentSlug: String): AcpTransport {
@@ -1817,6 +1821,18 @@ class AgyntViewModel internal constructor(
         targetMessageSeq: Int? = null,
         initialFindQuery: String? = null,
     ) {
+        val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
+        if (isLocalSessionBusy()) {
+            if (_activeConversationId.value == conversationId &&
+                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                _pendingScrollToMessageSeq.value = targetMessageSeq
+                _pendingInitialFindQuery.value = cleanFindQuery
+            } else {
+                _statusMessage.value = "Finish or stop the current response before switching conversations."
+            }
+            return
+        }
         voiceEngine.stopStandaloneSpeech()
         if (voiceEngine.state.value.isDictating) voiceEngine.stopDictation()
         _composerNotice.value = null
@@ -1828,7 +1844,6 @@ class AgyntViewModel internal constructor(
         if (previousActiveId != null && previousActiveId != conversationId) {
             persistenceScheduler.flushNow(previousActiveId)
         }
-        val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         viewModelScope.launch {
             draftFlushJob?.join()
             val (record, messages, draft) = withContext(Dispatchers.IO) {
@@ -4078,20 +4093,42 @@ class AgyntViewModel internal constructor(
     ) {
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
-            runWorkspaceRestoreLocked("Restoring ${entry.name}...") {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("WebDAV credentials not configured.")
-                val effectivePass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
-                val bytes = webDavClient.downloadBackup(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    fileName = entry.name,
-                    username = creds.username,
-                    password = creds.password,
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = true,
+                busyLabel = "Checking ${entry.name}...",
+                pendingSecurityReview = null,
+                lastSkippedSecurityNotice = null,
+            )
+            try {
+                val (bytes, effectivePass, diff) = withContext(ioDispatcher) {
+                    val serverUrl = preferences.webdavServerUrl.value
+                    val remotePath = preferences.webdavRemotePath.value
+                    val creds = loadWebDavCredentials()
+                        ?: throw IllegalStateException("WebDAV credentials not configured.")
+                    val pass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
+                    val downloaded = webDavClient.downloadBackup(
+                        serverUrl = serverUrl,
+                        remotePath = remotePath,
+                        fileName = entry.name,
+                        username = creds.username,
+                        password = creds.password,
+                    )
+                    val inspected = backupManager.inspectBackupSecurityDiff(downloaded, pass)
+                    Triple(downloaded, pass, inspected)
+                }
+                handleInspectedRestore(
+                    bytes = bytes,
+                    passphrase = effectivePass,
+                    mode = mode,
+                    sourceLabel = entry.name,
+                    diff = diff,
                 )
-                backupManager.restoreFromBytes(bytes, effectivePass, mode)
+            } catch (e: WrongPassphraseException) {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+                _statusMessage.value = e.message ?: "Incorrect backup passphrase."
+            } catch (t: Throwable) {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+                _statusMessage.value = t.message ?: "Restore failed."
             }
         }
     }
@@ -4120,11 +4157,96 @@ class AgyntViewModel internal constructor(
     ) {
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
-            runWorkspaceRestoreLocked("Restoring backup...") {
-                app.contentResolver.openInputStream(uri)?.use { input ->
-                    backupManager.restoreFromStream(input, passphrase, mode)
-                } ?: throw IllegalStateException("Could not open selected backup file.")
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = true,
+                busyLabel = "Checking backup...",
+                pendingSecurityReview = null,
+                lastSkippedSecurityNotice = null,
+            )
+            try {
+                val sourceName = queryUriDisplayName(uri) ?: "selected backup"
+                val (bytes, diff) = withContext(ioDispatcher) {
+                    val raw = app.contentResolver.openInputStream(uri)?.use { input ->
+                        backupManager.readBoundedBackupBytes(input)
+                    } ?: throw IllegalStateException("Could not open selected backup file.")
+                    val inspected = backupManager.inspectBackupSecurityDiff(raw, passphrase)
+                    raw to inspected
+                }
+                handleInspectedRestore(
+                    bytes = bytes,
+                    passphrase = passphrase,
+                    mode = mode,
+                    sourceLabel = sourceName,
+                    diff = diff,
+                )
+            } catch (e: WrongPassphraseException) {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+                _statusMessage.value = e.message ?: "Incorrect backup passphrase."
+            } catch (t: Throwable) {
+                _backupUiState.value = _backupUiState.value.copy(busy = false, busyLabel = null)
+                _statusMessage.value = t.message ?: "Restore failed."
             }
+        }
+    }
+
+    internal suspend fun handleInspectedRestore(
+        bytes: ByteArray,
+        passphrase: String?,
+        mode: RestoreMode,
+        sourceLabel: String,
+        diff: BackupSecurityDiff,
+    ) {
+        if (diff.hasWidening) {
+            _backupUiState.value = _backupUiState.value.copy(
+                busy = false,
+                busyLabel = null,
+                pendingSecurityReview = RestoreSecurityReview(
+                    sourceLabel = sourceLabel,
+                    mode = mode,
+                    addedAllowRules = diff.addedAllowRules,
+                    addedToolGroups = diff.addedToolGroups,
+                    addedMcpServers = diff.addedMcpServers,
+                    onConfirmKeepLocal = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        viewModelScope.launch {
+                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+                                backupManager.restoreFromBytesWithReport(
+                                    rawBytes = bytes,
+                                    passphrase = passphrase,
+                                    mode = mode,
+                                    applySecurityWidening = false,
+                                )
+                            }
+                        }
+                    },
+                    onConfirmApplySecurity = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        viewModelScope.launch {
+                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+                                backupManager.restoreFromBytesWithReport(
+                                    rawBytes = bytes,
+                                    passphrase = passphrase,
+                                    mode = mode,
+                                    applySecurityWidening = true,
+                                )
+                            }
+                        }
+                    },
+                    onCancel = {
+                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
+                        _statusMessage.value = "Backup restore cancelled."
+                    },
+                ),
+            )
+            return
+        }
+        runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
+            backupManager.restoreFromBytesWithReport(
+                rawBytes = bytes,
+                passphrase = passphrase,
+                mode = mode,
+                applySecurityWidening = false,
+            )
         }
     }
 
@@ -4132,7 +4254,10 @@ class AgyntViewModel internal constructor(
         if (_backupUiState.value.busy) return
         viewModelScope.launch {
             runWorkspaceRestoreLocked("Rolling back snapshot...") {
-                backupManager.rollbackToSnapshot(snapshotId)
+                RestoreWithSecurityReport(
+                    result = backupManager.rollbackToSnapshot(snapshotId),
+                    securityDiff = BackupSecurityDiff(),
+                )
             }
         }
     }
@@ -4143,10 +4268,14 @@ class AgyntViewModel internal constructor(
 
     private suspend fun runWorkspaceRestoreLocked(
         busyLabel: String,
-        action: () -> RestoreResult,
+        action: () -> RestoreWithSecurityReport,
     ) {
         isRestoringWorkspace = true
-        _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = busyLabel)
+        _backupUiState.value = _backupUiState.value.copy(
+            busy = true,
+            busyLabel = busyLabel,
+            pendingSecurityReview = null,
+        )
         try {
             // Pause active sessions and flush/cancel queued DB writers before modifying live DB and workspace files.
             idleReaper.cancel()
@@ -4163,11 +4292,13 @@ class AgyntViewModel internal constructor(
             _activeDraft.value = ""
             _runtimeAwake.value = false
 
-            val result = withContext(ioDispatcher) {
-                val restoreResult = action()
+            val report = withContext(ioDispatcher) {
+                val restoreReport = action()
                 conversationStore.clearCaches()
-                restoreResult
+                restoreReport
             }
+            val result = report.result
+            val securityDiff = report.securityDiff
 
             // Reload all stores, sync personas/MCP/skills, prune orphaned staging files, and reschedule alarms.
             withContext(ioDispatcher) {
@@ -4196,14 +4327,36 @@ class AgyntViewModel internal constructor(
                 refreshBackupState()
             }
 
+            val skippedNotice = if (securityDiff.hasSkippedWidening) {
+                buildString {
+                    append("Kept local security settings (skipped ")
+                    val parts = mutableListOf<String>()
+                    if (securityDiff.skippedAllowRules.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedAllowRules.size} auto-allow rule(s)")
+                    }
+                    if (securityDiff.skippedToolGroups.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedToolGroups.size} tool group(s)")
+                    }
+                    if (securityDiff.skippedMcpServers.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedMcpServers.size} external MCP server(s)")
+                    }
+                    append(parts.joinToString(", "))
+                    append(").")
+                }
+            } else {
+                null
+            }
+
             _backupUiState.value = _backupUiState.value.copy(
                 hostsNeedingSshKeys = result.hostsNeedingSshKeys,
+                lastSkippedSecurityNotice = skippedNotice,
             )
             val mcpNote = if (result.mcpServersNeedingCredentials.isNotEmpty()) {
                 " Re-enter secrets for MCP server(s): ${result.mcpServersNeedingCredentials.joinToString(", ")}."
             } else {
                 ""
             }
+            val securityNote = skippedNotice?.let { " $it" }.orEmpty()
             _statusMessage.value = when {
                 result.isLegacyMemoryZip ->
                     "Imported ${result.restoredMemoryFiles} memory file(s) from legacy archive (pre-restore snapshot saved)."
@@ -4212,7 +4365,7 @@ class AgyntViewModel internal constructor(
                 else -> {
                     val modeLabel = if (result.mode == RestoreMode.MERGE) "Merged" else "Restored"
                     val chatCount = result.stats?.conversationCount ?: _conversations.value.size
-                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files).$mcpNote"
+                    "$modeLabel workspace ($chatCount chats, ${result.restoredMemoryFiles} memory files).$securityNote$mcpNote"
                 }
             }
         } catch (e: WrongPassphraseException) {

@@ -9,6 +9,7 @@ import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -358,7 +359,7 @@ class AssistantWorkspaceManagerTest {
         }
     }
 
-    @Test(expected = java.io.IOException::class)
+    @Test(expected = IOException::class)
     fun inspectZipRejectsOversizedEntry() {
         val dir = Files.createTempDirectory("agynt-zip-inspect-big").toFile()
         try {
@@ -398,6 +399,30 @@ class AssistantWorkspaceManagerTest {
             mgr.inspectZip(ByteArrayInputStream(zipBytes))
         } finally {
             base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importZipDetailedEnforcesMaxZipEntriesBombCap() {
+        val dir = Files.createTempDirectory("agynt-zip-bomb").toFile()
+        try {
+            val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+            val manyEmptyEntriesZip = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    for (i in 0..AssistantWorkspaceManager.MAX_ZIP_ENTRIES) {
+                        zos.putNextEntry(ZipEntry("notes/empty-$i.md"))
+                        zos.closeEntry()
+                    }
+                }
+            }.toByteArray()
+
+            val err = runCatching {
+                mgr.importZipDetailed(ByteArrayInputStream(manyEmptyEntriesZip))
+            }.exceptionOrNull()
+            assertTrue("Expected IOException for >MAX_ZIP_ENTRIES archive", err is IOException)
+            assertFalse(File(dir, "agynt/notes/empty-${AssistantWorkspaceManager.MAX_ZIP_ENTRIES}.md").exists())
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
