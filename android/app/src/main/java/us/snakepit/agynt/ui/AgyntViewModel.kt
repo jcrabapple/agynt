@@ -533,6 +533,10 @@ class AgyntViewModel internal constructor(
     val lastProbeResult: StateFlow<SshProbeResult?> = _lastProbeResult.asStateFlow()
     private val _pendingTofuFingerprint = MutableStateFlow<Pair<String, String>?>(null)
     val pendingTofuFingerprint: StateFlow<Pair<String, String>?> = _pendingTofuFingerprint.asStateFlow()
+    private val _pendingHostDraft = MutableStateFlow<HostDraftRequest?>(null)
+    val pendingHostDraft: StateFlow<HostDraftRequest?> = _pendingHostDraft.asStateFlow()
+    private val _generatedHostKeypair = MutableStateFlow<GeneratedSshKeypair?>(null)
+    val generatedHostKeypair: StateFlow<GeneratedSshKeypair?> = _generatedHostKeypair.asStateFlow()
 
     // Remote SFTP folder browser state
     private val _browsingHost = MutableStateFlow<RemoteHostRecord?>(null)
@@ -923,17 +927,23 @@ class AgyntViewModel internal constructor(
 
     // ── Remote Host Onboarding & SFTP Browser ────────────────────────────────
 
-    fun generateEd25519Keypair(): GeneratedSshKeypair = sshKeyVault.generateEd25519Keypair()
+    fun generateEd25519Keypair(): GeneratedSshKeypair =
+        sshKeyVault.generateEd25519Keypair().also { kp ->
+            _generatedHostKeypair.value = kp
+        }
 
     fun clearProbeState() {
         _lastProbeResult.value = null
         _probeProgress.value = SshProbeProgress()
         _pendingTofuFingerprint.value = null
+        _pendingHostDraft.value = null
+        _generatedHostKeypair.value = null
         _probeInProgress.value = false
     }
 
     fun dismissTofu() {
         _pendingTofuFingerprint.value = null
+        _pendingHostDraft.value = null
         _probeProgress.value = SshProbeProgress()
         _probeInProgress.value = false
     }
@@ -944,6 +954,7 @@ class AgyntViewModel internal constructor(
     }
 
     fun verifyAndSaveHost(draft: HostDraftRequest) {
+        _pendingHostDraft.value = draft
         viewModelScope.launch {
             _probeInProgress.value = true
             _probeProgress.value = SshProbeProgress()
@@ -1020,6 +1031,8 @@ class AgyntViewModel internal constructor(
                     clearRemoteFilesCacheForHost(tempHost.hostId)
                     refreshRemoteData()
                 }
+                _pendingHostDraft.value = null
+                _generatedHostKeypair.value = null
                 _statusMessage.value = "Verified & saved ${tempHost.label}."
             }
         }
@@ -2119,17 +2132,33 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun createQuickNote(title: String, content: String) {
+    fun createQuickNote(
+        title: String,
+        content: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
         val cleanTitle = title.trim().ifEmpty { "Quick Note" }
         val cleanBody = content.trim()
-        if (cleanBody.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+        if (cleanBody.isEmpty()) {
+            onResult(false, "Note text cannot be empty.")
+            return
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val outcome = runCatching {
                 val created = workspaceManager.createNote(cleanTitle, "# $cleanTitle\n\n$cleanBody\n")
                 _memoryFiles.value = workspaceManager.listFiles()
                 _statusMessage.value = "Saved note to ${created.relativePath}"
-            }.onFailure { err ->
-                _composerNotice.value = err.message ?: "Could not save quick note."
+                created
+            }
+            withContext(Dispatchers.Main.immediate) {
+                outcome.onSuccess {
+                    _composerNotice.value = null
+                    onResult(true, null)
+                }.onFailure { err ->
+                    val message = err.message ?: "Could not save quick note."
+                    _composerNotice.value = message
+                    onResult(false, message)
+                }
             }
         }
     }

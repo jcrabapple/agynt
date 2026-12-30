@@ -89,10 +89,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.time.Instant
 import kotlinx.coroutines.delay
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -206,6 +208,8 @@ fun ProjectsScreen(
     probeProgress: SshProbeProgress,
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?, // (sha256, keyType)
+    pendingHostDraft: HostDraftRequest? = null,
+    generatedHostKeypair: GeneratedSshKeypair? = null,
     browsingHost: RemoteHostRecord?,
     browsingPath: String,
     browsingEntries: List<RemoteDirEntry>,
@@ -243,7 +247,6 @@ fun ProjectsScreen(
     var cloudProjectDraft by rememberSaveable { mutableStateOf("") }
     var cloudPinError by rememberSaveable { mutableStateOf<String?>(null) }
     var awaitingCloudPin by remember { mutableStateOf(false) }
-    var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
     var deleteHostTargetId by rememberSaveable { mutableStateOf<String?>(null) }
     val deleteHostTarget = deleteHostTargetId?.let { id -> hosts.firstOrNull { it.hostId == id } }
     var pendingUnpinProjectId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -650,7 +653,11 @@ fun ProjectsScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text(if (awaitingCloudPin) "Saving..." else "Save Cloud Project")
+                    Text(
+                        stringResource(
+                            if (awaitingCloudPin) R.string.action_saving else R.string.projects_save_cloud_action,
+                        ),
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -663,9 +670,9 @@ fun ProjectsScreen(
             probeInProgress = probeInProgress,
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
+            generatedKeypair = generatedHostKeypair,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->
-                pendingDraft = draft
                 onVerifyAndSaveHost(draft)
             },
             onDismiss = {
@@ -681,14 +688,13 @@ fun ProjectsScreen(
         if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
             showAddHostSheet = false
             editingHostId = null
-            pendingDraft = null
             onClearProbeState()
         }
     }
 
-    if (pendingTofuFingerprint != null && pendingDraft != null) {
+    if (pendingTofuFingerprint != null && pendingHostDraft != null) {
         val (fp, keyType) = pendingTofuFingerprint
-        val draft = pendingDraft!!
+        val draft = pendingHostDraft
         AlertDialog(
             onDismissRequest = onDismissTofu,
             containerColor = colors.stratumRaised,
@@ -777,10 +783,10 @@ fun ProjectsScreen(
         AlertDialog(
             onDismissRequest = { pendingUnpinProjectId = null },
             containerColor = colors.stratumRaised,
-            title = { Text("Unpin \"${proj.label}\"?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.projects_unpin_title, proj.label), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Removes this pinned workspace shortcut. Existing chat history and remote files are untouched.",
+                    stringResource(R.string.projects_unpin_body),
                     color = colors.inkSecondary,
                 )
             },
@@ -792,7 +798,7 @@ fun ProjectsScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Unpin", color = colors.signalCrimson)
+                    Text(stringResource(R.string.projects_unpin_action), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -800,7 +806,7 @@ fun ProjectsScreen(
                     onClick = { pendingUnpinProjectId = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -863,11 +869,17 @@ private fun RemoteHostCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (isVerified) {
-                    val verLabel = host.agyVersion?.let { "Assistant $it" } ?: "SSH verified"
-                    val ageSuffix = if (verifiedAge.isNotBlank()) " · Verified $verifiedAge" else " · Verified"
-                    Text("$verLabel$ageSuffix", style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
+                    val verLabel = host.agyVersion?.let {
+                        stringResource(R.string.projects_assistant_version, it)
+                    } ?: stringResource(R.string.projects_ssh_verified)
+                    val verifiedText = if (verifiedAge.isNotBlank()) {
+                        stringResource(R.string.projects_ssh_verified_with_age, verLabel, verifiedAge)
+                    } else {
+                        stringResource(R.string.projects_ssh_verified_no_age, verLabel)
+                    }
+                    Text(verifiedText, style = AgyntTextStyles.monoMicro, color = colors.signalEmerald)
                 } else {
-                    Text("Not yet verified · Tap Re-verify", style = AgyntTextStyles.monoMicro, color = colors.signalAmber)
+                    Text(stringResource(R.string.projects_ssh_not_verified), style = AgyntTextStyles.monoMicro, color = colors.signalAmber)
                 }
             }
             Box {
@@ -954,6 +966,7 @@ internal fun AddRemoteHostSheet(
     probeInProgress: Boolean,
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
+    generatedKeypair: GeneratedSshKeypair? = null,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSave: (HostDraftRequest) -> Unit,
     onDismiss: () -> Unit,
@@ -972,7 +985,8 @@ internal fun AddRemoteHostSheet(
     var shareMemoryByDefault by rememberSaveable(draftKey) {
         mutableStateOf(editingHost?.shareMemoryByDefault ?: true)
     }
-    var generatedKp by remember(draftKey) { mutableStateOf<GeneratedSshKeypair?>(null) }
+    var localGeneratedKp by remember(draftKey) { mutableStateOf<GeneratedSshKeypair?>(null) }
+    val generatedKp = generatedKeypair ?: localGeneratedKp
     val importedPemState = remember(draftKey) { TextFieldState() }
     val importedPem = importedPemState.text.toString()
     var showImportedPem by rememberSaveable(draftKey) { mutableStateOf(false) }
@@ -1056,7 +1070,7 @@ internal fun AddRemoteHostSheet(
                         hostname = it
                         hostnameTouched = true
                     },
-                    label = { Text("Hostname or IP") },
+                    label = { Text(stringResource(R.string.projects_field_hostname)) },
                     isError = showHostError,
                     supportingText = validation.hostnameError?.takeIf { showHostError }?.let { msg ->
                         { Text(msg, color = colors.signalCrimson) }
@@ -1070,10 +1084,10 @@ internal fun AddRemoteHostSheet(
                         portStr = it.filter(Char::isDigit)
                         portTouched = true
                     },
-                    label = { Text("Port") },
+                    label = { Text(stringResource(R.string.projects_field_port)) },
                     isError = showPortError,
                     supportingText = if (showPortError) {
-                        { Text("1–65535", color = colors.signalCrimson) }
+                        { Text(stringResource(R.string.projects_port_range_hint), color = colors.signalCrimson) }
                     } else {
                         null
                     },
@@ -1096,7 +1110,7 @@ internal fun AddRemoteHostSheet(
                         username = it
                         usernameTouched = true
                     },
-                    label = { Text("Username") },
+                    label = { Text(stringResource(R.string.projects_field_username)) },
                     isError = showUserError,
                     supportingText = validation.usernameError?.takeIf { showUserError }?.let { msg ->
                         { Text(msg, color = colors.signalCrimson) }
@@ -1140,7 +1154,7 @@ internal fun AddRemoteHostSheet(
                     }
                     if (generatedKp == null) {
                         OutlinedButton(
-                            onClick = { generatedKp = onGenerateEd25519Key() },
+                            onClick = { localGeneratedKp = onGenerateEd25519Key() },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
                             Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1148,7 +1162,7 @@ internal fun AddRemoteHostSheet(
                             Text(if (hasReusableVaultKey) "Replace Ed25519 Keypair" else "Generate Ed25519 Keypair")
                         }
                     } else {
-                        val kp = generatedKp!!
+                        val kp = generatedKp
                         val oneLiner = "mkdir -p ~/.ssh && echo '${kp.publicKeyOpenSsh}' >> ~/.ssh/authorized_keys"
                         Column(
                             modifier = Modifier

@@ -99,12 +99,15 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -596,6 +599,7 @@ fun MindScreen(
                         text = "Mind",
                         style = MaterialTheme.typography.headlineMedium,
                         color = colors.inkPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = "Memory, preferences, and on-device runtime",
@@ -640,6 +644,7 @@ fun MindScreen(
                                         text = "Personal Memory",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = colors.inkPrimary,
+                                        modifier = Modifier.semantics { heading() },
                                     )
                                     TextButton(
                                         onClick = {
@@ -795,6 +800,7 @@ fun MindScreen(
                                                 text = "Skills",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 color = colors.inkPrimary,
+                                                modifier = Modifier.semantics { heading() },
                                             )
                                             Text(
                                                 text = "$enabledCount enabled · ${skills.size} total · type / in chat",
@@ -938,6 +944,7 @@ fun MindScreen(
                                             text = "Personas",
                                             style = MaterialTheme.typography.titleMedium,
                                             color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         Text(
                                             text = "Specialized agent profiles synced to agy --agent",
@@ -1154,6 +1161,7 @@ fun MindScreen(
                                                 text = if (unreadInboxCount > 0) "Inbox ($unreadInboxCount unread)" else "Inbox",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 color = colors.inkPrimary,
+                                                modifier = Modifier.semantics { heading() },
                                             )
                                         }
                                         if (inboxItems.isNotEmpty()) {
@@ -1290,7 +1298,12 @@ fun MindScreen(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Icon(Icons.Rounded.Schedule, contentDescription = null, tint = colors.signalEmerald, modifier = Modifier.size(18.dp))
-                                        Text("Scheduled Routines", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                                        Text(
+                                            stringResource(R.string.mind_scheduled_routines_title),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
+                                        )
                                     }
                                     TextButton(
                                         onClick = {
@@ -1479,6 +1492,7 @@ fun MindScreen(
                                             text = "Remote Push Alerts (ntfy.sh)",
                                             style = MaterialTheme.typography.titleMedium,
                                             color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Box(
@@ -1663,7 +1677,7 @@ fun MindScreen(
                                                         modifier = Modifier.size(16.dp),
                                                     )
                                                     Spacer(Modifier.width(4.dp))
-                                                    Text("Forget saved token", color = colors.signalAmber)
+                                                    Text(stringResource(R.string.mind_ntfy_forget_saved_token), color = colors.signalAmber)
                                                 }
                                             }
                                             Row(
@@ -1757,6 +1771,7 @@ fun MindScreen(
                                             text = "Phone Tools",
                                             style = MaterialTheme.typography.titleMedium,
                                             color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
                                         )
                                         Text(
                                             text = if (mcpPort > 0) "On-device tools ready" else "On-device tools paused",
@@ -1843,14 +1858,14 @@ fun MindScreen(
                                                         },
                                                         modifier = Modifier.heightIn(min = 48.dp),
                                                     ) {
-                                                        Text("Grant Full", color = colors.signalAmber)
+                                                        Text(stringResource(R.string.mind_calendar_grant_full), color = colors.signalAmber)
                                                     }
                                                 }
                                                 TextButton(
                                                     onClick = { openAppDetailsSettings(context) },
                                                     modifier = Modifier.heightIn(min = 48.dp),
                                                 ) {
-                                                    Text("Open Settings", color = colors.signalAmber)
+                                                    Text(stringResource(R.string.action_open_settings), color = colors.signalAmber)
                                                 }
                                             }
                                         }
@@ -1981,7 +1996,12 @@ fun MindScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("Account Quota", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                                        Text(
+                                            stringResource(R.string.mind_account_quota_title),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
+                                        )
                                         val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
                                         Text(
                                             text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
@@ -2023,6 +2043,7 @@ fun MindScreen(
                                     text = "Appearance & Behavior",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.inkPrimary,
+                                    modifier = Modifier.semantics { heading() },
                                 )
 
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2110,13 +2131,13 @@ fun MindScreen(
                                                         contentColor = colors.inkInverse,
                                                     ),
                                                 ) {
-                                                    Text("Enable Notifications")
+                                                    Text(stringResource(R.string.mind_notifications_enable))
                                                 }
                                                 TextButton(
                                                     onClick = { openAppNotificationSettings(context) },
                                                     modifier = Modifier.heightIn(min = 48.dp),
                                                 ) {
-                                                    Text("Open Settings", color = colors.signalAmber)
+                                                    Text(stringResource(R.string.action_open_settings), color = colors.signalAmber)
                                                 }
                                             } else {
                                                 Button(
@@ -2128,7 +2149,7 @@ fun MindScreen(
                                                         contentColor = colors.inkInverse,
                                                     ),
                                                 ) {
-                                                    Text("Open Notification Settings")
+                                                    Text(stringResource(R.string.mind_notifications_open_settings))
                                                 }
                                             }
                                         }
@@ -2222,6 +2243,7 @@ fun MindScreen(
                                     text = "Assistant & Storage",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.inkPrimary,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                                 Column(
                                     modifier = Modifier
@@ -2458,6 +2480,7 @@ fun MindScreen(
                             text = "/${skill.slug}",
                             style = MaterialTheme.typography.titleLarge,
                             color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
                         )
                         Text(
                             text = "SKILL.md · ${formatBytes(skill.sizeBytes)}",
@@ -2508,7 +2531,7 @@ fun MindScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text(if (isSavingSkill) "Saving..." else "Save Skill")
+                    Text(stringResource(if (isSavingSkill) R.string.action_saving else R.string.mind_save_skill))
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -2579,7 +2602,7 @@ fun MindScreen(
                     enabled = !isSavingNewSkill && newSkillName.isNotBlank() && newSkillDescription.isNotBlank(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(if (isSavingNewSkill) "Creating..." else "Create", color = colors.signalSky)
+                    Text(stringResource(if (isSavingNewSkill) R.string.action_creating else R.string.action_create), color = colors.signalSky)
                 }
             },
             dismissButton = {
@@ -2591,7 +2614,7 @@ fun MindScreen(
                     enabled = !isSavingNewSkill,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -2627,6 +2650,7 @@ fun MindScreen(
                     text = "Import Skill",
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
                     text = "Add a portable SKILL.md bundle from Markdown, a local file, or an HTTPS GitHub URL.",
@@ -2687,7 +2711,7 @@ fun MindScreen(
                                 contentColor = colors.inkInverse,
                             ),
                         ) {
-                            Text(if (isImportingSkill) "Importing..." else "Import Markdown")
+                            Text(stringResource(if (isImportingSkill) R.string.action_importing else R.string.mind_import_markdown))
                         }
                     }
                     "file" -> {
@@ -2724,7 +2748,7 @@ fun MindScreen(
                         ) {
                             Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isImportingSkill) "Importing..." else "Choose .md or .zip file")
+                            Text(stringResource(if (isImportingSkill) R.string.action_importing else R.string.mind_choose_skill_file))
                         }
                     }
                     "github" -> {
@@ -2763,7 +2787,7 @@ fun MindScreen(
                                 contentColor = colors.inkInverse,
                             ),
                         ) {
-                            Text(if (isImportingSkill) "Importing..." else "Import from GitHub")
+                            Text(stringResource(if (isImportingSkill) R.string.action_importing else R.string.mind_import_github))
                         }
                     }
                 }
@@ -2831,7 +2855,7 @@ fun MindScreen(
                         text = entry.relativePath,
                         style = MaterialTheme.typography.titleLarge,
                         color = colors.inkPrimary,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
                     if (!entry.isCore) {
                         TextButton(
@@ -2878,7 +2902,7 @@ fun MindScreen(
                         contentColor = colors.inkInverse,
                     ),
                 ) {
-                    Text(if (isSavingMemory) "Saving..." else "Save")
+                    Text(stringResource(if (isSavingMemory) R.string.action_saving else R.string.action_save))
                 }
                 Spacer(Modifier.height(12.dp))
             }
@@ -2976,7 +3000,7 @@ fun MindScreen(
                     enabled = !isSavingNote && newNoteTitle.isNotBlank(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(if (isSavingNote) "Creating..." else "Create", color = colors.signalSky)
+                    Text(stringResource(if (isSavingNote) R.string.action_creating else R.string.action_create), color = colors.signalSky)
                 }
             },
             dismissButton = {
@@ -3116,7 +3140,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3124,7 +3148,7 @@ fun MindScreen(
                     onClick = { pendingDeletePersonaId = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3134,10 +3158,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { pendingDeleteMemoryPath = null },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete $path?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_delete_memory_title, path), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Permanently removes this memory note from your workspace.",
+                    stringResource(R.string.mind_delete_memory_body),
                     color = colors.inkSecondary,
                 )
             },
@@ -3150,7 +3174,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3158,7 +3182,7 @@ fun MindScreen(
                     onClick = { pendingDeleteMemoryPath = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3168,10 +3192,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { pendingDeleteSkillSlug = null },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete skill /$slug?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_delete_skill_title, slug), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Permanently removes this SKILL.md bundle and disables /$slug in chat.",
+                    stringResource(R.string.mind_delete_skill_body, slug),
                     color = colors.inkSecondary,
                 )
             },
@@ -3184,7 +3208,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3192,7 +3216,7 @@ fun MindScreen(
                     onClick = { pendingDeleteSkillSlug = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3202,10 +3226,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { pendingDeleteRoutineId = null },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete \"${rt.title}\"?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_delete_routine_title, rt.title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Cancels its schedule and permanently removes its run history.",
+                    stringResource(R.string.mind_delete_routine_body),
                     color = colors.inkSecondary,
                 )
             },
@@ -3217,7 +3241,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3225,7 +3249,7 @@ fun MindScreen(
                     onClick = { pendingDeleteRoutineId = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3235,10 +3259,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { pendingDeleteInboxItemId = null },
             containerColor = colors.stratumRaised,
-            title = { Text("Delete inbox alert?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_delete_inbox_title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Permanently removes \"${item.title}\" from your Inbox.",
+                    stringResource(R.string.mind_delete_inbox_body, item.title),
                     color = colors.inkSecondary,
                 )
             },
@@ -3250,7 +3274,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Delete", color = colors.signalCrimson)
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3258,7 +3282,7 @@ fun MindScreen(
                     onClick = { pendingDeleteInboxItemId = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3268,10 +3292,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { showForgetNtfyTokenConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Forget ntfy bearer token?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_ntfy_forget_token_title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Removes the saved ntfy authentication token from Android KeyStore. Your server URL and topic stay configured.",
+                    stringResource(R.string.mind_ntfy_forget_token_body),
                     color = colors.inkSecondary,
                 )
             },
@@ -3284,7 +3308,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Forget token", color = colors.signalCrimson)
+                    Text(stringResource(R.string.mind_ntfy_forget_token_confirm), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3292,7 +3316,7 @@ fun MindScreen(
                     onClick = { showForgetNtfyTokenConfirm = false },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -3304,10 +3328,10 @@ fun MindScreen(
         AlertDialog(
             onDismissRequest = { showPruneConfirm = false },
             containerColor = colors.stratumRaised,
-            title = { Text("Prune old engine backups?", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.mind_prune_backups_title), color = colors.inkPrimary) },
             text = {
                 Text(
-                    "Removes $oldBackupsLabel of cached previous assistant engine versions. Your memory, chats, and current engine stay untouched, but you will no longer be able to roll back to an older CLI version.",
+                    stringResource(R.string.mind_prune_backups_body, oldBackupsLabel),
                     color = colors.inkSecondary,
                 )
             },
@@ -3319,7 +3343,7 @@ fun MindScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Prune", color = colors.signalCrimson)
+                    Text(stringResource(R.string.mind_prune_backups_confirm), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -3327,7 +3351,7 @@ fun MindScreen(
                     onClick = { showPruneConfirm = false },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )

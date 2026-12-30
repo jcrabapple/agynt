@@ -1,8 +1,16 @@
 package us.snakepit.agynt
 
 import android.app.Application
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -20,7 +28,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit as JTimeUnit
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.AgyntPreferences
@@ -30,16 +40,21 @@ import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.security.EncryptedPayload
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.security.VaultCipherEngine
+import us.snakepit.agynt.ssh.SshProbeProgress
 import java.io.File
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AddRemoteHostSheet
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.BackupSyncCard
 import us.snakepit.agynt.ui.BackupUiState
 import us.snakepit.agynt.ui.CalendarPermissionLevel
+import us.snakepit.agynt.ui.ChatComposerBar
 import us.snakepit.agynt.ui.DEFAULT_RESTORE_MODE
+import us.snakepit.agynt.ui.HostDraftRequest
 import us.snakepit.agynt.ui.NtfyStatusTone
 import us.snakepit.agynt.ui.PendingMindSave
+import us.snakepit.agynt.ui.ProjectsScreen
 import us.snakepit.agynt.ui.WebDavConnectionStatus
 import us.snakepit.agynt.ui.WebDavStatusTone
 import us.snakepit.agynt.ui.buildRemoteRestoreConfirmationCopy
@@ -584,5 +599,268 @@ class Wave4AUxTrustTest {
             viewIntentLaunch = { error("No browser activity") },
         )
         assertFalse(bothFailed)
+    }
+
+    private fun findRootsForTest(group: ViewGroup, out: MutableList<RootForTest>) {
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is RootForTest) out += child
+            if (child is ViewGroup) findRootsForTest(child, out)
+        }
+    }
+
+    private fun collectAllWindowSemanticsNodes(activity: ComponentActivity): List<SemanticsNode> {
+        val roots = mutableListOf<RootForTest>()
+        (activity.window.decorView as? ViewGroup)?.let { findRootsForTest(it, roots) }
+        ShadowDialog.getShownDialogs().filter { it.isShowing }.forEach { dialog ->
+            (dialog.window?.decorView as? ViewGroup)?.let { findRootsForTest(it, roots) }
+        }
+        return roots.distinct().flatMap {
+            it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
+        }
+    }
+
+    private fun SemanticsNode.textsAndDescs(): List<String> {
+        val out = mutableListOf<String>()
+        if (config.contains(SemanticsProperties.Text)) {
+            config[SemanticsProperties.Text].forEach { out += it.text }
+        }
+        if (config.contains(SemanticsProperties.EditableText)) {
+            out += config[SemanticsProperties.EditableText].text
+        }
+        if (config.contains(SemanticsProperties.ContentDescription)) {
+            out += config[SemanticsProperties.ContentDescription]
+        }
+        return out
+    }
+
+    private fun pumpComposeFrames(steps: Int = 15) {
+        repeat(steps) {
+            ShadowLooper.idleMainLooper(50, JTimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun clickNodeWithTextOrDesc(activity: ComponentActivity, label: String) {
+        val nodes = collectAllWindowSemanticsNodes(activity)
+        var target: SemanticsNode? = nodes.firstOrNull { node ->
+            node.textsAndDescs().any { it == label }
+        }
+        while (target != null && !target.config.contains(SemanticsActions.OnClick)) {
+            target = target.parent
+        }
+        assertNotNull("Expected clickable node for '$label'", target)
+        target!!.config[SemanticsActions.OnClick].action?.invoke()
+        pumpComposeFrames()
+    }
+
+    // --- HIGH-22: Quick Note async result + draft preservation & SSH ViewModel hoist ---
+
+    @Test
+    fun quickNoteAsyncResultKeepsDialogOpenOnErrorPreservesDraftAndClosesOnSuccess() {
+        val initDone = CountDownLatch(1)
+        AgyntWidgets.onRefreshAll = { initDone.countDown() }
+        val (vm, store) = newViewModel()
+        try {
+            assertTrue(initDone.await(5, TimeUnit.SECONDS))
+
+            // ViewModel createQuickNote reports failure immediately on blank body via onResult.
+            var blankOk: Boolean? = null
+            var blankErr: String? = null
+            vm.createQuickNote("Empty", "   ") { ok, err ->
+                blankOk = ok
+                blankErr = err
+            }
+            assertEquals(false, blankOk)
+            assertNotNull(blankErr)
+
+            // ViewModel createQuickNote invokes onResult(true, null) after IO write completes.
+            var writeOk: Boolean? = null
+            var writeErr: String? = null
+            vm.createQuickNote("Wave 4 Note", "Saved asynchronously") { ok, err ->
+                writeOk = ok
+                writeErr = err
+            }
+            waitUntil { writeOk != null }
+            assertEquals(true, writeOk)
+            assertNull(writeErr)
+        } finally {
+            store.clear()
+        }
+
+        // Compose UI: Quick Note stays open with inline error on failure, preserves draft across reopen,
+        // and clears/closes only on success.
+        var failNext = true
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                ChatComposerBar(
+                    draftText = "",
+                    isStreaming = false,
+                    voiceActive = false,
+                    onDraftChange = {},
+                    onSendPrompt = {},
+                    onCancelTurn = {},
+                    onStartVoiceMode = {},
+                    onStopVoiceMode = {},
+                    onCreateQuickNote = { _, _, onResult ->
+                        if (failNext) {
+                            onResult(false, "Disk write error")
+                        } else {
+                            onResult(true, null)
+                        }
+                    },
+                )
+            }
+        }
+        ShadowLooper.idleMainLooper()
+
+        clickNodeWithTextOrDesc(activity, "Attachments and actions")
+        clickNodeWithTextOrDesc(activity, "Quick Note")
+
+        val textFields = collectAllWindowSemanticsNodes(activity)
+            .filter { it.config.contains(SemanticsActions.SetText) }
+        assertTrue("Expected composer + Quick Note Title & Note fields, got ${textFields.size}", textFields.size >= 3)
+        val dialogFields = textFields.takeLast(2)
+        dialogFields[0].config[SemanticsActions.SetText].action?.invoke(AnnotatedString("Meeting Notes"))
+        dialogFields[1].config[SemanticsActions.SetText].action?.invoke(AnnotatedString("Action item 1"))
+        pumpComposeFrames()
+
+        // Failure keeps dialog open with inline error and typed text intact.
+        clickNodeWithTextOrDesc(activity, "Save note")
+        val afterFailureTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+        assertTrue("Quick Note dialog must stay open on failure", afterFailureTexts.contains("Quick Note"))
+        assertTrue("Inline error must render inside dialog", afterFailureTexts.contains("Disk write error"))
+        assertTrue("Typed body must remain after failure", afterFailureTexts.contains("Action item 1"))
+
+        // Dismiss and reopen must preserve draft (not reset body).
+        clickNodeWithTextOrDesc(activity, "Cancel")
+        clickNodeWithTextOrDesc(activity, "Attachments and actions")
+        clickNodeWithTextOrDesc(activity, "Quick Note")
+        val reopenedTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+        assertTrue("Reopening Quick Note must preserve title draft", reopenedTexts.contains("Meeting Notes"))
+        assertTrue("Reopening Quick Note must preserve body draft", reopenedTexts.contains("Action item 1"))
+
+        // Success clears draft and closes dialog.
+        failNext = false
+        clickNodeWithTextOrDesc(activity, "Save note")
+        val afterSuccessTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+        assertFalse("Quick Note dialog must close on success", afterSuccessTexts.contains("Save note"))
+
+        clickNodeWithTextOrDesc(activity, "Attachments and actions")
+        clickNodeWithTextOrDesc(activity, "Quick Note")
+        val clearedTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+        assertFalse("Draft body must clear after successful save", clearedTexts.contains("Action item 1"))
+    }
+
+    @Test
+    fun sshHostDraftAndGeneratedKeypairPersistInViewModelAcrossActivityRecreation() {
+        val initDone = CountDownLatch(1)
+        AgyntWidgets.onRefreshAll = { initDone.countDown() }
+        val (vm, store) = newViewModel()
+        try {
+            assertTrue(initDone.await(5, TimeUnit.SECONDS))
+
+            val kp = vm.generateEd25519Keypair()
+            assertEquals(kp, vm.generatedHostKeypair.value)
+
+            val draft = HostDraftRequest(
+                hostId = null,
+                label = "Devbox",
+                hostname = "devbox.tailnet.ts.net",
+                port = 22,
+                username = "jason",
+                authType = RemoteHostRecord.AUTH_ED25519_GENERATED,
+                defaultWorkspace = "~",
+                generatedKeypair = kp,
+                importedPrivateKeyPem = null,
+                importedPassphrase = null,
+            )
+
+            // Render AddRemoteHostSheet with hoisted generatedKeypair: displays public key without regeneration.
+            val activity1 = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            activity1.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    AddRemoteHostSheet(
+                        probeInProgress = false,
+                        probeProgress = SshProbeProgress(),
+                        lastProbeResult = null,
+                        generatedKeypair = vm.generatedHostKeypair.value,
+                        onGenerateEd25519Key = vm::generateEd25519Keypair,
+                        onVerifyAndSave = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+            pumpComposeFrames()
+            val sheetTexts = collectAllWindowSemanticsNodes(activity1).flatMap { it.textsAndDescs() }
+            assertTrue(
+                "AddRemoteHostSheet must display hoisted generated public key",
+                sheetTexts.contains(kp.publicKeyOpenSsh),
+            )
+
+            // Recreate Activity (simulating rotation) with ViewModel-hoisted pendingHostDraft & TOFU state.
+            var confirmedDraft: HostDraftRequest? = null
+            var confirmedFp: String? = null
+            val activity2 = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            activity2.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    ProjectsScreen(
+                        hosts = emptyList(),
+                        pinnedProjects = emptyList(),
+                        projectConversations = emptyList(),
+                        probeInProgress = false,
+                        probeProgress = SshProbeProgress(),
+                        lastProbeResult = null,
+                        pendingTofuFingerprint = "SHA256:test-host-fp" to "ssh-ed25519",
+                        pendingHostDraft = draft,
+                        generatedHostKeypair = vm.generatedHostKeypair.value,
+                        browsingHost = null,
+                        browsingPath = "~",
+                        browsingEntries = emptyList(),
+                        browsingLoading = false,
+                        browsingError = null,
+                        statusMessage = null,
+                        onGenerateEd25519Key = vm::generateEd25519Keypair,
+                        onVerifyAndSaveHost = {},
+                        onConfirmTofuAndSave = { d, fp ->
+                            confirmedDraft = d
+                            confirmedFp = fp
+                        },
+                        onDismissTofu = vm::dismissTofu,
+                        onClearProbeState = vm::clearProbeState,
+                        onReverifyHost = {},
+                        onDeleteHost = {},
+                        onStartHostChat = { _, _, _ -> },
+                        onStartCloudChat = {},
+                        onPinCloudProject = { _, _ -> },
+                        onOpenPinnedProject = {},
+                        onDeletePinnedProject = {},
+                        onOpenConversation = {},
+                        onOpenFolderBrowser = { _, _ -> },
+                        onNavigateFolder = {},
+                        onCloseFolderBrowser = {},
+                        onPinAndOpenFolder = { _, _, _ -> },
+                        onClearStatusMessage = {},
+                    )
+                }
+            }
+            pumpComposeFrames()
+
+            val tofuTexts = collectAllWindowSemanticsNodes(activity2).flatMap { it.textsAndDescs() }
+            assertTrue("TOFU dialog must render after recreation", tofuTexts.contains("Trust SSH host key?"))
+            clickNodeWithTextOrDesc(activity2, "Trust & Verify")
+            assertEquals(draft, confirmedDraft)
+            assertEquals("SHA256:test-host-fp", confirmedFp)
+
+            vm.dismissTofu()
+            assertNull(vm.pendingHostDraft.value)
+            assertNull(vm.pendingTofuFingerprint.value)
+
+            vm.clearProbeState()
+            assertNull(vm.generatedHostKeypair.value)
+            assertNull(vm.pendingHostDraft.value)
+        } finally {
+            store.clear()
+        }
     }
 }

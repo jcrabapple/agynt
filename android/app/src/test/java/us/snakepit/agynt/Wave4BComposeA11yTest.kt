@@ -5,7 +5,10 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
@@ -37,10 +40,13 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.runtime.BootstrapState
+import us.snakepit.agynt.runtime.StorageMetrics
+import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.theme.wcagContrastRatio
+import us.snakepit.agynt.ui.BackupUiState
 import us.snakepit.agynt.ui.CODE_FENCE_COPY_RESET_DELAY_MS
 import us.snakepit.agynt.ui.ChatComposerBar
 import us.snakepit.agynt.ui.ChatConsoleScreenContent
@@ -51,6 +57,8 @@ import us.snakepit.agynt.ui.ComposerLayoutMode
 import us.snakepit.agynt.ui.DiffUiState
 import us.snakepit.agynt.ui.ExternalMcpServersCard
 import us.snakepit.agynt.ui.MarkdownContent
+import us.snakepit.agynt.ui.MindScreen
+import us.snakepit.agynt.ui.MindSection
 import us.snakepit.agynt.ui.ROUTINE_WEEKDAY_MIN_TARGET_DP
 import us.snakepit.agynt.ui.RoutineWeekdaySelectorRow
 import us.snakepit.agynt.ui.VoiceModeCallPanel
@@ -614,5 +622,176 @@ class Wave4BComposeA11yTest {
             "Stale 'Tap to test' copy must not appear",
             allTexts.any { it.contains("Tap to test", ignoreCase = true) },
         )
+
+        // UX-25: Verify Wave 4 strings.xml resources exist and resolve cleanly.
+        assertEquals("Quick Note", ctx.getString(R.string.quick_note_title))
+        assertEquals("Forget saved backup passphrase", ctx.getString(R.string.backup_forget_passphrase_action))
+        assertEquals("Forget ntfy bearer token?", ctx.getString(R.string.mind_ntfy_forget_token_title))
+        assertEquals("Hostname or IP", ctx.getString(R.string.projects_field_hostname))
+    }
+
+    @Test
+    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h2400dp")
+    fun mindScreenExposesHeadingSemanticsOnScreenAndSectionTitles() {
+        val readyState = BootstrapState.Ready(
+            agyVersion = "0.1.0-test",
+            storage = StorageMetrics(
+                rootfsBytes = 1024L * 1024L,
+                homeBytes = 512L * 1024L,
+                agyBinaryBytes = 256L * 1024L,
+                oldBackupsBytes = 128L * 1024L,
+                cacheBytes = 64L * 1024L,
+            ),
+            bootstrapElapsedMs = 42L,
+        )
+        val sectionState = mutableStateOf(MindSection.MEMORY)
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                Box(modifier = Modifier.width(400.dp).height(2400.dp)) {
+                    key(sectionState.value) {
+                        MindScreen(
+                        bootstrapState = readyState,
+                        selectedSection = sectionState.value,
+                        onSelectSection = { sectionState.value = it },
+                        runtimeAwake = true,
+                        memoryFiles = emptyList(),
+                        memorySearchResults = emptyList(),
+                        skills = emptyList(),
+                        skillImporting = false,
+                        statusMessage = null,
+                        bootstrapLogs = emptyList(),
+                        stderrTail = emptyList(),
+                        doctorReport = null,
+                        doctorRunning = false,
+                        themePreset = AgyntThemePreset.OBSIDIAN,
+                        keepaliveEnabled = false,
+                        idleTimeoutMinutes = 10,
+                        mcpPort = 18791,
+                        enabledToolGroups = emptySet(),
+                        permissionRules = emptyList(),
+                        mcpServers = emptyList(),
+                        mcpConfigDirty = false,
+                        mcpTestInProgress = false,
+                        mcpTestResult = null,
+                        routines = emptyList(),
+                        routineRunCounts = emptyMap(),
+                        activeRoutineRuns = emptyList(),
+                        runningRoutineIds = emptySet(),
+                        pinnedProjects = emptyList(),
+                        inboxItems = emptyList(),
+                        unreadInboxCount = 0,
+                        quotaSnapshot = null,
+                        quotaRefreshing = false,
+                        ntfyEnabled = false,
+                        ntfyServerUrl = "https://ntfy.sh",
+                        ntfyTopic = "",
+                        ntfyConnected = false,
+                        hasNtfyToken = false,
+                        upEndpoint = null,
+                        upRegistrationError = null,
+                        detectedPushDistributor = null,
+                        backupUiState = BackupUiState(),
+                        onSearchMemory = {},
+                        onReadMemoryFile = { "" },
+                        onSaveMemoryFile = { _, _ -> },
+                        onCreateNote = { _, _ -> },
+                        onDeleteMemoryFile = {},
+                        onReadSkill = { "" },
+                        onCreateSkill = { _, _, _ -> },
+                        onSaveSkill = { _, _ -> },
+                        onToggleSkillEnabled = { _, _ -> },
+                        onDeleteSkill = {},
+                        onImportSkillMarkdown = {},
+                        onImportSkillFile = {},
+                        onImportSkillFromGitHub = {},
+                        onSaveWebDavConfig = { _, _, _, _, _, _, _ -> },
+                        onTestWebDavConnection = { _, _, _, _ -> },
+                        onBackupNow = {},
+                        onRefreshRemoteBackups = {},
+                        onRestoreFromWebDav = { _, _, _ -> },
+                        onExportEncryptedBackup = { _, _ -> },
+                        onRestoreFromLocalUri = { _, _, _ -> },
+                        onRollbackSnapshot = {},
+                        onDismissRestoredSshNotice = {},
+                        onSelectTheme = {},
+                        onToggleKeepalive = {},
+                        onSelectIdleTimeout = {},
+                        onToggleToolGroup = { _, _ -> },
+                        onRevokePermissionRule = {},
+                        onSaveRoutine = {},
+                        onLoadRoutineRuns = {},
+                        onLoadMcpServerSecret = { StoredMcpSecret(null, emptyMap()) },
+                        onSaveMcpServer = {},
+                        onToggleMcpServerEnabled = { _, _ -> },
+                        onDeleteMcpServer = {},
+                        onTestMcpServerConnection = {},
+                        onClearMcpTestResult = {},
+                        onImportMcpServers = {},
+                        onReloadRuntimeForMcp = {},
+                        onToggleRoutineEnabled = { _, _ -> },
+                        onDeleteRoutine = {},
+                        onRunRoutineNow = {},
+                        onOpenConversation = {},
+                        onOpenInboxItem = {},
+                        onMarkInboxRead = {},
+                        onMarkAllInboxRead = {},
+                        onDeleteInboxItem = {},
+                        onSaveNtfyConfig = { _, _, _, _ -> },
+                        onSendTestNtfyAlert = {},
+                        onRefreshPushDistributor = {},
+                        onAutoConfigureNtfy = {},
+                        onDisconnectUnifiedPush = {},
+                        onRefreshQuota = {},
+                        onSleepRuntimeNow = {},
+                        onUpdateAgy = {},
+                        onPruneBackups = {},
+                        onRunSystemDoctor = {},
+                        onBuildRedactedBundle = { "" },
+                        onCompactConversations = {},
+                        onSignOut = {},
+                        onClearStatusMessage = {},
+                        )
+                    }
+                }
+            }
+        }
+        ShadowLooper.idleMainLooper()
+
+        val memoryHeadings = collectSemanticsNodes(activity)
+            .filter { it.config.contains(SemanticsProperties.Heading) }
+            .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Mind screen title must have heading() semantics", memoryHeadings.contains("Mind"))
+        assertTrue("Personal Memory must have heading() semantics", memoryHeadings.contains("Personal Memory"))
+        assertTrue("Skills must have heading() semantics", memoryHeadings.contains("Skills"))
+        assertTrue("Personas must have heading() semantics", memoryHeadings.contains("Personas"))
+        assertTrue("Backup & Sync must have heading() semantics", memoryHeadings.contains("Backup & Sync"))
+
+        sectionState.value = MindSection.INBOX
+        repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        val inboxHeadings = collectSemanticsNodes(activity)
+            .filter { it.config.contains(SemanticsProperties.Heading) }
+            .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Scheduled Routines must have heading() semantics", inboxHeadings.contains("Scheduled Routines"))
+        assertTrue(
+            "Remote Push Alerts must have heading() semantics",
+            inboxHeadings.contains("Remote Push Alerts (ntfy.sh)"),
+        )
+
+        sectionState.value = MindSection.TOOLS
+        repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        val toolsHeadings = collectSemanticsNodes(activity)
+            .filter { it.config.contains(SemanticsProperties.Heading) }
+            .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Phone Tools must have heading() semantics", toolsHeadings.contains("Phone Tools"))
+
+        sectionState.value = MindSection.SETTINGS
+        repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        val settingsHeadings = collectSemanticsNodes(activity)
+            .filter { it.config.contains(SemanticsProperties.Heading) }
+            .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Account Quota must have heading() semantics", settingsHeadings.contains("Account Quota"))
+        assertTrue("Appearance & Behavior must have heading() semantics", settingsHeadings.contains("Appearance & Behavior"))
+        assertTrue("Assistant & Storage must have heading() semantics", settingsHeadings.contains("Assistant & Storage"))
     }
 }

@@ -86,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
@@ -94,6 +95,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import us.snakepit.agynt.R
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.PersonalizationRules
@@ -198,6 +200,8 @@ fun OnboardingScreen(
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?,
+    pendingHostDraft: HostDraftRequest? = null,
+    generatedHostKeypair: GeneratedSshKeypair? = null,
     onToggleDisableSeccomp: (Boolean) -> Unit,
     onBeginSetup: () -> Unit,
     onRetryBootstrap: () -> Unit,
@@ -226,6 +230,8 @@ fun OnboardingScreen(
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             pendingTofuFingerprint = pendingTofuFingerprint,
+            pendingHostDraft = pendingHostDraft,
+            generatedHostKeypair = generatedHostKeypair,
             onToggleToolGroup = onToggleToolGroup,
             onImportMemoryZip = onImportMemoryZip,
             onGenerateEd25519Key = onGenerateEd25519Key,
@@ -577,12 +583,12 @@ fun OnboardingScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    text = "Couldn't open a browser automatically",
+                                    text = stringResource(R.string.onboarding_browser_open_failed_title),
                                     style = MaterialTheme.typography.labelLarge,
                                     color = colors.signalAmber,
                                 )
                                 Text(
-                                    text = "Copy the Google sign-in link below, open it in any browser, complete sign-in, and paste the authorization code here.",
+                                    text = stringResource(R.string.onboarding_browser_open_failed_body),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.inkPrimary,
                                 )
@@ -631,7 +637,9 @@ fun OnboardingScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (copiedAuthUrl) "Copied sign-in link" else "Copy sign-in link",
+                                    text = stringResource(
+                                        if (copiedAuthUrl) R.string.onboarding_copied_signin_link else R.string.onboarding_copy_signin_link,
+                                    ),
                                     color = if (copiedAuthUrl) colors.signalEmerald else colors.signalSky,
                                 )
                             }
@@ -829,6 +837,8 @@ private fun MakeItYoursStep(
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
     pendingTofuFingerprint: Pair<String, String>?,
+    pendingHostDraft: HostDraftRequest? = null,
+    generatedHostKeypair: GeneratedSshKeypair? = null,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
@@ -848,7 +858,6 @@ private fun MakeItYoursStep(
         ?: AssistantTone.CALM_CONCISE
     var hasEditedPersonaAfterRestore by rememberSaveable { mutableStateOf(false) }
     var showAddHostSheet by rememberSaveable { mutableStateOf(false) }
-    var pendingDraft by remember { mutableStateOf<HostDraftRequest?>(null) }
     var calendarLevel by remember { mutableStateOf(checkCalendarPermissionLevel(context)) }
     var calendarDeniedNotice by rememberSaveable { mutableStateOf(false) }
     var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
@@ -913,7 +922,6 @@ private fun MakeItYoursStep(
     LaunchedEffect(showAddHostSheet, lastProbeResult?.allOk, probeInProgress) {
         if (showAddHostSheet && lastProbeResult?.allOk == true && !probeInProgress) {
             showAddHostSheet = false
-            pendingDraft = null
             onClearProbeState()
         }
     }
@@ -1171,7 +1179,7 @@ private fun MakeItYoursStep(
                                     onClick = { openAppDetailsSettings(context) },
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Text("Open Settings", color = colors.signalAmber)
+                                    Text(stringResource(R.string.action_open_settings), color = colors.signalAmber)
                                 }
                             }
                         }
@@ -1310,9 +1318,9 @@ private fun MakeItYoursStep(
             probeInProgress = probeInProgress,
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
+            generatedKeypair = generatedHostKeypair,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSave = { draft ->
-                pendingDraft = draft
                 onVerifyAndSaveHost(draft)
             },
             onDismiss = {
@@ -1322,9 +1330,9 @@ private fun MakeItYoursStep(
         )
     }
 
-    if (pendingTofuFingerprint != null && pendingDraft != null) {
+    if (pendingTofuFingerprint != null && pendingHostDraft != null) {
         val (fp, keyType) = pendingTofuFingerprint
-        val draft = pendingDraft!!
+        val draft = pendingHostDraft
         AlertDialog(
             onDismissRequest = onDismissTofu,
             containerColor = colors.stratumRaised,

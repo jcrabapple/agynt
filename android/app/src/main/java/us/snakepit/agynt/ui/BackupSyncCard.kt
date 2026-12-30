@@ -69,8 +69,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
@@ -270,6 +274,7 @@ fun BackupSyncCard(
                 text = "Backup & Sync",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             val statusDisplay = resolveWebDavStatusDisplay(state)
             val statusColor = when (statusDisplay.tone) {
@@ -325,7 +330,7 @@ fun BackupSyncCard(
                     text = "Full Workspace Archive",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.inkPrimary,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).semantics { heading() },
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -737,6 +742,7 @@ private fun WebDavConfigSheet(
                 text = "WebDAV & Encryption Setup",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
                 text = "Credentials and saved backup passphrase are encrypted in Android KeyStore and never exported.",
@@ -770,7 +776,11 @@ private fun WebDavConfigSheet(
             OutlinedSecureTextField(
                 state = passwordState,
                 label = {
-                    Text(if (state.hasWebdavPassword) "Password / App Token (blank keeps saved)" else "Password / App Token")
+                    Text(
+                        stringResource(
+                            if (state.hasWebdavPassword) R.string.backup_password_label_saved else R.string.backup_password_label,
+                        ),
+                    )
                 },
                 textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                 trailingIcon = {
@@ -901,7 +911,15 @@ private fun WebDavConfigSheet(
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text(if (state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING) "Testing..." else "Test")
+                    Text(
+                        stringResource(
+                            if (state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING) {
+                                R.string.action_testing
+                            } else {
+                                R.string.action_test
+                            },
+                        ),
+                    )
                 }
                 Button(
                     onClick = {
@@ -934,14 +952,14 @@ private fun WebDavConfigSheet(
                         .weight(1f)
                         .heightIn(min = 48.dp),
                 ) {
-                    Text(if (savingPending) "Saving..." else "Save")
+                    Text(stringResource(if (savingPending) R.string.action_saving else R.string.action_save))
                 }
             }
 
             if (state.hasWebdavPassword || state.hasSavedPassphrase || state.webdavServerUrl.isNotBlank()) {
                 HorizontalDivider(color = colors.hairline)
                 Text(
-                    text = "Saved Credentials",
+                    text = stringResource(R.string.backup_saved_credentials_heading),
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.inkSecondary,
                 )
@@ -956,7 +974,7 @@ private fun WebDavConfigSheet(
                     ) {
                         Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Forget saved backup passphrase", color = colors.signalAmber)
+                        Text(stringResource(R.string.backup_forget_passphrase_action), color = colors.signalAmber)
                     }
                 }
                 if (state.hasWebdavPassword) {
@@ -970,7 +988,7 @@ private fun WebDavConfigSheet(
                     ) {
                         Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Forget WebDAV password", color = colors.signalAmber)
+                        Text(stringResource(R.string.backup_forget_webdav_password_action), color = colors.signalAmber)
                     }
                 }
                 if (state.webdavServerUrl.isNotBlank() || state.hasWebdavPassword) {
@@ -983,7 +1001,7 @@ private fun WebDavConfigSheet(
                     ) {
                         Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Disconnect WebDAV & forget credentials", color = colors.signalCrimson)
+                        Text(stringResource(R.string.backup_disconnect_webdav_action), color = colors.signalCrimson)
                     }
                 }
             }
@@ -992,28 +1010,28 @@ private fun WebDavConfigSheet(
     }
 
     pendingForgetAction?.let { action ->
-        val (title, body, confirmText) = when (action) {
+        val (titleRes, bodyRes, confirmRes) = when (action) {
             ForgetCredentialAction.BACKUP_PASSPHRASE -> Triple(
-                "Forget saved backup passphrase?",
-                "Removes the saved backup passphrase from Android KeyStore and disables scheduled background sync. You will be asked for a passphrase when running manual backups.",
-                "Forget passphrase",
+                R.string.backup_forget_passphrase_title,
+                R.string.backup_forget_passphrase_body,
+                R.string.backup_forget_passphrase_confirm,
             )
             ForgetCredentialAction.WEBDAV_PASSWORD -> Triple(
-                "Forget WebDAV password?",
-                "Removes your saved WebDAV password from Android KeyStore and disables scheduled sync. Your WebDAV URL and local backups stay intact.",
-                "Forget password",
+                R.string.backup_forget_webdav_password_title,
+                R.string.backup_forget_webdav_password_body,
+                R.string.backup_forget_webdav_password_confirm,
             )
             ForgetCredentialAction.DISCONNECT_WEBDAV -> Triple(
-                "Disconnect WebDAV?",
-                "Clears the saved WebDAV server URL, username, and password from Android KeyStore and stops scheduled sync. Local backups and snapshots are kept.",
-                "Disconnect & forget",
+                R.string.backup_disconnect_webdav_title,
+                R.string.backup_disconnect_webdav_body,
+                R.string.backup_disconnect_webdav_confirm,
             )
         }
         AlertDialog(
             onDismissRequest = { pendingForgetAction = null },
             containerColor = colors.stratumRaised,
-            title = { Text(title, color = colors.inkPrimary) },
-            text = { Text(body, color = colors.inkSecondary) },
+            title = { Text(stringResource(titleRes), color = colors.inkPrimary) },
+            text = { Text(stringResource(bodyRes), color = colors.inkSecondary) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1068,7 +1086,7 @@ private fun WebDavConfigSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(confirmText, color = colors.signalCrimson)
+                    Text(stringResource(confirmRes), color = colors.signalCrimson)
                 }
             },
             dismissButton = {
@@ -1076,7 +1094,7 @@ private fun WebDavConfigSheet(
                     onClick = { pendingForgetAction = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )
@@ -1145,6 +1163,7 @@ private fun RestoreBackupSheet(
                 text = "Restore Workspace",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
                 text = "A local pre-restore snapshot is automatically saved before any data is modified.",
@@ -1157,13 +1176,13 @@ private fun RestoreBackupSheet(
                 FilterChip(
                     selected = mode == RestoreMode.MERGE,
                     onClick = { modeName = RestoreMode.MERGE.name },
-                    label = { Text("Merge (keep newer)") },
+                    label = { Text(stringResource(R.string.backup_restore_mode_merge)) },
                     modifier = Modifier.heightIn(min = 48.dp),
                 )
                 FilterChip(
                     selected = mode == RestoreMode.OVERWRITE,
                     onClick = { modeName = RestoreMode.OVERWRITE.name },
-                    label = { Text("Overwrite") },
+                    label = { Text(stringResource(R.string.backup_restore_mode_overwrite)) },
                     modifier = Modifier.heightIn(min = 48.dp),
                 )
             }
@@ -1193,6 +1212,7 @@ private fun RestoreBackupSheet(
                         text = "WebDAV Backups",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.inkPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     TextButton(
                         onClick = onRefreshRemote,
@@ -1306,7 +1326,9 @@ private fun RestoreBackupSheet(
             containerColor = colors.stratumRaised,
             title = {
                 Text(
-                    text = if (isOverwrite) "Confirm Workspace Overwrite" else "Confirm Backup Merge",
+                    text = stringResource(
+                        if (isOverwrite) R.string.backup_confirm_overwrite_title else R.string.backup_confirm_merge_title,
+                    ),
                     color = colors.inkPrimary,
                 )
             },
@@ -1332,7 +1354,11 @@ private fun RestoreBackupSheet(
                     ),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(if (isOverwrite) "Overwrite workspace" else "Merge backup")
+                    Text(
+                        stringResource(
+                            if (isOverwrite) R.string.backup_confirm_overwrite_action else R.string.backup_confirm_merge_action,
+                        ),
+                    )
                 }
             },
             dismissButton = {
@@ -1340,7 +1366,7 @@ private fun RestoreBackupSheet(
                     onClick = { pendingConfirmEntry = null },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel", color = colors.inkSecondary)
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
         )

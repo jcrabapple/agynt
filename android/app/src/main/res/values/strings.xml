@@ -94,4 +94,93 @@
     <string name="routine_schedule_heading">Schedule</string>
     <string name="routine_run_target_heading">Run target</string>
     <string name="routine_constraints_heading">Delivery &amp; constraints</string>
+
+    <!-- Additional shared actions -->
+    <string name="action_save">Save</string>
+    <string name="action_test">Test</string>
+    <string name="action_testing">Testing...</string>
+    <string name="action_create">Create</string>
+    <string name="action_creating">Creating...</string>
+    <string name="action_importing">Importing...</string>
+    <string name="action_open_settings">Open Settings</string>
+
+    <!-- Quick Note & Remote @file -->
+    <string name="quick_note_title">Quick Note</string>
+    <string name="quick_note_field_title">Title</string>
+    <string name="quick_note_placeholder_title">Meeting notes, idea...</string>
+    <string name="quick_note_field_body">Note</string>
+    <string name="quick_note_placeholder_body">Write a note saved to /root/agynt/notes/...</string>
+    <string name="quick_note_save_action">Save note</string>
+    <string name="quick_note_save_failed">Could not save quick note.</string>
+    <string name="chat_insert_at_file">Insert @file</string>
+
+    <!-- Backup & Sync -->
+    <string name="backup_password_label_saved">Password / App Token (blank keeps saved)</string>
+    <string name="backup_password_label">Password / App Token</string>
+    <string name="backup_saved_credentials_heading">Saved Credentials</string>
+    <string name="backup_forget_passphrase_action">Forget saved backup passphrase</string>
+    <string name="backup_forget_webdav_password_action">Forget WebDAV password</string>
+    <string name="backup_disconnect_webdav_action">Disconnect WebDAV &amp; forget credentials</string>
+    <string name="backup_forget_passphrase_title">Forget saved backup passphrase?</string>
+    <string name="backup_forget_passphrase_body">Removes the saved backup passphrase from Android KeyStore and disables scheduled background sync. You will be asked for a passphrase when running manual backups.</string>
+    <string name="backup_forget_passphrase_confirm">Forget passphrase</string>
+    <string name="backup_forget_webdav_password_title">Forget WebDAV password?</string>
+    <string name="backup_forget_webdav_password_body">Removes your saved WebDAV password from Android KeyStore and disables scheduled sync. Your WebDAV URL and local backups stay intact.</string>
+    <string name="backup_forget_webdav_password_confirm">Forget password</string>
+    <string name="backup_disconnect_webdav_title">Disconnect WebDAV?</string>
+    <string name="backup_disconnect_webdav_body">Clears the saved WebDAV server URL, username, and password from Android KeyStore and stops scheduled sync. Local backups and snapshots are kept.</string>
+    <string name="backup_disconnect_webdav_confirm">Disconnect &amp; forget</string>
+    <string name="backup_restore_mode_merge">Merge (keep newer)</string>
+    <string name="backup_restore_mode_overwrite">Overwrite</string>
+    <string name="backup_confirm_overwrite_title">Confirm Workspace Overwrite</string>
+    <string name="backup_confirm_merge_title">Confirm Backup Merge</string>
+    <string name="backup_confirm_overwrite_action">Overwrite workspace</string>
+    <string name="backup_confirm_merge_action">Merge backup</string>
+
+    <!-- Mind -->
+    <string name="mind_ntfy_forget_saved_token">Forget saved token</string>
+    <string name="mind_calendar_grant_full">Grant Full</string>
+    <string name="mind_notifications_enable">Enable Notifications</string>
+    <string name="mind_notifications_open_settings">Open Notification Settings</string>
+    <string name="mind_save_skill">Save Skill</string>
+    <string name="mind_import_markdown">Import Markdown</string>
+    <string name="mind_choose_skill_file">Choose .md or .zip file</string>
+    <string name="mind_import_github">Import from GitHub</string>
+    <string name="mind_delete_memory_title">Delete %1$s?</string>
+    <string name="mind_delete_memory_body">Permanently removes this memory note from your workspace.</string>
+    <string name="mind_delete_skill_title">Delete skill /%1$s?</string>
+    <string name="mind_delete_skill_body">Permanently removes this SKILL.md bundle and disables /%1$s in chat.</string>
+    <string name="mind_delete_routine_title">Delete \"%1$s\"?</string>
+    <string name="mind_delete_routine_body">Cancels its schedule and permanently removes its run history.</string>
+    <string name="mind_delete_inbox_title">Delete inbox alert?</string>
+    <string name="mind_delete_inbox_body">Permanently removes \"%1$s\" from your Inbox.</string>
+    <string name="mind_ntfy_forget_token_title">Forget ntfy bearer token?</string>
+    <string name="mind_ntfy_forget_token_body">Removes the saved ntfy authentication token from Android KeyStore. Your server URL and topic stay configured.</string>
+    <string name="mind_ntfy_forget_token_confirm">Forget token</string>
+    <string name="mind_prune_backups_title">Prune old engine backups?</string>
+    <string name="mind_prune_backups_body">Removes %1$s of cached previous assistant engine versions. Your memory, chats, and current engine stay untouched, but you will no longer be able to roll back to an older CLI version.</string>
+    <string name="mind_prune_backups_confirm">Prune</string>
+    <string name="mind_scheduled_routines_title">Scheduled Routines</string>
+    <string name="mind_account_quota_title">Account Quota</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_browser_open_failed_title">Couldn\'t open a browser automatically</string>
+    <string name="onboarding_browser_open_failed_body">Copy the Google sign-in link below, open it in any browser, complete sign-in, and paste the authorization code here.</string>
+    <string name="onboarding_copied_signin_link">Copied sign-in link</string>
+    <string name="onboarding_copy_signin_link">Copy sign-in link</string>
+
+    <!-- Projects & SSH -->
+    <string name="projects_save_cloud_action">Save Cloud Project</string>
+    <string name="projects_unpin_title">Unpin \"%1$s\"?</string>
+    <string name="projects_unpin_body">Removes this pinned workspace shortcut. Existing chat history and remote files are untouched.</string>
+    <string name="projects_unpin_action">Unpin</string>
+    <string name="projects_assistant_version">Assistant %1$s</string>
+    <string name="projects_ssh_verified">SSH verified</string>
+    <string name="projects_ssh_verified_with_age">%1$s · Verified %2$s</string>
+    <string name="projects_ssh_verified_no_age">%1$s · Verified</string>
+    <string name="projects_ssh_not_verified">Not yet verified · Tap Re-verify</string>
+    <string name="projects_field_hostname">Hostname or IP</string>
+    <string name="projects_field_port">Port</string>
+    <string name="projects_port_range_hint">1–65535</string>
+    <string name="projects_field_username">Username</string>
 </resources>

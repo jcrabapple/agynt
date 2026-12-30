@@ -590,7 +590,7 @@ fun ChatConsoleScreen(
     onStageAttachmentUris: (List<Uri>) -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit = {},
     onClearComposerNotice: () -> Unit = {},
-    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
+    onCreateQuickNote: (String, String, (Boolean, String?) -> Unit) -> Unit = { _, _, onResult -> onResult(true, null) },
     onSendPrompt: (String) -> Unit,
     onEditAndResend: (String, String) -> Unit,
     onRegenerateMessage: (String) -> Unit,
@@ -2058,7 +2058,7 @@ internal fun ChatConsoleScreenContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "Insert @file",
+                    stringResource(R.string.chat_insert_at_file),
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
                     modifier = Modifier.semantics { heading() },
@@ -2836,7 +2836,7 @@ internal fun ChatComposerBar(
     onStageAttachmentUris: (List<Uri>) -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit = {},
     onClearComposerNotice: () -> Unit = {},
-    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
+    onCreateQuickNote: (String, String, (Boolean, String?) -> Unit) -> Unit = { _, _, onResult -> onResult(true, null) },
     onOpenRemoteFilePicker: () -> Unit = {},
     onAddStackedSkill: (SkillEntry) -> Unit = {},
     onRemoveStackedSkill: (String) -> Unit = {},
@@ -2844,11 +2844,13 @@ internal fun ChatComposerBar(
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
-    var showComposerSheet by remember { mutableStateOf(false) }
-    var showQuickNoteDialog by remember { mutableStateOf(false) }
-    var manualSlashPickerOpen by remember { mutableStateOf(false) }
-    var quickNoteTitle by remember { mutableStateOf("") }
-    var quickNoteBody by remember { mutableStateOf("") }
+    var showComposerSheet by rememberSaveable { mutableStateOf(false) }
+    var showQuickNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var manualSlashPickerOpen by rememberSaveable { mutableStateOf(false) }
+    var quickNoteTitle by rememberSaveable { mutableStateOf("") }
+    var quickNoteBody by rememberSaveable { mutableStateOf("") }
+    var quickNoteError by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickNoteSaving by remember { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var localComposerNotice by remember { mutableStateOf<String?>(null) }
 
@@ -3221,8 +3223,7 @@ internal fun ChatComposerBar(
                 },
                 onQuickNote = {
                     showComposerSheet = false
-                    quickNoteTitle = ""
-                    quickNoteBody = ""
+                    quickNoteError = null
                     showQuickNoteDialog = true
                 },
                 onSlashCommands = {
@@ -3239,48 +3240,73 @@ internal fun ChatComposerBar(
 
     if (showQuickNoteDialog) {
         AlertDialog(
-            onDismissRequest = { showQuickNoteDialog = false },
+            onDismissRequest = { if (!quickNoteSaving) showQuickNoteDialog = false },
             containerColor = colors.stratumBase,
-            title = { Text("Quick Note", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.quick_note_title), color = colors.inkPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = quickNoteTitle,
-                        onValueChange = { quickNoteTitle = it },
-                        label = { Text("Title") },
-                        placeholder = { Text("Meeting notes, idea...") },
+                        onValueChange = {
+                            quickNoteTitle = it
+                            quickNoteError = null
+                        },
+                        label = { Text(stringResource(R.string.quick_note_field_title)) },
+                        placeholder = { Text(stringResource(R.string.quick_note_placeholder_title)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = quickNoteBody,
-                        onValueChange = { quickNoteBody = it },
-                        label = { Text("Note") },
-                        placeholder = { Text("Write a note saved to /root/agynt/notes/...") },
+                        onValueChange = {
+                            quickNoteBody = it
+                            quickNoteError = null
+                        },
+                        label = { Text(stringResource(R.string.quick_note_field_body)) },
+                        placeholder = { Text(stringResource(R.string.quick_note_placeholder_body)) },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    quickNoteError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onCreateQuickNote(quickNoteTitle, quickNoteBody)
-                        showQuickNoteDialog = false
+                        quickNoteSaving = true
+                        quickNoteError = null
+                        onCreateQuickNote(quickNoteTitle, quickNoteBody) { ok, err ->
+                            quickNoteSaving = false
+                            if (ok) {
+                                quickNoteTitle = ""
+                                quickNoteBody = ""
+                                quickNoteError = null
+                                showQuickNoteDialog = false
+                            } else {
+                                quickNoteError = err ?: context.getString(R.string.quick_note_save_failed)
+                            }
+                        }
                     },
-                    enabled = quickNoteBody.isNotBlank(),
+                    enabled = !quickNoteSaving && quickNoteBody.isNotBlank(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Save note")
+                    Text(stringResource(if (quickNoteSaving) R.string.action_saving else R.string.quick_note_save_action))
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = { showQuickNoteDialog = false },
+                    enabled = !quickNoteSaving,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             },
         )
