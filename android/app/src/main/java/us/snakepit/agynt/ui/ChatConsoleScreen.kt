@@ -25,6 +25,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -81,6 +82,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
@@ -113,14 +115,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -136,14 +141,22 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import us.snakepit.agynt.R
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import us.snakepit.agynt.acp.AvailableCommand
@@ -246,6 +259,290 @@ fun filterSlashCommands(
 fun applySlashCommand(command: AvailableCommand): String =
     "/${command.name.removePrefix("/")} "
 
+internal enum class ChatDockPanel {
+    ACTION_GUARD,
+    PERMISSION_GATE,
+    QUESTION_GATE,
+    CHAT_RECOVERY,
+    ERROR_STATUS,
+    VOICE_RECOVERY,
+    VOICE_CALL_PANEL,
+    EDIT_BANNER,
+    QUOTE_BAR,
+    INFO_STATUS,
+    SUGGESTED_MEMORY,
+    PROJECT_MEMORY_BAR,
+}
+
+internal data class ChatDockLayoutPlan(
+    val dockMaxHeightDp: Float,
+    val visiblePanels: List<ChatDockPanel>,
+    val suppressedPanels: Set<ChatDockPanel>,
+)
+
+internal fun computeChatDockMaxHeightDp(availableBodyHeightDp: Float): Float {
+    if (availableBodyHeightDp <= 0f) return 0f
+    val maxByRatio = availableBodyHeightDp * 0.58f
+    val minTranscriptReserve = (availableBodyHeightDp * 0.38f).coerceIn(72f, 160f)
+    val maxAfterTranscript = (availableBodyHeightDp - minTranscriptReserve).coerceAtLeast(0f)
+    return minOf(maxByRatio, maxAfterTranscript, 420f).coerceAtLeast(minOf(availableBodyHeightDp, 72f))
+}
+
+internal fun computeChatDockLayoutPlan(
+    availableBodyHeightDp: Float,
+    hasActionGuard: Boolean,
+    hasPermissionGate: Boolean,
+    hasQuestionGate: Boolean,
+    hasChatRecovery: Boolean,
+    hasErrorStatus: Boolean,
+    hasInfoStatus: Boolean,
+    hasVoiceRecovery: Boolean,
+    hasVoiceCallActive: Boolean,
+    hasEditBanner: Boolean,
+    hasQuoteBar: Boolean,
+    hasSuggestedMemory: Boolean,
+    hasProjectMemoryBar: Boolean,
+): ChatDockLayoutPlan {
+    val dockMaxHeightDp = computeChatDockMaxHeightDp(availableBodyHeightDp)
+    val hasBlockingGate = hasActionGuard || hasPermissionGate || hasQuestionGate
+    val isCompactHeight = availableBodyHeightDp in 1f..439.9f
+
+    val visible = mutableListOf<ChatDockPanel>()
+    val suppressed = linkedSetOf<ChatDockPanel>()
+
+    // Tier 1: Active blocking approval/question card (strictly one at a time, prioritized)
+    when {
+        hasActionGuard -> {
+            visible += ChatDockPanel.ACTION_GUARD
+            if (hasPermissionGate) suppressed += ChatDockPanel.PERMISSION_GATE
+            if (hasQuestionGate) suppressed += ChatDockPanel.QUESTION_GATE
+        }
+        hasPermissionGate -> {
+            visible += ChatDockPanel.PERMISSION_GATE
+            if (hasQuestionGate) suppressed += ChatDockPanel.QUESTION_GATE
+        }
+        hasQuestionGate -> {
+            visible += ChatDockPanel.QUESTION_GATE
+        }
+    }
+
+    // Tier 2: Actionable errors & recovery
+    if (hasChatRecovery) visible += ChatDockPanel.CHAT_RECOVERY
+    if (hasErrorStatus) visible += ChatDockPanel.ERROR_STATUS
+    if (hasVoiceRecovery && !hasVoiceCallActive) {
+        if (hasBlockingGate && isCompactHeight) {
+            suppressed += ChatDockPanel.VOICE_RECOVERY
+        } else {
+            visible += ChatDockPanel.VOICE_RECOVERY
+        }
+    }
+
+    // Tier 3: Active voice call & compose context
+    if (hasVoiceCallActive) visible += ChatDockPanel.VOICE_CALL_PANEL
+    if (hasEditBanner) visible += ChatDockPanel.EDIT_BANNER
+    if (hasQuoteBar) {
+        if (hasBlockingGate && isCompactHeight) {
+            suppressed += ChatDockPanel.QUOTE_BAR
+        } else {
+            visible += ChatDockPanel.QUOTE_BAR
+        }
+    }
+    if (hasInfoStatus) {
+        if (hasBlockingGate || hasChatRecovery) {
+            suppressed += ChatDockPanel.INFO_STATUS
+        } else {
+            visible += ChatDockPanel.INFO_STATUS
+        }
+    }
+
+    // Tier 4: Deferrable secondary banners
+    if (hasSuggestedMemory) {
+        if (hasBlockingGate || hasChatRecovery) {
+            suppressed += ChatDockPanel.SUGGESTED_MEMORY
+        } else {
+            visible += ChatDockPanel.SUGGESTED_MEMORY
+        }
+    }
+    if (hasProjectMemoryBar) {
+        if (hasBlockingGate || hasChatRecovery) {
+            suppressed += ChatDockPanel.PROJECT_MEMORY_BAR
+        } else {
+            visible += ChatDockPanel.PROJECT_MEMORY_BAR
+        }
+    }
+
+    return ChatDockLayoutPlan(
+        dockMaxHeightDp = dockMaxHeightDp,
+        visiblePanels = visible,
+        suppressedPanels = suppressed,
+    )
+}
+
+internal enum class ComposerLayoutMode {
+    SINGLE_ROW,
+    TWO_ROW,
+}
+
+internal const val COMPOSER_SINGLE_ROW_MIN_WIDTH_DP = 352f
+
+internal fun resolveComposerLayoutMode(availableWidthDp: Float): ComposerLayoutMode =
+    if (availableWidthDp < COMPOSER_SINGLE_ROW_MIN_WIDTH_DP) {
+        ComposerLayoutMode.TWO_ROW
+    } else {
+        ComposerLayoutMode.SINGLE_ROW
+    }
+
+internal fun computeComposerInputWidthDp(
+    availableWidthDp: Float,
+    layoutMode: ComposerLayoutMode,
+    actionButtonCount: Int,
+): Float {
+    val capsuleInnerWidth = (availableWidthDp - 12f).coerceAtLeast(0f)
+    return when (layoutMode) {
+        ComposerLayoutMode.TWO_ROW -> (capsuleInnerWidth - 16f).coerceAtLeast(0f)
+        ComposerLayoutMode.SINGLE_ROW -> {
+            val buttonsAndGaps = actionButtonCount * 48f + (actionButtonCount.coerceAtLeast(1)) * 2f + 12f
+            (capsuleInnerWidth - buttonsAndGaps).coerceAtLeast(0f)
+        }
+    }
+}
+
+internal fun isNearTimelineBottom(
+    totalItemsCount: Int,
+    lastVisibleItemIndex: Int?,
+    lastVisibleItemBottomOffset: Int?,
+    viewportEndOffset: Int,
+    canScrollForward: Boolean,
+    thresholdPx: Int = 160,
+): Boolean {
+    if (totalItemsCount <= 0) return true
+    if (!canScrollForward) return true
+    val lastVisible = lastVisibleItemIndex ?: return true
+    if (lastVisible < totalItemsCount - 2) return false
+    if (lastVisible == totalItemsCount - 1 && lastVisibleItemBottomOffset != null) {
+        return (lastVisibleItemBottomOffset - viewportEndOffset) <= thresholdPx
+    }
+    return true
+}
+
+internal fun shouldAutoScrollOnTimelineUpdate(
+    hasEntries: Boolean,
+    showFindBar: Boolean,
+    hasPendingScrollTarget: Boolean,
+    hasJumpedEntry: Boolean,
+    wasNearBottom: Boolean,
+): Boolean {
+    if (!hasEntries) return false
+    if (showFindBar || hasPendingScrollTarget || hasJumpedEntry) return false
+    return wasNearBottom
+}
+
+internal fun shouldShowJumpToLatestPill(
+    hasEntries: Boolean,
+    showFindBar: Boolean,
+    userScrolledAway: Boolean,
+    isStreaming: Boolean,
+    unseenEntriesCount: Int,
+): Boolean {
+    if (!hasEntries || showFindBar || !userScrolledAway) return false
+    return isStreaming || unseenEntriesCount > 0
+}
+
+internal enum class ChatStatusSeverity {
+    TRANSIENT_INFO,
+    PINNED_ERROR,
+}
+
+internal fun classifyChatStatusSeverity(message: String): ChatStatusSeverity {
+    val trimmed = message.trim()
+    if (trimmed.isEmpty()) return ChatStatusSeverity.TRANSIENT_INFO
+    val lower = trimmed.lowercase(Locale.US)
+    val looksTransient = lower.startsWith("saved ") ||
+        lower.startsWith("added ") ||
+        lower.startsWith("created ") ||
+        lower.startsWith("copied") ||
+        lower.startsWith("switched to ") ||
+        lower.startsWith("verified ") ||
+        lower.startsWith("removed ") ||
+        lower.startsWith("pinned ") ||
+        lower.startsWith("duplicated ") ||
+        lower.startsWith("deleted ") ||
+        lower.startsWith("running ") ||
+        lower.startsWith("verifying ") ||
+        lower == "message deleted." ||
+        lower == "forked to new chat." ||
+        lower == "permission rule revoked." ||
+        lower.endsWith(" ready.")
+    val hasExplicitErrorTerm = lower.contains("failed") ||
+        lower.contains("error") ||
+        lower.contains("could not") ||
+        lower.contains("unable") ||
+        lower.contains("missing") ||
+        lower.contains("not found") ||
+        lower.contains("denied")
+    return if (looksTransient && !hasExplicitErrorTerm) {
+        ChatStatusSeverity.TRANSIENT_INFO
+    } else {
+        ChatStatusSeverity.PINNED_ERROR
+    }
+}
+
+internal fun resolveChatConnectionStatusLabel(
+    isCloudMode: Boolean,
+    isProjectMode: Boolean,
+    isReconnecting: Boolean,
+    projectAttachMode: RemoteAttachMode,
+    transportState: TransportState,
+): String = when {
+    isCloudMode -> when (transportState) {
+        TransportState.Connected -> "Connected"
+        TransportState.Connecting -> "Connecting"
+        TransportState.Closing -> "Closing"
+        is TransportState.Error -> "Connection failed"
+        TransportState.Disconnected -> "Standby"
+    }
+    isProjectMode && isReconnecting -> "Reconnecting"
+    isProjectMode && transportState is TransportState.Error -> "Connection failed"
+    isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> "Detached"
+    isProjectMode -> when (transportState) {
+        TransportState.Connected -> "Connected"
+        TransportState.Connecting -> "Connecting"
+        TransportState.Closing -> "Closing"
+        is TransportState.Error -> "Connection failed"
+        TransportState.Disconnected -> "Disconnected"
+    }
+    else -> "Ready"
+}
+
+internal fun formatRemoteHeaderSubtitle(
+    isCloudMode: Boolean,
+    isProjectMode: Boolean,
+    projectHostLabel: String?,
+    projectWorkspacePath: String?,
+    isReconnecting: Boolean,
+    projectAttachMode: RemoteAttachMode,
+    transportState: TransportState,
+): String {
+    val statusLabel = resolveChatConnectionStatusLabel(
+        isCloudMode = isCloudMode,
+        isProjectMode = isProjectMode,
+        isReconnecting = isReconnecting,
+        projectAttachMode = projectAttachMode,
+        transportState = transportState,
+    )
+    return if (isCloudMode) {
+        "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"} · $statusLabel"
+    } else {
+        val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
+        "${projectHostLabel ?: "Remote"} · $folder · $statusLabel"
+    }
+}
+
+internal fun formatLocalPersonaLabel(personaName: String, runtimeAwake: Boolean): String {
+    val status = if (runtimeAwake) "Active" else "Standby"
+    return "$personaName · $status"
+}
+
 @OptIn(
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class,
@@ -293,7 +590,7 @@ fun ChatConsoleScreen(
     onStageAttachmentUris: (List<Uri>) -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit = {},
     onClearComposerNotice: () -> Unit = {},
-    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
+    onCreateQuickNote: (String, String, (Boolean, String?) -> Unit) -> Unit = { _, _, onResult -> onResult(true, null) },
     onSendPrompt: (String) -> Unit,
     onEditAndResend: (String, String) -> Unit,
     onRegenerateMessage: (String) -> Unit,
@@ -585,26 +882,54 @@ internal fun ChatConsoleScreenContent(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var showMenu by remember { mutableStateOf(false) }
-    var showModelSheet by remember { mutableStateOf(false) }
-    var showPersonaSheet by remember { mutableStateOf(false) }
-    var showCreatePersonaDialog by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
-    var showDiffSheet by remember { mutableStateOf(false) }
-    var showFilePickerSheet by remember { mutableStateOf(false) }
-    var showMemoryContextSheet by remember { mutableStateOf(false) }
-    var fileFilter by remember { mutableStateOf("") }
-    var showFindBar by remember(conversationId) { mutableStateOf(false) }
-    var findQuery by remember(conversationId) { mutableStateOf("") }
-    var activeMatchOrdinal by remember(conversationId) { mutableIntStateOf(0) }
+    var showModelSheet by rememberSaveable { mutableStateOf(false) }
+    var showPersonaSheet by rememberSaveable { mutableStateOf(false) }
+    var showCreatePersonaDialog by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showDiffSheet by rememberSaveable { mutableStateOf(false) }
+    var showFilePickerSheet by rememberSaveable { mutableStateOf(false) }
+    var showMemoryContextSheet by rememberSaveable { mutableStateOf(false) }
+    var fileFilter by rememberSaveable { mutableStateOf("") }
+    var showFindBar by rememberSaveable(conversationId) { mutableStateOf(false) }
+    var findQuery by rememberSaveable(conversationId) { mutableStateOf("") }
+    var activeMatchOrdinal by rememberSaveable(conversationId) { mutableIntStateOf(0) }
     var jumpedEntryIndex by remember(conversationId) { mutableStateOf<Int?>(null) }
-    var actionSheetItem by remember(conversationId) { mutableStateOf<TimelineItem?>(null) }
-    var quotedMessage by remember(conversationId) { mutableStateOf<TimelineItem?>(null) }
-    var editingMessage by remember(conversationId) { mutableStateOf<TimelineItem.UserMessage?>(null) }
-    var draftBeforeEdit by remember(conversationId) { mutableStateOf("") }
-    var saveToMemoryText by remember(conversationId) { mutableStateOf<String?>(null) }
+    var actionSheetItemId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val actionSheetItem = actionSheetItemId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
+    var quotedMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val quotedMessage = quotedMessageId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
+    var editingMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val editingMessage = editingMessageId?.let { id ->
+        sessionState.items.firstOrNull { it.id == id } as? TimelineItem.UserMessage
+    }
+    var draftBeforeEdit by rememberSaveable(conversationId) { mutableStateOf("") }
+    var saveToMemoryText by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     var pendingTruncateAction by remember(conversationId) { mutableStateOf<PendingTruncateAction?>(null) }
+    var pendingDeleteMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val pendingDeleteMessage = pendingDeleteMessageId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
     val findFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    var userScrolledAway by remember(conversationId) { mutableStateOf(false) }
+    var unseenEntriesCount by remember(conversationId) { mutableIntStateOf(0) }
+    var lastObservedEntryCount by remember(conversationId) { mutableIntStateOf(0) }
+    var programmaticScrollActive by remember { mutableStateOf(false) }
+    var pinnedErrorBanner by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var transientInfoBanner by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            isNearTimelineBottom(
+                totalItemsCount = layout.totalItemsCount,
+                lastVisibleItemIndex = lastVisible?.index,
+                lastVisibleItemBottomOffset = lastVisible?.let { it.offset + it.size },
+                viewportEndOffset = layout.viewportEndOffset,
+                canScrollForward = listState.canScrollForward,
+            )
+        }
+    }
 
     BackHandler(enabled = voiceState.isActive && !voiceState.minimized) {
         onSetVoiceMinimized(true)
@@ -687,24 +1012,90 @@ internal fun ChatConsoleScreenContent(
     LaunchedEffect(activeMatchEntryIndex) {
         val idx = activeMatchEntryIndex
         if (idx != null && idx in displayEntries.indices) {
-            listState.animateScrollToItem(idx)
+            programmaticScrollActive = true
+            try {
+                listState.animateScrollToItem(idx)
+            } finally {
+                programmaticScrollActive = false
+            }
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { Triple(listState.isScrollInProgress, isNearBottom, programmaticScrollActive) }
+            .collect { (scrolling, nearBottom, programmatic) ->
+                if (!programmatic) {
+                    if (nearBottom) {
+                        userScrolledAway = false
+                        unseenEntriesCount = 0
+                    } else if (scrolling) {
+                        userScrolledAway = true
+                    }
+                }
+            }
+    }
+
+    val isStreaming = sessionState.status == "streaming" || sessionState.status == "connecting"
+    val lastEntryStreamLength = remember(displayEntries) {
+        when (val last = displayEntries.lastOrNull()) {
+            is ChatDisplayEntry.Single -> when (val item = last.item) {
+                is TimelineItem.AssistantMessage -> item.text.length
+                is TimelineItem.ThoughtBlock -> item.text.length
+                is TimelineItem.ToolCallBlock -> item.detail.length
+                else -> 0
+            }
+            is ChatDisplayEntry.ToolGroup -> last.tools.size
+            null -> 0
         }
     }
 
     LaunchedEffect(displayEntries.size) {
-        if (displayEntries.isNotEmpty() && !showFindBar && pendingScrollToMessageSeq == null && jumpedEntryIndex == null) {
-            listState.animateScrollToItem(displayEntries.lastIndex)
+        val previousCount = lastObservedEntryCount
+        lastObservedEntryCount = displayEntries.size
+        if (displayEntries.size > previousCount && userScrolledAway) {
+            unseenEntriesCount += (displayEntries.size - previousCount)
+        }
+    }
+
+    LaunchedEffect(displayEntries.size, lastEntryStreamLength, isStreaming) {
+        if (
+            shouldAutoScrollOnTimelineUpdate(
+                hasEntries = displayEntries.isNotEmpty(),
+                showFindBar = showFindBar,
+                hasPendingScrollTarget = pendingScrollToMessageSeq != null,
+                hasJumpedEntry = jumpedEntryIndex != null,
+                wasNearBottom = !userScrolledAway,
+            )
+        ) {
+            programmaticScrollActive = true
+            try {
+                listState.animateScrollToItem(displayEntries.lastIndex)
+            } finally {
+                programmaticScrollActive = false
+            }
         }
     }
 
     LaunchedEffect(statusMessage) {
-        if (!statusMessage.isNullOrBlank()) {
-            delay(3_500L)
-            onClearStatusMessage()
+        val msg = statusMessage?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        when (classifyChatStatusSeverity(msg)) {
+            ChatStatusSeverity.PINNED_ERROR -> {
+                pinnedErrorBanner = msg
+                onClearStatusMessage()
+            }
+            ChatStatusSeverity.TRANSIENT_INFO -> {
+                transientInfoBanner = msg
+                onClearStatusMessage()
+            }
         }
     }
 
-    val isStreaming = sessionState.status == "streaming" || sessionState.status == "connecting"
+    LaunchedEffect(transientInfoBanner) {
+        if (!transientInfoBanner.isNullOrBlank()) {
+            delay(3_500L)
+            transientInfoBanner = null
+        }
+    }
 
     val copyToClipboard: (String) -> Unit = { text ->
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -748,7 +1139,7 @@ internal fun ChatConsoleScreenContent(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
+                    contentDescription = stringResource(R.string.action_back),
                     tint = colors.inkPrimary,
                     modifier = Modifier.size(20.dp),
                 )
@@ -770,6 +1161,7 @@ internal fun ChatConsoleScreenContent(
                     color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
                 )
                 if (!isProjectMode && !isCloudMode) {
                     if (voiceState.isActive && voiceState.sessionScope == us.snakepit.agynt.voice.VoiceSessionScope.LOCAL_ISOLATED) {
@@ -779,6 +1171,8 @@ internal fun ChatConsoleScreenContent(
                         )
                     } else {
                         val pillAlpha = if (isStreaming) 0.55f else 1f
+                        val personaName = activePersona?.displayName ?: "Agynt"
+                        val personaStatusText = formatLocalPersonaLabel(personaName, runtimeAwake)
                         Row(
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -789,6 +1183,10 @@ internal fun ChatConsoleScreenContent(
                                     color = colors.signalSky.copy(alpha = if (isStreaming) 0.2f else 0.4f),
                                     shape = AgyntShapes.pill,
                                 )
+                                .semantics(mergeDescendants = true) {
+                                    role = Role.Button
+                                    contentDescription = "$personaStatusText. Switch persona"
+                                }
                                 .clickable(enabled = !isStreaming) { showPersonaSheet = true }
                                 .padding(horizontal = 12.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -801,7 +1199,7 @@ internal fun ChatConsoleScreenContent(
                                     .background(if (runtimeAwake) colors.signalEmerald else colors.signalAmber),
                             )
                             Text(
-                                text = activePersona?.displayName ?: "Agynt",
+                                text = personaStatusText,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.signalSky.copy(alpha = pillAlpha),
                                 maxLines = 1,
@@ -809,7 +1207,7 @@ internal fun ChatConsoleScreenContent(
                             )
                             Icon(
                                 imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Switch persona",
+                                contentDescription = null,
                                 tint = colors.signalSky.copy(alpha = pillAlpha),
                                 modifier = Modifier.size(16.dp),
                             )
@@ -820,24 +1218,26 @@ internal fun ChatConsoleScreenContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        val isErrorState = sessionState.transportState is TransportState.Error && !isReconnecting
                         val dotColor = when {
                             isCloudMode && sessionState.transportState is TransportState.Connected -> colors.signalViolet
+                            isCloudMode && sessionState.transportState is TransportState.Error -> colors.signalCrimson
                             isCloudMode -> colors.signalSky
                             isProjectMode && isReconnecting -> colors.signalAmber
                             isProjectMode && sessionState.transportState is TransportState.Connected -> colors.signalEmerald
+                            isProjectMode && isErrorState -> colors.signalCrimson
                             isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> colors.signalSky
-                            isProjectMode && sessionState.transportState is TransportState.Error -> colors.signalCrimson
                             else -> colors.inkMuted
                         }
-                        val subtitleText = when {
-                            isCloudMode -> "Cloud · ${projectWorkspacePath?.ifBlank { "default" } ?: "default"}"
-                            else -> {
-                                val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
-                                val modeTag = if (projectAttachMode == RemoteAttachMode.SERVER_DETACHED) " · detached" else ""
-                                val statusTag = if (isReconnecting) " · reconnecting" else ""
-                                "${projectHostLabel ?: "Remote"} · $folder$modeTag$statusTag"
-                            }
-                        }
+                        val subtitleText = formatRemoteHeaderSubtitle(
+                            isCloudMode = isCloudMode,
+                            isProjectMode = isProjectMode,
+                            projectHostLabel = projectHostLabel,
+                            projectWorkspacePath = projectWorkspacePath,
+                            isReconnecting = isReconnecting,
+                            projectAttachMode = projectAttachMode,
+                            transportState = sessionState.transportState,
+                        )
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
@@ -847,7 +1247,7 @@ internal fun ChatConsoleScreenContent(
                         Text(
                             text = subtitleText,
                             style = AgyntTextStyles.monoMicro,
-                            color = colors.inkSecondary,
+                            color = if (isErrorState) colors.signalCrimson else colors.inkSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -865,7 +1265,7 @@ internal fun ChatConsoleScreenContent(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "Menu",
+                        contentDescription = stringResource(R.string.action_menu),
                         tint = colors.inkPrimary,
                         modifier = Modifier.size(20.dp),
                     )
@@ -876,7 +1276,7 @@ internal fun ChatConsoleScreenContent(
                     containerColor = colors.stratumRaised,
                 ) {
                     DropdownMenuItem(
-                        text = { Text("Find in chat") },
+                        text = { Text(stringResource(R.string.chat_menu_find)) },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                         onClick = {
                             showMenu = false
@@ -884,7 +1284,7 @@ internal fun ChatConsoleScreenContent(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Export chat") },
+                        text = { Text(stringResource(R.string.chat_menu_export)) },
                         leadingIcon = { Icon(Icons.Rounded.IosShare, contentDescription = null) },
                         onClick = {
                             showMenu = false
@@ -892,7 +1292,7 @@ internal fun ChatConsoleScreenContent(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Model & Effort") },
+                        text = { Text(stringResource(R.string.chat_menu_model)) },
                         leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                         onClick = {
                             showMenu = false
@@ -987,7 +1387,7 @@ internal fun ChatConsoleScreenContent(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("New Chat") },
+                        text = { Text(stringResource(R.string.chat_menu_new_chat)) },
                         leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                         onClick = {
                             showMenu = false
@@ -1025,7 +1425,7 @@ internal fun ChatConsoleScreenContent(
                 ) {
                     if (findQuery.isEmpty()) {
                         Text(
-                            text = "Find in chat...",
+                            text = stringResource(R.string.chat_find_placeholder),
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkMuted,
                         )
@@ -1070,7 +1470,7 @@ internal fun ChatConsoleScreenContent(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = "Previous match",
+                        contentDescription = stringResource(R.string.chat_find_prev),
                         tint = if (matchingEntryIndices.isNotEmpty()) colors.inkPrimary else colors.inkMuted,
                     )
                 }
@@ -1087,7 +1487,7 @@ internal fun ChatConsoleScreenContent(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "Next match",
+                        contentDescription = stringResource(R.string.chat_find_next),
                         tint = if (matchingEntryIndices.isNotEmpty()) colors.inkPrimary else colors.inkMuted,
                     )
                 }
@@ -1101,361 +1501,460 @@ internal fun ChatConsoleScreenContent(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close find bar",
+                        contentDescription = stringResource(R.string.chat_find_close),
                         tint = colors.inkSecondary,
                     )
                 }
             }
         }
 
-        // Chat timeline
-        LazyColumn(
-            state = listState,
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (sessionState.items.isEmpty()) {
-                item(key = "welcome") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 72.dp, bottom = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "How can I help?",
-                            style = MaterialTheme.typography.displaySmall,
-                            color = colors.inkPrimary,
-                        )
-                        Text(
-                            text = "Ask anything — runs privately on your phone.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.inkMuted,
-                        )
-                        if (!isProjectMode && !isCloudMode) {
-                            Spacer(Modifier.height(16.dp))
-                            StarterPromptChips(onSelectPrompt = onSendPrompt)
-                        }
-                    }
-                }
-            }
+            val dockPlan = computeChatDockLayoutPlan(
+                availableBodyHeightDp = maxHeight.value,
+                hasActionGuard = pendingActionGuard != null,
+                hasPermissionGate = sessionState.pendingPermission != null,
+                hasQuestionGate = sessionState.pendingQuestion != null,
+                hasChatRecovery = chatRecoveryState != null,
+                hasErrorStatus = !pinnedErrorBanner.isNullOrBlank(),
+                hasInfoStatus = !transientInfoBanner.isNullOrBlank(),
+                hasVoiceRecovery = voiceRecoveryBanner != null,
+                hasVoiceCallActive = voiceState.isActive,
+                hasEditBanner = editingMessage != null,
+                hasQuoteBar = quotedMessage != null,
+                hasSuggestedMemory = pendingMemoryFacts.isNotEmpty(),
+                hasProjectMemoryBar = isProjectMode || isCloudMode,
+            )
 
-            itemsIndexed(displayEntries, key = { _, entry -> entry.key }) { entryIndex, entry ->
-                val isActiveMatch = activeMatchEntryIndex == entryIndex
-                val isSecondaryMatch = !isActiveMatch && matchingEntrySet.contains(entryIndex)
-                val highlightModifier = when {
-                    isActiveMatch -> Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalSkyDim.copy(alpha = 0.45f))
-                        .border(1.dp, colors.signalSky, AgyntShapes.compactRow)
-                        .padding(6.dp)
-                    isSecondaryMatch -> Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .border(1.dp, colors.hairlineStrong, AgyntShapes.compactRow)
-                        .padding(4.dp)
-                    else -> Modifier.fillMaxWidth()
-                }
-                Box(modifier = highlightModifier) {
-                    when (entry) {
-                        is ChatDisplayEntry.ToolGroup -> ChatExpandableChip(
-                            icon = {
-                                Icon(
-                                    Icons.Rounded.Build,
-                                    contentDescription = null,
-                                    tint = colors.signalSky,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            label = "Checked ${entry.tools.size} files",
-                            body = entry.tools.joinToString("\n\n") { tool ->
-                                val detail = tool.detail.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-                                "• ${tool.title}$detail"
-                            },
-                            mono = true,
-                            highlightTerms = activeHighlightTerms,
-                            forceExpanded = isActiveMatch,
-                        )
-                        is ChatDisplayEntry.Single -> when (val item = entry.item) {
-                            is TimelineItem.UserMessage -> ChatUserBubble(
-                                text = item.text,
-                                attachments = item.attachments,
-                                highlightTerms = activeHighlightTerms,
-                                onLongPress = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    actionSheetItem = item
-                                },
-                            )
-                            is TimelineItem.AssistantMessage -> {
-                                val isItemStreaming = isStreaming && item.id == lastAssistantId
-                                val isItemSpeaking = voiceState.speakingMessageId == item.id
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .combinedClickable(
-                                                onClick = {},
-                                                onLongClickLabel = "Message actions",
-                                                onLongClick = {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    actionSheetItem = item
-                                                },
-                                            ),
-                                    ) {
-                                        MarkdownContent(item.text)
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Chat timeline
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (sessionState.items.isEmpty()) {
+                            item(key = "welcome") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 72.dp, bottom = 24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.chat_welcome_title),
+                                        style = MaterialTheme.typography.displaySmall,
+                                        color = colors.inkPrimary,
+                                        modifier = Modifier.semantics { heading() },
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.chat_welcome_subtitle),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkMuted,
+                                    )
+                                    if (!isProjectMode && !isCloudMode) {
+                                        Spacer(Modifier.height(16.dp))
+                                        StarterPromptChips(onSelectPrompt = onSendPrompt)
                                     }
-                                    if (!isItemStreaming) {
-                                        AssistantMessageActionRow(
-                                            messageId = item.id,
-                                            isSpeaking = isItemSpeaking,
-                                            isStreaming = isStreaming,
-                                            onCopy = { copyToClipboard(item.text) },
-                                            onToggleReadAloud = {
-                                                if (isItemSpeaking) {
-                                                    onStopReadAloud()
-                                                } else {
-                                                    onReadAloudMessage(item.id, item.text)
-                                                }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(displayEntries, key = { _, entry -> entry.key }) { entryIndex, entry ->
+                            val isActiveMatch = activeMatchEntryIndex == entryIndex
+                            val isSecondaryMatch = !isActiveMatch && matchingEntrySet.contains(entryIndex)
+                            val highlightModifier = when {
+                                isActiveMatch -> Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalSkyDim.copy(alpha = 0.45f))
+                                    .border(1.dp, colors.signalSky, AgyntShapes.compactRow)
+                                    .padding(6.dp)
+                                isSecondaryMatch -> Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
+                                    .padding(4.dp)
+                                else -> Modifier.fillMaxWidth()
+                            }
+                            Box(modifier = highlightModifier) {
+                                when (entry) {
+                                    is ChatDisplayEntry.ToolGroup -> ChatExpandableChip(
+                                        icon = {
+                                            Icon(
+                                                Icons.Rounded.Build,
+                                                contentDescription = null,
+                                                tint = colors.signalSky,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = "Checked ${entry.tools.size} files",
+                                        body = entry.tools.joinToString("\n\n") { tool ->
+                                            val detail = tool.detail.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                                            "• ${tool.title}$detail"
+                                        },
+                                        mono = true,
+                                        highlightTerms = activeHighlightTerms,
+                                        forceExpanded = isActiveMatch,
+                                    )
+                                    is ChatDisplayEntry.Single -> when (val item = entry.item) {
+                                        is TimelineItem.UserMessage -> ChatUserBubble(
+                                            text = item.text,
+                                            attachments = item.attachments,
+                                            highlightTerms = activeHighlightTerms,
+                                            onLongPress = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                actionSheetItemId = item.id
                                             },
-                                            onRegenerate = { triggerRegenerate(item) },
-                                            onMore = { actionSheetItem = item },
+                                        )
+                                        is TimelineItem.AssistantMessage -> {
+                                            val isItemStreaming = isStreaming && item.id == lastAssistantId
+                                            val isItemSpeaking = voiceState.speakingMessageId == item.id
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .combinedClickable(
+                                                            onClick = {},
+                                                            onLongClickLabel = "Message actions",
+                                                            onLongClick = {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                actionSheetItemId = item.id
+                                                            },
+                                                        ),
+                                                ) {
+                                                    MarkdownContent(item.text)
+                                                }
+                                                if (!isItemStreaming) {
+                                                    AssistantMessageActionRow(
+                                                        messageId = item.id,
+                                                        isSpeaking = isItemSpeaking,
+                                                        isStreaming = isStreaming,
+                                                        onCopy = { copyToClipboard(item.text) },
+                                                        onToggleReadAloud = {
+                                                            if (isItemSpeaking) {
+                                                                onStopReadAloud()
+                                                            } else {
+                                                                onReadAloudMessage(item.id, item.text)
+                                                            }
+                                                        },
+                                                        onRegenerate = { triggerRegenerate(item) },
+                                                        onMore = { actionSheetItemId = item.id },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        is TimelineItem.ThoughtBlock -> ChatExpandableChip(
+                                            icon = {
+                                                Icon(
+                                                    Icons.Rounded.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = colors.signalViolet,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            },
+                                            label = "Thought",
+                                            body = item.text,
+                                            highlightTerms = activeHighlightTerms,
+                                            forceExpanded = isActiveMatch,
+                                        )
+                                        is TimelineItem.ToolCallBlock -> ChatExpandableChip(
+                                            icon = {
+                                                Icon(
+                                                    Icons.Rounded.Build,
+                                                    contentDescription = null,
+                                                    tint = colors.signalSky,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            },
+                                            label = "${item.title} · ${item.status}",
+                                            body = item.detail.ifBlank { "kind: ${item.kind}" },
+                                            mono = true,
+                                            highlightTerms = activeHighlightTerms,
+                                            forceExpanded = isActiveMatch,
+                                        )
+                                        is TimelineItem.SystemNotice -> ChatNoticeBanner(
+                                            notice = item,
+                                            isProjectMode = isProjectMode,
+                                            fallbackPrompt = lastUserPrompt,
+                                            actionsEnabled = !isStreaming && !isReconnecting,
+                                            highlightTerms = activeHighlightTerms,
+                                            onReconnect = onReconnectRemote,
+                                            onResend = onSendPrompt,
+                                        )
+                                        is TimelineItem.HandoffCard -> HandoffLinkCard(
+                                            card = item,
+                                            onOpen = { onOpenConversation(item.targetConversationId) },
                                         )
                                     }
                                 }
                             }
-                            is TimelineItem.ThoughtBlock -> ChatExpandableChip(
-                                icon = {
-                                    Icon(
-                                        Icons.Rounded.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = colors.signalViolet,
-                                        modifier = Modifier.size(16.dp),
+                        }
+
+                        if (isStreaming && sessionState.pendingPermission == null && sessionState.pendingQuestion == null) {
+                            item(key = "streaming_indicator") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                ) {
+                                    LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
+                                    Text(
+                                        text = if (sessionState.status == "connecting") {
+                                            stringResource(R.string.chat_starting_assistant)
+                                        } else {
+                                            stringResource(R.string.chat_thinking)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.inkMuted,
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    val showJumpPill = shouldShowJumpToLatestPill(
+                        hasEntries = displayEntries.isNotEmpty(),
+                        showFindBar = showFindBar,
+                        userScrolledAway = userScrolledAway,
+                        isStreaming = isStreaming,
+                        unseenEntriesCount = unseenEntriesCount,
+                    )
+                    if (showJumpPill) {
+                        val jumpLabel = stringResource(R.string.chat_jump_to_latest)
+                        val pillText = if (unseenEntriesCount > 0) "$jumpLabel ($unseenEntriesCount)" else jumpLabel
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 8.dp)
+                                .heightIn(min = 48.dp)
+                                .semantics(mergeDescendants = true) {
+                                    role = Role.Button
+                                    contentDescription = pillText
+                                }
+                                .clickable {
+                                    userScrolledAway = false
+                                    unseenEntriesCount = 0
+                                    if (displayEntries.isNotEmpty()) {
+                                        coroutineScope.launch {
+                                            programmaticScrollActive = true
+                                            try {
+                                                listState.animateScrollToItem(displayEntries.lastIndex)
+                                            } finally {
+                                                programmaticScrollActive = false
+                                            }
+                                        }
+                                    }
                                 },
-                                label = "Thought",
-                                body = item.text,
-                                highlightTerms = activeHighlightTerms,
-                                forceExpanded = isActiveMatch,
-                            )
-                            is TimelineItem.ToolCallBlock -> ChatExpandableChip(
-                                icon = {
-                                    Icon(
-                                        Icons.Rounded.Build,
-                                        contentDescription = null,
-                                        tint = colors.signalSky,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                },
-                                label = "${item.title} · ${item.status}",
-                                body = item.detail.ifBlank { "kind: ${item.kind}" },
-                                mono = true,
-                                highlightTerms = activeHighlightTerms,
-                                forceExpanded = isActiveMatch,
-                            )
-                            is TimelineItem.SystemNotice -> ChatNoticeBanner(
-                                notice = item,
-                                isProjectMode = isProjectMode,
-                                fallbackPrompt = lastUserPrompt,
-                                actionsEnabled = !isStreaming && !isReconnecting,
-                                highlightTerms = activeHighlightTerms,
-                                onReconnect = onReconnectRemote,
-                                onResend = onSendPrompt,
-                            )
-                            is TimelineItem.HandoffCard -> HandoffLinkCard(
-                                card = item,
-                                onOpen = { onOpenConversation(item.targetConversationId) },
-                            )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.stratumElevated)
+                                    .border(1.dp, colors.signalSky, AgyntShapes.pill)
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardDoubleArrowDown,
+                                    contentDescription = null,
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = pillText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.signalSky,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            if (isStreaming && sessionState.pendingPermission == null && sessionState.pendingQuestion == null) {
-                item(key = "streaming_indicator") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    ) {
-                        LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
-                        Text(
-                            text = if (sessionState.status == "connecting") "Starting assistant..." else "Thinking...",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkMuted,
-                        )
+                // Docked prioritized approval / question / recovery / error gates + bounded composer dock
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = dockPlan.dockMaxHeightDp.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    dockPlan.visiblePanels.forEach { panel ->
+                        when (panel) {
+                            ChatDockPanel.ACTION_GUARD -> pendingActionGuard?.let { guard ->
+                                ActionGuardGateCard(
+                                    guard = guard,
+                                    onResolve = { decision -> onResolveActionGuard(guard.requestId, decision) },
+                                )
+                            }
+                            ChatDockPanel.PERMISSION_GATE -> sessionState.pendingPermission?.let { perm ->
+                                ChatPermissionGateCard(
+                                    permission = perm,
+                                    onResolve = { decision, optionId ->
+                                        onResolvePermission(perm.requestId, decision, optionId)
+                                    },
+                                )
+                            }
+                            ChatDockPanel.QUESTION_GATE -> sessionState.pendingQuestion?.let { question ->
+                                ChatQuestionGateCard(
+                                    question = question,
+                                    onSubmit = { content ->
+                                        onResolveQuestion(question.requestId, "accept", content)
+                                    },
+                                    onCancel = {
+                                        onResolveQuestion(question.requestId, "cancel", emptyMap())
+                                    },
+                                )
+                            }
+                            ChatDockPanel.CHAT_RECOVERY -> chatRecoveryState?.let { recovery ->
+                                ChatRecoveryCard(
+                                    state = recovery,
+                                    onAction = onChatRecoveryAction,
+                                    onDismiss = onDismissChatRecovery,
+                                )
+                            }
+                            ChatDockPanel.ERROR_STATUS -> pinnedErrorBanner?.let { errorMsg ->
+                                ChatStatusBanner(
+                                    message = errorMsg,
+                                    isError = true,
+                                    onDismiss = { pinnedErrorBanner = null },
+                                )
+                            }
+                            ChatDockPanel.VOICE_RECOVERY -> voiceRecoveryBanner?.let { banner ->
+                                VoiceRecoveryBanner(
+                                    banner = banner,
+                                    onAction = { onVoiceRecoveryAction(banner.action) },
+                                    onDismiss = onDismissVoiceRecoveryBanner,
+                                )
+                            }
+                            ChatDockPanel.VOICE_CALL_PANEL -> VoiceModeCallPanel(
+                                voiceState = voiceState,
+                                onToggleMicMuted = onToggleVoiceMicMuted,
+                                onToggleAgentMuted = onToggleVoiceAgentMuted,
+                                onCycleSpeed = onCycleVoiceSpeed,
+                                onOpenVoicePicker = { onSetShowVoicePicker(true) },
+                                onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
+                                onInterruptSpeaking = onInterruptVoiceSpeaking,
+                                onRetryListening = onRetryVoiceListening,
+                                onMarkBriefingRead = onMarkBriefingRead,
+                                onSkipBriefing = onSkipBriefing,
+                                onFollowUpBriefing = onFollowUpBriefing,
+                                onEndCall = onStopVoiceMode,
+                            )
+                            ChatDockPanel.EDIT_BANNER -> editingMessage?.let { editing ->
+                                val hasLaterTurns = remember(sessionState.items, editing.id) {
+                                    MessageActionsHelper.computeEditRewind(sessionState.items, editing.id, editing.text)
+                                        ?.truncatesLaterTurns == true
+                                }
+                                InlineEditBanner(
+                                    truncatesLaterTurns = hasLaterTurns,
+                                    onCancel = {
+                                        editingMessageId = null
+                                        onDraftChange(draftBeforeEdit)
+                                        draftBeforeEdit = ""
+                                    },
+                                )
+                            }
+                            ChatDockPanel.QUOTE_BAR -> quotedMessage?.let { quoted ->
+                                val quoteLabel = if (quoted is TimelineItem.UserMessage) "Replying to You" else "Replying to Agynt"
+                                val quoteBody = when (quoted) {
+                                    is TimelineItem.UserMessage -> quoted.text
+                                    is TimelineItem.AssistantMessage -> quoted.text
+                                    else -> ""
+                                }
+                                DockedQuotePreviewBar(
+                                    label = quoteLabel,
+                                    previewText = quoteBody,
+                                    onDismiss = { quotedMessageId = null },
+                                )
+                            }
+                            ChatDockPanel.INFO_STATUS -> transientInfoBanner?.let { infoMsg ->
+                                ChatStatusBanner(
+                                    message = infoMsg,
+                                    isError = false,
+                                    onDismiss = { transientInfoBanner = null },
+                                )
+                            }
+                            ChatDockPanel.SUGGESTED_MEMORY -> SuggestedMemoryReviewCard(
+                                facts = pendingMemoryFacts,
+                                onApprove = onApprovePendingMemoryFact,
+                                onDismiss = onDismissPendingMemoryFact,
+                                onDismissAll = onDismissAllPendingMemoryFacts,
+                            )
+                            ChatDockPanel.PROJECT_MEMORY_BAR -> ProjectMemoryContextChipBar(
+                                enabled = projectMemoryEnabled,
+                                selectedFiles = projectMemorySelectedFiles,
+                                brief = projectMemoryBrief,
+                                isDistilling = isDistillingSession,
+                                onOpenSheet = {
+                                    onRefreshProjectMemoryBrief()
+                                    showMemoryContextSheet = true
+                                },
+                                onToggleEnabled = onSetProjectMemoryEnabled,
+                            )
+                        }
                     }
-                }
-            }
-        }
-
-        // Docked non-blocking approval / question gates + unified 28.dp composer capsule
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            pendingActionGuard?.let { guard ->
-                ActionGuardGateCard(
-                    guard = guard,
-                    onResolve = { decision -> onResolveActionGuard(guard.requestId, decision) },
-                )
-            }
-            sessionState.pendingPermission?.let { perm ->
-                ChatPermissionGateCard(
-                    permission = perm,
-                    onResolve = { decision, optionId ->
-                        onResolvePermission(perm.requestId, decision, optionId)
-                    },
-                )
-            }
-            sessionState.pendingQuestion?.let { question ->
-                ChatQuestionGateCard(
-                    question = question,
-                    onSubmit = { content ->
-                        onResolveQuestion(question.requestId, "accept", content)
-                    },
-                    onCancel = {
-                        onResolveQuestion(question.requestId, "cancel", emptyMap())
-                    },
-                )
-            }
-
-            if (!voiceState.isActive) {
-                voiceRecoveryBanner?.let { banner ->
-                    VoiceRecoveryBanner(
-                        banner = banner,
-                        onAction = { onVoiceRecoveryAction(banner.action) },
-                        onDismiss = onDismissVoiceRecoveryBanner,
-                    )
-                }
-            }
-            if (!statusMessage.isNullOrBlank()) {
-                ChatStatusBanner(
-                    message = statusMessage,
-                    onDismiss = onClearStatusMessage,
-                )
-            }
-            chatRecoveryState?.let { recovery ->
-                ChatRecoveryCard(
-                    state = recovery,
-                    onAction = onChatRecoveryAction,
-                    onDismiss = onDismissChatRecovery,
-                )
-            }
-            if (voiceState.isActive) {
-                VoiceModeCallPanel(
-                    voiceState = voiceState,
-                    onToggleMicMuted = onToggleVoiceMicMuted,
-                    onToggleAgentMuted = onToggleVoiceAgentMuted,
-                    onCycleSpeed = onCycleVoiceSpeed,
-                    onOpenVoicePicker = { onSetShowVoicePicker(true) },
-                    onToggleMinimized = { onSetVoiceMinimized(!voiceState.minimized) },
-                    onInterruptSpeaking = onInterruptVoiceSpeaking,
-                    onRetryListening = onRetryVoiceListening,
-                    onMarkBriefingRead = onMarkBriefingRead,
-                    onSkipBriefing = onSkipBriefing,
-                    onFollowUpBriefing = onFollowUpBriefing,
-                    onEndCall = onStopVoiceMode,
-                )
-            }
-            editingMessage?.let { editing ->
-                val hasLaterTurns = remember(sessionState.items, editing.id) {
-                    MessageActionsHelper.computeEditRewind(sessionState.items, editing.id, editing.text)
-                        ?.truncatesLaterTurns == true
-                }
-                InlineEditBanner(
-                    truncatesLaterTurns = hasLaterTurns,
-                    onCancel = {
-                        editingMessage = null
-                        onDraftChange(draftBeforeEdit)
-                        draftBeforeEdit = ""
-                    },
-                )
-            }
-            quotedMessage?.let { quoted ->
-                val quoteLabel = if (quoted is TimelineItem.UserMessage) "Replying to You" else "Replying to Agynt"
-                val quoteBody = when (quoted) {
-                    is TimelineItem.UserMessage -> quoted.text
-                    is TimelineItem.AssistantMessage -> quoted.text
-                    else -> ""
-                }
-                DockedQuotePreviewBar(
-                    label = quoteLabel,
-                    previewText = quoteBody,
-                    onDismiss = { quotedMessage = null },
-                )
-            }
-            if (pendingMemoryFacts.isNotEmpty()) {
-                SuggestedMemoryReviewCard(
-                    facts = pendingMemoryFacts,
-                    onApprove = onApprovePendingMemoryFact,
-                    onDismiss = onDismissPendingMemoryFact,
-                    onDismissAll = onDismissAllPendingMemoryFacts,
-                )
-            }
-            if (isProjectMode || isCloudMode) {
-                ProjectMemoryContextChipBar(
-                    enabled = projectMemoryEnabled,
-                    selectedFiles = projectMemorySelectedFiles,
-                    brief = projectMemoryBrief,
-                    isDistilling = isDistillingSession,
-                    onOpenSheet = {
-                        onRefreshProjectMemoryBrief()
-                        showMemoryContextSheet = true
-                    },
-                    onToggleEnabled = onSetProjectMemoryEnabled,
-                )
-            }
-            composer(
-                isStreaming,
-                voiceState.isActive,
-                editingMessage != null,
-                {
-                    fileFilter = ""
-                    showFilePickerSheet = true
-                    onFetchRemoteFiles("")
-                },
-            ) { rawText ->
-                val text = rawText.trim()
-                val editing = editingMessage
-                if (editing != null) {
-                    if (text.isEmpty()) return@composer
-                    val plan = MessageActionsHelper.computeEditRewind(
-                        sessionState.items,
-                        editing.id,
-                        text,
-                    )
-                    if (plan != null && plan.truncatesLaterTurns) {
-                        pendingTruncateAction = PendingTruncateAction.EditAndResend(
-                            messageId = editing.id,
-                            editedText = text,
-                            truncatedCount = plan.truncatedMessageCount,
-                        )
-                    } else {
-                        editingMessage = null
-                        draftBeforeEdit = ""
-                        onDraftChange("")
-                        onEditAndResend(editing.id, text)
+                    composer(
+                        isStreaming,
+                        voiceState.isActive,
+                        editingMessage != null,
+                        {
+                            fileFilter = ""
+                            showFilePickerSheet = true
+                            onFetchRemoteFiles("")
+                        },
+                    ) { rawText ->
+                        userScrolledAway = false
+                        unseenEntriesCount = 0
+                        val text = rawText.trim()
+                        val editing = editingMessage
+                        if (editing != null) {
+                            if (text.isEmpty()) return@composer
+                            val plan = MessageActionsHelper.computeEditRewind(
+                                sessionState.items,
+                                editing.id,
+                                text,
+                            )
+                            if (plan != null && plan.truncatesLaterTurns) {
+                                pendingTruncateAction = PendingTruncateAction.EditAndResend(
+                                    messageId = editing.id,
+                                    editedText = text,
+                                    truncatedCount = plan.truncatedMessageCount,
+                                )
+                            } else {
+                                editingMessageId = null
+                                draftBeforeEdit = ""
+                                onDraftChange("")
+                                onEditAndResend(editing.id, text)
+                            }
+                            return@composer
+                        }
+                        val quoted = quotedMessage
+                        if (quoted != null) {
+                            val quoteText = when (quoted) {
+                                is TimelineItem.UserMessage -> quoted.text
+                                is TimelineItem.AssistantMessage -> quoted.text
+                                else -> ""
+                            }
+                            quotedMessageId = null
+                            onSendPrompt(MessageActionsHelper.formatQuotedPrompt(quoteText, text))
+                        } else {
+                            onSendPrompt(text)
+                        }
                     }
-                    return@composer
-                }
-                val quoted = quotedMessage
-                if (quoted != null) {
-                    val quoteText = when (quoted) {
-                        is TimelineItem.UserMessage -> quoted.text
-                        is TimelineItem.AssistantMessage -> quoted.text
-                        else -> ""
-                    }
-                    quotedMessage = null
-                    onSendPrompt(MessageActionsHelper.formatQuotedPrompt(quoteText, text))
-                } else {
-                    onSendPrompt(text)
                 }
             }
         }
@@ -1577,7 +2076,12 @@ internal fun ChatConsoleScreenContent(
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Insert @file", style = MaterialTheme.typography.titleLarge, color = colors.inkPrimary)
+                Text(
+                    stringResource(R.string.chat_insert_at_file),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
                 OutlinedTextField(
                     value = fileFilter,
                     onValueChange = {
@@ -1635,7 +2139,7 @@ internal fun ChatConsoleScreenContent(
                                 contentColor = colors.inkInverse,
                             ),
                         ) {
-                            Text("Retry")
+                            Text(stringResource(R.string.action_retry))
                         }
                     }
                 } else if (remoteFiles.isEmpty()) {
@@ -1732,7 +2236,7 @@ internal fun ChatConsoleScreenContent(
         }
         val isSpeakingThis = voiceState.speakingMessageId == targetItem.id
         ModalBottomSheet(
-            onDismissRequest = { actionSheetItem = null },
+            onDismissRequest = { actionSheetItemId = null },
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
         ) {
@@ -1742,44 +2246,44 @@ internal fun ChatConsoleScreenContent(
                 isSpeaking = isSpeakingThis,
                 onCopy = {
                     copyToClipboard(itemText)
-                    actionSheetItem = null
+                    actionSheetItemId = null
                 },
                 onQuote = {
                     if (editingMessage != null) {
-                        editingMessage = null
+                        editingMessageId = null
                         onDraftChange(draftBeforeEdit)
                         draftBeforeEdit = ""
                     }
-                    quotedMessage = targetItem
-                    actionSheetItem = null
+                    quotedMessageId = targetItem.id
+                    actionSheetItemId = null
                 },
                 onEditAndResend = {
                     if (targetItem is TimelineItem.UserMessage && !isStreaming) {
-                        quotedMessage = null
+                        quotedMessageId = null
                         if (editingMessage == null) {
                             draftBeforeEdit = onGetCurrentDraft()
                         }
-                        editingMessage = targetItem
+                        editingMessageId = targetItem.id
                         onDraftChange(targetItem.text)
-                        actionSheetItem = null
+                        actionSheetItemId = null
                     }
                 },
                 onRegenerate = {
                     if (targetItem is TimelineItem.AssistantMessage && !isStreaming) {
-                        actionSheetItem = null
+                        actionSheetItemId = null
                         triggerRegenerate(targetItem)
                     }
                 },
                 onFork = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     onForkAtMessage(targetItem.id)
                 },
                 onSaveToMemory = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     saveToMemoryText = itemText
                 },
                 onToggleReadAloud = {
-                    actionSheetItem = null
+                    actionSheetItemId = null
                     if (isSpeakingThis) {
                         onStopReadAloud()
                     } else {
@@ -1788,20 +2292,53 @@ internal fun ChatConsoleScreenContent(
                 },
                 onDelete = {
                     if (!isStreaming) {
-                        if (editingMessage?.id == targetItem.id) {
-                            editingMessage = null
-                            onDraftChange(draftBeforeEdit)
-                            draftBeforeEdit = ""
-                        }
-                        if (quotedMessage?.id == targetItem.id) {
-                            quotedMessage = null
-                        }
-                        actionSheetItem = null
-                        onDeleteMessage(targetItem.id)
+                        actionSheetItemId = null
+                        pendingDeleteMessageId = targetItem.id
                     }
                 },
             )
         }
+    }
+
+    pendingDeleteMessage?.let { targetItem ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessageId = null },
+            containerColor = colors.stratumRaised,
+            title = { Text(stringResource(R.string.delete_message_title), color = colors.inkPrimary) },
+            text = {
+                Text(
+                    stringResource(R.string.delete_message_body),
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (editingMessage?.id == targetItem.id) {
+                            editingMessageId = null
+                            onDraftChange(draftBeforeEdit)
+                            draftBeforeEdit = ""
+                        }
+                        if (quotedMessage?.id == targetItem.id) {
+                            quotedMessageId = null
+                        }
+                        pendingDeleteMessageId = null
+                        onDeleteMessage(targetItem.id)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_delete), color = colors.signalCrimson)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteMessageId = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     pendingTruncateAction?.let { pending ->
@@ -1829,7 +2366,7 @@ internal fun ChatConsoleScreenContent(
                     onClick = {
                         when (pending) {
                             is PendingTruncateAction.EditAndResend -> {
-                                editingMessage = null
+                                editingMessageId = null
                                 draftBeforeEdit = ""
                                 onDraftChange("")
                                 onEditAndResend(pending.messageId, pending.editedText)
@@ -1861,7 +2398,7 @@ internal fun ChatConsoleScreenContent(
     }
 
     saveToMemoryText?.let { memoryText ->
-        var noteTitle by remember(memoryText) {
+        var noteTitle by rememberSaveable(memoryText) {
             mutableStateOf(MessageActionsHelper.deriveNoteTitle(memoryText))
         }
         AlertDialog(
@@ -2088,7 +2625,9 @@ private fun MessageActionsBottomSheetContent(
             text = "Message actions",
             style = MaterialTheme.typography.titleMedium,
             color = colors.inkPrimary,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .semantics { heading() },
         )
         MessageActionSheetRow(
             icon = Icons.Rounded.ContentCopy,
@@ -2316,7 +2855,7 @@ internal fun ChatComposerBar(
     onStageAttachmentUris: (List<Uri>) -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit = {},
     onClearComposerNotice: () -> Unit = {},
-    onCreateQuickNote: (String, String) -> Unit = { _, _ -> },
+    onCreateQuickNote: (String, String, (Boolean, String?) -> Unit) -> Unit = { _, _, onResult -> onResult(true, null) },
     onOpenRemoteFilePicker: () -> Unit = {},
     onAddStackedSkill: (SkillEntry) -> Unit = {},
     onRemoveStackedSkill: (String) -> Unit = {},
@@ -2324,11 +2863,13 @@ internal fun ChatComposerBar(
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
-    var showComposerSheet by remember { mutableStateOf(false) }
-    var showQuickNoteDialog by remember { mutableStateOf(false) }
-    var manualSlashPickerOpen by remember { mutableStateOf(false) }
-    var quickNoteTitle by remember { mutableStateOf("") }
-    var quickNoteBody by remember { mutableStateOf("") }
+    var showComposerSheet by rememberSaveable { mutableStateOf(false) }
+    var showQuickNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var manualSlashPickerOpen by rememberSaveable { mutableStateOf(false) }
+    var quickNoteTitle by rememberSaveable { mutableStateOf("") }
+    var quickNoteBody by rememberSaveable { mutableStateOf("") }
+    var quickNoteError by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickNoteSaving by remember { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var localComposerNotice by remember { mutableStateOf<String?>(null) }
 
@@ -2526,98 +3067,143 @@ internal fun ChatComposerBar(
                 InlineDictationIndicator()
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                ComposerCircleButton(
-                    icon = Icons.Rounded.Add,
-                    contentDescription = "Attachments and actions",
-                    tint = if (!isEditing && !isCloudMode) colors.signalSky else colors.inkMuted,
-                    containerColor = if (!isEditing && !isCloudMode) colors.signalSkyDim else colors.stratumRaised,
-                    borderColor = if (!isEditing && !isCloudMode) colors.signalSky.copy(alpha = 0.45f) else null,
-                    enabled = !isEditing,
-                    onClick = { showComposerSheet = true },
-                )
+            val placeholderText = when {
+                isEditing -> stringResource(R.string.composer_placeholder_edit)
+                isDictating -> stringResource(R.string.composer_placeholder_dictating)
+                else -> stringResource(R.string.composer_placeholder_default)
+            }
+            val addContentDesc = stringResource(R.string.composer_attachments_actions)
+            val dictateContentDesc = stringResource(
+                if (isDictating) R.string.composer_stop_dictation else R.string.composer_dictate,
+            )
+            val voiceContentDesc = stringResource(
+                if (voiceActive) R.string.composer_stop_voice else R.string.composer_start_voice,
+            )
+            val stopContentDesc = stringResource(R.string.composer_stop)
+            val sendContentDesc = stringResource(
+                if (isEditing) R.string.composer_save_and_resend else R.string.composer_send,
+            )
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp, max = 140.dp)
-                        .padding(horizontal = 6.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draftText.isEmpty()) {
-                        Text(
-                            text = when {
-                                isEditing -> "Edit message..."
-                                isDictating -> "Listening..."
-                                else -> "Message Agynt..."
-                            },
-                            style = AgyntTextStyles.bodyProse,
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val layoutMode = resolveComposerLayoutMode(maxWidth.value)
+
+                @Composable
+                fun ComposerInputField(modifier: Modifier) {
+                    Box(
+                        modifier = modifier
+                            .heightIn(min = 48.dp, max = 140.dp)
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (draftText.isEmpty()) {
+                            Text(
+                                text = placeholderText,
+                                style = AgyntTextStyles.bodyProse,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = draftText,
+                            onValueChange = onDraftChange,
+                            textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
+                            cursorBrush = SolidColor(colors.signalSky),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    BasicTextField(
-                        value = draftText,
-                        onValueChange = onDraftChange,
-                        textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
-                        cursorBrush = SolidColor(colors.signalSky),
+                }
+
+                @Composable
+                fun AddActionButton() {
+                    ComposerCircleButton(
+                        icon = Icons.Rounded.Add,
+                        contentDescription = addContentDesc,
+                        tint = if (!isEditing && !isCloudMode) colors.signalSky else colors.inkMuted,
+                        containerColor = if (!isEditing && !isCloudMode) colors.signalSkyDim else colors.stratumRaised,
+                        borderColor = if (!isEditing && !isCloudMode) colors.signalSky.copy(alpha = 0.45f) else null,
+                        enabled = !isEditing,
+                        onClick = { showComposerSheet = true },
+                    )
+                }
+
+                @Composable
+                fun TrailingActionButtons() {
+                    ComposerCircleButton(
+                        icon = Icons.Rounded.Mic,
+                        contentDescription = dictateContentDesc,
+                        tint = if (isDictating) colors.signalCrimson else colors.inkSecondary,
+                        containerColor = if (isDictating) colors.signalCrimsonDim else Color.Transparent,
+                        onClick = {
+                            if (isDictating) onStopDictation() else onStartDictation()
+                        },
+                    )
+                    if (!isEditing) {
+                        ComposerCircleButton(
+                            icon = Icons.Rounded.GraphicEq,
+                            contentDescription = voiceContentDesc,
+                            tint = colors.signalViolet,
+                            containerColor = if (voiceActive) colors.signalVioletDim else Color.Transparent,
+                            onClick = {
+                                if (voiceActive) onStopVoiceMode() else onStartVoiceMode()
+                            },
+                        )
+                    }
+                    if (isStreaming) {
+                        ComposerCircleButton(
+                            icon = Icons.Rounded.Stop,
+                            contentDescription = stopContentDesc,
+                            tint = colors.signalCrimson,
+                            containerColor = colors.signalCrimsonDim,
+                            onClick = onCancelTurn,
+                        )
+                    } else {
+                        ComposerCircleButton(
+                            icon = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
+                            contentDescription = sendContentDesc,
+                            tint = if (canSend) colors.inkInverse else colors.inkMuted,
+                            containerColor = when {
+                                !canSend -> colors.stratumRaised
+                                isEditing -> colors.signalAmber
+                                else -> colors.signalSky
+                            },
+                            enabled = canSend,
+                            onClick = {
+                                if (canSend) {
+                                    manualSlashPickerOpen = false
+                                    onSendPrompt(draftText.trim())
+                                }
+                            },
+                        )
+                    }
+                }
+
+                if (layoutMode == ComposerLayoutMode.TWO_ROW) {
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                ComposerCircleButton(
-                    icon = Icons.Rounded.Mic,
-                    contentDescription = if (isDictating) "Stop dictation" else "Dictate",
-                    tint = if (isDictating) colors.signalCrimson else colors.inkSecondary,
-                    containerColor = if (isDictating) colors.signalCrimsonDim else Color.Transparent,
-                    onClick = {
-                        if (isDictating) onStopDictation() else onStartDictation()
-                    },
-                )
-
-                if (draftText.isBlank() && !isEditing) {
-                    ComposerCircleButton(
-                        icon = Icons.Rounded.GraphicEq,
-                        contentDescription = if (voiceActive) "Stop Voice Mode" else "Start Voice Mode",
-                        tint = colors.signalViolet,
-                        containerColor = if (voiceActive) colors.signalVioletDim else Color.Transparent,
-                        onClick = {
-                            if (voiceActive) onStopVoiceMode() else onStartVoiceMode()
-                        },
-                    )
-                }
-
-                if (isStreaming) {
-                    ComposerCircleButton(
-                        icon = Icons.Rounded.Stop,
-                        contentDescription = "Stop",
-                        tint = colors.signalCrimson,
-                        containerColor = colors.signalCrimsonDim,
-                        onClick = onCancelTurn,
-                    )
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        ComposerInputField(modifier = Modifier.fillMaxWidth())
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            AddActionButton()
+                            Spacer(Modifier.weight(1f))
+                            TrailingActionButtons()
+                        }
+                    }
                 } else {
-                    ComposerCircleButton(
-                        icon = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
-                        contentDescription = if (isEditing) "Save and resend" else "Send",
-                        tint = if (canSend) colors.inkInverse else colors.inkMuted,
-                        containerColor = when {
-                            !canSend -> colors.stratumRaised
-                            isEditing -> colors.signalAmber
-                            else -> colors.signalSky
-                        },
-                        enabled = canSend,
-                        onClick = {
-                            if (canSend) {
-                                manualSlashPickerOpen = false
-                                onSendPrompt(draftText.trim())
-                            }
-                        },
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        AddActionButton()
+                        ComposerInputField(modifier = Modifier.weight(1f))
+                        TrailingActionButtons()
+                    }
                 }
             }
         }
@@ -2656,8 +3242,7 @@ internal fun ChatComposerBar(
                 },
                 onQuickNote = {
                     showComposerSheet = false
-                    quickNoteTitle = ""
-                    quickNoteBody = ""
+                    quickNoteError = null
                     showQuickNoteDialog = true
                 },
                 onSlashCommands = {
@@ -2673,49 +3258,75 @@ internal fun ChatComposerBar(
     }
 
     if (showQuickNoteDialog) {
+        val quickNoteSaveFailedText = stringResource(R.string.quick_note_save_failed)
         AlertDialog(
-            onDismissRequest = { showQuickNoteDialog = false },
+            onDismissRequest = { if (!quickNoteSaving) showQuickNoteDialog = false },
             containerColor = colors.stratumBase,
-            title = { Text("Quick Note", color = colors.inkPrimary) },
+            title = { Text(stringResource(R.string.quick_note_title), color = colors.inkPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = quickNoteTitle,
-                        onValueChange = { quickNoteTitle = it },
-                        label = { Text("Title") },
-                        placeholder = { Text("Meeting notes, idea...") },
+                        onValueChange = {
+                            quickNoteTitle = it
+                            quickNoteError = null
+                        },
+                        label = { Text(stringResource(R.string.quick_note_field_title)) },
+                        placeholder = { Text(stringResource(R.string.quick_note_placeholder_title)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = quickNoteBody,
-                        onValueChange = { quickNoteBody = it },
-                        label = { Text("Note") },
-                        placeholder = { Text("Write a note saved to /root/agynt/notes/...") },
+                        onValueChange = {
+                            quickNoteBody = it
+                            quickNoteError = null
+                        },
+                        label = { Text(stringResource(R.string.quick_note_field_body)) },
+                        placeholder = { Text(stringResource(R.string.quick_note_placeholder_body)) },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    quickNoteError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onCreateQuickNote(quickNoteTitle, quickNoteBody)
-                        showQuickNoteDialog = false
+                        quickNoteSaving = true
+                        quickNoteError = null
+                        onCreateQuickNote(quickNoteTitle, quickNoteBody) { ok, err ->
+                            quickNoteSaving = false
+                            if (ok) {
+                                quickNoteTitle = ""
+                                quickNoteBody = ""
+                                quickNoteError = null
+                                showQuickNoteDialog = false
+                            } else {
+                                quickNoteError = err ?: quickNoteSaveFailedText
+                            }
+                        }
                     },
-                    enabled = quickNoteBody.isNotBlank(),
+                    enabled = !quickNoteSaving && quickNoteBody.isNotBlank(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Save note")
+                    Text(stringResource(if (quickNoteSaving) R.string.action_saving else R.string.quick_note_save_action))
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = { showQuickNoteDialog = false },
+                    enabled = !quickNoteSaving,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.action_cancel))
                 }
             },
         )
@@ -2774,9 +3385,10 @@ private fun ModelOptionsSheet(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(
-            text = "Model & Effort",
+            text = stringResource(R.string.chat_menu_model),
             style = MaterialTheme.typography.titleLarge,
             color = colors.inkPrimary,
+            modifier = Modifier.semantics { heading() },
         )
         if (options.isEmpty()) {
             Text(
@@ -2937,6 +3549,10 @@ private fun ComposerCircleButton(
         modifier = Modifier
             .size(48.dp)
             .clip(CircleShape)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                this.contentDescription = contentDescription
+            }
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -2953,7 +3569,7 @@ private fun ComposerCircleButton(
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = contentDescription,
+                contentDescription = null,
                 tint = tint,
                 modifier = Modifier.size(20.dp),
             )
@@ -3056,7 +3672,7 @@ private fun InlineDictationIndicator() {
                 .background(colors.signalCrimson),
         )
         Text(
-            text = "Dictating into draft · tap mic to stop",
+            text = stringResource(R.string.composer_dictating_indicator),
             style = MaterialTheme.typography.labelSmall,
             color = colors.inkSecondary,
         )
@@ -3404,7 +4020,10 @@ private fun ChatNoticeBanner(
                         enabled = actionsEnabled,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Reconnect", color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted)
+                        Text(
+                            stringResource(R.string.action_reconnect),
+                            color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
+                        )
                     }
                 }
                 if (showResend) {
@@ -3413,7 +4032,10 @@ private fun ChatNoticeBanner(
                         enabled = actionsEnabled,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Resend", color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted)
+                        Text(
+                            stringResource(R.string.action_resend),
+                            color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
+                        )
                     }
                 }
             }
@@ -3463,7 +4085,7 @@ private fun ChatRecoveryCard(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Dismiss",
+                    contentDescription = stringResource(R.string.action_dismiss),
                     tint = colors.inkSecondary,
                     modifier = Modifier.size(18.dp),
                 )
@@ -3517,7 +4139,7 @@ private fun ChatRecoveryCard(
                 OutlinedButton(
                     onClick = { onAction(state.secondaryAction) },
                     shape = AgyntShapes.pill,
-                    border = BorderStroke(1.dp, colors.hairlineStrong),
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(state.secondaryLabel, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
@@ -3528,7 +4150,7 @@ private fun ChatRecoveryCard(
                 OutlinedButton(
                     onClick = { onAction(state.tertiaryAction) },
                     shape = AgyntShapes.pill,
-                    border = BorderStroke(1.dp, colors.hairlineStrong),
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(state.tertiaryLabel, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
@@ -3541,7 +4163,9 @@ private fun ChatRecoveryCard(
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
-                        text = if (showDetails) "Hide details" else "Details",
+                        text = stringResource(
+                            if (showDetails) R.string.action_hide_details else R.string.action_details,
+                        ),
                         style = AgyntTextStyles.monoMicro,
                         color = colors.inkSecondary,
                     )
@@ -3561,33 +4185,59 @@ private fun ChatRecoveryCard(
 @Composable
 private fun ChatStatusBanner(
     message: String,
+    isError: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val containerColor = if (isError) colors.signalCrimsonDim else colors.signalSkyDim
+    val borderColor = if (isError) colors.signalCrimson.copy(alpha = 0.5f) else colors.signalSky.copy(alpha = 0.35f)
+    val accentColor = if (isError) colors.signalCrimson else colors.signalSky
+    val errorPrefix = stringResource(R.string.error_banner_prefix)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
-            .background(colors.signalSkyDim)
-            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.compactRow)
+            .background(containerColor)
+            .border(1.dp, borderColor, AgyntShapes.compactRow)
+            .semantics {
+                if (isError) {
+                    liveRegion = LiveRegionMode.Polite
+                }
+            }
             .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.inkPrimary,
-            modifier = Modifier.weight(1f),
-        )
+        if (isError) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            if (isError) {
+                Text(
+                    text = errorPrefix,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accentColor,
+                )
+            }
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkPrimary,
+            )
+        }
         IconButton(
             onClick = onDismiss,
             modifier = Modifier.size(48.dp),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
-                contentDescription = "Dismiss",
-                tint = colors.signalSky,
+                contentDescription = stringResource(R.string.action_dismiss),
+                tint = accentColor,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -3613,7 +4263,9 @@ private fun ActionGuardGateCard(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = if (guard.isSensitive) "Sensitive action · one-time approval only" else "Phone action approval",
+            text = stringResource(
+                if (guard.isSensitive) R.string.permission_sensitive_header else R.string.permission_phone_action_header,
+            ),
             style = MaterialTheme.typography.labelLarge,
             color = accent,
         )
@@ -3621,10 +4273,13 @@ private fun ActionGuardGateCard(
             text = guard.headline,
             style = MaterialTheme.typography.titleMedium,
             color = colors.inkPrimary,
+            modifier = Modifier.semantics { heading() },
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 120.dp)
+                .verticalScroll(rememberScrollState())
                 .clip(AgyntShapes.compactRow)
                 .background(colors.stratumWell)
                 .padding(10.dp),
@@ -3639,7 +4294,9 @@ private fun ActionGuardGateCard(
             onClick = { showRaw = !showRaw },
             modifier = Modifier.heightIn(min = 48.dp),
         ) {
-            Text(if (showRaw) "Hide details" else "Details")
+            Text(
+                stringResource(if (showRaw) R.string.action_hide_details else R.string.action_details),
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3649,14 +4306,14 @@ private fun ActionGuardGateCard(
                 onClick = { onResolve(ActionGuardDecision.DENY) },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("Deny", color = colors.signalCrimson)
+                Text(stringResource(R.string.permission_deny), color = colors.signalCrimson)
             }
             if (!guard.isSensitive) {
                 OutlinedButton(
                     onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Always")
+                    Text(stringResource(R.string.permission_always))
                 }
             }
             Button(
@@ -3669,7 +4326,7 @@ private fun ActionGuardGateCard(
                     contentColor = colors.inkInverse,
                 ),
             ) {
-                Text("Allow once")
+                Text(stringResource(R.string.permission_allow_once))
             }
         }
     }
@@ -3693,7 +4350,7 @@ private fun ChatPermissionGateCard(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Action approval required",
+            text = stringResource(R.string.permission_acp_header),
             style = MaterialTheme.typography.labelLarge,
             color = colors.signalAmber,
         )
@@ -3701,10 +4358,13 @@ private fun ChatPermissionGateCard(
             text = permission.title,
             style = MaterialTheme.typography.titleMedium,
             color = colors.inkPrimary,
+            modifier = Modifier.semantics { heading() },
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 120.dp)
+                .verticalScroll(rememberScrollState())
                 .clip(AgyntShapes.compactRow)
                 .background(colors.stratumWell)
                 .padding(10.dp),
@@ -3720,8 +4380,13 @@ private fun ChatPermissionGateCard(
             )
         }
         if (!permission.rawInputJson.isNullOrBlank()) {
-            TextButton(onClick = { showRaw = !showRaw }) {
-                Text(if (showRaw) "Hide details" else "Details")
+            TextButton(
+                onClick = { showRaw = !showRaw },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    stringResource(if (showRaw) R.string.action_hide_details else R.string.action_details),
+                )
             }
         }
         Row(
@@ -3732,7 +4397,7 @@ private fun ChatPermissionGateCard(
                 onClick = { onResolve(PermissionDecision.DENY, null) },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("Deny", color = colors.signalCrimson)
+                Text(stringResource(R.string.permission_deny), color = colors.signalCrimson)
             }
             Spacer(Modifier.weight(1f))
             Button(
@@ -3743,7 +4408,7 @@ private fun ChatPermissionGateCard(
                     contentColor = colors.inkInverse,
                 ),
             ) {
-                Text("Allow once")
+                Text(stringResource(R.string.permission_allow_once))
             }
         }
     }
@@ -3771,41 +4436,50 @@ private fun ChatQuestionGateCard(
             text = question.message,
             style = MaterialTheme.typography.titleMedium,
             color = colors.inkPrimary,
+            modifier = Modifier.semantics { heading() },
         )
-        question.fields.forEach { field ->
-            if (field.choices.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(field.title, style = MaterialTheme.typography.labelLarge, color = colors.inkSecondary)
-                    field.choices.forEach { (value, label) ->
-                        val selected = answers[field.key] == value
-                        Surface(
-                            onClick = { answers[field.key] = value },
-                            shape = AgyntShapes.compactRow,
-                            color = if (selected) colors.signalSkyDim else colors.stratumRaised,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.CenterStart,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 180.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            question.fields.forEach { field ->
+                if (field.choices.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(field.title, style = MaterialTheme.typography.labelLarge, color = colors.inkSecondary)
+                        field.choices.forEach { (value, label) ->
+                            val selected = answers[field.key] == value
+                            Surface(
+                                onClick = { answers[field.key] = value },
+                                shape = AgyntShapes.compactRow,
+                                color = if (selected) colors.signalSkyDim else colors.stratumRaised,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                             ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) colors.signalSky else colors.inkPrimary,
-                                )
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) colors.signalSky else colors.inkPrimary,
+                                    )
+                                }
                             }
                         }
                     }
+                } else {
+                    OutlinedTextField(
+                        value = answers[field.key].orEmpty(),
+                        onValueChange = { answers[field.key] = it },
+                        label = { Text(field.title) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-            } else {
-                OutlinedTextField(
-                    value = answers[field.key].orEmpty(),
-                    onValueChange = { answers[field.key] = it },
-                    label = { Text(field.title) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
         }
         Row(
@@ -3813,7 +4487,7 @@ private fun ChatQuestionGateCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Cancel")
+                Text(stringResource(R.string.action_cancel))
             }
             Spacer(Modifier.weight(1f))
             Button(
@@ -3827,7 +4501,7 @@ private fun ChatQuestionGateCard(
                     contentColor = colors.inkInverse,
                 ),
             ) {
-                Text("Submit")
+                Text(stringResource(R.string.question_submit))
             }
         }
     }
@@ -3953,6 +4627,7 @@ private fun DockedSlashPickerPanel(
                 text = "Skills & Commands",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,

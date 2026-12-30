@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
+import androidx.core.database.sqlite.transaction
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import us.snakepit.agynt.BuildConfig
@@ -12,6 +13,7 @@ import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.security.McpSecretVault
@@ -29,6 +31,32 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+
+/**
+ * Security diff detected between a backup archive and current local security settings
+ * (`permission_rules` allow entries, `enabledToolGroups`, and widening `mcp_servers` entries).
+ */
+data class BackupSecurityDiff(
+    val isLegacyMemoryZip: Boolean = false,
+    val addedAllowRules: List<String> = emptyList(),
+    val addedToolGroups: List<PhoneToolGroup> = emptyList(),
+    val addedMcpServers: List<String> = emptyList(),
+    val skippedAllowRules: List<String> = emptyList(),
+    val skippedToolGroups: List<PhoneToolGroup> = emptyList(),
+    val skippedMcpServers: List<String> = emptyList(),
+    val appliedSecurityWidening: Boolean = false,
+) {
+    val hasWidening: Boolean
+        get() = addedAllowRules.isNotEmpty() || addedToolGroups.isNotEmpty() || addedMcpServers.isNotEmpty()
+
+    val hasSkippedWidening: Boolean
+        get() = skippedAllowRules.isNotEmpty() || skippedToolGroups.isNotEmpty() || skippedMcpServers.isNotEmpty()
+}
+
+data class RestoreWithSecurityReport(
+    val result: RestoreResult,
+    val securityDiff: BackupSecurityDiff,
+)
 
 /**
  * Packages, validates, encrypts, restores, and snapshots the full Agynt workspace:
@@ -136,29 +164,103 @@ class WorkspaceBackupManager(
         if (!file.isFile) {
             throw IOException("Pre-restore snapshot not found.")
         }
+        if (file.length() > MAX_ARCHIVE_COMPRESSED_BYTES) {
+            throw BackupValidationException("Pre-restore snapshot exceeds maximum size limit.")
+        }
         val bytes = file.readBytes()
         restoreFullWorkspaceZipLocked(
             zipBytes = bytes,
             mode = RestoreMode.OVERWRITE,
             createSnapshot = false,
             snapshotReason = "rollback",
-        )
+            applySecurityWidening = true,
+        ).result
     }
+
+    fun inspectBackupSecurityDiff(
+        rawBytes: ByteArray,
+        passphrase: String?,
+    ): BackupSecurityDiff = synchronized(lock) {
+        if (rawBytes.size.toLong() > MAX_ARCHIVE_COMPRESSED_BYTES) {
+            throw BackupValidationException(
+                "Backup archive exceeds maximum size limit (${MAX_ARCHIVE_COMPRESSED_BYTES / (1024 * 1024)} MiB).",
+            )
+        }
+        val zipBytes = when {
+            BackupCrypto.isEncryptedBackup(rawBytes) ->
+                BackupCrypto.decrypt(rawBytes, passphrase.orEmpty())
+            BackupCrypto.isZipArchive(rawBytes) -> {
+                if (!zipContainsEntry(rawBytes, BackupManifest.ENTRY_MANIFEST)) {
+                    return@synchronized BackupSecurityDiff(isLegacyMemoryZip = true)
+                }
+                rawBytes
+            }
+            else -> throw BackupValidationException(
+                "Unrecognized backup file. Select an encrypted .agyntbak archive or a legacy agynt-memory.zip file.",
+            )
+        }
+
+        val stagingDir = Files.createTempDirectory("agynt_bak_inspect_").toFile()
+        try {
+            val validated = extractAndValidateStagingLocked(zipBytes, stagingDir)
+            val localAllowRules = readAllLocalPermissionRuleRowsLocked()
+            val localMcpServers = readAllLocalMcpServerRowsLocked()
+            val localGroups = preferences.enabledToolGroups.value
+            computeSecurityDiffLocked(
+                stagedDbFile = validated.stagedDbFile,
+                portablePrefs = validated.portablePrefs,
+                localAllowRuleRows = localAllowRules,
+                localMcpServers = localMcpServers,
+                localToolGroups = localGroups,
+            ).diff
+        } finally {
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    internal fun readBoundedBackupBytes(input: InputStream): ByteArray =
+        readBoundedBytes(input, MAX_ARCHIVE_COMPRESSED_BYTES)
 
     fun restoreFromStream(
         inputStream: InputStream,
         passphrase: String?,
         mode: RestoreMode,
-    ): RestoreResult {
+        applySecurityWidening: Boolean = false,
+    ): RestoreResult = restoreFromStreamWithReport(
+        inputStream = inputStream,
+        passphrase = passphrase,
+        mode = mode,
+        applySecurityWidening = applySecurityWidening,
+    ).result
+
+    fun restoreFromStreamWithReport(
+        inputStream: InputStream,
+        passphrase: String?,
+        mode: RestoreMode,
+        applySecurityWidening: Boolean = false,
+    ): RestoreWithSecurityReport {
         val raw = readBoundedBytes(inputStream, MAX_ARCHIVE_COMPRESSED_BYTES)
-        return restoreFromBytes(raw, passphrase, mode)
+        return restoreFromBytesWithReport(raw, passphrase, mode, applySecurityWidening)
     }
 
     fun restoreFromBytes(
         rawBytes: ByteArray,
         passphrase: String?,
         mode: RestoreMode,
-    ): RestoreResult = synchronized(lock) {
+        applySecurityWidening: Boolean = false,
+    ): RestoreResult = restoreFromBytesWithReport(
+        rawBytes = rawBytes,
+        passphrase = passphrase,
+        mode = mode,
+        applySecurityWidening = applySecurityWidening,
+    ).result
+
+    fun restoreFromBytesWithReport(
+        rawBytes: ByteArray,
+        passphrase: String?,
+        mode: RestoreMode,
+        applySecurityWidening: Boolean = false,
+    ): RestoreWithSecurityReport = synchronized(lock) {
         if (rawBytes.size.toLong() > MAX_ARCHIVE_COMPRESSED_BYTES) {
             throw BackupValidationException(
                 "Backup archive exceeds maximum size limit (${MAX_ARCHIVE_COMPRESSED_BYTES / (1024 * 1024)} MiB).",
@@ -172,6 +274,7 @@ class WorkspaceBackupManager(
                     mode = mode,
                     createSnapshot = true,
                     snapshotReason = "restore",
+                    applySecurityWidening = applySecurityWidening,
                 )
             }
             BackupCrypto.isZipArchive(rawBytes) -> {
@@ -181,9 +284,14 @@ class WorkspaceBackupManager(
                         mode = mode,
                         createSnapshot = true,
                         snapshotReason = "restore",
+                        applySecurityWidening = applySecurityWidening,
                     )
                 } else {
-                    restoreLegacyMemoryZipLocked(rawBytes, mode)
+                    val res = restoreLegacyMemoryZipLocked(rawBytes, mode)
+                    RestoreWithSecurityReport(
+                        result = res,
+                        securityDiff = BackupSecurityDiff(isLegacyMemoryZip = true),
+                    )
                 }
             }
             else -> throw BackupValidationException(
@@ -309,88 +417,142 @@ class WorkspaceBackupManager(
         }
     }
 
+    private data class ValidatedStagedBackup(
+        val extractedEntries: Map<String, Long>,
+        val manifest: BackupManifest,
+        val stagedDbFile: File,
+        val portablePrefs: PortablePreferences,
+    )
+
+    private fun extractAndValidateStagingLocked(
+        zipBytes: ByteArray,
+        stagingDir: File,
+    ): ValidatedStagedBackup {
+        // 1. Extract and enforce strict path traversal and size limits BEFORE touching live data.
+        val extractedEntries = extractZipSafely(
+            zipBytes = zipBytes,
+            targetDir = stagingDir,
+            maxTotalBytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+            perFileLimitProvider = { entryName ->
+                when {
+                    entryName == BackupManifest.ENTRY_DATABASE -> MAX_DB_BYTES
+                    entryName.startsWith(BackupManifest.WORKSPACE_PREFIX) -> AssistantWorkspaceManager.MAX_FILE_BYTES.toLong()
+                    else -> MAX_METADATA_BYTES
+                }
+            },
+        )
+
+        // 2. Validate manifest.json
+        val manifestFile = File(stagingDir, BackupManifest.ENTRY_MANIFEST)
+        if (!manifestFile.isFile) {
+            throw BackupValidationException("Backup archive is missing manifest.json.")
+        }
+        val manifest = runCatching {
+            json.decodeFromString<BackupManifest>(manifestFile.readText(Charsets.UTF_8))
+        }.getOrElse { e ->
+            throw BackupValidationException("Invalid manifest.json in backup archive.", e)
+        }
+        if (manifest.formatVersion < 1 || manifest.formatVersion > BackupManifest.CURRENT_FORMAT_VERSION) {
+            throw BackupValidationException(
+                "Unsupported backup format version ${manifest.formatVersion} (max supported: ${BackupManifest.CURRENT_FORMAT_VERSION}).",
+            )
+        }
+        if (manifest.dbSchemaVersion < 1 || manifest.dbSchemaVersion > AgyntDbHelper.SCHEMA_VERSION) {
+            throw BackupValidationException(
+                "Backup database schema v${manifest.dbSchemaVersion} is newer than this app (v${AgyntDbHelper.SCHEMA_VERSION}). Update Agynt first.",
+            )
+        }
+
+        // 3. Verify SHA-256 checksums for every file in manifest and reject unexpected files
+        val expectedEntries = manifest.checksums.keys
+        if (BackupManifest.ENTRY_DATABASE !in expectedEntries || BackupManifest.ENTRY_PREFERENCES !in expectedEntries) {
+            throw BackupValidationException("Backup manifest is missing required database or preferences entries.")
+        }
+        for (entryName in extractedEntries.keys) {
+            if (entryName != BackupManifest.ENTRY_MANIFEST && entryName !in expectedEntries) {
+                throw BackupValidationException("Unexpected unverified file in backup archive: $entryName")
+            }
+        }
+        for ((entryName, expectedSha) in manifest.checksums) {
+            val stagedFile = resolveSafeChild(stagingDir, entryName)
+            if (!stagedFile.isFile) {
+                throw BackupValidationException("Backup archive is missing expected file: $entryName")
+            }
+            val actualSha = sha256Hex(stagedFile)
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                throw BackupValidationException("Checksum mismatch for $entryName. Archive may be corrupted.")
+            }
+        }
+
+        // 4. Verify staged SQLite database integrity & parse portable preferences
+        val stagedDbFile = File(stagingDir, BackupManifest.ENTRY_DATABASE)
+        verifySqliteIntegrity(stagedDbFile)
+
+        val stagedPrefsFile = File(stagingDir, BackupManifest.ENTRY_PREFERENCES)
+        val portablePrefs = runCatching {
+            json.decodeFromString<PortablePreferences>(stagedPrefsFile.readText(Charsets.UTF_8))
+        }.getOrElse { e ->
+            throw BackupValidationException("Invalid preferences.json in backup archive.", e)
+        }
+
+        return ValidatedStagedBackup(
+            extractedEntries = extractedEntries,
+            manifest = manifest,
+            stagedDbFile = stagedDbFile,
+            portablePrefs = portablePrefs,
+        )
+    }
+
     private fun restoreFullWorkspaceZipLocked(
         zipBytes: ByteArray,
         mode: RestoreMode,
         createSnapshot: Boolean,
         snapshotReason: String,
-    ): RestoreResult {
+        applySecurityWidening: Boolean,
+    ): RestoreWithSecurityReport {
         val stagingDir = Files.createTempDirectory("agynt_bak_stage_").toFile()
         try {
-            // 1. Extract and enforce strict path traversal and size limits BEFORE touching live data.
-            val extractedEntries = extractZipSafely(
-                zipBytes = zipBytes,
-                targetDir = stagingDir,
-                maxTotalBytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-                perFileLimitProvider = { entryName ->
-                    when {
-                        entryName == BackupManifest.ENTRY_DATABASE -> MAX_DB_BYTES
-                        entryName.startsWith(BackupManifest.WORKSPACE_PREFIX) -> AssistantWorkspaceManager.MAX_FILE_BYTES.toLong()
-                        else -> MAX_METADATA_BYTES
-                    }
-                },
+            val validated = extractAndValidateStagingLocked(zipBytes, stagingDir)
+            val extractedEntries = validated.extractedEntries
+            val manifest = validated.manifest
+            val stagedDbFile = validated.stagedDbFile
+            val portablePrefs = validated.portablePrefs
+
+            val localAllowRuleRows = readAllLocalPermissionRuleRowsLocked()
+            val localMcpServers = readAllLocalMcpServerRowsLocked()
+            val localToolGroups = preferences.enabledToolGroups.value
+            val computedDiff = computeSecurityDiffLocked(
+                stagedDbFile = stagedDbFile,
+                portablePrefs = portablePrefs,
+                localAllowRuleRows = localAllowRuleRows,
+                localMcpServers = localMcpServers,
+                localToolGroups = localToolGroups,
             )
-
-            // 2. Validate manifest.json
-            val manifestFile = File(stagingDir, BackupManifest.ENTRY_MANIFEST)
-            if (!manifestFile.isFile) {
-                throw BackupValidationException("Backup archive is missing manifest.json.")
-            }
-            val manifest = runCatching {
-                json.decodeFromString<BackupManifest>(manifestFile.readText(Charsets.UTF_8))
-            }.getOrElse { e ->
-                throw BackupValidationException("Invalid manifest.json in backup archive.", e)
-            }
-            if (manifest.formatVersion < 1 || manifest.formatVersion > BackupManifest.CURRENT_FORMAT_VERSION) {
-                throw BackupValidationException(
-                    "Unsupported backup format version ${manifest.formatVersion} (max supported: ${BackupManifest.CURRENT_FORMAT_VERSION}).",
-                )
-            }
-            if (manifest.dbSchemaVersion < 1 || manifest.dbSchemaVersion > AgyntDbHelper.SCHEMA_VERSION) {
-                throw BackupValidationException(
-                    "Backup database schema v${manifest.dbSchemaVersion} is newer than this app (v${AgyntDbHelper.SCHEMA_VERSION}). Update Agynt first.",
-                )
-            }
-
-            // 3. Verify SHA-256 checksums for every file in manifest and reject unexpected files
-            val expectedEntries = manifest.checksums.keys
-            if (BackupManifest.ENTRY_DATABASE !in expectedEntries || BackupManifest.ENTRY_PREFERENCES !in expectedEntries) {
-                throw BackupValidationException("Backup manifest is missing required database or preferences entries.")
-            }
-            for (entryName in extractedEntries.keys) {
-                if (entryName != BackupManifest.ENTRY_MANIFEST && entryName !in expectedEntries) {
-                    throw BackupValidationException("Unexpected unverified file in backup archive: $entryName")
-                }
-            }
-            for ((entryName, expectedSha) in manifest.checksums) {
-                val stagedFile = resolveSafeChild(stagingDir, entryName)
-                if (!stagedFile.isFile) {
-                    throw BackupValidationException("Backup archive is missing expected file: $entryName")
-                }
-                val actualSha = sha256Hex(stagedFile)
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    throw BackupValidationException("Checksum mismatch for $entryName. Archive may be corrupted.")
-                }
-            }
-
-            // 4. Verify staged SQLite database integrity & parse portable preferences
-            val stagedDbFile = File(stagingDir, BackupManifest.ENTRY_DATABASE)
-            verifySqliteIntegrity(stagedDbFile)
-
-            val stagedPrefsFile = File(stagingDir, BackupManifest.ENTRY_PREFERENCES)
-            val portablePrefs = runCatching {
-                json.decodeFromString<PortablePreferences>(stagedPrefsFile.readText(Charsets.UTF_8))
-            }.getOrElse { e ->
-                throw BackupValidationException("Invalid preferences.json in backup archive.", e)
-            }
+            val securityDiff = computedDiff.diff
 
             // 5. All validation passed — now take a pre-restore safety snapshot before modifying live state!
             val snapshot = if (createSnapshot) createPreRestoreSnapshot(snapshotReason) else null
 
-            // 6. Apply database restore
+            // 6. Apply database restore (never silently arm backup-only allow rules or widening MCP servers unless opted in)
             when (mode) {
-                RestoreMode.OVERWRITE -> replaceLiveDatabaseLocked(stagedDbFile)
-                RestoreMode.MERGE -> mergeDatabaseLocked(stagedDbFile)
+                RestoreMode.OVERWRITE -> {
+                    replaceLiveDatabaseLocked(stagedDbFile)
+                    if (!applySecurityWidening) {
+                        replacePermissionRulesLocked(dbHelper.writableDatabase, localAllowRuleRows)
+                        skipWideningMcpServersAfterOverwriteLocked(
+                            liveDb = dbHelper.writableDatabase,
+                            flaggedServerIds = computedDiff.flaggedMcpServerIds,
+                            flaggedLowerNames = computedDiff.flaggedMcpServerLowerNames,
+                            localServers = localMcpServers,
+                        )
+                    }
+                }
+                RestoreMode.MERGE -> mergeDatabaseLocked(
+                    stagedDbFile = stagedDbFile,
+                    skipWideningPermissionRules = !applySecurityWidening,
+                    skipWideningMcpServerIds = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerIds,
+                    skipWideningMcpLowerNames = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerLowerNames,
+                )
             }
 
             // 7. Apply workspace files restore
@@ -401,14 +563,37 @@ class WorkspaceBackupManager(
                 mode = mode,
             )
 
-            // 8. Apply portable preferences (never touches UnifiedPush tokens or quota cache)
-            preferences.applyPortablePreferences(portablePrefs)
+            // 8. Apply portable preferences (keep local tool groups unless security widening is explicitly approved)
+            val effectivePrefs = if (applySecurityWidening) {
+                portablePrefs
+            } else {
+                portablePrefs.copy(
+                    enabledToolGroups = localToolGroups.map { it.storageKey }.sorted(),
+                )
+            }
+            preferences.applyPortablePreferences(effectivePrefs)
 
             // 9. Inspect restored remote_hosts & mcp_servers for missing device-bound credentials
             val hostsNeedingKeys = findHostsMissingVaultKeysLocked()
             val mcpNeedingCreds = findMcpServersMissingCredentialsLocked()
 
-            return RestoreResult(
+            val finalDiff = if (applySecurityWidening) {
+                securityDiff.copy(
+                    skippedAllowRules = emptyList(),
+                    skippedToolGroups = emptyList(),
+                    skippedMcpServers = emptyList(),
+                    appliedSecurityWidening = securityDiff.hasWidening,
+                )
+            } else {
+                securityDiff.copy(
+                    skippedAllowRules = securityDiff.addedAllowRules,
+                    skippedToolGroups = securityDiff.addedToolGroups,
+                    skippedMcpServers = securityDiff.addedMcpServers,
+                    appliedSecurityWidening = false,
+                )
+            }
+
+            val result = RestoreResult(
                 mode = mode,
                 isLegacyMemoryZip = false,
                 restoredMemoryFiles = restoredMemCount,
@@ -418,6 +603,7 @@ class WorkspaceBackupManager(
                 restoredSoul = restoredSoul,
                 mcpServersNeedingCredentials = mcpNeedingCreds,
             )
+            return RestoreWithSecurityReport(result = result, securityDiff = finalDiff)
         } finally {
             stagingDir.deleteRecursively()
         }
@@ -506,7 +692,12 @@ class WorkspaceBackupManager(
         dbHelper.backfillSearchIndex(reopened)
     }
 
-    private fun mergeDatabaseLocked(stagedDbFile: File) {
+    private fun mergeDatabaseLocked(
+        stagedDbFile: File,
+        skipWideningPermissionRules: Boolean = true,
+        skipWideningMcpServerIds: Set<String> = emptySet(),
+        skipWideningMcpLowerNames: Set<String> = emptySet(),
+    ) {
         val liveDb = dbHelper.writableDatabase
         var committed = false
         SQLiteDatabase.openDatabase(
@@ -547,14 +738,16 @@ class WorkspaceBackupManager(
                     pkColumn = "conversation_id",
                     timestampColumns = listOf("updated_at"),
                 )
-                // 6. permission_rules
-                mergeTableByTimestamp(
-                    liveDb = liveDb,
-                    backupDb = backupDb,
-                    table = "permission_rules",
-                    pkColumn = "rule_id",
-                    timestampColumns = listOf("created_at"),
-                )
+                // 6. permission_rules (never re-arm backup allow rules unless explicitly approved)
+                if (!skipWideningPermissionRules) {
+                    mergeTableByTimestamp(
+                        liveDb = liveDb,
+                        backupDb = backupDb,
+                        table = "permission_rules",
+                        pkColumn = "rule_id",
+                        timestampColumns = listOf("created_at"),
+                    )
+                }
                 // 7. routines (must precede routine_runs for FK constraints)
                 mergeTableByTimestamp(
                     liveDb = liveDb,
@@ -597,7 +790,12 @@ class WorkspaceBackupManager(
                 }
                 // 12. mcp_servers (v3, UNIQUE name COLLATE NOCASE)
                 if (tableExists(backupDb, "mcp_servers")) {
-                    mergeMcpServers(liveDb, backupDb)
+                    mergeMcpServers(
+                        liveDb = liveDb,
+                        backupDb = backupDb,
+                        skipServerIds = skipWideningMcpServerIds,
+                        skipLowerNames = skipWideningMcpLowerNames,
+                    )
                 }
                 liveDb.setTransactionSuccessful()
                 committed = true
@@ -684,7 +882,12 @@ class WorkspaceBackupManager(
         }
     }
 
-    private fun mergeMcpServers(liveDb: SQLiteDatabase, backupDb: SQLiteDatabase) {
+    private fun mergeMcpServers(
+        liveDb: SQLiteDatabase,
+        backupDb: SQLiteDatabase,
+        skipServerIds: Set<String> = emptySet(),
+        skipLowerNames: Set<String> = emptySet(),
+    ) {
         data class LocalServer(val id: String, val lowerName: String, val ts: String, val vaultKeyRef: String?)
         val byId = mutableMapOf<String, LocalServer>()
         val byName = mutableMapOf<String, LocalServer>()
@@ -693,7 +896,7 @@ class WorkspaceBackupManager(
                 val keyIdx = c.getColumnIndex("vault_key_ref")
                 val entry = LocalServer(
                     id = c.getString(0),
-                    lowerName = c.getString(1).lowercase(),
+                    lowerName = c.getString(1).trim().lowercase(),
                     ts = bestTimestamp(c, listOf("updated_at", "created_at")),
                     vaultKeyRef = if (keyIdx >= 0 && !c.isNull(keyIdx)) c.getString(keyIdx) else null,
                 )
@@ -705,7 +908,8 @@ class WorkspaceBackupManager(
             while (c.moveToNext()) {
                 val id = c.getString(c.getColumnIndexOrThrow("server_id"))
                 val name = c.getString(c.getColumnIndexOrThrow("name"))
-                val lowerName = name.lowercase()
+                val lowerName = name.trim().lowercase()
+                if (id in skipServerIds || lowerName in skipLowerNames) continue
                 val backupTs = bestTimestamp(c, listOf("updated_at", "created_at"))
                 val existing = byId[id] ?: byName[lowerName]
                 if (existing == null) {
@@ -787,6 +991,226 @@ class WorkspaceBackupManager(
         }
     }
 
+    private fun readAllLocalPermissionRuleRowsLocked(): List<ContentValues> {
+        val db = dbHelper.readableDatabase
+        if (!tableExists(db, "permission_rules")) return emptyList()
+        val rows = mutableListOf<ContentValues>()
+        db.rawQuery("SELECT * FROM permission_rules", emptyArray()).use { c ->
+            while (c.moveToNext()) {
+                rows.add(cursorRowToContentValues(c))
+            }
+        }
+        return rows
+    }
+
+    private fun replacePermissionRulesLocked(liveDb: SQLiteDatabase, rows: List<ContentValues>) {
+        if (!tableExists(liveDb, "permission_rules")) return
+        liveDb.transaction {
+            delete("permission_rules", null, null)
+            for (row in rows) {
+                insert("permission_rules", null, row)
+            }
+        }
+    }
+
+    private data class LocalMcpServerSnapshot(
+        val serverId: String,
+        val lowerName: String,
+        val transport: String,
+        val endpointUrl: String?,
+        val command: String?,
+        val argsJson: String,
+        val enabled: Boolean,
+        val row: ContentValues,
+    )
+
+    private data class ComputedSecurityDiff(
+        val diff: BackupSecurityDiff,
+        val flaggedMcpServerIds: Set<String>,
+        val flaggedMcpServerLowerNames: Set<String>,
+    )
+
+    private fun readAllLocalMcpServerRowsLocked(): List<LocalMcpServerSnapshot> {
+        val db = dbHelper.readableDatabase
+        if (!tableExists(db, "mcp_servers")) return emptyList()
+        val rows = mutableListOf<LocalMcpServerSnapshot>()
+        db.rawQuery("SELECT * FROM mcp_servers", emptyArray()).use { c ->
+            while (c.moveToNext()) {
+                val values = cursorRowToContentValues(c)
+                val serverId = values.getAsString("server_id").orEmpty()
+                val name = values.getAsString("name").orEmpty()
+                val transport = values.getAsString("transport").orEmpty()
+                val endpointUrl = values.getAsString("endpoint_url")
+                val command = values.getAsString("command")
+                val argsJson = values.getAsString("args_json") ?: "[]"
+                val enabled = (values.getAsLong("enabled") ?: 0L) != 0L
+                rows.add(
+                    LocalMcpServerSnapshot(
+                        serverId = serverId,
+                        lowerName = name.trim().lowercase(),
+                        transport = transport.trim().lowercase(),
+                        endpointUrl = endpointUrl?.trim()?.ifEmpty { null },
+                        command = command?.trim()?.ifEmpty { null },
+                        argsJson = argsJson.trim().ifEmpty { "[]" },
+                        enabled = enabled,
+                        row = values,
+                    ),
+                )
+            }
+        }
+        return rows
+    }
+
+    private fun skipWideningMcpServersAfterOverwriteLocked(
+        liveDb: SQLiteDatabase,
+        flaggedServerIds: Set<String>,
+        flaggedLowerNames: Set<String>,
+        localServers: List<LocalMcpServerSnapshot>,
+    ) {
+        if ((flaggedServerIds.isEmpty() && flaggedLowerNames.isEmpty()) || !tableExists(liveDb, "mcp_servers")) {
+            return
+        }
+        val localById = localServers.associateBy { it.serverId }
+        val localByLowerName = localServers.associateBy { it.lowerName }
+        liveDb.transaction {
+            for (id in flaggedServerIds) {
+                delete("mcp_servers", "server_id = ?", arrayOf(id))
+            }
+            for (lowerName in flaggedLowerNames) {
+                delete("mcp_servers", "LOWER(name) = ?", arrayOf(lowerName))
+            }
+            val restoredIds = mutableSetOf<String>()
+            val candidates = buildList {
+                flaggedServerIds.forEach { id -> localById[id]?.let { add(it) } }
+                flaggedLowerNames.forEach { ln -> localByLowerName[ln]?.let { add(it) } }
+            }
+            for (local in candidates) {
+                if (!restoredIds.add(local.serverId)) continue
+                val conflict = rawQuery(
+                    "SELECT 1 FROM mcp_servers WHERE server_id = ? OR LOWER(name) = ? LIMIT 1",
+                    arrayOf(local.serverId, local.lowerName),
+                ).use { it.moveToFirst() }
+                if (!conflict) {
+                    insert("mcp_servers", null, local.row)
+                }
+            }
+        }
+    }
+
+    private fun hasNonEmptyJsonStringList(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "[]") return false
+        return runCatching { json.decodeFromString<List<String>>(trimmed).isNotEmpty() }
+            .getOrDefault(true)
+    }
+
+    private fun computeSecurityDiffLocked(
+        stagedDbFile: File,
+        portablePrefs: PortablePreferences,
+        localAllowRuleRows: List<ContentValues>,
+        localMcpServers: List<LocalMcpServerSnapshot>,
+        localToolGroups: Set<PhoneToolGroup>,
+    ): ComputedSecurityDiff {
+        val localAllowSet = localAllowRuleRows
+            .filter { it.getAsString("decision") == "allow" }
+            .mapNotNull { row ->
+                val scope = row.getAsString("scope")?.trim().orEmpty()
+                val tool = row.getAsString("tool_name")?.trim().orEmpty()
+                if (scope.isNotEmpty() && tool.isNotEmpty()) scope to tool else null
+            }
+            .toSet()
+
+        val localMcpById = localMcpServers.associateBy { it.serverId }
+        val localMcpByLowerName = localMcpServers.associateBy { it.lowerName }
+
+        val addedAllowRules = linkedSetOf<String>()
+        val addedMcpServers = linkedSetOf<String>()
+        val flaggedMcpServerIds = linkedSetOf<String>()
+        val flaggedMcpServerLowerNames = linkedSetOf<String>()
+
+        SQLiteDatabase.openDatabase(
+            stagedDbFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY,
+        ).use { backupDb ->
+            if (tableExists(backupDb, "permission_rules")) {
+                backupDb.rawQuery(
+                    "SELECT scope, tool_name, decision FROM permission_rules WHERE decision = 'allow'",
+                    emptyArray(),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val scope = c.getString(0)?.trim().orEmpty()
+                        val tool = c.getString(1)?.trim().orEmpty()
+                        if (scope.isNotEmpty() && tool.isNotEmpty() && (scope to tool) !in localAllowSet) {
+                            addedAllowRules.add(tool)
+                        }
+                    }
+                }
+            }
+            if (tableExists(backupDb, "mcp_servers")) {
+                backupDb.rawQuery(
+                    """
+                    SELECT server_id, name, transport, endpoint_url, command, args_json,
+                           header_keys_json, env_keys_json, vault_key_ref, enabled
+                    FROM mcp_servers
+                    ORDER BY name COLLATE NOCASE ASC
+                    """.trimIndent(),
+                    emptyArray(),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val serverId = c.getString(0).orEmpty()
+                        val name = c.getString(1)?.trim().orEmpty()
+                        val lowerName = name.lowercase()
+                        val transport = c.getString(2)?.trim()?.lowercase().orEmpty()
+                        val endpointUrl = if (c.isNull(3)) null else c.getString(3)?.trim()?.ifEmpty { null }
+                        val command = if (c.isNull(4)) null else c.getString(4)?.trim()?.ifEmpty { null }
+                        val argsJson = if (c.isNull(5)) "[]" else c.getString(5)?.trim()?.ifEmpty { "[]" } ?: "[]"
+                        val headerKeysJson = if (c.isNull(6)) null else c.getString(6)
+                        val envKeysJson = if (c.isNull(7)) null else c.getString(7)
+                        val vaultKeyRef = if (c.isNull(8)) null else c.getString(8)
+                        val enabled = c.getInt(9) != 0
+
+                        if (!enabled) continue
+                        val isStdio = transport == "stdio"
+                        val isCredentialBearing = !vaultKeyRef.isNullOrBlank() ||
+                            hasNonEmptyJsonStringList(headerKeysJson) ||
+                            hasNonEmptyJsonStringList(envKeysJson)
+                        if (!isStdio && !isCredentialBearing) continue
+
+                        val localMatch = localMcpById[serverId] ?: localMcpByLowerName[lowerName]
+                        val alreadyArmedIdentically = localMatch != null &&
+                            localMatch.enabled &&
+                            localMatch.transport == transport &&
+                            localMatch.command == command &&
+                            localMatch.argsJson == argsJson &&
+                            localMatch.endpointUrl == endpointUrl
+                        if (!alreadyArmedIdentically) {
+                            addedMcpServers.add(name.ifEmpty { serverId })
+                            if (serverId.isNotEmpty()) flaggedMcpServerIds.add(serverId)
+                            if (lowerName.isNotEmpty()) flaggedMcpServerLowerNames.add(lowerName)
+                        }
+                    }
+                }
+            }
+        }
+
+        val backupGroups = portablePrefs.enabledToolGroups
+            .mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }
+            .toSet()
+        val addedToolGroups = (backupGroups - localToolGroups).sortedBy { it.ordinal }
+
+        return ComputedSecurityDiff(
+            diff = BackupSecurityDiff(
+                isLegacyMemoryZip = false,
+                addedAllowRules = addedAllowRules.toList().sorted(),
+                addedToolGroups = addedToolGroups,
+                addedMcpServers = addedMcpServers.toList(),
+            ),
+            flaggedMcpServerIds = flaggedMcpServerIds,
+            flaggedMcpServerLowerNames = flaggedMcpServerLowerNames,
+        )
+    }
+
     private fun mergeTableByTimestamp(
         liveDb: SQLiteDatabase,
         backupDb: SQLiteDatabase,
@@ -795,18 +1219,22 @@ class WorkspaceBackupManager(
         timestampColumns: List<String>,
         preserveLocalColumnIfPresent: String? = null,
     ) {
-        if (!tableExists(backupDb, table)) return
+        val safeTable = requireAllowedTable(table)
+        val safePk = requireSafeColumn(pkColumn)
+        val safeTimestamps = timestampColumns.map { requireSafeColumn(it) }
+        val safePreserve = preserveLocalColumnIfPresent?.let { requireSafeColumn(it) }
+        if (!tableExists(backupDb, safeTable)) return
         val localInfo = mutableMapOf<String, Pair<String, String?>>()
         val selectCols = buildString {
-            append(pkColumn)
-            for (col in timestampColumns) append(", ").append(col)
-            if (preserveLocalColumnIfPresent != null) append(", ").append(preserveLocalColumnIfPresent)
+            append(safePk)
+            for (col in safeTimestamps) append(", ").append(col)
+            if (safePreserve != null) append(", ").append(safePreserve)
         }
-        liveDb.rawQuery("SELECT $selectCols FROM $table", emptyArray()).use { c ->
+        liveDb.rawQuery("SELECT $selectCols FROM $safeTable", emptyArray()).use { c ->
             while (c.moveToNext()) {
                 val pk = c.getString(0)
-                val ts = bestTimestamp(c, timestampColumns)
-                val preserved = preserveLocalColumnIfPresent?.let { col ->
+                val ts = bestTimestamp(c, safeTimestamps)
+                val preserved = safePreserve?.let { col ->
                     val idx = c.getColumnIndex(col)
                     if (idx >= 0 && !c.isNull(idx)) c.getString(idx) else null
                 }
@@ -814,25 +1242,25 @@ class WorkspaceBackupManager(
             }
         }
 
-        backupDb.rawQuery("SELECT * FROM $table", emptyArray()).use { c ->
+        backupDb.rawQuery("SELECT * FROM $safeTable", emptyArray()).use { c ->
             while (c.moveToNext()) {
-                val pk = c.getString(c.getColumnIndexOrThrow(pkColumn))
-                val backupTs = bestTimestamp(c, timestampColumns)
+                val pk = c.getString(c.getColumnIndexOrThrow(safePk))
+                val backupTs = bestTimestamp(c, safeTimestamps)
                 val existing = localInfo[pk]
                 if (existing == null) {
                     val values = cursorRowToContentValues(c)
-                    liveDb.insert(table, null, values)
+                    liveDb.insert(safeTable, null, values)
                 } else if (backupTs > existing.first) {
                     val values = cursorRowToContentValues(c)
                     val localKeyRef = existing.second
-                    if (preserveLocalColumnIfPresent != null && !localKeyRef.isNullOrBlank()) {
+                    if (safePreserve != null && !localKeyRef.isNullOrBlank()) {
                         // Keep working local vault key ref if this device already has a key for this host
                         if (runCatching { sshKeyVault.loadKey(localKeyRef) != null }.getOrDefault(false)) {
-                            values.put(preserveLocalColumnIfPresent, localKeyRef)
+                            values.put(safePreserve, localKeyRef)
                         }
                     }
-                    values.remove(pkColumn)
-                    liveDb.update(table, values, "$pkColumn = ?", arrayOf(pk))
+                    values.remove(safePk)
+                    liveDb.update(safeTable, values, "$safePk = ?", arrayOf(pk))
                 }
             }
         }
@@ -858,27 +1286,36 @@ class WorkspaceBackupManager(
         var count = 0
         var restoredSoul = false
         if (stagedWorkspaceDir.isDirectory) {
-            stagedWorkspaceDir.walkTopDown().forEach { file ->
-                if (file == stagedWorkspaceDir || !file.isFile) return@forEach
-                val rel = stagedWorkspaceDir.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                if (rel.substringBefore('/') in EXCLUDED_WORKSPACE_DIRS) return@forEach
-                val entryName = "${BackupManifest.WORKSPACE_PREFIX}$rel"
-                val entryTimeMs = extractedEntryTimes[entryName] ?: file.lastModified()
-                val liveTarget = resolveSafeChild(liveRoot, rel)
+            val stagedRootPath = stagedWorkspaceDir.canonicalFile.toPath().normalize()
+            stagedWorkspaceDir.walkTopDown()
+                .onEnter { dir ->
+                    if (dir == stagedWorkspaceDir) return@onEnter true
+                    !Files.isSymbolicLink(dir.toPath()) &&
+                        runCatching { dir.canonicalFile.toPath().normalize().startsWith(stagedRootPath) }.getOrDefault(false)
+                }
+                .forEach { file ->
+                    if (file == stagedWorkspaceDir || Files.isSymbolicLink(file.toPath()) || !file.isFile) return@forEach
+                    val canonicalFilePath = runCatching { file.canonicalFile.toPath().normalize() }.getOrNull() ?: return@forEach
+                    if (!canonicalFilePath.startsWith(stagedRootPath)) return@forEach
+                    val rel = stagedRootPath.relativize(canonicalFilePath).toString().replace('\\', '/')
+                    if (rel.substringBefore('/') in EXCLUDED_WORKSPACE_DIRS) return@forEach
+                    val entryName = "${BackupManifest.WORKSPACE_PREFIX}$rel"
+                    val entryTimeMs = extractedEntryTimes[entryName] ?: file.lastModified()
+                    val liveTarget = resolveSafeChild(liveRoot, rel)
 
-                if (mode == RestoreMode.MERGE && liveTarget.isFile && entryTimeMs > 0L && liveTarget.lastModified() >= entryTimeMs) {
-                    return@forEach
+                    if (mode == RestoreMode.MERGE && liveTarget.isFile && entryTimeMs > 0L && liveTarget.lastModified() >= entryTimeMs) {
+                        return@forEach
+                    }
+                    liveTarget.parentFile?.mkdirs()
+                    file.copyTo(liveTarget, overwrite = true)
+                    if (entryTimeMs > 0L) {
+                        liveTarget.setLastModified(entryTimeMs)
+                    }
+                    if (rel.equals("SOUL.md", ignoreCase = true)) {
+                        restoredSoul = true
+                    }
+                    count++
                 }
-                liveTarget.parentFile?.mkdirs()
-                file.copyTo(liveTarget, overwrite = true)
-                if (entryTimeMs > 0L) {
-                    liveTarget.setLastModified(entryTimeMs)
-                }
-                if (rel.equals("SOUL.md", ignoreCase = true)) {
-                    restoredSoul = true
-                }
-                count++
-            }
         }
         workspaceManager.seedIfMissing()
         return count to restoredSoul
@@ -1021,6 +1458,9 @@ class WorkspaceBackupManager(
                 targetFile.parentFile?.mkdirs()
 
                 val fileLimit = perFileLimitProvider(normalized)
+                if (entry.size > fileLimit) {
+                    throw BackupValidationException("Backup archive entry exceeds safety size limit: $normalized")
+                }
                 var fileBytes = 0L
                 targetFile.outputStream().buffered().use { out ->
                     while (true) {
@@ -1047,9 +1487,12 @@ class WorkspaceBackupManager(
 
     private fun zipContainsEntry(zipBytes: ByteArray, targetEntry: String): Boolean {
         return runCatching {
+            var count = 0
             ZipInputStream(ByteArrayInputStream(zipBytes).buffered()).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: return false
+                    count++
+                    if (count > MAX_ZIP_ENTRIES) return false
                     if (entry.name.trim('/') == targetEntry) return true
                     zis.closeEntry()
                 }
@@ -1117,18 +1560,34 @@ class WorkspaceBackupManager(
         return out.toByteArray()
     }
 
-    private fun queryCount(db: SQLiteDatabase, table: String): Int {
-        if (!tableExists(db, table)) return 0
-        return db.rawQuery("SELECT COUNT(*) FROM $table", emptyArray()).use { c ->
+    internal fun queryCount(db: SQLiteDatabase, table: String): Int {
+        val safeTable = requireAllowedTable(table)
+        if (!tableExists(db, safeTable)) return 0
+        return db.rawQuery("SELECT COUNT(*) FROM $safeTable", emptyArray()).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
     }
 
     private fun tableExists(db: SQLiteDatabase, table: String): Boolean {
+        val safeTable = requireAllowedTable(table)
         return db.rawQuery(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-            arrayOf(table),
+            arrayOf(safeTable),
         ).use { c -> c.moveToFirst() }
+    }
+
+    internal fun requireAllowedTable(table: String): String {
+        if (table !in ALLOWED_BACKUP_TABLES) {
+            throw BackupValidationException("Disallowed SQL table name in backup operation: $table")
+        }
+        return table
+    }
+
+    private fun requireSafeColumn(col: String): String {
+        if (!SAFE_SQL_IDENTIFIER.matches(col)) {
+            throw BackupValidationException("Disallowed SQL column name in backup operation: $col")
+        }
+        return col
     }
 
     private fun bestTimestamp(cursor: Cursor, columns: List<String>): String {
@@ -1188,5 +1647,21 @@ class WorkspaceBackupManager(
             AttachmentStagingManager.INCOMING_DIR_NAME,
             ShareAttachmentIngestor.SHARED_DIR_NAME,
         )
+        internal val ALLOWED_BACKUP_TABLES = setOf(
+            "remote_hosts",
+            "pinned_projects",
+            "personas",
+            "conversations",
+            "messages",
+            "composer_drafts",
+            "permission_rules",
+            "routines",
+            "routine_runs",
+            "inbox_items",
+            "reminders",
+            "share_inbox",
+            "mcp_servers",
+        )
+        private val SAFE_SQL_IDENTIFIER = Regex("^[a-z_][a-z0-9_]{0,63}$")
     }
 }

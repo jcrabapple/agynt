@@ -123,6 +123,8 @@ fun OnboardingRoute(
         val probeProgress by vm.probeProgress.collectAsState()
         val lastProbeResult by vm.lastProbeResult.collectAsState()
         val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
+        val pendingHostDraft by vm.pendingHostDraft.collectAsState()
+        val generatedHostKeypair by vm.generatedHostKeypair.collectAsState()
 
         OnboardingScreen(
             bootstrapState = bootstrapState,
@@ -139,6 +141,8 @@ fun OnboardingRoute(
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
             pendingTofuFingerprint = pendingTofuFingerprint,
+            pendingHostDraft = pendingHostDraft,
+            generatedHostKeypair = generatedHostKeypair,
             onToggleDisableSeccomp = vm::setDisableSeccomp,
             onBeginSetup = vm::startBootstrap,
             onRetryBootstrap = vm::startBootstrap,
@@ -638,6 +642,8 @@ private fun ProjectsRoute(
     val probeProgress by vm.probeProgress.collectAsState()
     val lastProbeResult by vm.lastProbeResult.collectAsState()
     val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
+    val pendingHostDraft by vm.pendingHostDraft.collectAsState()
+    val generatedHostKeypair by vm.generatedHostKeypair.collectAsState()
     val browsingHost by vm.browsingHost.collectAsState()
     val browsingPath by vm.browsingPath.collectAsState()
     val browsingEntries by vm.browsingEntries.collectAsState()
@@ -661,6 +667,8 @@ private fun ProjectsRoute(
         probeProgress = probeProgress,
         lastProbeResult = lastProbeResult,
         pendingTofuFingerprint = pendingTofuFingerprint,
+        pendingHostDraft = pendingHostDraft,
+        generatedHostKeypair = generatedHostKeypair,
         browsingHost = browsingHost,
         browsingPath = browsingPath,
         browsingEntries = browsingEntries,

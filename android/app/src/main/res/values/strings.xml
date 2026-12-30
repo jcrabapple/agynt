@@ -9,4 +9,178 @@
     <string name="widget_quota_gauge_label">Agynt Quota Gauge</string>
     <string name="widget_quota_gauge_description">Gemini and Claude/GPT quota limits from local agy</string>
     <string name="accessibility_service_description">Optional screen automation for Agynt. Reads the active UI on demand only (masking passwords), and requires explicit one-time approval for sensitive taps, typing, and app launches. Off by default.</string>
+
+    <!-- Shared navigation and action labels -->
+    <string name="action_back">Back</string>
+    <string name="action_menu">Menu</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_ok">OK</string>
+    <string name="action_saving">Saving...</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_details">Details</string>
+    <string name="action_hide_details">Hide details</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied</string>
+    <string name="action_copy_code">Copy code</string>
+    <string name="action_copied_code">Copied code</string>
+
+    <!-- Chat composer and timeline -->
+    <string name="composer_placeholder_default">Message Agynt...</string>
+    <string name="composer_placeholder_edit">Edit message...</string>
+    <string name="composer_placeholder_dictating">Listening...</string>
+    <string name="composer_send">Send</string>
+    <string name="composer_save_and_resend">Save and resend</string>
+    <string name="composer_stop">Stop</string>
+    <string name="composer_attachments_actions">Attachments and actions</string>
+    <string name="composer_dictate">Dictate</string>
+    <string name="composer_stop_dictation">Stop dictation</string>
+    <string name="composer_start_voice">Start Voice Mode</string>
+    <string name="composer_stop_voice">Stop Voice Mode</string>
+    <string name="composer_dictating_indicator">Dictating into draft · tap mic to stop</string>
+    <string name="chat_jump_to_latest">Jump to latest</string>
+    <string name="chat_find_placeholder">Find in chat...</string>
+    <string name="chat_find_prev">Previous match</string>
+    <string name="chat_find_next">Next match</string>
+    <string name="chat_find_close">Close find bar</string>
+    <string name="chat_thinking">Thinking...</string>
+    <string name="chat_starting_assistant">Starting assistant...</string>
+    <string name="chat_welcome_title">How can I help?</string>
+    <string name="chat_welcome_subtitle">Ask anything — runs privately on your phone.</string>
+    <string name="chat_menu_find">Find in chat</string>
+    <string name="chat_menu_export">Export chat</string>
+    <string name="chat_menu_model">Model &amp; Effort</string>
+    <string name="chat_menu_new_chat">New Chat</string>
+
+    <!-- Connection and error banners -->
+    <string name="error_banner_prefix">Error</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="action_resend">Resend</string>
+
+    <!-- Permission and approval gates -->
+    <string name="permission_deny">Deny</string>
+    <string name="permission_always">Always</string>
+    <string name="permission_allow_once">Allow once</string>
+    <string name="permission_sensitive_header">Sensitive action · one-time approval only</string>
+    <string name="permission_phone_action_header">Phone action approval</string>
+    <string name="permission_acp_header">Action approval required</string>
+    <string name="question_submit">Submit</string>
+
+    <!-- Destructive confirmations -->
+    <string name="delete_message_title">Delete message?</string>
+    <string name="delete_message_body">Removes this message from the conversation history.</string>
+    <string name="delete_mcp_server_title">Delete MCP server?</string>
+    <string name="delete_mcp_server_action">Delete Server</string>
+
+    <!-- Voice mode controls -->
+    <string name="voice_mute_mic">Mute microphone</string>
+    <string name="voice_unmute_mic">Unmute microphone</string>
+    <string name="voice_mute_agent">Mute Agynt</string>
+    <string name="voice_unmute_agent">Unmute Agynt</string>
+    <string name="voice_end_call">End voice mode</string>
+    <string name="voice_tap_to_interrupt">Tap to interrupt</string>
+    <string name="voice_choose_voice">Choose voice</string>
+    <string name="voice_sheet_title">Choose Agynt\'s voice</string>
+
+    <!-- External MCP and Routines -->
+    <string name="mcp_servers_title">External MCP Servers</string>
+    <string name="mcp_servers_subtitle">Keystore-encrypted · mirrored (0600) to runtime mcp_config.json only while enabled</string>
+    <string name="mcp_add_server">Add MCP Server</string>
+    <string name="mcp_import_json">Import JSON</string>
+    <string name="mcp_reload_required">Config changed — reload runtime to apply</string>
+    <string name="mcp_reload_action">Reload</string>
+    <string name="routine_save_action">Save Routine</string>
+    <string name="routine_schedule_heading">Schedule</string>
+    <string name="routine_run_target_heading">Run target</string>
+    <string name="routine_constraints_heading">Delivery &amp; constraints</string>
+
+    <!-- Additional shared actions -->
+    <string name="action_save">Save</string>
+    <string name="action_test">Test</string>
+    <string name="action_testing">Testing...</string>
+    <string name="action_create">Create</string>
+    <string name="action_creating">Creating...</string>
+    <string name="action_importing">Importing...</string>
+    <string name="action_open_settings">Open Settings</string>
+
+    <!-- Quick Note & Remote @file -->
+    <string name="quick_note_title">Quick Note</string>
+    <string name="quick_note_field_title">Title</string>
+    <string name="quick_note_placeholder_title">Meeting notes, idea...</string>
+    <string name="quick_note_field_body">Note</string>
+    <string name="quick_note_placeholder_body">Write a note saved to /root/agynt/notes/...</string>
+    <string name="quick_note_save_action">Save note</string>
+    <string name="quick_note_save_failed">Could not save quick note.</string>
+    <string name="chat_insert_at_file">Insert @file</string>
+
+    <!-- Backup & Sync -->
+    <string name="backup_password_label_saved">Password / App Token (blank keeps saved)</string>
+    <string name="backup_password_label">Password / App Token</string>
+    <string name="backup_saved_credentials_heading">Saved Credentials</string>
+    <string name="backup_forget_passphrase_action">Forget saved backup passphrase</string>
+    <string name="backup_forget_webdav_password_action">Forget WebDAV password</string>
+    <string name="backup_disconnect_webdav_action">Disconnect WebDAV &amp; forget credentials</string>
+    <string name="backup_forget_passphrase_title">Forget saved backup passphrase?</string>
+    <string name="backup_forget_passphrase_body">Removes the saved backup passphrase from Android KeyStore and disables scheduled background sync. You will be asked for a passphrase when running manual backups.</string>
+    <string name="backup_forget_passphrase_confirm">Forget passphrase</string>
+    <string name="backup_forget_webdav_password_title">Forget WebDAV password?</string>
+    <string name="backup_forget_webdav_password_body">Removes your saved WebDAV password from Android KeyStore and disables scheduled sync. Your WebDAV URL and local backups stay intact.</string>
+    <string name="backup_forget_webdav_password_confirm">Forget password</string>
+    <string name="backup_disconnect_webdav_title">Disconnect WebDAV?</string>
+    <string name="backup_disconnect_webdav_body">Clears the saved WebDAV server URL, username, and password from Android KeyStore and stops scheduled sync. Local backups and snapshots are kept.</string>
+    <string name="backup_disconnect_webdav_confirm">Disconnect &amp; forget</string>
+    <string name="backup_restore_mode_merge">Merge (keep newer)</string>
+    <string name="backup_restore_mode_overwrite">Overwrite</string>
+    <string name="backup_confirm_overwrite_title">Confirm Workspace Overwrite</string>
+    <string name="backup_confirm_merge_title">Confirm Backup Merge</string>
+    <string name="backup_confirm_overwrite_action">Overwrite workspace</string>
+    <string name="backup_confirm_merge_action">Merge backup</string>
+
+    <!-- Mind -->
+    <string name="mind_ntfy_forget_saved_token">Forget saved token</string>
+    <string name="mind_calendar_grant_full">Grant Full</string>
+    <string name="mind_notifications_enable">Enable Notifications</string>
+    <string name="mind_notifications_open_settings">Open Notification Settings</string>
+    <string name="mind_save_skill">Save Skill</string>
+    <string name="mind_import_markdown">Import Markdown</string>
+    <string name="mind_choose_skill_file">Choose .md or .zip file</string>
+    <string name="mind_import_github">Import from GitHub</string>
+    <string name="mind_delete_memory_title">Delete %1$s?</string>
+    <string name="mind_delete_memory_body">Permanently removes this memory note from your workspace.</string>
+    <string name="mind_delete_skill_title">Delete skill /%1$s?</string>
+    <string name="mind_delete_skill_body">Permanently removes this SKILL.md bundle and disables /%1$s in chat.</string>
+    <string name="mind_delete_routine_title">Delete \"%1$s\"?</string>
+    <string name="mind_delete_routine_body">Cancels its schedule and permanently removes its run history.</string>
+    <string name="mind_delete_inbox_title">Delete inbox alert?</string>
+    <string name="mind_delete_inbox_body">Permanently removes \"%1$s\" from your Inbox.</string>
+    <string name="mind_ntfy_forget_token_title">Forget ntfy bearer token?</string>
+    <string name="mind_ntfy_forget_token_body">Removes the saved ntfy authentication token from Android KeyStore. Your server URL and topic stay configured.</string>
+    <string name="mind_ntfy_forget_token_confirm">Forget token</string>
+    <string name="mind_prune_backups_title">Prune old engine backups?</string>
+    <string name="mind_prune_backups_body">Removes %1$s of cached previous assistant engine versions. Your memory, chats, and current engine stay untouched, but you will no longer be able to roll back to an older CLI version.</string>
+    <string name="mind_prune_backups_confirm">Prune</string>
+    <string name="mind_scheduled_routines_title">Scheduled Routines</string>
+    <string name="mind_account_quota_title">Account Quota</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_browser_open_failed_title">Couldn\'t open a browser automatically</string>
+    <string name="onboarding_browser_open_failed_body">Copy the Google sign-in link below, open it in any browser, complete sign-in, and paste the authorization code here.</string>
+    <string name="onboarding_copied_signin_link">Copied sign-in link</string>
+    <string name="onboarding_copy_signin_link">Copy sign-in link</string>
+
+    <!-- Projects & SSH -->
+    <string name="projects_save_cloud_action">Save Cloud Project</string>
+    <string name="projects_unpin_title">Unpin \"%1$s\"?</string>
+    <string name="projects_unpin_body">Removes this pinned workspace shortcut. Existing chat history and remote files are untouched.</string>
+    <string name="projects_unpin_action">Unpin</string>
+    <string name="projects_assistant_version">Assistant %1$s</string>
+    <string name="projects_ssh_verified">SSH verified</string>
+    <string name="projects_ssh_verified_with_age">%1$s · Verified %2$s</string>
+    <string name="projects_ssh_verified_no_age">%1$s · Verified</string>
+    <string name="projects_ssh_not_verified">Not yet verified · Tap Re-verify</string>
+    <string name="projects_field_hostname">Hostname or IP</string>
+    <string name="projects_field_port">Port</string>
+    <string name="projects_port_range_hint">1–65535</string>
+    <string name="projects_field_username">Username</string>
 </resources>

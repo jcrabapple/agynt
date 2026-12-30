@@ -719,11 +719,16 @@ class AssistantWorkspaceManager(
         var extracted = 0
         val importedPaths = linkedSetOf<String>()
         var totalBytes = 0L
+        var entryCount = 0
         val buffer = ByteArray(16 * 1024)
 
         ZipInputStream(inputStream.buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
+                entryCount++
+                if (entryCount > MAX_ZIP_ENTRIES) {
+                    throw IOException("ZIP archive exceeds safety entry limit ($MAX_ZIP_ENTRIES entries).")
+                }
                 if (entry.isDirectory) {
                     val safeDir = resolveSafeFile(entry.name.trimEnd('/'))
                     safeDir.mkdirs()
