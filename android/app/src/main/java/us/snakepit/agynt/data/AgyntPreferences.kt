@@ -69,6 +69,14 @@ class AgyntPreferences internal constructor(
     private val _cachedQuotaFetchedAt = MutableStateFlow(prefs.getString(KEY_QUOTA_FETCHED_AT, null))
     val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
 
+    private val _quotaAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_QUOTA_AUTO_SYNC, true))
+    val quotaAutoSyncEnabled: StateFlow<Boolean> = _quotaAutoSyncEnabled.asStateFlow()
+
+    private val _nextQuotaResetWakeupMs = MutableStateFlow(
+        prefs.getLong(KEY_QUOTA_NEXT_WAKEUP_MS, 0L).takeIf { it > 0L },
+    )
+    val nextQuotaResetWakeupMs: StateFlow<Long?> = _nextQuotaResetWakeupMs.asStateFlow()
+
     private val _voiceSpeed = MutableStateFlow(prefs.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f))
     val voiceSpeed: StateFlow<Float> = _voiceSpeed.asStateFlow()
 
@@ -214,6 +222,23 @@ class AgyntPreferences internal constructor(
             .apply()
         _cachedQuotaJson.value = rawJson
         _cachedQuotaFetchedAt.value = fetchedAtIso
+    }
+
+    fun setQuotaAutoSyncEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_QUOTA_AUTO_SYNC, enabled).apply()
+        _quotaAutoSyncEnabled.value = enabled
+    }
+
+    fun setNextQuotaResetWakeupMs(wakeupMs: Long?) {
+        val clean = wakeupMs?.takeIf { it > 0L }
+        val editor = prefs.edit()
+        if (clean != null) {
+            editor.putLong(KEY_QUOTA_NEXT_WAKEUP_MS, clean)
+        } else {
+            editor.remove(KEY_QUOTA_NEXT_WAKEUP_MS)
+        }
+        editor.apply()
+        _nextQuotaResetWakeupMs.value = clean
     }
 
     fun setVoiceSpeed(speed: Float) {
@@ -376,6 +401,8 @@ class AgyntPreferences internal constructor(
         private const val KEY_UP_DISMISSED = "up_auto_config_dismissed"
         private const val KEY_QUOTA_JSON = "cached_quota_json"
         private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
+        private const val KEY_QUOTA_AUTO_SYNC = "quota_auto_sync_enabled"
+        private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"

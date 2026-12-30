@@ -389,11 +389,13 @@ class QuotaRefreshReceiver : BroadcastReceiver() {
             try {
                 runCatching { AgyntWidgets.renderQuotaGauge(appCtx, QuotaSyncStatus.SYNCING) }
                 val res = quotaRunner(appCtx)
-                if (res != null && res.exitCode == 0 && AgyQuotaParser.parse(res.stdout) != null) {
-                    (appCtx as? AgyntApp)?.preferences?.saveQuotaSnapshot(
-                        res.stdout,
-                        ConversationStore.nowIso(),
-                    )
+                val nowIso = ConversationStore.nowIso()
+                val parsed = if (res != null && res.exitCode == 0) AgyQuotaParser.parse(res.stdout, nowIso) else null
+                if (res != null && parsed != null) {
+                    (appCtx as? AgyntApp)?.let { app ->
+                        app.preferences.saveQuotaSnapshot(res.stdout, nowIso)
+                        us.snakepit.agynt.service.QuotaResetScheduler.syncResetAlarm(app, parsed)
+                    }
                     succeeded = true
                 }
             } catch (_: Throwable) {

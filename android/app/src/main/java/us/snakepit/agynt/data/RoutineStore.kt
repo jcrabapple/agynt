@@ -16,12 +16,22 @@ data class RoutineRecord(
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
+    val quotaPolicy: String = QUOTA_POLICY_DEFER_CRITICAL,
+    val deferredUntilIso: String? = null,
     val lastRunAt: String? = null,
     val lastStatus: String? = null,
     val lastSummary: String? = null,
     val lastConversationId: String? = null,
     val createdAt: String,
-)
+) {
+    val protectsQuota: Boolean
+        get() = quotaPolicy != QUOTA_POLICY_ALWAYS_RUN
+
+    companion object {
+        const val QUOTA_POLICY_DEFER_CRITICAL = "defer_critical"
+        const val QUOTA_POLICY_ALWAYS_RUN = "always_run"
+    }
+}
 
 data class RoutineRunRecord(
     val runId: String,
@@ -45,6 +55,7 @@ data class InboxItemRecord(
         const val SOURCE_ROUTINE = "routine"
         const val SOURCE_REMOTE_HANDOFF = "remote_handoff"
         const val SOURCE_PUSH_HOOK = "push_hook"
+        const val SOURCE_QUOTA_QUEUE = "quota_queue"
     }
 }
 
@@ -66,6 +77,8 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("require_wifi", if (record.requireWifi) 1 else 0)
             put("require_charging", if (record.requireCharging) 1 else 0)
             put("silent_unless_notable", if (record.silentUnlessNotable) 1 else 0)
+            put("quota_policy", record.quotaPolicy)
+            put("deferred_until_iso", record.deferredUntilIso)
             put("last_run_at", record.lastRunAt)
             put("last_status", record.lastStatus)
             put("last_summary", record.lastSummary)
@@ -111,8 +124,31 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("enabled", if (enabled) 1 else 0)
+            if (!enabled) {
+                put("deferred_until_iso", null as String?)
+            }
         }
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun setRoutineDeferredUntil(routineId: String, deferredUntilIso: String?) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("deferred_until_iso", deferredUntilIso)
+        }
+        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun listDeferredRoutines(): List<RoutineRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val out = mutableListOf<RoutineRecord>()
+        db.rawQuery(
+            "SELECT * FROM routines WHERE enabled = 1 AND deferred_until_iso IS NOT NULL ORDER BY created_at ASC",
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.toRoutineRecord())
+        }
+        out
     }
 
     fun recordRunResult(
@@ -261,6 +297,8 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         requireWifi = getInt(getColumnIndexOrThrow("require_wifi")) != 0,
         requireCharging = getInt(getColumnIndexOrThrow("require_charging")) != 0,
         silentUnlessNotable = getInt(getColumnIndexOrThrow("silent_unless_notable")) != 0,
+        quotaPolicy = getNullableString("quota_policy") ?: RoutineRecord.QUOTA_POLICY_DEFER_CRITICAL,
+        deferredUntilIso = getNullableString("deferred_until_iso"),
         lastRunAt = getNullableString("last_run_at"),
         lastStatus = getNullableString("last_status"),
         lastSummary = getNullableString("last_summary"),

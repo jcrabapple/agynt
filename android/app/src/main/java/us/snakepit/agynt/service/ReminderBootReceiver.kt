@@ -48,6 +48,7 @@ class ReminderBootReceiver : BroadcastReceiver() {
             val reminders = ReminderScheduler.rescheduleAllPending(app, app.reminderStore, nowMs)
             val routines = RoutineScheduler.rescheduleAllEnabled(app, app.routineStore, nowMs)
             val backup = BackupSyncScheduler.syncSchedule(app, app.preferences, nowMs)
+            runCatching { QuotaResetScheduler.syncFromStoredState(app, nowMs) }
             RescheduleSummary(
                 remindersScheduled = reminders,
                 routinesScheduled = routines,

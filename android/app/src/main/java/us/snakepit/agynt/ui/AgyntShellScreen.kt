@@ -360,6 +360,7 @@ private fun ChatConsoleRoute(
     val autoDistillProjectSessions by vm.autoDistillProjectSessions.collectAsState()
     val isDistillingSession by vm.isDistillingSession.collectAsState()
     val pendingMemoryFacts by vm.pendingMemoryFacts.collectAsState()
+    val preFlightQuotaGuard by vm.preFlightQuotaGuard.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -477,6 +478,10 @@ private fun ChatConsoleRoute(
         onApprovePendingMemoryFact = vm::approvePendingMemoryFact,
         onDismissPendingMemoryFact = vm::dismissPendingMemoryFact,
         onDismissAllPendingMemoryFacts = vm::dismissAllPendingMemoryFacts,
+        preFlightQuotaGuard = preFlightQuotaGuard,
+        onSwitchQuotaBucket = vm::switchToSiblingQuotaBucket,
+        onQueuePromptForReset = vm::queuePromptForQuotaReset,
+        onSendPromptAnyway = vm::sendPromptBypassingQuotaGuard,
         composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
@@ -720,6 +725,9 @@ private fun MindRoute(
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val quotaSnapshot by vm.quotaSnapshot.collectAsState()
     val quotaRefreshing by vm.quotaRefreshing.collectAsState()
+    val quotaAutoSyncEnabled by vm.quotaAutoSyncEnabled.collectAsState()
+    val nextQuotaResetWakeupMs by vm.nextQuotaResetWakeupMs.collectAsState()
+    val queuedPrompts by vm.queuedPrompts.collectAsState()
     val ntfyEnabled by vm.ntfyEnabled.collectAsState()
     val ntfyServerUrl by vm.ntfyServerUrl.collectAsState()
     val ntfyTopic by vm.ntfyTopic.collectAsState()
@@ -769,6 +777,9 @@ private fun MindRoute(
         unreadInboxCount = unreadInboxCount,
         quotaSnapshot = quotaSnapshot,
         quotaRefreshing = quotaRefreshing,
+        quotaAutoSyncEnabled = quotaAutoSyncEnabled,
+        nextQuotaResetWakeupMs = nextQuotaResetWakeupMs,
+        queuedPrompts = queuedPrompts,
         ntfyEnabled = ntfyEnabled,
         ntfyServerUrl = ntfyServerUrl,
         ntfyTopic = ntfyTopic,
@@ -843,6 +854,9 @@ private fun MindRoute(
         onAutoConfigureNtfy = vm::autoConfigureWithNtfy,
         onDisconnectUnifiedPush = vm::disconnectUnifiedPush,
         onRefreshQuota = vm::refreshQuotaUsage,
+        onToggleQuotaAutoSync = vm::setQuotaAutoSyncEnabled,
+        onRunQueuedPromptNow = vm::runQueuedPromptNow,
+        onCancelQueuedPrompt = vm::cancelQueuedPrompt,
         onSleepRuntimeNow = vm::sleepRuntimeNow,
         onUpdateAgy = vm::updateAgyCli,
         onRunSystemDoctor = vm::runSystemDoctor,

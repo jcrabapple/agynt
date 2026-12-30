@@ -129,6 +129,11 @@
             android:exported="false" />
 
         <receiver
+            android:name=".service.QuotaResetReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
             android:name=".backup.BackupSyncReceiver"
             android:enabled="true"
             android:exported="false" />
