@@ -194,6 +194,7 @@ import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
@@ -2872,12 +2873,12 @@ internal fun ChatComposerBar(
         }
     }
 
-    val isAssistantLocalMode = !isProjectMode && !isCloudMode
+    val isRemoteSkillMode = isProjectMode || isCloudMode
     val slashQuery = remember(draftText, isEditing) {
         if (isEditing) null else SlashPromptBuilder.extractSlashQuery(draftText)
     }
     val showSlashPicker = !isEditing && (slashQuery != null || manualSlashPickerOpen)
-    val slashPickerItems = remember(skills, availableCommands, slashQuery, isAssistantLocalMode, showSlashPicker) {
+    val slashPickerItems = remember(skills, availableCommands, slashQuery, showSlashPicker) {
         if (!showSlashPicker) {
             emptyList()
         } else {
@@ -2885,11 +2886,11 @@ internal fun ChatComposerBar(
                 skills = skills,
                 commands = availableCommands,
                 query = slashQuery.orEmpty(),
-                includeLocalSkills = isAssistantLocalMode,
+                includeLocalSkills = true,
             )
         }
     }
-    val activeStackedSkills = if (!isEditing && isAssistantLocalMode) stackedSkills else emptyList()
+    val activeStackedSkills = if (!isEditing) stackedSkills else emptyList()
     val visibleAttachments = if (isEditing) emptyList() else stagedAttachments
     val canSend = if (isEditing) {
         draftText.isNotBlank()
@@ -2917,7 +2918,7 @@ internal fun ChatComposerBar(
                 items = slashPickerItems,
                 stackedCount = activeStackedSkills.size,
                 maxStacked = SlashPromptBuilder.MAX_STACKED_SKILLS,
-                showManage = isAssistantLocalMode,
+                showManage = true,
                 onManageClick = {
                     manualSlashPickerOpen = false
                     onOpenMind()
@@ -2973,6 +2974,14 @@ internal fun ChatComposerBar(
                         )
                     }
                 }
+            }
+            if (isRemoteSkillMode) {
+                Text(
+                    text = InlineSkillCompiler.formatBudgetCaption(activeStackedSkills),
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.inkSecondary,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
             }
         }
 

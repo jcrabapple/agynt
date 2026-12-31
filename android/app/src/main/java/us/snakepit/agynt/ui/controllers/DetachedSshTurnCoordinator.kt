@@ -82,10 +82,13 @@ class DetachedSshTurnCoordinator(
         existingSid: String?,
         prompt: String,
         wirePrompt: String = prompt,
+        clearDraft: Boolean = true,
     ) {
         detachedJob?.cancel()
         detachedConvId = conversationId
-        onClearDraftAfterDispatch(conversationId, prompt)
+        if (clearDraft) {
+            onClearDraftAfterDispatch(conversationId, prompt)
+        }
         val userItem = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(8)}", prompt)
         val baseItems = readSessionState().items + userItem
         if (isActiveConversation(conversationId)) {

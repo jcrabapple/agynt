@@ -79,6 +79,7 @@ import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
+import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduleSpec
 import us.snakepit.agynt.service.RoutineScheduler
@@ -104,6 +105,7 @@ data class RoutineDraft(
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
     val protectQuota: Boolean = true,
+    val skillSlugs: List<String> = emptyList(),
 )
 
 private enum class ScheduleFrequencyTab(val label: String) {
@@ -192,6 +194,7 @@ fun RoutineEditorSheet(
     onDismiss: () -> Unit,
     onOpenHistory: (RoutineRecord) -> Unit,
     onSave: (RoutineDraft) -> Unit,
+    availableSkills: List<SkillEntry> = emptyList(),
     isSaving: Boolean = false,
     externalError: String? = null,
 ) {
@@ -251,6 +254,8 @@ fun RoutineEditorSheet(
     val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
     val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
     val initialProtectQuota = remember(editingRoutine) { editingRoutine?.protectsQuota ?: true }
+    val initialSkillSlugs = remember(editingRoutine) { editingRoutine?.skillSlugs.orEmpty() }
+    val enabledSkills = remember(availableSkills) { availableSkills.filter { it.enabled } }
 
     var title by rememberSaveable(draftKey) { mutableStateOf(initialTitle) }
     var prompt by rememberSaveable(draftKey) { mutableStateOf(initialPrompt) }
@@ -274,6 +279,17 @@ fun RoutineEditorSheet(
     var requireCharging by rememberSaveable(draftKey) { mutableStateOf(initialRequireCharging) }
     var silentUnlessNotable by rememberSaveable(draftKey) { mutableStateOf(initialSilentUnlessNotable) }
     var protectQuota by rememberSaveable(draftKey) { mutableStateOf(initialProtectQuota) }
+    var selectedSkillSlugsRaw by rememberSaveable(draftKey) {
+        mutableStateOf(initialSkillSlugs.joinToString(","))
+    }
+    val selectedSkillSlugs = remember(selectedSkillSlugsRaw) {
+        selectedSkillSlugsRaw
+            .split(",")
+            .map { it.trim().removePrefix("/") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(SlashPromptBuilder.MAX_STACKED_SKILLS)
+    }
     var showTimePicker by rememberSaveable(draftKey) { mutableStateOf(false) }
     var showDiscardDialog by rememberSaveable(draftKey) { mutableStateOf(false) }
     var attemptedSave by rememberSaveable(draftKey) { mutableStateOf(false) }
@@ -292,7 +308,8 @@ fun RoutineEditorSheet(
         requireWifi != initialRequireWifi ||
         requireCharging != initialRequireCharging ||
         silentUnlessNotable != initialSilentUnlessNotable ||
-        protectQuota != initialProtectQuota
+        protectQuota != initialProtectQuota ||
+        selectedSkillSlugs != initialSkillSlugs
     val latestIsDirty by rememberUpdatedState(isDirty)
     val latestIsSaving by rememberUpdatedState(isSaving)
 
@@ -477,6 +494,93 @@ fun RoutineEditorSheet(
                     shape = AgyntShapes.compactRow,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                // Skills section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Skills",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Text(
+                            text = "${selectedSkillSlugs.size}/${SlashPromptBuilder.MAX_STACKED_SKILLS} selected",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    val enabledSlugs = remember(enabledSkills) { enabledSkills.map { it.slug }.toSet() }
+                    val unavailableSelectedSlugs = remember(selectedSkillSlugs, enabledSlugs) {
+                        selectedSkillSlugs.filterNot { it in enabledSlugs }
+                    }
+                    if (enabledSkills.isEmpty() && unavailableSelectedSlugs.isEmpty()) {
+                        Text(
+                            text = "Create or enable personal skills in Mind → Memory to attach them to routines.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    } else {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            enabledSkills.forEach { skill ->
+                                val isSelected = skill.slug in selectedSkillSlugs
+                                val canAdd = isSelected || selectedSkillSlugs.size < SlashPromptBuilder.MAX_STACKED_SKILLS
+                                FilterChip(
+                                    selected = isSelected,
+                                    enabled = canAdd,
+                                    onClick = {
+                                        val updated = if (isSelected) {
+                                            selectedSkillSlugs.filterNot { it == skill.slug }
+                                        } else if (selectedSkillSlugs.size < SlashPromptBuilder.MAX_STACKED_SKILLS) {
+                                            selectedSkillSlugs + skill.slug
+                                        } else {
+                                            selectedSkillSlugs
+                                        }
+                                        selectedSkillSlugsRaw = updated.joinToString(",")
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "/${skill.slug}",
+                                            style = AgyntTextStyles.monoCode,
+                                        )
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                            unavailableSelectedSlugs.forEach { missingSlug ->
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        selectedSkillSlugsRaw = selectedSkillSlugs
+                                            .filterNot { it == missingSlug }
+                                            .joinToString(",")
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "/$missingSlug (unavailable ×)",
+                                            style = AgyntTextStyles.monoCode,
+                                            color = colors.signalAmber,
+                                        )
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Redacted skill instructions are compiled and prepended automatically on each run.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
 
                 // Schedule section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -856,6 +960,7 @@ fun RoutineEditorSheet(
                                     requireCharging = requireCharging,
                                     silentUnlessNotable = silentUnlessNotable,
                                     protectQuota = protectQuota,
+                                    skillSlugs = selectedSkillSlugs,
                                 ),
                             )
                         },

@@ -171,6 +171,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 require_wifi         INTEGER NOT NULL DEFAULT 0,
                 require_charging     INTEGER NOT NULL DEFAULT 0,
                 silent_unless_notable INTEGER NOT NULL DEFAULT 0,
+                skill_slugs          TEXT NOT NULL DEFAULT '',
                 last_run_at          TEXT,
                 last_status          TEXT,
                 last_summary         TEXT,
@@ -200,6 +201,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV5(db)
         upgradeToV6(db)
         upgradeToV7(db)
+        upgradeToV8(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -590,6 +592,14 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun upgradeToV8(db: SQLiteDatabase) {
+        if (tableExists(db, "routines") && !hasColumn(db, "routines", "skill_slugs")) {
+            db.execSQL(
+                "ALTER TABLE routines ADD COLUMN skill_slugs TEXT NOT NULL DEFAULT ''",
+            )
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -609,6 +619,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             upgradeToV7(db)
         }
+        if (oldVersion < 8) {
+            upgradeToV8(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -618,6 +631,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 7
+        const val SCHEMA_VERSION = 8
     }
 }

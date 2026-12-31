@@ -16,6 +16,7 @@ data class RoutineRecord(
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
+    val skillSlugs: List<String> = emptyList(),
     val quotaPolicy: String = QUOTA_POLICY_DEFER_CRITICAL,
     val deferredUntilIso: String? = null,
     val lastRunAt: String? = null,
@@ -77,6 +78,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("require_wifi", if (record.requireWifi) 1 else 0)
             put("require_charging", if (record.requireCharging) 1 else 0)
             put("silent_unless_notable", if (record.silentUnlessNotable) 1 else 0)
+            put("skill_slugs", serializeSkillSlugs(record.skillSlugs))
             put("quota_policy", record.quotaPolicy)
             put("deferred_until_iso", record.deferredUntilIso)
             put("last_run_at", record.lastRunAt)
@@ -307,6 +309,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         requireWifi = getInt(getColumnIndexOrThrow("require_wifi")) != 0,
         requireCharging = getInt(getColumnIndexOrThrow("require_charging")) != 0,
         silentUnlessNotable = getInt(getColumnIndexOrThrow("silent_unless_notable")) != 0,
+        skillSlugs = parseSkillSlugs(getNullableString("skill_slugs")),
         quotaPolicy = getNullableString("quota_policy") ?: RoutineRecord.QUOTA_POLICY_DEFER_CRITICAL,
         deferredUntilIso = getNullableString("deferred_until_iso"),
         lastRunAt = getNullableString("last_run_at"),
@@ -342,5 +345,21 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
 
     companion object {
         const val MAX_RUN_HISTORY_PER_ROUTINE = 50
+        const val MAX_ROUTINE_SKILLS = 5
+
+        internal fun serializeSkillSlugs(slugs: List<String>): String = slugs
+            .map { it.trim().removePrefix("/") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_ROUTINE_SKILLS)
+            .joinToString(",")
+
+        internal fun parseSkillSlugs(raw: String?): List<String> = raw
+            .orEmpty()
+            .split(",")
+            .map { it.trim().removePrefix("/") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_ROUTINE_SKILLS)
     }
 }

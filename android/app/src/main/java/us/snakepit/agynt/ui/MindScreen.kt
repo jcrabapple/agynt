@@ -3492,6 +3492,7 @@ fun MindScreen(
             editingRoutine = editingRoutine,
             runCount = editingRoutine?.let { routineRunCounts[it.routineId] ?: 0 } ?: 0,
             pinnedProjects = pinnedProjects,
+            availableSkills = skills,
             isSaving = isSavingRoutine,
             externalError = sheetInlineError,
             onDismiss = {

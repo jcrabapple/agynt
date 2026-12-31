@@ -69,6 +69,15 @@ object SkillFrontmatterParser {
         )
     }
 
+    /**
+     * Strips leading YAML frontmatter (`--- ... ---`) from a `SKILL.md` document
+     * and returns the trimmed Markdown instruction body.
+     */
+    fun stripFrontmatter(markdown: String): String {
+        val match = FRONTMATTER_REGEX.find(markdown) ?: return markdown.removePrefix("\uFEFF").trim()
+        return markdown.substring(match.range.last + 1).trim()
+    }
+
     fun setEnabled(markdown: String, enabled: Boolean): String {
         val lineEnding = if (markdown.contains("\r\n")) "\r\n" else "\n"
         val match = FRONTMATTER_REGEX.find(markdown)
