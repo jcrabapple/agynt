@@ -58,12 +58,17 @@ class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
         record
     }
 
-    fun listRecent(limit: Int = 20): List<ShareInboxRecord> = synchronized(lock) {
+    fun listRecent(limit: Int = 20, unconsumedOnly: Boolean = false): List<ShareInboxRecord> = synchronized(lock) {
         val db = dbHelper.readableDatabase
         val safeLimit = limit.coerceIn(1, 100)
         val out = mutableListOf<ShareInboxRecord>()
+        val sql = if (unconsumedOnly) {
+            "SELECT share_id, subject, text_content, mime_type, source_uri, saved_note_path, consumed, created_at, attachments_json FROM share_inbox WHERE consumed = 0 ORDER BY created_at DESC LIMIT ?"
+        } else {
+            "SELECT share_id, subject, text_content, mime_type, source_uri, saved_note_path, consumed, created_at, attachments_json FROM share_inbox ORDER BY created_at DESC LIMIT ?"
+        }
         db.rawQuery(
-            "SELECT share_id, subject, text_content, mime_type, source_uri, saved_note_path, consumed, created_at, attachments_json FROM share_inbox ORDER BY created_at DESC LIMIT ?",
+            sql,
             arrayOf(safeLimit.toString()),
         ).use { c ->
             while (c.moveToNext()) {

@@ -1232,23 +1232,81 @@ class AgyntViewModel internal constructor(
 
     fun dismissPendingShare() = setPendingShareState(null)
 
+    fun queuePendingShare(payload: PendingSharePayload) {
+        setPendingShareState(null)
+        if (payload.shareId != null) {
+            noticeChannel.emit(NoticeScope.CHAT, "Queued for later", NoticeSeverity.INFO)
+        }
+    }
+
     fun askAgyntAboutShare(
         payload: PendingSharePayload,
         instruction: String,
         useCurrentChat: Boolean = false,
+        projectId: String? = null,
     ) {
         setPendingShareState(null)
         val prompt = SharePromptFormatter.buildAskPrompt(payload, instruction)
         if (prompt.isBlank()) return
-        payload.shareId?.let { id -> viewModelScope.launch(ioDispatcher) { shareInboxStore.markConsumed(id) } }
+        dispatchRoutedShare(
+            shareId = payload.shareId,
+            prompt = prompt,
+            projectId = projectId,
+            useCurrentChat = useCurrentChat,
+        )
+    }
+
+    fun dispatchRoutedShare(
+        shareId: String?,
+        prompt: String,
+        projectId: String? = null,
+        useCurrentChat: Boolean = false,
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank()) return
+        shareId?.takeIf { it.isNotBlank() }?.let { id ->
+            viewModelScope.launch(ioDispatcher) { shareInboxStore.markConsumed(id) }
+        }
         setCurrentTabState(AgyntTab.CHAT)
+        val cleanProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanProjectId != null) {
+            viewModelScope.launch(ioDispatcher) {
+                val project = remoteHostStore.getProject(cleanProjectId)
+                if (project != null) {
+                    remoteHostStore.touchProject(project.projectId)
+                    refreshRemoteData()
+                    if (project.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
+                        startCloudProjectChat(
+                            projectName = project.workspacePath,
+                            projectId = project.projectId,
+                            initialPrompt = cleanPrompt,
+                        )
+                        return@launch
+                    }
+                    val hostId = project.hostId
+                    val host = hostId?.let { remoteHostStore.getHost(it) }
+                    if (host != null) {
+                        startHostChat(
+                            host = host,
+                            workspacePath = project.workspacePath,
+                            attachMode = RemoteAttachMode.fromStorage(project.defaultAttachMode),
+                            projectId = project.projectId,
+                            initialPrompt = cleanPrompt,
+                        )
+                        return@launch
+                    }
+                }
+                startNewConversation(cleanPrompt)
+            }
+            return
+        }
         val canUseCurrentLocal = useCurrentChat &&
             _activeConversationId.value != null &&
             _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
         if (canUseCurrentLocal) {
-            sendPrompt(prompt)
+            sendPrompt(cleanPrompt)
         } else {
-            startNewConversation(prompt)
+            startNewConversation(cleanPrompt)
         }
     }
 

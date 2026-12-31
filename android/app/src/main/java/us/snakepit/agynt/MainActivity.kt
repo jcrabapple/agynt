@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
     private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
     private var pendingAudioIsolated by mutableStateOf(false)
+    private var pendingRoutedShare by mutableStateOf<PendingRoutedShare?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -198,8 +199,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId) {
+            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId, pendingRoutedShare) {
                 if (!isAppReady) return@LaunchedEffect
+                val routedShare = pendingRoutedShare
+                if (routedShare != null) {
+                    pendingRoutedShare = null
+                    vm.dispatchRoutedShare(
+                        shareId = routedShare.shareId,
+                        prompt = routedShare.prompt,
+                        projectId = routedShare.projectId,
+                        useCurrentChat = routedShare.useCurrentChat,
+                    )
+                }
                 val convId = pendingOpenConversationId
                 if (!convId.isNullOrBlank()) {
                     pendingOpenConversationId = null
@@ -290,6 +301,12 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(STATE_PENDING_EXPORT_REASONING, options.includeReasoningAndTools)
         }
         pendingAudioMode?.let { outState.putString(STATE_PENDING_AUDIO_MODE, it.name) }
+        pendingRoutedShare?.let { routed ->
+            routed.shareId?.let { outState.putString(STATE_PENDING_SHARE_ROUTE_ID, it) }
+            outState.putString(STATE_PENDING_SHARE_ROUTE_PROMPT, routed.prompt)
+            routed.projectId?.let { outState.putString(STATE_PENDING_SHARE_ROUTE_PROJECT_ID, it) }
+            outState.putBoolean(STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, routed.useCurrentChat)
+        }
     }
 
     private fun restorePendingIntentState(savedInstanceState: Bundle) {
@@ -309,6 +326,15 @@ class MainActivity : ComponentActivity() {
         if (!audioModeName.isNullOrBlank()) {
             pendingAudioMode = VoiceRecoveryMode.entries.firstOrNull { it.name == audioModeName }
         }
+        val routedPrompt = savedInstanceState.getString(STATE_PENDING_SHARE_ROUTE_PROMPT)
+        if (!routedPrompt.isNullOrBlank()) {
+            pendingRoutedShare = PendingRoutedShare(
+                shareId = savedInstanceState.getString(STATE_PENDING_SHARE_ROUTE_ID),
+                prompt = routedPrompt,
+                projectId = savedInstanceState.getString(STATE_PENDING_SHARE_ROUTE_PROJECT_ID),
+                useCurrentChat = savedInstanceState.getBoolean(STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, false),
+            )
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -326,6 +352,20 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        val routedPrompt = intent.getStringExtra(EXTRA_SHARE_ROUTE_PROMPT)?.takeIf { it.isNotBlank() }
+        if (routedPrompt != null) {
+            pendingRoutedShare = PendingRoutedShare(
+                shareId = intent.getStringExtra(EXTRA_SHARE_ROUTE_SHARE_ID)?.takeIf { it.isNotBlank() },
+                prompt = routedPrompt,
+                projectId = intent.getStringExtra(EXTRA_SHARE_ROUTE_PROJECT_ID)?.takeIf { it.isNotBlank() },
+                useCurrentChat = intent.getBooleanExtra(EXTRA_SHARE_ROUTE_USE_CURRENT_CHAT, false),
+            )
+            intent.removeExtra(EXTRA_SHARE_ROUTE_SHARE_ID)
+            intent.removeExtra(EXTRA_SHARE_ROUTE_PROMPT)
+            intent.removeExtra(EXTRA_SHARE_ROUTE_PROJECT_ID)
+            intent.removeExtra(EXTRA_SHARE_ROUTE_USE_CURRENT_CHAT)
+            return
+        }
         val share = ShareIntentParser.extract(intent, ownAuthority = "$packageName.fileprovider")
         if (share != null) {
             vm.handleIncomingShare(share)
@@ -345,10 +385,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class PendingRoutedShare(
+        val shareId: String?,
+        val prompt: String,
+        val projectId: String?,
+        val useCurrentChat: Boolean,
+    )
+
     companion object {
         const val EXTRA_LAUNCH_ACTION = "us.snakepit.agynt.extra.LAUNCH_ACTION"
         const val EXTRA_ISOLATE_VOICE_SESSION = "us.snakepit.agynt.extra.ISOLATE_VOICE_SESSION"
         const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
+        const val EXTRA_SHARE_ROUTE_SHARE_ID = "us.snakepit.agynt.extra.SHARE_ROUTE_SHARE_ID"
+        const val EXTRA_SHARE_ROUTE_PROMPT = "us.snakepit.agynt.extra.SHARE_ROUTE_PROMPT"
+        const val EXTRA_SHARE_ROUTE_PROJECT_ID = "us.snakepit.agynt.extra.SHARE_ROUTE_PROJECT_ID"
+        const val EXTRA_SHARE_ROUTE_USE_CURRENT_CHAT = "us.snakepit.agynt.extra.SHARE_ROUTE_USE_CURRENT_CHAT"
         const val LAUNCH_ACTION_NEW_CHAT = "new_chat"
         const val LAUNCH_ACTION_VOICE = "voice"
         const val LAUNCH_ACTION_AMBIENT_VOICE = "ambient_voice"
@@ -360,5 +411,23 @@ class MainActivity : ComponentActivity() {
         internal const val STATE_PENDING_EXPORT_FORMAT = "agynt_pending_export_format"
         internal const val STATE_PENDING_EXPORT_REASONING = "agynt_pending_export_reasoning"
         internal const val STATE_PENDING_AUDIO_MODE = "agynt_pending_audio_mode"
+        internal const val STATE_PENDING_SHARE_ROUTE_ID = "agynt_pending_share_route_id"
+        internal const val STATE_PENDING_SHARE_ROUTE_PROMPT = "agynt_pending_share_route_prompt"
+        internal const val STATE_PENDING_SHARE_ROUTE_PROJECT_ID = "agynt_pending_share_route_project_id"
+        internal const val STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT = "agynt_pending_share_route_use_current_chat"
+
+        fun createRoutedShareIntent(
+            context: android.content.Context,
+            shareId: String?,
+            prompt: String,
+            projectId: String? = null,
+            useCurrentChat: Boolean = false,
+        ): Intent = Intent(context, MainActivity::class.java).apply {
+            shareId?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_SHARE_ROUTE_SHARE_ID, it) }
+            putExtra(EXTRA_SHARE_ROUTE_PROMPT, prompt)
+            projectId?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_SHARE_ROUTE_PROJECT_ID, it) }
+            putExtra(EXTRA_SHARE_ROUTE_USE_CURRENT_CHAT, useCurrentChat)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
     }
 }

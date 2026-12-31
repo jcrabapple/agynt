@@ -139,7 +139,10 @@ class AndroidPhoneToolBackend(
     }
 
     override fun shareInboxList(limit: Int): String =
-        formatShareInboxRecords(shareInboxStore.listRecent(limit))
+        shareInboxList(limit, unconsumedOnly = false)
+
+    override fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String =
+        formatShareInboxRecords(shareInboxStore.listRecent(limit, unconsumedOnly))
 
     override fun clipboardRead(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
