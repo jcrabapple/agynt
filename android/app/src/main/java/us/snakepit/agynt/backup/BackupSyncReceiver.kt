@@ -59,9 +59,10 @@ class BackupSyncReceiver : BroadcastReceiver() {
                 "Could not start scheduled WebDAV backup ($redactedDetail). The next backup remains scheduled."
             }
             goAsyncOn(app.appScope) {
+                val itemId = "backup_err_${UUID.randomUUID().toString().take(8)}"
                 app.routineStore.addInboxItem(
                     InboxItemRecord(
-                        itemId = "backup_err_${UUID.randomUUID().toString().take(8)}",
+                        itemId = itemId,
                         source = SOURCE_BACKUP_SYNC,
                         title = title,
                         summaryMarkdown = body,
@@ -78,6 +79,8 @@ class BackupSyncReceiver : BroadcastReceiver() {
                         title = title,
                         body = body,
                         conversationId = null,
+                        itemId = itemId,
+                        notificationId = AgyntNotifications.NOTIF_ID_BACKUP_STATUS,
                     ),
                 )
                 AgyntWidgets.refreshAll(app)

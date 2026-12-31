@@ -797,33 +797,33 @@ class ConversationStoreTest {
     }
 
     @Test
-    fun schemaUpgradeFromV7ToV8PreservesHistoricalMessagesAndCreatesVersionsTable() {
+    fun schemaUpgradeFromV8ToV9PreservesHistoricalMessagesAndCreatesVersionsTable() {
         val (helper, store) = newStore()
         try {
             val db = helper.writableDatabase
-            seedConversation(store, "c_v7")
+            seedConversation(store, "c_v8")
             store.replaceMessages(
-                "c_v7",
+                "c_v8",
                 listOf(
                     TimelineItem.UserMessage("u1", "Historical prompt"),
                     TimelineItem.AssistantMessage("a1", "Historical reply"),
                 ),
             )
 
-            // Simulate a v7 database before message_response_versions existed, then run onUpgrade(7 -> 8).
+            // Simulate a v8 database before message_response_versions existed, then run onUpgrade(8 -> 9).
             db.execSQL("DROP TABLE IF EXISTS message_response_versions")
-            helper.onUpgrade(db, 7, 8)
+            helper.onUpgrade(db, 8, 9)
             // Idempotent re-run must not fail.
-            helper.onUpgrade(db, 7, 8)
+            helper.onUpgrade(db, 8, 9)
 
             val tableExists = db.rawQuery(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='message_response_versions'",
                 null,
             ).use { it.moveToFirst() }
-            assertTrue("message_response_versions table must exist after v7->v8 upgrade", tableExists)
+            assertTrue("message_response_versions table must exist after v8->v9 upgrade", tableExists)
 
             store.clearCaches()
-            val loaded = store.loadMessages("c_v7")
+            val loaded = store.loadMessages("c_v8")
             assertEquals(2, loaded.size)
             val assistant = loaded[1] as TimelineItem.AssistantMessage
             assertEquals("Historical reply", assistant.text)

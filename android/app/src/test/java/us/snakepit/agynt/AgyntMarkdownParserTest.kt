@@ -272,7 +272,12 @@ class AgyntMarkdownParserTest {
                                 }
                             }
                         }
-                        is AgyntMdBlock.CodeFence, AgyntMdBlock.Rule -> Unit
+                        is AgyntMdBlock.CodeFence,
+                        is AgyntMdBlock.MathBlock,
+                        is AgyntMdBlock.MermaidBlock,
+                        is AgyntMdBlock.HtmlPreviewBlock,
+                        AgyntMdBlock.Rule,
+                        -> Unit
                     }
                 }
                 AgyntMarkdownParser.toPlainPreview(prefix, 160)
@@ -490,5 +495,88 @@ class AgyntMarkdownParserTest {
         assertFalse(isLazyListPinnedToBottom(5, 2, 750, 800, thresholdPx = 120))
         // Last item is tall and extends far below viewport (user scrolled up inside long reply)
         assertFalse(isLazyListPinnedToBottom(5, 4, 1200, 800, thresholdPx = 120))
+    }
+
+    @Test
+    fun parsesMathMermaidAndHtmlSvgBlocksIncludingStreamingPrefixes() {
+        val md = """
+            Intro with inline ${'$'}t_{delay} = \min(t_{max}, t_{base} \cdot 2^n)${'$'} formula.
+
+            $$
+            t_{delay} = \min(t_{max}, t_{base} \cdot 2^n) + \frac{jitter \cdot t_{base}}{2}
+            $$
+
+            ```mermaid
+            sequenceDiagram
+                Client->>Gateway: POST /jobs
+                Gateway-->>Client: 200 OK
+            ```
+
+            ```html
+            <div class="card">Hello</div>
+            ```
+
+            ```svg
+            <svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>
+            ```
+
+            $$ E = mc^2 $$
+        """.trimIndent()
+
+        val blocks = AgyntMarkdownParser.parseBlocks(md)
+        assertEquals(6, blocks.size)
+        assertTrue(blocks[0] is AgyntMdBlock.Paragraph)
+        val math1 = blocks[1] as AgyntMdBlock.MathBlock
+        assertTrue(math1.isClosed)
+        assertTrue(math1.expression.contains("\\frac{jitter"))
+
+        val mermaid = blocks[2] as AgyntMdBlock.MermaidBlock
+        assertTrue(mermaid.isClosed)
+        assertTrue(mermaid.diagram.contains("sequenceDiagram"))
+
+        val html = blocks[3] as AgyntMdBlock.HtmlPreviewBlock
+        assertTrue(html.isClosed)
+        assertEquals("html", html.language)
+        assertTrue(html.source.contains("<div"))
+
+        val svg = blocks[4] as AgyntMdBlock.HtmlPreviewBlock
+        assertTrue(svg.isClosed)
+        assertEquals("svg", svg.language)
+        assertTrue(svg.source.contains("<circle"))
+
+        val singleLineMath = blocks[5] as AgyntMdBlock.MathBlock
+        assertTrue(singleLineMath.isClosed)
+        assertEquals("E = mc^2", singleLineMath.expression)
+
+        // Incremental parser must match full parse on every streaming character prefix
+        val incremental = IncrementalMarkdownParser()
+        for (end in 1..md.length) {
+            val prefix = md.substring(0, end)
+            assertEquals(
+                "Incremental mismatch at len=$end",
+                AgyntMarkdownParser.parseBlocks(prefix),
+                incremental.update(prefix),
+            )
+        }
+    }
+
+    @Test
+    fun parsesInlineMathAndIgnoresCurrencyValues() {
+        val colors = AgyntThemePreset.OBSIDIAN.colors()
+
+        val math = buildInlineAnnotatedString("Compute \$\\alpha + \\beta \\le \\infty\$ and \$x^2\$ now.", colors)
+        assertTrue("Expected Greek alpha in formatted output: ${math.text}", math.text.contains("α"))
+        assertTrue("Expected Greek beta in formatted output: ${math.text}", math.text.contains("β"))
+        assertTrue("Expected <= symbol in formatted output: ${math.text}", math.text.contains("≤"))
+        assertTrue("Expected infinity symbol in formatted output: ${math.text}", math.text.contains("∞"))
+        assertFalse("Raw dollar delimiters should be stripped for closed inline math", math.text.contains("$"))
+
+        // Currency must stay untouched
+        val currency = buildInlineAnnotatedString("Costs $5 and $10 or $10-$20 total.", colors)
+        assertEquals("Costs $5 and $10 or $10-$20 total.", currency.text)
+
+        // Unclosed streaming inline math falls back cleanly to raw text
+        val unclosed = buildInlineAnnotatedString("Streaming formula \$x^2 + y", colors)
+        assertEquals("Streaming formula \$x^2 + y", unclosed.text)
     }
 }

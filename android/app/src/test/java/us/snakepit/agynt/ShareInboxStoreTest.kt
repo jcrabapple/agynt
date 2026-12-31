@@ -102,4 +102,44 @@ class ShareInboxStoreTest {
             helper.close()
         }
     }
+
+    @Test
+    fun filtersUnconsumedSharesWhenUnconsumedOnlyIsTrue() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbFile = context.getDatabasePath(AgyntDbHelper.DB_NAME)
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        val helper = AgyntDbHelper(context)
+        try {
+            val store = ShareInboxStore(helper)
+            store.addShare(
+                shareId = "shr_queued_1",
+                subject = "Queued Link",
+                textContent = "https://example.com/queued",
+            )
+            store.addShare(
+                shareId = "shr_consumed_2",
+                subject = "Consumed Trace",
+                textContent = "NullPointerException: boom",
+            )
+            store.markConsumed("shr_consumed_2")
+            store.addShare(
+                shareId = "shr_saved_3",
+                subject = "Saved Note",
+                textContent = "Remember this snippet",
+            )
+            store.markSavedToNote("shr_saved_3", "notes/saved.md")
+
+            val allItems = store.listRecent(limit = 10, unconsumedOnly = false)
+            assertEquals(3, allItems.size)
+
+            val unconsumed = store.listRecent(limit = 10, unconsumedOnly = true)
+            assertEquals(1, unconsumed.size)
+            assertEquals("shr_queued_1", unconsumed.first().shareId)
+            assertFalse(unconsumed.first().consumed)
+        } finally {
+            helper.close()
+        }
+    }
 }

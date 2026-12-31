@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.AgyntApp
+import us.snakepit.agynt.runtime.SecretRedactor
 
 /**
  * Lightweight `dataSync` foreground service protecting active local proot turns
@@ -49,6 +50,22 @@ class AgyntSessionService : Service() {
                     isSensitive = intent.getBooleanExtra(EXTRA_GUARD_SENSITIVE, false),
                 )
             }
+        val inlineAcpPermission = intent?.getStringExtra(EXTRA_ACP_REQUEST_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { reqId ->
+                InlineAcpPermissionPrompt(
+                    conversationId = intent.getStringExtra(EXTRA_ACP_CONVERSATION_ID).orEmpty(),
+                    requestId = reqId,
+                    sessionLabel = intent.getStringExtra(EXTRA_ACP_SESSION_LABEL).orEmpty().ifBlank { title },
+                    toolTitle = SecretRedactor.redact(
+                        intent.getStringExtra(EXTRA_ACP_TOOL_TITLE).orEmpty().ifBlank { subtitle },
+                    ),
+                    commandPreview = SecretRedactor.redact(
+                        intent.getStringExtra(EXTRA_ACP_COMMAND_PREVIEW).orEmpty(),
+                    ),
+                    isRemoteHandoff = intent.getBooleanExtra(EXTRA_ACP_IS_REMOTE, false),
+                )
+            }
         val conversationId = intent?.getStringExtra(EXTRA_CONVERSATION_ID)
 
         val notification = AgyntNotifications.buildOngoingNotification(
@@ -57,6 +74,7 @@ class AgyntSessionService : Service() {
             subtitle = subtitle,
             needsAttention = needsAttention,
             inlineGuard = inlineGuard,
+            inlineAcpPermission = inlineAcpPermission,
             conversationId = conversationId,
             showStopAction = true,
         )
@@ -134,6 +152,12 @@ class AgyntSessionService : Service() {
         private const val EXTRA_GUARD_HEADLINE = "guard_headline"
         private const val EXTRA_GUARD_SUMMARY = "guard_summary"
         private const val EXTRA_GUARD_SENSITIVE = "guard_sensitive"
+        private const val EXTRA_ACP_CONVERSATION_ID = "acp_conversation_id"
+        private const val EXTRA_ACP_REQUEST_ID = "acp_request_id"
+        private const val EXTRA_ACP_SESSION_LABEL = "acp_session_label"
+        private const val EXTRA_ACP_TOOL_TITLE = "acp_tool_title"
+        private const val EXTRA_ACP_COMMAND_PREVIEW = "acp_command_preview"
+        private const val EXTRA_ACP_IS_REMOTE = "acp_is_remote"
         private const val EXTRA_CONVERSATION_ID = "conversation_id"
 
         @Volatile
@@ -146,6 +170,7 @@ class AgyntSessionService : Service() {
             subtitle: String,
             needsAttention: Boolean = false,
             inlineGuard: InlineActionGuardPrompt? = null,
+            inlineAcpPermission: InlineAcpPermissionPrompt? = null,
             conversationId: String? = null,
         ) {
             val intent = Intent(context, AgyntSessionService::class.java).apply {
@@ -158,6 +183,14 @@ class AgyntSessionService : Service() {
                     putExtra(EXTRA_GUARD_HEADLINE, inlineGuard.headline)
                     putExtra(EXTRA_GUARD_SUMMARY, inlineGuard.summary)
                     putExtra(EXTRA_GUARD_SENSITIVE, inlineGuard.isSensitive)
+                }
+                if (inlineAcpPermission != null) {
+                    putExtra(EXTRA_ACP_CONVERSATION_ID, inlineAcpPermission.conversationId)
+                    putExtra(EXTRA_ACP_REQUEST_ID, inlineAcpPermission.requestId)
+                    putExtra(EXTRA_ACP_SESSION_LABEL, inlineAcpPermission.sessionLabel)
+                    putExtra(EXTRA_ACP_TOOL_TITLE, SecretRedactor.redact(inlineAcpPermission.toolTitle))
+                    putExtra(EXTRA_ACP_COMMAND_PREVIEW, SecretRedactor.redact(inlineAcpPermission.commandPreview))
+                    putExtra(EXTRA_ACP_IS_REMOTE, inlineAcpPermission.isRemoteHandoff)
                 }
                 if (!conversationId.isNullOrBlank()) {
                     putExtra(EXTRA_CONVERSATION_ID, conversationId)
