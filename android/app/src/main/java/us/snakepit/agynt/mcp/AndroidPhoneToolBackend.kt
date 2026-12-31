@@ -42,6 +42,7 @@ class AndroidPhoneToolBackend(
     private val onRemoteTaskFollowup: (conversationId: String, prompt: String, background: Boolean) -> String = { _, _, _ ->
         throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
     },
+    private val webResearchEngine: WebResearchEngine = WebResearchEngine(),
 ) : PhoneToolBackend {
     constructor(
         context: Context,
@@ -216,6 +217,12 @@ class AndroidPhoneToolBackend(
         context.startActivity(intent)
         return "Opened $url"
     }
+
+    override fun webSearch(query: String, maxResults: Int): String =
+        webResearchEngine.webSearch(query = query, maxResults = maxResults)
+
+    override fun webFetch(url: String, maxChars: Int): String =
+        webResearchEngine.webFetch(url = url, maxChars = maxChars)
 
     override fun composeEmail(to: String, subject: String, body: String): String {
         val intent = Intent(Intent.ACTION_SENDTO).apply {

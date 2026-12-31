@@ -57,7 +57,9 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -68,6 +70,8 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.McpConnectionTester
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
+import us.snakepit.agynt.mcp.WebResearchEngine
+import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.CompiledMemoryBrief
@@ -282,6 +286,14 @@ class AgyntViewModel internal constructor(
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
+    val webSearchProvider: StateFlow<WebSearchProvider> = preferences.webSearchProvider
+    val webSearchSearxngUrl: StateFlow<String> = preferences.webSearchSearxngUrl
+    private val _webSearchSavedKeyProviders = MutableStateFlow<Set<WebSearchProvider>>(emptySet())
+    val webSearchSavedKeyProviders: StateFlow<Set<WebSearchProvider>> = _webSearchSavedKeyProviders.asStateFlow()
+    private val _webSearchTestInProgress = MutableStateFlow(false)
+    val webSearchTestInProgress: StateFlow<Boolean> = _webSearchTestInProgress.asStateFlow()
+    private val _webSearchTestResult = MutableStateFlow<WebSearchTestResult?>(null)
+    val webSearchTestResult: StateFlow<WebSearchTestResult?> = _webSearchTestResult.asStateFlow()
     val hasCompletedPersonalization: StateFlow<Boolean> = preferences.hasCompletedPersonalization
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
@@ -4248,6 +4260,122 @@ class AgyntViewModel internal constructor(
     }
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
+
+    fun refreshWebSearchSavedKeys() {
+        viewModelScope.launch(ioDispatcher) {
+            val saved = WebSearchProvider.entries
+                .filter { it.requiresApiKey }
+                .filter { provider ->
+                    runCatching {
+                        !mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken.isNullOrBlank()
+                    }.getOrDefault(false)
+                }
+                .toSet()
+            _webSearchSavedKeyProviders.value = saved
+        }
+    }
+
+    fun saveWebSearchConfig(
+        provider: WebSearchProvider,
+        apiKeyInput: String?,
+        searxngUrl: String,
+        clearApiKey: Boolean = false,
+    ) {
+        val cleanUrl = searxngUrl.trim().trimEnd('/')
+        if (provider == WebSearchProvider.SEARXNG && cleanUrl.isNotEmpty()) {
+            val validScheme = runCatching { WebResearchEngine.validateHttpScheme(cleanUrl) }.isSuccess
+            if (!validScheme) {
+                noticeChannel.emit(NoticeScope.MIND, "SearXNG URL must start with http:// or https://.", NoticeSeverity.ERROR)
+                return
+            }
+        }
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                preferences.setWebSearchConfig(provider, cleanUrl)
+                if (provider.requiresApiKey) {
+                    val keyRef = AgyntPreferences.webSearchVaultKeyRef(provider)
+                    val trimmedKey = apiKeyInput?.trim().orEmpty()
+                    when {
+                        clearApiKey -> mcpSecretVault.deleteSecret(keyRef)
+                        trimmedKey.isNotEmpty() -> mcpSecretVault.storeSecret(
+                            keyRef,
+                            StoredMcpSecret(bearerToken = trimmedKey),
+                        )
+                    }
+                }
+                val saved = WebSearchProvider.entries
+                    .filter { it.requiresApiKey }
+                    .filter { p ->
+                        runCatching {
+                            !mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(p))?.bearerToken.isNullOrBlank()
+                        }.getOrDefault(false)
+                    }
+                    .toSet()
+                _webSearchSavedKeyProviders.value = saved
+                _webSearchTestResult.value = null
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Saved web search settings (${provider.label}).",
+                    NoticeSeverity.SUCCESS,
+                )
+            }.onFailure { err ->
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Failed to save web search settings: ${err.message ?: err::class.java.simpleName}",
+                    NoticeSeverity.ERROR,
+                )
+            }
+        }
+    }
+
+    fun testWebSearchConnection(
+        provider: WebSearchProvider,
+        apiKeyOverride: String?,
+        searxngUrl: String,
+    ) {
+        if (_webSearchTestInProgress.value) return
+        _webSearchTestInProgress.value = true
+        _webSearchTestResult.value = null
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val resolvedKey = when {
+                    !provider.requiresApiKey -> null
+                    !apiKeyOverride.isNullOrBlank() -> apiKeyOverride.trim()
+                    else -> runCatching {
+                        mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken
+                    }.getOrNull()
+                }
+                val draftConfig = WebSearchConfig(
+                    provider = provider,
+                    apiKey = resolvedKey,
+                    searxngUrl = searxngUrl.trim().trimEnd('/'),
+                )
+                val outcome = app.webResearchEngine.executeSearch(
+                    query = "Android Kotlin",
+                    maxResults = 2,
+                    config = draftConfig,
+                    allowFallback = false,
+                )
+                val msg = if (outcome.results.isEmpty()) {
+                    "${provider.label} responded with 0 results."
+                } else {
+                    "${provider.label} connected (${outcome.results.size} result${if (outcome.results.size == 1) "" else "s"})."
+                }
+                _webSearchTestResult.value = WebSearchTestResult(success = true, message = msg)
+            } catch (t: Throwable) {
+                _webSearchTestResult.value = WebSearchTestResult(
+                    success = false,
+                    message = "${provider.label} test failed: ${t.message ?: t::class.java.simpleName}",
+                )
+            } finally {
+                _webSearchTestInProgress.value = false
+            }
+        }
+    }
+
+    fun clearWebSearchTestResult() {
+        _webSearchTestResult.value = null
+    }
 
     // ── Persona, Memory & Skills (Delegated) ─────────────────────────────────
 

@@ -33,6 +33,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -972,6 +973,16 @@ private fun MindRoute(
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val webSearchProvider by vm.webSearchProvider.collectAsState()
+    val webSearchSearxngUrl by vm.webSearchSearxngUrl.collectAsState()
+    val webSearchSavedKeyProviders by vm.webSearchSavedKeyProviders.collectAsState()
+    val webSearchTestInProgress by vm.webSearchTestInProgress.collectAsState()
+    val webSearchTestResult by vm.webSearchTestResult.collectAsState()
+    LaunchedEffect(selectedMindSection) {
+        if (selectedMindSection == MindSection.TOOLS) {
+            vm.refreshWebSearchSavedKeys()
+        }
+    }
     val permissionRules by vm.permissionRules.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
@@ -1029,6 +1040,11 @@ private fun MindRoute(
         idleTimeoutMinutes = idleTimeoutMinutes,
         mcpPort = vm.mcpPort,
         enabledToolGroups = enabledToolGroups,
+        webSearchProvider = webSearchProvider,
+        webSearchSearxngUrl = webSearchSearxngUrl,
+        webSearchSavedKeyProviders = webSearchSavedKeyProviders,
+        webSearchTestInProgress = webSearchTestInProgress,
+        webSearchTestResult = webSearchTestResult,
         permissionRules = permissionRules,
         mcpServers = mcpServers,
         mcpConfigDirty = mcpConfigDirty,
@@ -1098,6 +1114,9 @@ private fun MindRoute(
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
         onToggleToolGroup = vm::setToolGroupEnabled,
+        onSaveWebSearchConfig = vm::saveWebSearchConfig,
+        onTestWebSearchConnection = vm::testWebSearchConnection,
+        onClearWebSearchTestResult = vm::clearWebSearchTestResult,
         onRevokePermissionRule = vm::revokePermissionRule,
         onLoadMcpServerSecret = vm::loadMcpServerSecret,
         onSaveMcpServer = vm::saveMcpServer,

@@ -14,6 +14,8 @@ import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.SharedClients
+import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.McpServerStore
@@ -33,6 +35,8 @@ import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
 import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import us.snakepit.agynt.mcp.WebResearchEngine
+import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
@@ -108,6 +112,27 @@ class AgyntApp : Application() {
             isInteractiveUiAvailable = { isInteractiveChatActive },
         )
     }
+    val webResearchEngine: WebResearchEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        WebResearchEngine(
+            httpClient = SharedClients.okHttp,
+            configProvider = {
+                val provider = preferences.webSearchProvider.value
+                val apiKey = if (provider.requiresApiKey) {
+                    runCatching {
+                        mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                WebSearchConfig(
+                    provider = provider,
+                    apiKey = apiKey,
+                    searxngUrl = preferences.webSearchSearxngUrl.value,
+                )
+            },
+        )
+    }
+
     private fun createPhoneToolBackend(): AndroidPhoneToolBackend = AndroidPhoneToolBackend(
         context = this,
         workspaceManager = workspaceManager,
@@ -134,6 +159,7 @@ class AgyntApp : Application() {
                 ?: throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
             handler(conversationId, prompt, background)
         },
+        webResearchEngine = webResearchEngine,
     )
 
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
