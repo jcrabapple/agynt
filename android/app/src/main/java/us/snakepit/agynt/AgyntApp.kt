@@ -133,6 +133,7 @@ class AgyntApp : Application() {
                 ?: throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
             handler(conversationId, prompt, background)
         },
+        conversationStore = conversationStore,
     )
 
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

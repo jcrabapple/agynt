@@ -5174,16 +5174,16 @@ internal fun ChatOverflowMenuItems(
                 onShowMemoryContextSheet()
             },
         )
-        DropdownMenuItem(
-            text = { Text(if (isDistillingSession) "Saving to Memory…" else "Save to Memory") },
-            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
-            enabled = !isDistillingSession && hasConversationTurns,
-            onClick = {
-                onDismiss()
-                onDistillSessionToDailyLog()
-            },
-        )
     }
+    DropdownMenuItem(
+        text = { Text(if (isDistillingSession) "Saving to Memory…" else "Save to Memory") },
+        leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
+        enabled = !isDistillingSession && hasConversationTurns,
+        onClick = {
+            onDismiss()
+            onDistillSessionToDailyLog()
+        },
+    )
     DropdownMenuItem(
         text = { Text("Memory & Mind") },
         leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },

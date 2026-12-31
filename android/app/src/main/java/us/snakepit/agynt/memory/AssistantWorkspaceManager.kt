@@ -447,7 +447,8 @@ class AssistantWorkspaceManager(
 
     /**
      * Lists workspace files eligible to attach to a Project Mode memory brief:
-     * `USER.md`, `MEMORY.md`, and user notes under `notes/`.
+     * `USER.md`, `MEMORY.md`, user notes under `notes/`, and up to 3 most recent
+     * `daily/YYYY-MM-DD.md` logs.
      */
     fun listSelectableBriefFiles(): List<MemoryBriefFileSummary> {
         seedIfMissing()
@@ -497,7 +498,55 @@ class AssistantWorkspaceManager(
                     )
                 }
         }
+
+        val dailyDir = File(root, "daily")
+        if (dailyDir.isDirectory && !Files.isSymbolicLink(dailyDir.toPath())) {
+            dailyDir.listFiles { f ->
+                f.isFile && !Files.isSymbolicLink(f.toPath()) && DAILY_BRIEF_FILENAME_REGEX.matches(f.name)
+            }
+                ?.sortedByDescending { it.name }
+                ?.take(MAX_RECENT_DAILY_BRIEF_FILES)
+                ?.forEach { dailyFile ->
+                    val relPath = "daily/${dailyFile.name}"
+                    val snippet = extractBriefSummaryLine(
+                        raw = runCatching { dailyFile.readText(Charsets.UTF_8) }.getOrDefault(""),
+                        fallback = "Recent daily summary",
+                    )
+                    result.add(
+                        MemoryBriefFileSummary(
+                            relativePath = relPath,
+                            displayName = relPath,
+                            summary = snippet,
+                            sizeBytes = dailyFile.length(),
+                            isDefaultSelected = false,
+                        ),
+                    )
+                }
+        }
         return result
+    }
+
+    /**
+     * Reads up to [limit] most recent `daily/YYYY-MM-DD.md` files (newest first)
+     * with secrets redacted, for review-first memory consolidation.
+     */
+    fun listRecentDailyLogContents(limit: Int = 7): List<Pair<String, String>> {
+        seedIfMissing()
+        val root = workspaceDir.canonicalFile
+        val dailyDir = File(root, "daily")
+        if (!dailyDir.isDirectory || Files.isSymbolicLink(dailyDir.toPath())) return emptyList()
+        return dailyDir.listFiles { f ->
+            f.isFile && !Files.isSymbolicLink(f.toPath()) && DAILY_BRIEF_FILENAME_REGEX.matches(f.name)
+        }
+            ?.sortedByDescending { it.name }
+            ?.take(limit.coerceAtLeast(1))
+            ?.mapNotNull { file ->
+                val relPath = "daily/${file.name}"
+                val raw = runCatching { readFile(relPath) }.getOrNull()?.trim() ?: return@mapNotNull null
+                if (raw.isEmpty()) return@mapNotNull null
+                relPath to SecretRedactor.redact(raw)
+            }
+            .orEmpty()
     }
 
     /**
@@ -511,7 +560,9 @@ class AssistantWorkspaceManager(
 
     /**
      * Compiles a bounded, secret-redacted Markdown memory brief from `USER.md`,
-     * `MEMORY.md`, and optional user-selected `notes/` Markdown files.
+     * `MEMORY.md`, optional user-selected `notes/` Markdown files, and recent
+     * `daily/YYYY-MM-DD.md` logs. Preserves `USER.md` and `MEMORY.md` priority
+     * before truncating notes or daily logs.
      */
     fun compileMemoryBrief(
         selectedRelativePaths: Collection<String> = DEFAULT_BRIEF_FILES,
@@ -519,13 +570,23 @@ class AssistantWorkspaceManager(
     ): CompiledMemoryBrief {
         seedIfMissing()
         val budget = maxChars.coerceAtLeast(256)
-        val orderedPaths = linkedSetOf<String>()
+        val allowedSelected = linkedSetOf<String>()
         for (raw in selectedRelativePaths) {
             val normalized = runCatching { normalizeRelativePath(raw) }.getOrNull() ?: continue
             if (isAllowedBriefPath(normalized)) {
-                orderedPaths.add(normalized)
+                allowedSelected.add(normalized)
             }
         }
+        // Preserve USER.md -> MEMORY.md -> notes/*.md -> recent daily/*.md (newest first, capped at 3)
+        val coreAndNotes = mutableListOf<String>()
+        if ("USER.md" in allowedSelected) coreAndNotes.add("USER.md")
+        if ("MEMORY.md" in allowedSelected) coreAndNotes.add("MEMORY.md")
+        allowedSelected.filterTo(coreAndNotes) { it.startsWith("notes/") }
+        val dailyPaths = allowedSelected
+            .filter { DAILY_BRIEF_PATH_REGEX.matches(it) }
+            .sortedDescending()
+            .take(MAX_RECENT_DAILY_BRIEF_FILES)
+        val orderedPaths = coreAndNotes + dailyPaths
         if (orderedPaths.isEmpty()) {
             return CompiledMemoryBrief(
                 markdown = "",
@@ -644,7 +705,8 @@ class AssistantWorkspaceManager(
 
     private fun isAllowedBriefPath(normalizedPath: String): Boolean {
         if (normalizedPath == "USER.md" || normalizedPath == "MEMORY.md") return true
-        return normalizedPath.startsWith("notes/") && normalizedPath.endsWith(".md")
+        if (normalizedPath.startsWith("notes/") && normalizedPath.endsWith(".md")) return true
+        return DAILY_BRIEF_PATH_REGEX.matches(normalizedPath)
     }
 
     private fun extractBriefSummaryLine(raw: String, fallback: String): String {
@@ -1221,7 +1283,10 @@ class AssistantWorkspaceManager(
         val CORE_FILES = listOf("SOUL.md", "USER.md", "MEMORY.md")
         val DEFAULT_BRIEF_FILES = listOf("USER.md", "MEMORY.md")
         const val DEFAULT_MEMORY_BRIEF_MAX_CHARS = 4_096
+        const val MAX_RECENT_DAILY_BRIEF_FILES = 3
         private val DAILY_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
+        private val DAILY_BRIEF_FILENAME_REGEX = Regex("""^\d{4}-\d{2}-\d{2}\.md$""")
+        private val DAILY_BRIEF_PATH_REGEX = Regex("""^daily/\d{4}-\d{2}-\d{2}\.md$""")
         const val SKILLS_DIR = "skills"
         const val SKILL_FILENAME = "SKILL.md"
         const val STARTER_SKILL_SLUG = "skill-creator"

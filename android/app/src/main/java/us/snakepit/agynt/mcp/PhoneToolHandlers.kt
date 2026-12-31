@@ -15,6 +15,7 @@ import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.SensitiveUiActionDetector
 import us.snakepit.agynt.accessibility.UiNodeSummary
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.runtime.SecretRedactor
 import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
@@ -42,6 +43,7 @@ interface PhoneToolBackend {
     fun deviceStatus(): String
     fun notesSearch(query: String): String
     fun notesAppend(relativePath: String, content: String): String
+    fun conversationsSearch(query: String, mode: String? = null, limit: Int = 10): String = "No matching conversations."
     fun remindersList(includeFired: Boolean): String
     fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String
     fun shareInboxList(limit: Int): String
@@ -116,6 +118,18 @@ class PhoneToolRegistry(
                 "relative_path" to stringProp("Relative path inside /root/agynt/, e.g. MEMORY.md or notes/ideas.md"),
                 "content" to stringProp("Markdown text to append"),
                 required = listOf("relative_path", "content"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "conversations_search",
+            group = PhoneToolGroup.DEVICE_AND_NOTES,
+            isTier2 = false,
+            description = "Search past conversations across Local Assistant, SSH, Cloud, and Routine sessions by keyword. Returns redacted snippets with mode, title, and date.",
+            inputSchema = objectSchema(
+                "query" to stringProp("Search keywords"),
+                "mode" to stringProp("Optional mode filter: all, local, assistant, ssh, cloud, projects, or routine"),
+                "limit" to buildJsonObject { put("type", "integer"); put("description", "Max results (default 10, max 25)") },
+                required = listOf("query"),
             ),
         ),
         PhoneToolDefinition(
@@ -389,6 +403,12 @@ class PhoneToolRegistry(
                         }
                     }
                     PhoneToolResult(backend.notesAppend(normalizedPath, content))
+                }
+                "conversations_search" -> {
+                    val query = args.reqString("query")
+                    val mode = args.optString("mode").trim().takeIf { it.isNotEmpty() }
+                    val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 25)
+                    PhoneToolResult(SecretRedactor.redact(backend.conversationsSearch(query, mode, limit)))
                 }
                 "reminders_list" -> PhoneToolResult(backend.remindersList(args["include_fired"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false))
                 "reminders_create" -> {

@@ -29,6 +29,7 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.QuotaBucketFamily
@@ -406,13 +407,12 @@ class RoutineRunnerService : Service() {
                         createdAt = doneIso,
                     ),
                 )
-                app.conversationStore.replaceMessages(
-                    convId,
-                    listOf(
-                        TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
-                        TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
-                    ),
+                val routineItems = listOf(
+                    TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
+                    TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
                 )
+                app.conversationStore.replaceMessages(convId, routineItems)
+                maybeAutoDistillRoutineRun(app, routine, routineItems)
                 val itemId = "inbox_${UUID.randomUUID().toString().take(10)}"
                 app.routineStore.addInboxItem(
                     InboxItemRecord(
@@ -447,6 +447,45 @@ class RoutineRunnerService : Service() {
             }
         }
         app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
+    }
+
+    internal suspend fun maybeAutoDistillRoutineRun(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        items: List<TimelineItem>,
+    ) {
+        if (!app.preferences.autoDistillProjectSessions.value) return
+        runCatching {
+            val targetLabel = if (routine.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                "Routine · SSH"
+            } else {
+                "Routine · On Device"
+            }
+            val prompt = SessionDistillationEngine.buildDistillationPrompt(
+                title = routine.title,
+                targetLabel = targetLabel,
+                items = items,
+            )
+            val execResult = runCatching {
+                app.runtimeManager.runProotOneShot(
+                    command = SessionDistillationEngine.buildCommand(prompt),
+                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                    timeoutMs = 90_000L,
+                )
+            }.getOrNull()
+            val distilled = execResult
+                ?.takeIf { !it.timedOut && it.stdout.isNotBlank() }
+                ?.let { SessionDistillationEngine.parseDistillationOutput(it.stdout) }
+                ?: SessionDistillationEngine.buildFallbackDistillation(routine.title, items)
+            app.workspaceManager.appendDailyLog(
+                dateStr = SessionDistillationEngine.todayDateStr(),
+                heading = SessionDistillationEngine.currentTimeHeading(routine.title, targetLabel),
+                bodyMarkdown = distilled.dailySummaryMarkdown,
+            )
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            runCatching { Log.w(TAG, "Optional routine auto-distillation skipped: ${err.message}") }
+        }
     }
 
     private fun resolveRoutineModelId(app: AgyntApp, routine: RoutineRecord): String? {

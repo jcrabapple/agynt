@@ -668,6 +668,7 @@ class AgyntViewModel internal constructor(
     val projectMemoryBrief: StateFlow<CompiledMemoryBrief> = mindMemoryCoordinator.projectMemoryBrief
     val isDistillingSession: StateFlow<Boolean> = mindMemoryCoordinator.isDistillingSession
     val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = mindMemoryCoordinator.pendingMemoryFacts
+    val consolidationState: StateFlow<us.snakepit.agynt.memory.MemoryConsolidationState> = mindMemoryCoordinator.consolidationState
     val memoryZipExporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipExporting
     val memoryZipImporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipImporting
     val memoryEditorState: StateFlow<MemoryEditorState> = mindMemoryCoordinator.memoryEditorState
@@ -3210,6 +3211,9 @@ class AgyntViewModel internal constructor(
                     attachments = attachments,
                     onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments, selectedSkills) },
                 )
+                if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == activeId) {
+                    distillActiveSessionToDailyLog(silent = true)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 preserveDraftOnFailure(activeId, trimmed, attachments, selectedSkills)
@@ -4105,6 +4109,13 @@ class AgyntViewModel internal constructor(
     fun revokePermissionRule(ruleId: String) = mcpDiagnosticsCoordinator.revokePermissionRule(ruleId)
     fun refreshMemoryFiles() = mindMemoryCoordinator.refreshMemoryFiles()
     fun distillActiveSessionToDailyLog(silent: Boolean = false) = mindMemoryCoordinator.distillActiveSessionToDailyLog(silent)
+    fun startMemoryConsolidation() = mindMemoryCoordinator.startMemoryConsolidation()
+    fun dismissMemoryConsolidation() = mindMemoryCoordinator.dismissMemoryConsolidation()
+    fun applyMemoryConsolidation(
+        approvedMergeIds: Set<String>,
+        approvedPruneIds: Set<String>,
+        approvedSkillIds: Set<String>,
+    ) = mindMemoryCoordinator.applyMemoryConsolidation(approvedMergeIds, approvedPruneIds, approvedSkillIds)
     fun approvePendingMemoryFact(factId: String, editedText: String) = mindMemoryCoordinator.approvePendingMemoryFact(factId, editedText)
     fun dismissPendingMemoryFact(factId: String) = mindMemoryCoordinator.dismissPendingMemoryFact(factId)
     fun dismissAllPendingMemoryFacts() = mindMemoryCoordinator.dismissAllPendingMemoryFacts()

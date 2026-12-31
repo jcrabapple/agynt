@@ -17,12 +17,16 @@ import androidx.core.content.ContextCompat
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.data.ChatModeFilter
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.ShareAttachmentIngestor
@@ -42,6 +46,7 @@ class AndroidPhoneToolBackend(
     private val onRemoteTaskFollowup: (conversationId: String, prompt: String, background: Boolean) -> String = { _, _, _ ->
         throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
     },
+    private val conversationStore: ConversationStore? = null,
 ) : PhoneToolBackend {
     constructor(
         context: Context,
@@ -109,6 +114,58 @@ class AndroidPhoneToolBackend(
         }
         workspaceManager.writeFile(relativePath, updated)
         return "Appended to $relativePath."
+    }
+
+    override fun conversationsSearch(query: String, mode: String?, limit: Int): String {
+        val store = conversationStore ?: return "Conversation search is unavailable."
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return "Query cannot be empty."
+        val clampedLimit = limit.coerceIn(1, 25)
+        val normalizedMode = mode?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotEmpty() }
+        val modeFilter = when (normalizedMode) {
+            null, "all" -> ChatModeFilter.ALL
+            "local", "assistant", ConversationRecord.MODE_ASSISTANT_LOCAL -> ChatModeFilter.ASSISTANT
+            "projects", "ssh", "cloud", ConversationRecord.MODE_PROJECT_SSH, ConversationRecord.MODE_PROJECT_CLOUD -> ChatModeFilter.PROJECTS
+            "routine", "routines" -> ChatModeFilter.ALL
+            else -> return "Unsupported mode filter '$mode'. Use all, local, ssh, cloud, projects, or routine."
+        }
+        val rawHits = store.searchConversations(cleanQuery, modeFilter)
+        val filteredHits = when (normalizedMode) {
+            "ssh", ConversationRecord.MODE_PROJECT_SSH -> rawHits.filter {
+                it.conversation.mode == ConversationRecord.MODE_PROJECT_SSH &&
+                    !it.conversation.conversationId.startsWith("rconv_")
+            }
+            "cloud", ConversationRecord.MODE_PROJECT_CLOUD -> rawHits.filter {
+                it.conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
+            }
+            "routine", "routines" -> rawHits.filter {
+                it.conversation.conversationId.startsWith("rconv_")
+            }
+            else -> rawHits
+        }.take(clampedLimit)
+
+        if (filteredHits.isEmpty()) {
+            val scopeHint = normalizedMode?.let { " in mode '$it'" }.orEmpty()
+            return "No matching conversations for '$cleanQuery'$scopeHint."
+        }
+
+        return filteredHits.joinToString("\n") { hit ->
+            val conv = hit.conversation
+            val modeLabel = when {
+                conv.conversationId.startsWith("rconv_") -> "Routine"
+                conv.mode == ConversationRecord.MODE_PROJECT_SSH -> "SSH"
+                conv.mode == ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud"
+                else -> "Local"
+            }
+            val dateStr = conv.updatedAt.take(10).ifBlank { "unknown-date" }
+            val safeTitle = SecretRedactor.redact(conv.title.ifBlank { "Untitled" })
+                .replace('\n', ' ')
+                .trim()
+            val safeSnippet = SecretRedactor.redact(hit.snippet)
+                .replace('\n', ' ')
+                .trim()
+            "- [$modeLabel · $dateStr] $safeTitle (${conv.conversationId}): $safeSnippet"
+        }
     }
 
     override fun remindersList(includeFired: Boolean): String {
