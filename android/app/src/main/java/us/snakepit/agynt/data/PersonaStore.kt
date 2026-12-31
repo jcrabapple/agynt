@@ -220,6 +220,7 @@ object BuiltinPersonas {
             defaultThoughtLevel = "high",
             enabledToolGroups = setOf(
                 PhoneToolGroup.DEVICE_AND_NOTES,
+                PhoneToolGroup.WEB_RESEARCH,
                 PhoneToolGroup.ANDROID_INTENTS,
             ),
             promptFilePath = "personas/$SLUG_RESEARCHER.md",

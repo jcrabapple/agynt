@@ -146,6 +146,7 @@ fun formatPersonaSummary(
 
 private fun shortToolGroupName(group: PhoneToolGroup): String = when (group) {
     PhoneToolGroup.DEVICE_AND_NOTES -> "Notes"
+    PhoneToolGroup.WEB_RESEARCH -> "Web"
     PhoneToolGroup.CLIPBOARD -> "Clipboard"
     PhoneToolGroup.CALENDAR -> "Calendar"
     PhoneToolGroup.ANDROID_INTENTS -> "Actions"

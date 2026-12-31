@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import us.snakepit.agynt.service.ShareContentCategory
 import us.snakepit.agynt.service.ShareIntentParser
 
 @RunWith(AgyntRobolectricTestRunner::class)
@@ -29,6 +30,53 @@ class ShareIntentParserTest {
         assertNotNull(payload)
         assertEquals("Cool Article\n\nhttps://example.com/post", payload!!.formattedText())
         assertEquals(1, payload.uris.size)
+        assertEquals(ShareContentCategory.URL, payload.category)
+    }
+
+    @Test
+    fun classifiesUrlsStackTracesCodeAndGeneralText() {
+        assertEquals(
+            ShareContentCategory.URL,
+            ShareIntentParser.classify("https://github.com/jcrabapple/agynt/pull/42"),
+        )
+        assertEquals(
+            ShareContentCategory.URL,
+            ShareIntentParser.classify("Check this PR https://github.com/jcrabapple/agynt/pull/42", "PR #42"),
+        )
+        assertEquals(
+            ShareContentCategory.STACK_TRACE_OR_CODE,
+            ShareIntentParser.classify(
+                """
+                NullPointerException in ShareIntentParser.kt:91
+                  at dev.agynt.share.ShareIntentParser.extract(ShareIntentParser.kt:91)
+                  at dev.agynt.share.ShareActivity.onCreate(ShareActivity.kt:44)
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(
+            ShareContentCategory.STACK_TRACE_OR_CODE,
+            ShareIntentParser.classify(
+                """
+                Traceback (most recent call last):
+                  File "app.py", line 12, in <module>
+                ValueError: invalid literal
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(
+            ShareContentCategory.STACK_TRACE_OR_CODE,
+            ShareIntentParser.classify(
+                """
+                fun greet(name: String): String {
+                    return "Hello, ${'$'}name"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals(
+            ShareContentCategory.GENERAL_TEXT,
+            ShareIntentParser.classify("Remember to pick up coffee beans and review Q2 notes tomorrow."),
+        )
     }
 
     @Test

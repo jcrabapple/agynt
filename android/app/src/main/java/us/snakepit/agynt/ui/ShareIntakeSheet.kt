@@ -28,9 +28,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -63,35 +64,57 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.ShareAttachmentIngestor
+import us.snakepit.agynt.service.ShareContentCategory
 import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.service.ShareQuickPrompt
 import us.snakepit.agynt.service.SharedAttachment
 import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import java.io.File
+
+sealed interface ShareDestination {
+    val chipLabel: String
+    val sendTargetLabel: String
+    val projectId: String?
+
+    data object LocalChat : ShareDestination {
+        override val chipLabel: String = "Local Chat"
+        override val sendTargetLabel: String = "Local Chat"
+        override val projectId: String? = null
+    }
+
+    data class PinnedProject(val project: PinnedProjectRecord) : ShareDestination {
+        private val targetBadge: String
+            get() = if (project.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) "Cloud" else "SSH"
+
+        override val chipLabel: String
+            get() = "${project.label} · $targetBadge"
+
+        override val sendTargetLabel: String
+            get() = project.label
+
+        override val projectId: String
+            get() = project.projectId
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShareIntakeSheet(
     payload: PendingSharePayload,
     workspaceDir: File,
+    pinnedProjects: List<PinnedProjectRecord> = emptyList(),
     hasActiveLocalChat: Boolean,
-    onAskAgynt: (PendingSharePayload, String, Boolean) -> Unit,
+    onSend: (PendingSharePayload, String, ShareDestination, Boolean) -> Unit,
+    onQueueForLater: (PendingSharePayload) -> Unit,
     onSaveToNotes: (PendingSharePayload) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    val quickPrompts = remember(payload) { SharePromptFormatter.quickPromptsFor(payload) }
-    var selectedChipLabel by remember(payload) { mutableStateOf<String?>(quickPrompts.firstOrNull()?.label) }
-    var instruction by remember(payload) { mutableStateOf(SharePromptFormatter.defaultInstructionFor(payload)) }
-    var useCurrentChat by remember(payload, hasActiveLocalChat) { mutableStateOf(false) }
-
-    val formattedText = remember(payload) { payload.formattedText() }
-    val hasSaveableContent = formattedText.isNotBlank() || payload.attachments.isNotEmpty()
-    val hasAskableContent = hasSaveableContent
-
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -103,158 +126,363 @@ fun ShareIntakeSheet(
         containerColor = colors.stratumBase,
         shape = AgyntShapes.sheetTop,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ShareIntakeSheetContent(
+            payload = payload,
+            workspaceDir = workspaceDir,
+            pinnedProjects = pinnedProjects,
+            hasActiveLocalChat = hasActiveLocalChat,
+            showDragHandle = false,
+            onSend = onSend,
+            onQueueForLater = onQueueForLater,
+            onSaveToNotes = onSaveToNotes,
+        )
+    }
+}
+
+@Composable
+fun ShareIntakeSheetContent(
+    payload: PendingSharePayload,
+    workspaceDir: File,
+    pinnedProjects: List<PinnedProjectRecord>,
+    hasActiveLocalChat: Boolean,
+    showDragHandle: Boolean = true,
+    enabled: Boolean = true,
+    onSend: (PendingSharePayload, String, ShareDestination, Boolean) -> Unit,
+    onQueueForLater: (PendingSharePayload) -> Unit,
+    onSaveToNotes: (PendingSharePayload) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val destinations = remember(pinnedProjects) {
+        buildList<ShareDestination> {
+            add(ShareDestination.LocalChat)
+            pinnedProjects.forEach { add(ShareDestination.PinnedProject(it)) }
+        }
+    }
+    var selectedDestination by remember(payload, pinnedProjects) {
+        mutableStateOf<ShareDestination>(ShareDestination.LocalChat)
+    }
+    val quickPrompts = remember(payload) { SharePromptFormatter.quickPromptsFor(payload) }
+    var selectedChipLabel by remember(payload) { mutableStateOf<String?>(quickPrompts.firstOrNull()?.label) }
+    var instruction by remember(payload) { mutableStateOf(SharePromptFormatter.defaultInstructionFor(payload)) }
+    var useCurrentChat by remember(payload, hasActiveLocalChat) { mutableStateOf(false) }
+
+    val formattedText = remember(payload) { payload.formattedText() }
+    val hasSaveableContent = formattedText.isNotBlank() || payload.attachments.isNotEmpty()
+    val hasAskableContent = hasSaveableContent
+    val categoryBadge = remember(payload) {
+        when {
+            payload.category == ShareContentCategory.STACK_TRACE_OR_CODE -> payload.category.badgeLabel
+            payload.category == ShareContentCategory.URL -> payload.category.badgeLabel
+            payload.attachments.any { it.isImage } -> "Image"
+            payload.attachments.isNotEmpty() -> "File"
+            else -> payload.category.badgeLabel
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (showDragHandle) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 4.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(colors.inkMuted.copy(alpha = 0.35f)),
+                )
+            }
+        }
+
+        // Header row: Title + Category badge + Save note pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = "Shared to Agynt",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
-
-            if (payload.ingestionWarnings.isNotEmpty()) {
-                ShareWarningBanner(warnings = payload.ingestionWarnings)
-            }
-
-            // Attachment preview strip + clipped caption container
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.compactRow)
-                    .background(colors.stratumWell)
-                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            Spacer(Modifier.width(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (payload.attachments.isNotEmpty()) {
-                    if (payload.attachments.size == 1) {
-                        ShareAttachmentCard(
-                            attachment = payload.attachments.first(),
-                            workspaceDir = workspaceDir,
-                            modifier = Modifier.fillMaxWidth(),
+                Surface(
+                    shape = AgyntShapes.pill,
+                    color = colors.stratumWell,
+                    border = BorderStroke(1.dp, colors.hairline),
+                ) {
+                    Text(
+                        text = categoryBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+                Surface(
+                    shape = AgyntShapes.pill,
+                    color = colors.stratumWell,
+                    border = BorderStroke(1.dp, colors.hairline),
+                    modifier = Modifier
+                        .clip(AgyntShapes.pill)
+                        .clickable(
+                            enabled = enabled && hasSaveableContent,
+                            role = Role.Button,
+                        ) { onSaveToNotes(payload) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkBorder,
+                            contentDescription = null,
+                            tint = colors.inkSecondary,
+                            modifier = Modifier.size(15.dp),
                         )
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            payload.attachments.forEach { attachment ->
-                                ShareAttachmentCard(
-                                    attachment = attachment,
-                                    workspaceDir = workspaceDir,
-                                    modifier = Modifier.widthIn(min = 164.dp, max = 220.dp),
-                                )
-                            }
+                        Text(
+                            text = "Save note",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (payload.ingestionWarnings.isNotEmpty()) {
+            ShareWarningBanner(warnings = payload.ingestionWarnings)
+        }
+
+        // Attachment preview strip + clipped caption/code container
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(AgyntShapes.compactRow)
+                .background(colors.stratumWell)
+                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (payload.attachments.isNotEmpty()) {
+                if (payload.attachments.size == 1) {
+                    ShareAttachmentCard(
+                        attachment = payload.attachments.first(),
+                        workspaceDir = workspaceDir,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        payload.attachments.forEach { attachment ->
+                            ShareAttachmentCard(
+                                attachment = attachment,
+                                workspaceDir = workspaceDir,
+                                modifier = Modifier.widthIn(min = 164.dp, max = 220.dp),
+                            )
                         }
                     }
                 }
-
-                if (formattedText.isNotBlank()) {
-                    Text(
-                        text = formattedText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkSecondary,
-                        maxLines = if (payload.attachments.isNotEmpty()) 3 else 5,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else if (payload.attachments.isEmpty()) {
-                    Text(
-                        text = "No readable text or files were imported from this share.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkMuted,
-                    )
-                }
             }
 
-            // Content-aware quick-prompt chips
-            QuickPromptChipRow(
-                prompts = quickPrompts,
-                selectedLabel = selectedChipLabel,
-                onSelect = { chip ->
-                    selectedChipLabel = chip.label
-                    instruction = chip.prompt
-                },
-            )
-
-            // Multi-line instruction input (2 to 4 lines)
-            OutlinedTextField(
-                value = instruction,
-                onValueChange = { updated ->
-                    instruction = updated
-                    selectedChipLabel = quickPrompts.firstOrNull { it.prompt == updated }?.label
-                },
-                label = { Text("Instruction") },
-                singleLine = false,
-                minLines = 2,
-                maxLines = 4,
-                shape = AgyntShapes.compactRow,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // Segmented destination toggle when a local chat is open
-            if (hasActiveLocalChat) {
-                ChatDestinationToggle(
-                    useCurrentChat = useCurrentChat,
-                    onSelectCurrentChat = { useCurrentChat = it },
+            if (formattedText.isNotBlank()) {
+                val previewStyle = if (payload.category == ShareContentCategory.STACK_TRACE_OR_CODE) {
+                    AgyntTextStyles.monoCode
+                } else {
+                    MaterialTheme.typography.bodyMedium
+                }
+                Text(
+                    text = formattedText,
+                    style = previewStyle,
+                    color = colors.inkSecondary,
+                    maxLines = if (payload.attachments.isNotEmpty()) 3 else 5,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (payload.attachments.isEmpty()) {
+                Text(
+                    text = "No readable text or files were imported from this share.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkMuted,
                 )
             }
+        }
 
-            // Matching pill-shaped action buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+        // Route to destination strip (Local Chat + pinned SSH & Cloud projects)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Route to",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkSecondary,
+            )
+            DestinationChipRow(
+                destinations = destinations,
+                selected = selectedDestination,
+                onSelect = { selectedDestination = it },
+            )
+        }
+
+        // Content-aware contextual quick-prompt chips
+        QuickPromptChipRow(
+            prompts = quickPrompts,
+            selectedLabel = selectedChipLabel,
+            onSelect = { chip ->
+                selectedChipLabel = chip.label
+                instruction = chip.prompt
+            },
+        )
+
+        // Instruction input
+        OutlinedTextField(
+            value = instruction,
+            onValueChange = { updated ->
+                instruction = updated
+                selectedChipLabel = quickPrompts.firstOrNull { it.prompt == updated }?.label
+            },
+            label = { Text("Instruction") },
+            singleLine = false,
+            minLines = 1,
+            maxLines = 3,
+            shape = AgyntShapes.compactRow,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        // Segmented destination toggle when Local Chat is selected and a local chat is open
+        if (selectedDestination is ShareDestination.LocalChat && hasActiveLocalChat) {
+            ChatDestinationToggle(
+                useCurrentChat = useCurrentChat,
+                onSelectCurrentChat = { useCurrentChat = it },
+            )
+        }
+
+        // Bottom pill action buttons: Queue for Later + Send to <target>
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedButton(
+                onClick = { onQueueForLater(payload) },
+                enabled = enabled && hasSaveableContent,
+                shape = AgyntShapes.pill,
+                border = BorderStroke(1.dp, colors.hairlineStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.stratumWell,
+                    contentColor = colors.inkPrimary,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
             ) {
-                OutlinedButton(
-                    onClick = { onSaveToNotes(payload) },
-                    enabled = hasSaveableContent,
-                    shape = AgyntShapes.pill,
-                    border = BorderStroke(1.dp, colors.hairlineStrong),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = colors.inkPrimary,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BookmarkAdd,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                Icon(
+                    imageVector = Icons.Rounded.Inbox,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Queue for Later", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Button(
+                onClick = {
+                    onSend(
+                        payload,
+                        instruction,
+                        selectedDestination,
+                        selectedDestination is ShareDestination.LocalChat && useCurrentChat && hasActiveLocalChat,
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Save to Notes", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Button(
-                    onClick = { onAskAgynt(payload, instruction, useCurrentChat && hasActiveLocalChat) },
-                    enabled = hasAskableContent,
+                },
+                enabled = enabled && hasAskableContent,
+                shape = AgyntShapes.pill,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalSky,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Text(
+                    text = "Send to ${selectedDestination.sendTargetLabel}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+    }
+}
+
+@Composable
+private fun DestinationChipRow(
+    destinations: List<ShareDestination>,
+    selected: ShareDestination,
+    onSelect: (ShareDestination) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        destinations.forEach { destination ->
+            val isSelected = destination == selected
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clickable(role = Role.RadioButton) { onSelect(destination) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
                     shape = AgyntShapes.pill,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalSky,
-                        contentColor = colors.inkInverse,
+                    color = if (isSelected) colors.signalSkyDim else colors.stratumWell,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isSelected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
                     ),
+                    modifier = Modifier.heightIn(min = 34.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Ask Agynt", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = destination.chipLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) colors.signalSky else colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
-
-            Spacer(Modifier.height(8.dp))
         }
     }
 }
