@@ -4,8 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -88,6 +90,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.rounded.Mic
@@ -1412,6 +1415,9 @@ internal fun ChatConsoleScreenContent(
                                         is TimelineItem.AssistantMessage -> {
                                             val isItemStreaming = isStreaming && item.id == lastAssistantId
                                             val isItemSpeaking = voiceState.speakingMessageId == item.id
+                                            val citations = remember(sessionState.items, item.id) {
+                                                WebCitationExtractor.extractTurnCitations(sessionState.items, item.id)
+                                            }
                                             Column(modifier = Modifier.fillMaxWidth()) {
                                                 Box(
                                                     modifier = Modifier
@@ -1426,6 +1432,12 @@ internal fun ChatConsoleScreenContent(
                                                         ),
                                                 ) {
                                                     MarkdownContent(item.text)
+                                                }
+                                                if (citations.isNotEmpty()) {
+                                                    WebCitationSourcesRow(
+                                                        citations = citations,
+                                                        onOpenUrl = { url -> openCitationInCustomTab(context, url) },
+                                                    )
                                                 }
                                                 if (!isItemStreaming) {
                                                     AssistantMessageActionRow(
@@ -1501,7 +1513,7 @@ internal fun ChatConsoleScreenContent(
                                                         )
                                                     }
                                                 },
-                                                label = "${item.title} · $statusDisplay",
+                                                label = "${WebCitationExtractor.formatWebToolTitle(item.title)} · $statusDisplay",
                                                 body = item.detail.ifBlank { "kind: ${item.kind}" },
                                                 mono = true,
                                                 highlightTerms = activeHighlightTerms,
@@ -2450,6 +2462,75 @@ private sealed interface PendingTruncateAction {
         val messageId: String,
         override val truncatedCount: Int,
     ) : PendingTruncateAction
+}
+
+@Composable
+internal fun WebCitationSourcesRow(
+    citations: List<WebCitation>,
+    onOpenUrl: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "Sources",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.inkSecondary,
+        )
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(citations, key = { it.url }) { citation ->
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 38.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(colors.stratumRaised)
+                        .border(1.dp, colors.controlOutline, AgyntShapes.pill)
+                        .clickable { onOpenUrl(citation.url) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = citation.displayLabel(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun openCitationInCustomTab(context: Context, url: String) {
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+    val launched = runCatching {
+        CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+            .launchUrl(context, uri)
+        true
+    }.getOrDefault(false)
+    if (!launched) {
+        runCatching {
+            val fallback = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(fallback)
+        }
+    }
 }
 
 @Composable
