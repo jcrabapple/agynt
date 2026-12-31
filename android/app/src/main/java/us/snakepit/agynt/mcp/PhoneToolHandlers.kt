@@ -45,6 +45,7 @@ interface PhoneToolBackend {
     fun remindersList(includeFired: Boolean): String
     fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String
     fun shareInboxList(limit: Int): String
+    fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String = shareInboxList(limit)
     fun clipboardRead(): String
     fun clipboardWrite(text: String): String
     fun calendarListEvents(daysAhead: Int): String
@@ -80,6 +81,10 @@ interface PhoneToolBackend {
     fun screenType(nodeId: String, text: String): String
     fun screenScroll(direction: ScrollDirection): String
     fun appLaunch(packageName: String): String
+    fun webSearch(query: String, maxResults: Int = WebResearchEngine.DEFAULT_MAX_RESULTS): String =
+        throw UnsupportedOperationException("webSearch not implemented")
+    fun webFetch(url: String, maxChars: Int = WebResearchEngine.MAX_FETCH_CHARS): String =
+        throw UnsupportedOperationException("webFetch not implemented")
 }
 
 class PhoneToolRegistry(
@@ -147,6 +152,30 @@ class PhoneToolRegistry(
             description = "List recent items shared into Agynt from other Android apps.",
             inputSchema = objectSchema(
                 "limit" to buildJsonObject { put("type", "integer"); put("description", "Max items (default 10)") },
+                "unconsumed_only" to buildJsonObject { put("type", "boolean"); put("description", "Return only unconsumed queued shares (default false)") },
+            ),
+        ),
+        // Tier 1: Web Search & Fetch (read-only)
+        PhoneToolDefinition(
+            name = "web_search",
+            group = PhoneToolGroup.WEB_RESEARCH,
+            isTier2 = false,
+            description = "Search the public web and return ranked results with titles, URLs, and snippets. Uses the configured search provider with automatic keyless fallback.",
+            inputSchema = objectSchema(
+                "query" to stringProp("Search query"),
+                "max_results" to buildJsonObject { put("type", "integer"); put("description", "Max results to return (default 5, max 10)") },
+                required = listOf("query"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "web_fetch",
+            group = PhoneToolGroup.WEB_RESEARCH,
+            isTier2 = false,
+            description = "Fetch a public http:// or https:// web page and extract clean readable text (blocks private/local IPs and binary content, max 16,000 characters).",
+            inputSchema = objectSchema(
+                "url" to stringProp("Public http:// or https:// URL to fetch"),
+                "max_chars" to buildJsonObject { put("type", "integer"); put("description", "Maximum characters to return (default 16000, max 16000)") },
+                required = listOf("url"),
             ),
         ),
         // Clipboard
@@ -405,7 +434,20 @@ class PhoneToolRegistry(
                 }
                 "share_inbox_list" -> {
                     val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 10
-                    PhoneToolResult(backend.shareInboxList(limit))
+                    val unconsumedOnly = args["unconsumed_only"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                    PhoneToolResult(backend.shareInboxList(limit, unconsumedOnly))
+                }
+                "web_search" -> {
+                    val query = args.reqString("query")
+                    val maxResults = (args["max_results"]?.jsonPrimitive?.intOrNull ?: WebResearchEngine.DEFAULT_MAX_RESULTS)
+                        .coerceIn(1, WebResearchEngine.MAX_SEARCH_RESULTS)
+                    PhoneToolResult(backend.webSearch(query, maxResults))
+                }
+                "web_fetch" -> {
+                    val url = args.reqString("url").trim()
+                    val maxChars = (args["max_chars"]?.jsonPrimitive?.intOrNull ?: WebResearchEngine.MAX_FETCH_CHARS)
+                        .coerceIn(WebResearchEngine.MIN_FETCH_CHARS, WebResearchEngine.MAX_FETCH_CHARS)
+                    PhoneToolResult(backend.webFetch(url, maxChars))
                 }
                 "clipboard_read" -> PhoneToolResult(backend.clipboardRead())
                 "clipboard_write" -> {
@@ -764,6 +806,8 @@ class PhoneToolRegistry(
             "reminders_list" -> "Read reminders"
             "reminders_create" -> "Create reminder"
             "share_inbox_list" -> "Read shared items"
+            "web_search" -> "Web Search"
+            "web_fetch" -> "Web Fetch"
             "clipboard_read" -> "Read clipboard"
             "clipboard_write" -> "Copy to clipboard"
             "calendar_list_events" -> "Read calendar events"

@@ -63,9 +63,10 @@ class RoutineReceiver : BroadcastReceiver() {
                     summary = summary,
                     conversationId = null,
                 )
+                val itemId = "routine_fgs_${UUID.randomUUID().toString().take(8)}"
                 app.routineStore.addInboxItem(
                     InboxItemRecord(
-                        itemId = "routine_fgs_${UUID.randomUUID().toString().take(8)}",
+                        itemId = itemId,
                         source = InboxItemRecord.SOURCE_ROUTINE,
                         title = "$title blocked in background",
                         summaryMarkdown = summary,
@@ -74,14 +75,17 @@ class RoutineReceiver : BroadcastReceiver() {
                         createdAt = ConversationStore.nowIso(),
                     ),
                 )
+                val notifId = AgyntNotifications.routineFailureNotificationId(routineId)
                 AgyntNotifications.safeNotify(
                     context = app,
-                    id = AgyntNotifications.routineFailureNotificationId(routineId),
+                    id = notifId,
                     notification = AgyntNotifications.buildInboxNotification(
                         context = app,
                         title = "$title blocked in background",
                         body = summary,
                         conversationId = null,
+                        itemId = itemId,
+                        notificationId = notifId,
                     ),
                 )
                 AgyntWidgets.refreshAll(app)

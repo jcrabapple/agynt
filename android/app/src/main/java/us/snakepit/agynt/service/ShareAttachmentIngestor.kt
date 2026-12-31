@@ -545,6 +545,37 @@ class ShareAttachmentIngestor(
 object SharePromptFormatter {
 
     fun quickPromptsFor(payload: PendingSharePayload): List<ShareQuickPrompt> {
+        when (payload.category) {
+            ShareContentCategory.STACK_TRACE_OR_CODE -> return listOf(
+                ShareQuickPrompt(
+                    label = "Debug trace",
+                    prompt = "Find the root cause of this stack trace and suggest a fix.",
+                ),
+                ShareQuickPrompt(
+                    label = "Explain root cause",
+                    prompt = "Explain the root cause of this error in simple terms.",
+                ),
+                ShareQuickPrompt(
+                    label = "Summarize",
+                    prompt = "Summarize this stack trace and affected components.",
+                ),
+            )
+            ShareContentCategory.URL -> return listOf(
+                ShareQuickPrompt(
+                    label = "Review link",
+                    prompt = "Review this link and pull out the key technical takeaways.",
+                ),
+                ShareQuickPrompt(
+                    label = "Summarize",
+                    prompt = "Summarize the main points from this link.",
+                ),
+                ShareQuickPrompt(
+                    label = "Extract action items",
+                    prompt = "Extract any action items or follow-ups from this link.",
+                ),
+            )
+            ShareContentCategory.GENERAL_TEXT -> Unit
+        }
         val hasImages = payload.attachments.any { it.isImage }
         val hasDocs = payload.attachments.any { !it.isImage }
         return when {

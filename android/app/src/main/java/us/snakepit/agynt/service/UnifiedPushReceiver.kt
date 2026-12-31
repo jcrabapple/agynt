@@ -81,9 +81,10 @@ class UnifiedPushReceiver : BroadcastReceiver() {
                     if (!markSeenIfNew(app, parsed)) {
                         return@goAsyncOn
                     }
+                    val itemId = "up_${UUID.randomUUID().toString().take(10)}"
                     app.routineStore.addInboxItem(
                         InboxItemRecord(
-                            itemId = "up_${UUID.randomUUID().toString().take(10)}",
+                            itemId = itemId,
                             source = InboxItemRecord.SOURCE_PUSH_HOOK,
                             title = parsed.title,
                             summaryMarkdown = parsed.message,
@@ -93,14 +94,17 @@ class UnifiedPushReceiver : BroadcastReceiver() {
                         ),
                     )
                     val notifKey = parsed.messageId ?: "${parsed.title}\u0000${parsed.message}"
+                    val notifId = AgyntNotifications.unifiedPushNotificationId(notifKey)
                     AgyntNotifications.safeNotify(
                         context = app,
-                        id = AgyntNotifications.unifiedPushNotificationId(notifKey),
+                        id = notifId,
                         notification = AgyntNotifications.buildInboxNotification(
                             context = app,
                             title = parsed.title,
                             body = parsed.message.take(400),
                             conversationId = null,
+                            itemId = itemId,
+                            notificationId = notifId,
                         ),
                     )
                     AgyntWidgets.refreshAll(app)
