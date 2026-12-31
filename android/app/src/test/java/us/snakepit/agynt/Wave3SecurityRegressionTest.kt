@@ -127,12 +127,21 @@ class Wave3SecurityRegressionTest {
         app.runtimeManager.prootRunner = { _, _, _ ->
             personaGroupsDuringRoutine = app.activePersonaToolGroups
 
-            // Read mcp_config.json that RoutineRunnerService just wrote for the routine's agy process
-            val cfgFile = File(app.runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
-            val cfgObj = json.parseToJsonElement(cfgFile.readText()).jsonObject["mcpServers"]!!.jsonObject
+            // Read the isolated per-run mcp_config.json bind-mounted for the routine's agy process
+            val isolatedCfgFile = app.runtimeManager.lastOneShotBindMounts
+                .firstOrNull { it.second == us.snakepit.agynt.runtime.AgyCliContract.GUEST_MCP_CONFIG_FILE }
+                ?.first
+                ?: error("Expected isolated mcp_config.json bind mount for routine run")
+            val cfgObj = json.parseToJsonElement(isolatedCfgFile.readText()).jsonObject["mcpServers"]!!.jsonObject
             val agyntEntry = cfgObj["agynt-android"]!!.jsonObject
             val routineUrl = agyntEntry["serverUrl"]!!.jsonPrimitive.content
             val routineAuth = agyntEntry["headers"]!!.jsonObject["Authorization"]!!.jsonPrimitive.content
+
+            // Shared mcp_config.json must NOT be overwritten while the background routine runs
+            val sharedCfg = json.parseToJsonElement(
+                File(app.runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json").readText(),
+            ).jsonObject["mcpServers"]!!.jsonObject["agynt-android"]!!.jsonObject
+            assertEquals(app.mcpServer.serverUrl, sharedCfg["serverUrl"]!!.jsonPrimitive.content)
 
             fun fetchTools(url: String, authHeader: String): Set<String> {
                 val payload = """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"""

@@ -15,6 +15,7 @@ data class ProotLaunchConfig(
     val guestCwd: String = AgyCliContract.GUEST_WORKSPACE,
     val disableSeccomp: Boolean = true,
     val extraGuestEnv: Map<String, String> = emptyMap(),
+    val extraBindMounts: List<Pair<File, String>> = emptyList(),
 )
 
 /**
@@ -38,14 +39,22 @@ object ProotCommandBuilder {
             "-b", "/proc",
             "-b", "${paths.homeDir.absolutePath}:${AgyCliContract.GUEST_HOME}",
             "-b", "${paths.tmpDir.absolutePath}:/tmp",
-            "-w", config.guestCwd,
-            "/usr/bin/env",
-            "-i",
-            "HOME=${AgyCliContract.GUEST_HOME}",
-            "PATH=${AgyCliContract.GUEST_PATH}",
-            "LANG=C.UTF-8",
-            "TERM=xterm-256color",
-            "TMPDIR=/tmp",
+        )
+        for ((hostFile, guestPath) in config.extraBindMounts) {
+            args.add("-b")
+            args.add("${hostFile.absolutePath}:$guestPath")
+        }
+        args.addAll(
+            listOf(
+                "-w", config.guestCwd,
+                "/usr/bin/env",
+                "-i",
+                "HOME=${AgyCliContract.GUEST_HOME}",
+                "PATH=${AgyCliContract.GUEST_PATH}",
+                "LANG=C.UTF-8",
+                "TERM=xterm-256color",
+                "TMPDIR=/tmp",
+            ),
         )
         for ((k, v) in config.extraGuestEnv) {
             args.add("$k=$v")

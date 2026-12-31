@@ -28,6 +28,7 @@ import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.runtime.SecretRedactor
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -42,6 +43,7 @@ class LocalProotAcpTransport(
     private val agentName: String? = AgyCliContract.GUEST_AGENT_NAME,
     private val guestCwd: String = AgyCliContract.GUEST_WORKSPACE,
     private val onBeforeConnect: (() -> Unit)? = null,
+    private val mcpConfigFileProvider: (() -> File?)? = null,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : AcpTransport {
 
@@ -75,6 +77,9 @@ class LocalProotAcpTransport(
     @Volatile
     private var closing = false
 
+    @Volatile
+    private var isolatedMcpConfigFile: File? = null
+
     private fun ensureScope(): CoroutineScope = synchronized(scopeLock) {
         val current = scope
         if (current != null && current.isActive) return current
@@ -104,6 +109,9 @@ class LocalProotAcpTransport(
         try {
             runtimeManager.syncResolvConf()
             onBeforeConnect?.invoke()
+            isolatedMcpConfigFile?.let { runCatching { it.delete() } }
+            val sessionMcpConfig = mcpConfigFileProvider?.invoke()
+            isolatedMcpConfigFile = sessionMcpConfig
             val guestCmd = buildList {
                 add(AgyCliContract.GUEST_AGY_BIN)
                 add("acp")
@@ -113,12 +121,18 @@ class LocalProotAcpTransport(
                     add(agentName)
                 }
             }
+            val bindMounts = if (sessionMcpConfig != null) {
+                listOf(sessionMcpConfig to AgyCliContract.GUEST_MCP_CONFIG_FILE)
+            } else {
+                emptyList()
+            }
             val pb = ProotCommandBuilder.createProcessBuilder(
                 paths = runtimeManager.paths,
                 config = ProotLaunchConfig(
                     guestCommand = guestCmd,
                     guestCwd = guestCwd,
                     disableSeccomp = runtimeManager.disableSeccomp,
+                    extraBindMounts = bindMounts,
                 ),
             )
             val proc = pb.start()
@@ -140,6 +154,8 @@ class LocalProotAcpTransport(
             runCatching { process?.destroyForcibly() }
             stdinWriter = null
             process = null
+            runCatching { isolatedMcpConfigFile?.delete() }
+            isolatedMcpConfigFile = null
             if (t is CancellationException) throw t
             val msg = SecretRedactor.redact(t.message ?: t::class.java.simpleName)
             _state.value = TransportState.Error(msg)
@@ -188,6 +204,8 @@ class LocalProotAcpTransport(
         stderrJob?.cancel()
         stdoutJob = null
         stderrJob = null
+        runCatching { isolatedMcpConfigFile?.delete() }
+        isolatedMcpConfigFile = null
         cancelScope()
         _state.value = TransportState.Disconnected
     }

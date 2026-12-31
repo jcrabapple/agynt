@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
@@ -66,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,7 +78,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.R
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.PersonaToolScope
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
@@ -100,6 +107,7 @@ data class RoutineDraft(
     val schedule: String,
     val targetMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
     val projectId: String? = null,
+    val personaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
@@ -150,7 +158,7 @@ internal fun validateRoutineDraft(
         RoutineSchedule.validate(builtSchedule)
     }
     val targetError = if (targetProjectMissing) {
-        "Select an available remote SSH project or Local Assistant."
+        "Select an available SSH/Cloud project or Local Assistant."
     } else {
         null
     }
@@ -194,11 +202,17 @@ fun RoutineEditorSheet(
     onSave: (RoutineDraft) -> Unit,
     isSaving: Boolean = false,
     externalError: String? = null,
+    personas: List<PersonaRecord> = emptyList(),
+    externalMcpServers: List<McpServerRecord> = emptyList(),
+    onEditPersona: ((PersonaRecord) -> Unit)? = null,
 ) {
     val colors = AgyntTheme.colors
     val draftKey = editingRoutine?.routineId ?: "__new__"
     val sshProjects = remember(pinnedProjects) {
         pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH }
+    }
+    val cloudProjects = remember(pinnedProjects) {
+        pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT }
     }
     val initialSpec = remember(editingRoutine) {
         editingRoutine?.cronOrSchedule?.let { RoutineSchedule.parseOrNull(it) }
@@ -247,6 +261,9 @@ fun RoutineEditorSheet(
         editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL
     }
     val initialProjectId = remember(editingRoutine) { editingRoutine?.projectId }
+    val initialPersonaSlug = remember(editingRoutine) {
+        editingRoutine?.personaSlug?.takeIf { it.isNotBlank() } ?: BuiltinPersonas.SLUG_AGYNT
+    }
     val initialRequireWifi = remember(editingRoutine) { editingRoutine?.requireWifi ?: false }
     val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
     val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
@@ -270,6 +287,7 @@ fun RoutineEditorSheet(
     var intervalHours by rememberSaveable(draftKey) { mutableIntStateOf(initialIntervalHours) }
     var targetMode by rememberSaveable(draftKey) { mutableStateOf(initialTargetMode) }
     var selectedProjectId by rememberSaveable(draftKey) { mutableStateOf(initialProjectId) }
+    var selectedPersonaSlug by rememberSaveable(draftKey) { mutableStateOf(initialPersonaSlug) }
     var requireWifi by rememberSaveable(draftKey) { mutableStateOf(initialRequireWifi) }
     var requireCharging by rememberSaveable(draftKey) { mutableStateOf(initialRequireCharging) }
     var silentUnlessNotable by rememberSaveable(draftKey) { mutableStateOf(initialSilentUnlessNotable) }
@@ -289,6 +307,7 @@ fun RoutineEditorSheet(
         intervalHours != initialIntervalHours ||
         targetMode != initialTargetMode ||
         selectedProjectId != initialProjectId ||
+        selectedPersonaSlug != initialPersonaSlug ||
         requireWifi != initialRequireWifi ||
         requireCharging != initialRequireCharging ||
         silentUnlessNotable != initialSilentUnlessNotable ||
@@ -321,8 +340,11 @@ fun RoutineEditorSheet(
                 RoutineSchedule.toScheduleString(RoutineScheduleSpec.EveryHours(intervalHours))
         }
     }
-    val targetProjectMissing = targetMode == ConversationRecord.MODE_PROJECT_SSH &&
-        sshProjects.none { it.projectId == selectedProjectId }
+    val targetProjectMissing = when (targetMode) {
+        ConversationRecord.MODE_PROJECT_SSH -> sshProjects.none { it.projectId == selectedProjectId }
+        ConversationRecord.MODE_PROJECT_CLOUD -> cloudProjects.none { it.projectId == selectedProjectId }
+        else -> false
+    }
     val validation = remember(title, prompt, builtSchedule, targetProjectMissing) {
         validateRoutineDraft(
             title = title,
@@ -478,6 +500,79 @@ fun RoutineEditorSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                // Persona selector section
+                if (personas.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Persona",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            personas.forEach { persona ->
+                                val isSelected = persona.slug == selectedPersonaSlug
+                                val visual = personaVisualStyle(persona.iconKey, colors)
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = 58.dp)
+                                        .clip(AgyntShapes.compactRow)
+                                        .background(if (isSelected) colors.signalSkyDim else colors.stratumRaised)
+                                        .border(
+                                            width = if (isSelected) 1.5.dp else 1.dp,
+                                            color = if (isSelected) colors.signalSky else colors.hairline,
+                                            shape = AgyntShapes.compactRow,
+                                        )
+                                        .selectable(
+                                            selected = isSelected,
+                                            role = Role.RadioButton,
+                                            onClick = { selectedPersonaSlug = persona.slug },
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(visual.badgeBg),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = visual.icon,
+                                            contentDescription = null,
+                                            tint = visual.iconTint,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            text = persona.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (isSelected) colors.signalSky else colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = persona.description.ifBlank { "@${persona.slug}" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Schedule section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
@@ -628,10 +723,11 @@ fun RoutineEditorSheet(
                         color = colors.inkSecondary,
                         modifier = Modifier.semantics { heading() },
                     )
-                    val targetEntries = remember(sshProjects) {
+                    val targetEntries = remember(sshProjects, cloudProjects) {
                         buildList<PinnedProjectRecord?> {
                             add(null) // Local Assistant
                             addAll(sshProjects)
+                            addAll(cloudProjects)
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -642,31 +738,53 @@ fun RoutineEditorSheet(
                             ) {
                                 rowItems.forEach { project ->
                                     val isLocal = project == null
-                                    val isSelected = if (isLocal) {
-                                        targetMode == ConversationRecord.MODE_ASSISTANT_LOCAL
-                                    } else {
-                                        targetMode == ConversationRecord.MODE_PROJECT_SSH &&
+                                    val isCloud = project?.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
+                                    val isSelected = when {
+                                        isLocal -> targetMode == ConversationRecord.MODE_ASSISTANT_LOCAL
+                                        isCloud -> targetMode == ConversationRecord.MODE_PROJECT_CLOUD &&
+                                            selectedProjectId == project.projectId
+                                        else -> targetMode == ConversationRecord.MODE_PROJECT_SSH &&
                                             selectedProjectId == project.projectId
                                     }
+                                    val cardTitle = when {
+                                        isLocal -> "Local Assistant"
+                                        isCloud -> "Cloud Agent · ${project.label}"
+                                        else -> "Remote SSH · ${project.label}"
+                                    }
+                                    val cardSubtitle = when {
+                                        isLocal -> "On-device"
+                                        isCloud -> "Cloud repository · ${project.workspacePath}"
+                                        else -> project.workspacePath
+                                    }
+                                    val cardIcon = when {
+                                        isLocal -> Icons.Rounded.Smartphone
+                                        isCloud -> Icons.Rounded.Cloud
+                                        else -> Icons.Rounded.Terminal
+                                    }
                                     RoutineTargetCard(
-                                        title = if (isLocal) "Local Assistant" else "Remote SSH · ${project.label}",
-                                        subtitle = if (isLocal) "On-device" else project.workspacePath,
-                                        isLocal = isLocal,
+                                        title = cardTitle,
+                                        subtitle = cardSubtitle,
+                                        icon = cardIcon,
+                                        useMonoSubtitle = !isLocal && !isCloud,
                                         selected = isSelected,
                                         onClick = {
-                                            if (isLocal) {
-                                                targetMode = ConversationRecord.MODE_ASSISTANT_LOCAL
-                                                selectedProjectId = null
-                                            } else {
-                                                targetMode = ConversationRecord.MODE_PROJECT_SSH
-                                                selectedProjectId = project.projectId
+                                            when {
+                                                isLocal -> {
+                                                    targetMode = ConversationRecord.MODE_ASSISTANT_LOCAL
+                                                    selectedProjectId = null
+                                                }
+                                                isCloud -> {
+                                                    targetMode = ConversationRecord.MODE_PROJECT_CLOUD
+                                                    selectedProjectId = project.projectId
+                                                }
+                                                else -> {
+                                                    targetMode = ConversationRecord.MODE_PROJECT_SSH
+                                                    selectedProjectId = project.projectId
+                                                }
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
-                                }
-                                if (rowItems.size == 1) {
-                                    Spacer(Modifier.weight(1f))
                                 }
                             }
                         }
@@ -677,19 +795,91 @@ fun RoutineEditorSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
-                    }
-                    if (targetProjectMissing) {
+                    } else if (targetMode == ConversationRecord.MODE_PROJECT_CLOUD && !targetProjectMissing) {
                         Text(
-                            text = "Previously selected SSH project is no longer pinned. Pick a target above.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.signalCrimson,
-                        )
-                    } else if (sshProjects.isEmpty()) {
-                        Text(
-                            text = "Pin a remote SSH repository in the Projects tab to run routines remotely.",
+                            text = "Runs via Cloud Agent using the selected persona's instructions and effort.",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
+                    }
+                    if (targetProjectMissing) {
+                        Text(
+                            text = "Previously selected project is no longer pinned. Pick a target above.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                        )
+                    } else if (sshProjects.isEmpty() && cloudProjects.isEmpty()) {
+                        Text(
+                            text = "Pin a remote SSH or Cloud repository in the Projects tab to run routines remotely.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
+
+                // Read-only mounted external MCP servers summary strip
+                val selectedPersona = remember(personas, selectedPersonaSlug) {
+                    personas.firstOrNull { it.slug == selectedPersonaSlug }
+                }
+                if (selectedPersona != null || externalMcpServers.isNotEmpty()) {
+                    val globalEnabledCount = remember(externalMcpServers) {
+                        externalMcpServers.count { it.enabled }
+                    }
+                    val mountedServers = remember(externalMcpServers, selectedPersona) {
+                        PersonaToolScope.effectiveMcpServers(
+                            globalServers = externalMcpServers,
+                            allowedServerIds = selectedPersona?.allowedMcpServerIds ?: emptySet(),
+                        )
+                    }
+                    val personaLabel = selectedPersona?.displayName ?: selectedPersonaSlug
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Mounted external MCP servers",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "${mountedServers.size} of $globalEnabledCount global servers mounted for $personaLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                            )
+                            if (mountedServers.isNotEmpty()) {
+                                Text(
+                                    text = mountedServers.joinToString(", ") { it.name },
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.signalSky,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (selectedPersona != null && onEditPersona != null) {
+                            TextButton(
+                                onClick = { onEditPersona(selectedPersona) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    text = "Edit persona",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalSky,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -847,11 +1037,15 @@ fun RoutineEditorSheet(
                                     prompt = prompt.trim(),
                                     schedule = finalSchedule,
                                     targetMode = targetMode,
-                                    projectId = if (targetMode == ConversationRecord.MODE_PROJECT_SSH) {
+                                    projectId = if (
+                                        targetMode == ConversationRecord.MODE_PROJECT_SSH ||
+                                        targetMode == ConversationRecord.MODE_PROJECT_CLOUD
+                                    ) {
                                         selectedProjectId
                                     } else {
                                         null
                                     },
+                                    personaSlug = selectedPersonaSlug,
                                     requireWifi = requireWifi,
                                     requireCharging = requireCharging,
                                     silentUnlessNotable = silentUnlessNotable,
@@ -975,7 +1169,8 @@ internal fun RoutineWeekdaySelectorRow(
 private fun RoutineTargetCard(
     title: String,
     subtitle: String,
-    isLocal: Boolean,
+    icon: ImageVector,
+    useMonoSubtitle: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1004,7 +1199,7 @@ private fun RoutineTargetCard(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
-                imageVector = if (isLocal) Icons.Rounded.Smartphone else Icons.Rounded.Terminal,
+                imageVector = icon,
                 contentDescription = null,
                 tint = if (selected) colors.signalSky else colors.inkSecondary,
                 modifier = Modifier.size(16.dp),
@@ -1021,7 +1216,7 @@ private fun RoutineTargetCard(
         Spacer(Modifier.height(2.dp))
         Text(
             text = subtitle,
-            style = if (isLocal) MaterialTheme.typography.labelSmall else AgyntTextStyles.monoMicro,
+            style = if (useMonoSubtitle) AgyntTextStyles.monoMicro else MaterialTheme.typography.labelSmall,
             color = colors.inkSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

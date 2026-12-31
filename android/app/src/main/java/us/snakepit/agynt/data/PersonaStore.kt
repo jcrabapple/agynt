@@ -23,6 +23,7 @@ data class PersonaRecord(
     val defaultModelId: String? = null,
     val defaultThoughtLevel: String? = null,
     val enabledToolGroups: Set<PhoneToolGroup> = PhoneToolGroup.entries.toSet(),
+    val allowedMcpServerIds: Set<String> = emptySet(),
     val promptFilePath: String = "personas/$slug.md",
     val isBuiltin: Boolean = false,
     val updatedAt: String = "",
@@ -122,6 +123,32 @@ object PersonaToolScope {
         return arr.mapNotNull { elem ->
             val key = elem.jsonPrimitive.contentOrNull
             PhoneToolGroup.entries.firstOrNull { it.storageKey == key }
+        }.toSet()
+    }
+
+    /**
+     * Pure-JVM external MCP server scoping: a persona can only narrow (never expand)
+     * globally enabled servers in [McpServerStore].
+     */
+    fun effectiveMcpServers(
+        globalServers: List<McpServerRecord>,
+        allowedServerIds: Set<String>?,
+    ): List<McpServerRecord> {
+        val globallyEnabled = globalServers.filter { it.enabled }
+        if (allowedServerIds == null) return globallyEnabled
+        return globallyEnabled.filter { it.serverId in allowedServerIds }
+    }
+
+    fun encodeMcpServerIds(serverIds: Set<String>): String {
+        val ordered = serverIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        return JsonArray(ordered.map { JsonPrimitive(it) }).toString()
+    }
+
+    fun decodeMcpServerIds(rawJson: String?, json: Json = SharedClients.json): Set<String> {
+        if (rawJson.isNullOrBlank()) return emptySet()
+        val arr = runCatching { json.parseToJsonElement(rawJson).jsonArray }.getOrNull() ?: return emptySet()
+        return arr.mapNotNull { elem ->
+            elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         }.toSet()
     }
 }
@@ -401,6 +428,7 @@ class PersonaStore(
         put("default_model_id", defaultModelId)
         put("default_thought_level", defaultThoughtLevel)
         put("enabled_tool_groups_json", PersonaToolScope.encodeToolGroups(enabledToolGroups))
+        put("allowed_mcp_server_ids_json", PersonaToolScope.encodeMcpServerIds(allowedMcpServerIds))
         put("prompt_file_path", promptFilePath)
         put("is_builtin", if (isBuiltin) 1 else 0)
         put("updated_at", updatedAt)
@@ -417,6 +445,12 @@ class PersonaStore(
         defaultThoughtLevel = getStringOrNull("default_thought_level"),
         enabledToolGroups = PersonaToolScope.decodeToolGroups(
             getString(getColumnIndexOrThrow("enabled_tool_groups_json")),
+            json,
+        ),
+        allowedMcpServerIds = PersonaToolScope.decodeMcpServerIds(
+            getColumnIndex("allowed_mcp_server_ids_json").takeIf { it >= 0 }?.let { idx ->
+                if (isNull(idx)) null else getString(idx)
+            },
             json,
         ),
         promptFilePath = getString(getColumnIndexOrThrow("prompt_file_path")),

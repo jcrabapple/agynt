@@ -364,7 +364,7 @@ fun MindScreen(
     onUndoPendingDeletion: (String) -> Unit = {},
     onClearPendingUndo: (String) -> Unit = {},
     onReadPersonaInstructions: suspend (String) -> String = { "" },
-    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean, Set<String>) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     onDuplicatePersona: (String) -> Unit = {},
     onDeletePersona: (String) -> Unit = {},
     onStartChatWithPersona: (String) -> Unit = {},
@@ -3494,6 +3494,16 @@ fun MindScreen(
             pinnedProjects = pinnedProjects,
             isSaving = isSavingRoutine,
             externalError = sheetInlineError,
+            personas = personas,
+            externalMcpServers = mcpServers,
+            onEditPersona = { persona ->
+                openPersonaJob?.cancel()
+                openPersonaJob = scope.launch {
+                    editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                    sheetInlineError = null
+                    editingPersonaId = persona.personaId
+                }
+            },
             onDismiss = {
                 if (!isSavingRoutine) {
                     showRoutineEditorSheet = false
@@ -3538,11 +3548,12 @@ fun MindScreen(
             editingPersona = null,
             initialInstructions = "",
             globalEnabledGroups = enabledToolGroups,
+            externalMcpServers = mcpServers,
             onDismiss = {
                 showCreatePersonaDialog = false
                 sheetInlineError = null
             },
-            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions, allowedMcpIds ->
                 sheetInlineError = null
                 pendingMindSaveName = PendingMindSave.PERSONA_CREATE.name
                 onSavePersona(
@@ -3556,6 +3567,7 @@ fun MindScreen(
                     toolGroups,
                     instructions,
                     false,
+                    allowedMcpIds,
                 )
             },
         )
@@ -3566,11 +3578,12 @@ fun MindScreen(
             editingPersona = target,
             initialInstructions = editingPersonaInstructions,
             globalEnabledGroups = enabledToolGroups,
+            externalMcpServers = mcpServers,
             onDismiss = {
                 editingPersonaId = null
                 sheetInlineError = null
             },
-            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions ->
+            onSave = { displayName, slugInput, description, iconKey, modelId, thoughtLevel, toolGroups, instructions, allowedMcpIds ->
                 sheetInlineError = null
                 pendingMindSaveName = PendingMindSave.PERSONA_EDIT.name
                 onSavePersona(
@@ -3584,6 +3597,7 @@ fun MindScreen(
                     toolGroups,
                     instructions,
                     false,
+                    allowedMcpIds,
                 )
             },
         )

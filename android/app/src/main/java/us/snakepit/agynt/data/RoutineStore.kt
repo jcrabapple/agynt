@@ -11,6 +11,7 @@ data class RoutineRecord(
     val prompt: String,
     val targetMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
     val projectId: String? = null,
+    val personaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     val cronOrSchedule: String,
     val enabled: Boolean = true,
     val requireWifi: Boolean = false,
@@ -72,6 +73,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("prompt", record.prompt.trim())
             put("target_mode", record.targetMode)
             put("project_id", record.projectId)
+            put("persona_slug", record.personaSlug.trim().ifEmpty { BuiltinPersonas.SLUG_AGYNT })
             put("cron_or_schedule", record.cronOrSchedule.trim())
             put("enabled", if (record.enabled) 1 else 0)
             put("require_wifi", if (record.requireWifi) 1 else 0)
@@ -302,6 +304,9 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         prompt = getString(getColumnIndexOrThrow("prompt")),
         targetMode = getString(getColumnIndexOrThrow("target_mode")),
         projectId = getNullableString("project_id"),
+        personaSlug = getColumnIndex("persona_slug").takeIf { it >= 0 }?.let { idx ->
+            if (isNull(idx)) null else getString(idx)
+        }?.trim()?.takeIf { it.isNotEmpty() } ?: BuiltinPersonas.SLUG_AGYNT,
         cronOrSchedule = getString(getColumnIndexOrThrow("cron_or_schedule")),
         enabled = getInt(getColumnIndexOrThrow("enabled")) != 0,
         requireWifi = getInt(getColumnIndexOrThrow("require_wifi")) != 0,

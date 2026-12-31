@@ -23,8 +23,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import us.snakepit.agynt.acp.AcpTransport
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -45,6 +51,8 @@ class SshExecAcpTransport(
     private val auth: SshAuthConfig,
     private val workspacePath: String,
     private val acceptUnknownFingerprint: String? = null,
+    private val personaInstructions: String? = null,
+    private val thoughtLevel: String? = null,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : AcpTransport {
 
@@ -84,6 +92,9 @@ class SshExecAcpTransport(
     @Volatile
     var resolvedWorkspacePath: String = workspacePath
         private set
+
+    @Volatile
+    private var personaInstructionsInjected: Boolean = false
 
     private fun ensureScope(): CoroutineScope = synchronized(scopeLock) {
         val current = scope
@@ -142,14 +153,14 @@ class SshExecAcpTransport(
             val execChannel = sshSession.openChannel("exec") as ChannelExec
             channel = execChannel
 
-            val agyQuoted = if (host.agyBinPath.startsWith("~/")) {
-                SshShellEscaper.quoteRemotePath(host.agyBinPath)
-            } else {
-                SshShellEscaper.quote(host.agyBinPath.ifBlank { "agy" })
-            }
-            val cwdQuoted = SshShellEscaper.quoteRemotePath(resolvedWorkspacePath)
+            personaInstructionsInjected = false
             execChannel.setCommand(
-                "${SshClientManager.REMOTE_PATH_EXPORT}cd $cwdQuoted && $agyQuoted acp --stdio",
+                buildExecCommand(
+                    agyBinPath = host.agyBinPath,
+                    resolvedWorkspacePath = resolvedWorkspacePath,
+                    personaInstructions = personaInstructions,
+                    thoughtLevel = thoughtLevel,
+                ),
             )
 
             val stdoutStream = execChannel.inputStream
@@ -186,9 +197,54 @@ class SshExecAcpTransport(
     override suspend fun send(frame: JsonObject): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val writer = stdinWriter ?: throw IOException("SSH ACP transport is not connected.")
-            writer.write(frame.toString())
+            val outbound = maybeInjectPersonaIntoFrame(frame)
+            writer.write(outbound.toString())
             writer.write("\n")
             writer.flush()
+        }
+    }
+
+    internal fun maybeInjectPersonaIntoFrame(frame: JsonObject): JsonObject {
+        val method = frame["method"]?.jsonPrimitive?.contentOrNull ?: return frame
+        if (method == "session/new" || method == "session/load") {
+            personaInstructionsInjected = false
+            return frame
+        }
+        if (method != "session/prompt") return frame
+        val instructions = personaInstructions?.trim()?.takeIf { it.isNotEmpty() } ?: return frame
+        if (personaInstructionsInjected) return frame
+        val params = frame["params"] as? JsonObject ?: return frame
+        val promptArr = params["prompt"] as? JsonArray ?: return frame
+        var injected = false
+        val updatedPrompt = buildJsonArray {
+            for (elem in promptArr) {
+                val obj = elem as? JsonObject
+                if (!injected && obj != null && obj["type"]?.jsonPrimitive?.contentOrNull == "text") {
+                    val originalText = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val prefixed = prependPersonaInstructions(originalText, instructions)
+                    add(
+                        buildJsonObject {
+                            obj.forEach { (k, v) -> if (k != "text") put(k, v) }
+                            put("text", prefixed)
+                        },
+                    )
+                    injected = true
+                } else {
+                    add(elem)
+                }
+            }
+        }
+        if (!injected) return frame
+        personaInstructionsInjected = true
+        return buildJsonObject {
+            frame.forEach { (k, v) -> if (k != "params") put(k, v) }
+            put(
+                "params",
+                buildJsonObject {
+                    params.forEach { (k, v) -> if (k != "prompt") put(k, v) }
+                    put("prompt", updatedPrompt)
+                },
+            )
         }
     }
 
@@ -285,6 +341,40 @@ class SshExecAcpTransport(
     companion object {
         /** Progressive 5-try mobile reconnect backoff schedule (1..15s) per SPEC.md D8/D14. */
         val RECONNECT_BACKOFF_DELAYS_MS: List<Long> = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
+        internal fun buildExecCommand(
+            agyBinPath: String,
+            resolvedWorkspacePath: String,
+            personaInstructions: String? = null,
+            thoughtLevel: String? = null,
+        ): String {
+            val cleanBin = agyBinPath.trim().ifEmpty { "agy" }
+            val agyCmd = if (cleanBin.startsWith("~/")) {
+                SshShellEscaper.quoteRemotePath(cleanBin)
+            } else {
+                SshShellEscaper.quote(cleanBin)
+            }
+            val cwdQuoted = SshShellEscaper.quoteRemotePath(resolvedWorkspacePath)
+            val envPrefix = buildString {
+                personaInstructions?.trim()?.takeIf { it.isNotEmpty() }?.let { instructions ->
+                    append("export AGYNT_PERSONA_INSTRUCTIONS=")
+                    append(SshShellEscaper.quote(instructions))
+                    append("; ")
+                }
+                thoughtLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { level ->
+                    append("export AGYNT_THOUGHT_LEVEL=")
+                    append(SshShellEscaper.quote(level))
+                    append("; ")
+                }
+            }
+            return "${SshClientManager.REMOTE_PATH_EXPORT}${envPrefix}cd $cwdQuoted && $agyCmd acp --stdio"
+        }
+
+        internal fun prependPersonaInstructions(prompt: String, personaInstructions: String): String {
+            val trimmedInstructions = personaInstructions.trim()
+            if (trimmedInstructions.isEmpty()) return prompt
+            return "[Persona Instructions]\n$trimmedInstructions\n\n[User Request]\n$prompt"
+        }
 
         suspend fun runReconnectWithBackoff(
             delaysMs: List<Long> = RECONNECT_BACKOFF_DELAYS_MS,

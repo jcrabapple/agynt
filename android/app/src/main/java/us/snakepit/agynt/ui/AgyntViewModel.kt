@@ -510,7 +510,18 @@ class AgyntViewModel internal constructor(
         queryUriDisplayName = { uri -> queryUriDisplayName(uri) },
         initialPersonaSlug = restoredPersonaSlug,
         onActivePersonaToolGroupsChanged = { groups -> app.activePersonaToolGroups = groups },
-        onActivePersonaSlugChanged = { slug -> savedStateHandle[STATE_ACTIVE_PERSONA_SLUG] = slug },
+        onActivePersonaSlugChanged = { slug ->
+            savedStateHandle[STATE_ACTIVE_PERSONA_SLUG] = slug
+            app.activePersonaSlug = slug
+            viewModelScope.launch(ioDispatcher) {
+                runCatching { app.syncMcpConfig(personaSlug = slug) }
+            }
+        },
+        onPersonaMcpAllowlistChanged = {
+            viewModelScope.launch(ioDispatcher) {
+                runCatching { app.syncMcpConfig(personaSlug = activePersonaSlug.value) }
+            }
+        },
         onSyncPersonasToWorkspace = { app.syncPersonasToWorkspace() },
         onSwitchPersonaRequested = { slug -> switchPersona(slug) },
         onEnsureLocalPersonaController = { slug -> ensureLocalControllerForPersona(slug) },
@@ -1338,6 +1349,7 @@ class AgyntViewModel internal constructor(
             projectId = projectId,
             workspacePath = cleanProject ?: "default",
             title = title,
+            agentId = activePersonaSlug.value,
             updatedAt = now,
             createdAt = now,
         )
@@ -1425,12 +1437,41 @@ class AgyntViewModel internal constructor(
     }
 
     fun switchPersona(targetSlug: String) {
-        if (isLocalSessionBusy()) {
+        val activeMode = _activeConversationMode.value
+        val busy = when (activeMode) {
+            ConversationRecord.MODE_PROJECT_SSH -> isRemoteSessionBusy()
+            ConversationRecord.MODE_PROJECT_CLOUD -> isCloudSessionBusy()
+            else -> isLocalSessionBusy()
+        }
+        if (busy) {
             noticeChannel.emit(NoticeScope.CHAT, "Finish or stop the current response before switching personas.", NoticeSeverity.ERROR)
             return
         }
         val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(targetSlug)
-        startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
+        if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+            startNewConversation(initialPrompt = null, personaSlug = resolvedSlug)
+            return
+        }
+        mindMemoryCoordinator.applyActivePersonaScope(resolvedSlug)
+        val convId = _activeConversationId.value
+        if (convId != null) {
+            remoteSessionPool.remove(convId)?.let { removed ->
+                teardownRemoteHandles(listOf(removed), cancelExecutionJob = false)
+            }
+            viewModelScope.launch(ioDispatcher) {
+                conversationStore.getConversation(convId)?.let { existing ->
+                    if (existing.agentId != resolvedSlug) {
+                        conversationStore.upsertConversation(
+                            existing.copy(
+                                agentId = resolvedSlug,
+                                updatedAt = ConversationStore.nowIso(),
+                            ),
+                        )
+                        refreshAllData()
+                    }
+                }
+            }
+        }
     }
 
     internal fun isLocalSessionBusy(): Boolean {
@@ -1446,7 +1487,7 @@ class AgyntViewModel internal constructor(
     private fun createLocalTransport(agentSlug: String): AcpTransport {
         val beforeConnect: () -> Unit = {
             app.syncPersonasToWorkspace()
-            app.syncMcpConfig()
+            app.syncMcpConfig(personaSlug = agentSlug)
             mcpDiagnosticsCoordinator.setMcpConfigDirty(false)
         }
         return localTransportFactory?.invoke(agentSlug, beforeConnect) ?: LocalProotAcpTransport(
@@ -1454,6 +1495,13 @@ class AgyntViewModel internal constructor(
             agentName = agentSlug,
             guestCwd = AgyCliContract.GUEST_WORKSPACE,
             onBeforeConnect = beforeConnect,
+            mcpConfigFileProvider = {
+                app.createIsolatedMcpConfigFile(
+                    personaSlug = agentSlug,
+                    loopbackServer = app.mcpServer,
+                    prefix = "local_chat_mcp",
+                )
+            },
         )
     }
 
@@ -1534,6 +1582,7 @@ class AgyntViewModel internal constructor(
             projectId = projectId,
             workspacePath = workspacePath,
             title = folderName,
+            agentId = activePersonaSlug.value,
             parentConversationId = parentConversationId,
             updatedAt = now,
             createdAt = now,
@@ -2652,6 +2701,8 @@ class AgyntViewModel internal constructor(
             _activeParentConversationTitle.value = parentTitle
 
             if (record.mode == ConversationRecord.MODE_PROJECT_SSH && record.hostId != null) {
+                val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId)
+                mindMemoryCoordinator.applyActivePersonaScope(resolvedSlug)
                 val host = withContext(ioDispatcher) { remoteHostStore.getHost(record.hostId) }
                 mindMemoryCoordinator.setProjectMemoryEnabled(host?.shareMemoryByDefault ?: true)
                 mindMemoryCoordinator.clearPendingMemoryFacts()
@@ -2700,6 +2751,8 @@ class AgyntViewModel internal constructor(
                     )
                 }
             } else if (record.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId)
+                mindMemoryCoordinator.applyActivePersonaScope(resolvedSlug)
                 val existingHandle = remoteSessionPool.get(record.conversationId)
                 if (existingHandle != null) remoteSessionPool.touch(record.conversationId)
                 mindMemoryCoordinator.setProjectMemoryEnabled(preferences.cloudShareMemoryByDefault.value)
@@ -3623,7 +3676,27 @@ class AgyntViewModel internal constructor(
             }
 
             try {
-                val ctrl = ensureRemoteController(conversationId, host, auth, workspace, record?.acpSessionId)
+                val resolvedPersonaSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(
+                    record?.agentId ?: activePersonaSlug.value,
+                )
+                val activePersona = personas.value.firstOrNull { it.slug == resolvedPersonaSlug }
+                    ?: withContext(ioDispatcher) { personaStore.getPersonaBySlug(resolvedPersonaSlug) }
+                val personaInstructions = withContext(ioDispatcher) {
+                    runCatching { workspaceManager.readPersonaInstructions(resolvedPersonaSlug) }
+                        .getOrDefault("")
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                }
+                val ctrl = ensureRemoteController(
+                    conversationId = conversationId,
+                    host = host,
+                    auth = auth,
+                    workspace = workspace,
+                    cachedSid = record?.acpSessionId,
+                    personaSlug = resolvedPersonaSlug,
+                    personaInstructions = personaInstructions,
+                    thoughtLevel = activePersona?.defaultThoughtLevel,
+                )
                 if (ctrl.state.value.transportState !is TransportState.Connected) {
                     ctrl.initialize()
                 }
@@ -3637,7 +3710,9 @@ class AgyntViewModel internal constructor(
                 ) {
                     currentSid
                 } else {
-                    ctrl.attachOrResume(targetSid, resolvedCwd)
+                    val attachedSid = ctrl.attachOrResume(targetSid, resolvedCwd)
+                    applyPersonaDefaults(ctrl, resolvedPersonaSlug)
+                    attachedSid
                 }
                 withContext(ioDispatcher) {
                     conversationStore.getConversation(conversationId)?.let { existing ->
@@ -3692,6 +3767,9 @@ class AgyntViewModel internal constructor(
         workspace: String,
         cachedSid: String?,
         cancelHandoffJob: Boolean = true,
+        personaSlug: String = activePersonaSlug.value,
+        personaInstructions: String? = null,
+        thoughtLevel: String? = null,
     ): AcpSessionController {
         val existingHandle = remoteSessionPool.get(conversationId)
         if (existingHandle?.controller != null && existingHandle.mode == ConversationRecord.MODE_PROJECT_SSH) {
@@ -3703,6 +3781,8 @@ class AgyntViewModel internal constructor(
             host = host,
             auth = auth,
             workspacePath = workspace,
+            personaInstructions = personaInstructions,
+            thoughtLevel = thoughtLevel,
         )
         val ctrl = AcpSessionController(
             transport = transport,
@@ -3738,7 +3818,7 @@ class AgyntViewModel internal constructor(
                     _sessionState.value = st
                 }
                 if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
-                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, resolvedPath, st)
+                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, resolvedPath, st, personaSlug)
                 }
                 val cardStatus = when (st.status) {
                     "connecting" -> "starting"
@@ -3776,6 +3856,7 @@ class AgyntViewModel internal constructor(
         hostId: String,
         workspacePath: String,
         st: SessionUiState,
+        agentId: String? = null,
     ) {
         val fallbackTitle = workspacePath.trimEnd('/').substringAfterLast('/').ifEmpty { "Remote Project" }
         persistenceScheduler.schedule(
@@ -3784,7 +3865,7 @@ class AgyntViewModel internal constructor(
                 mode = ConversationRecord.MODE_PROJECT_SSH,
                 hostId = hostId,
                 workspacePath = workspacePath,
-                agentId = null,
+                agentId = agentId,
                 state = st,
                 fallbackTitle = fallbackTitle,
                 deriveTitleFromFirstUserMessage = false,
@@ -3796,6 +3877,7 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         projectName: String?,
         st: SessionUiState,
+        agentId: String? = null,
     ) {
         val workspacePath = projectName?.takeIf { it.isNotBlank() } ?: "default"
         val fallbackTitle = projectName?.takeIf { it.isNotBlank() } ?: "Cloud Agent"
@@ -3805,7 +3887,7 @@ class AgyntViewModel internal constructor(
                 mode = ConversationRecord.MODE_PROJECT_CLOUD,
                 hostId = null,
                 workspacePath = workspacePath,
-                agentId = null,
+                agentId = agentId,
                 state = st,
                 fallbackTitle = fallbackTitle,
                 deriveTitleFromFirstUserMessage = false,
@@ -4087,17 +4169,19 @@ class AgyntViewModel internal constructor(
         enabledToolGroups: Set<PhoneToolGroup>,
         instructions: String,
         switchAfterCreate: Boolean = false,
+        allowedMcpServerIds: Set<String> = emptySet(),
     ) = mindMemoryCoordinator.savePersona(
-        existingPersonaId,
-        displayName,
-        slugInput,
-        description,
-        iconKey,
-        defaultModelId,
-        defaultThoughtLevel,
-        enabledToolGroups,
-        instructions,
-        switchAfterCreate,
+        existingPersonaId = existingPersonaId,
+        displayName = displayName,
+        slugInput = slugInput,
+        description = description,
+        iconKey = iconKey,
+        defaultModelId = defaultModelId,
+        defaultThoughtLevel = defaultThoughtLevel,
+        enabledToolGroups = enabledToolGroups,
+        instructions = instructions,
+        switchAfterCreate = switchAfterCreate,
+        allowedMcpServerIds = allowedMcpServerIds,
     )
     fun duplicatePersona(personaId: String) = mindMemoryCoordinator.duplicatePersona(personaId)
     fun deletePersona(personaId: String) = mindMemoryCoordinator.deletePersona(personaId)
@@ -4365,11 +4449,31 @@ class AgyntViewModel internal constructor(
             remoteSessionPool.touch(conversationId)
             return existingHandle.controller
         }
+        val cloudPersonaSlug = activePersonaSlug.value
         val transport = cloudTransportFactory?.invoke(projectName, agyVersion) ?: CloudRemoteAgentTransport(
             runtimeManager = runtimeManager,
             projectName = projectName,
             agyVersion = agyVersion,
-            onBeforeRun = { app.syncMcpConfig() },
+            onBeforeRun = { app.syncMcpConfig(personaSlug = activePersonaSlug.value) },
+            personaInstructionsProvider = {
+                val slug = runCatching { conversationStore.getConversation(conversationId)?.agentId }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: activePersonaSlug.value
+                runCatching { workspaceManager.readPersonaInstructions(slug) }
+                    .getOrDefault("")
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+            },
+            thoughtLevelProvider = {
+                val slug = runCatching { conversationStore.getConversation(conversationId)?.agentId }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: activePersonaSlug.value
+                val persona = personas.value.firstOrNull { it.slug == slug }
+                    ?: runCatching { personaStore.getPersonaBySlug(slug) }.getOrNull()
+                persona?.defaultThoughtLevel?.takeIf { it.isNotBlank() }
+            },
         )
         val ctrl = AcpSessionController(
             transport = transport,
@@ -4406,7 +4510,7 @@ class AgyntViewModel internal constructor(
                     _sessionState.value = st
                 }
                 if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
-                    persistCloudBackgroundSnapshot(conversationId, projectName, st)
+                    persistCloudBackgroundSnapshot(conversationId, projectName, st, cloudPersonaSlug)
                 }
                 val isRunning = st.status == "connecting" || st.status == "streaming" || st.status == "awaiting_approval"
                 if (isRunning) {
@@ -4798,7 +4902,7 @@ class AgyntViewModel internal constructor(
                 mode = activeMode,
                 hostId = _activeHostId.value,
                 workspacePath = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE,
-                agentId = if (activeMode == ConversationRecord.MODE_ASSISTANT_LOCAL) activePersonaSlug.value else null,
+                agentId = activePersonaSlug.value,
                 state = st,
                 fallbackTitle = "New Chat",
                 deriveTitleFromFirstUserMessage = true,

@@ -200,6 +200,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV5(db)
         upgradeToV6(db)
         upgradeToV7(db)
+        upgradeToV8(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -261,6 +262,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
                 default_model_id         TEXT,
                 default_thought_level    TEXT,
                 enabled_tool_groups_json TEXT NOT NULL DEFAULT '[]',
+                allowed_mcp_server_ids_json TEXT NOT NULL DEFAULT '[]',
                 prompt_file_path         TEXT NOT NULL,
                 is_builtin               INTEGER NOT NULL DEFAULT 0,
                 updated_at               TEXT NOT NULL DEFAULT '',
@@ -590,6 +592,19 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun upgradeToV8(db: SQLiteDatabase) {
+        if (tableExists(db, "personas") && !hasColumn(db, "personas", "allowed_mcp_server_ids_json")) {
+            db.execSQL(
+                "ALTER TABLE personas ADD COLUMN allowed_mcp_server_ids_json TEXT NOT NULL DEFAULT '[]'",
+            )
+        }
+        if (tableExists(db, "routines") && !hasColumn(db, "routines", "persona_slug")) {
+            db.execSQL(
+                "ALTER TABLE routines ADD COLUMN persona_slug TEXT NOT NULL DEFAULT 'agynt'",
+            )
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -609,6 +624,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             upgradeToV7(db)
         }
+        if (oldVersion < 8) {
+            upgradeToV8(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -618,6 +636,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 7
+        const val SCHEMA_VERSION = 8
     }
 }

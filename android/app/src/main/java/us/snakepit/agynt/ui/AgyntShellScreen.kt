@@ -546,6 +546,7 @@ private fun ChatConsoleRoute(
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val mcpServers by vm.mcpServers.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
     val activeParentConversationId by vm.activeParentConversationId.collectAsState()
@@ -617,6 +618,7 @@ private fun ChatConsoleRoute(
         personas = personas,
         activePersonaSlug = activePersonaSlug,
         enabledToolGroups = enabledToolGroups,
+        externalMcpServers = mcpServers,
         pendingActionGuard = pendingActionGuard,
         remoteDiffState = remoteDiffState,
         remoteDiffActionBusyPath = remoteDiffActionBusyPath,
