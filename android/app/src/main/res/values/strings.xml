@@ -43,7 +43,10 @@
     <string name="composer_placeholder_default">Message Agynt...</string>
     <string name="composer_placeholder_edit">Edit message...</string>
     <string name="composer_placeholder_dictating">Listening...</string>
+    <string name="composer_placeholder_offline">Queue a prompt while offline...</string>
+    <string name="composer_placeholder_offline_another">Queue another prompt while offline...</string>
     <string name="composer_send">Send</string>
+    <string name="composer_queue_action">Queue</string>
     <string name="composer_save_and_resend">Save and resend</string>
     <string name="composer_stop">Stop</string>
     <string name="composer_attachments_actions">Attachments and actions</string>

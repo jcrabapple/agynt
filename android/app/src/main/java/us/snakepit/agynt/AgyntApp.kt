@@ -10,8 +10,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import us.snakepit.agynt.acp.PermissionDecision
+import us.snakepit.agynt.backup.BackupSyncService
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
+import us.snakepit.agynt.network.NetworkConnectivityMonitor
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.SharedClients
@@ -100,6 +102,9 @@ class AgyntApp : Application() {
         AgyntPreferences(this)
     }
     lateinit var foregroundTracker: AppForegroundTracker
+        private set
+    private val networkMonitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    lateinit var networkMonitor: NetworkConnectivityMonitor
         private set
     val actionGuardBroker: ActionGuardBroker by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         ActionGuardBroker(
@@ -330,6 +335,31 @@ class AgyntApp : Application() {
         mcpServerStore = McpServerStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
+        networkMonitor = NetworkConnectivityMonitor(this, networkMonitorScope)
+        networkMonitor.start()
+
+        networkMonitorScope.launch(Dispatchers.IO) {
+            networkMonitor.dnsChanges.collect { dnsServers ->
+                val rootfsDir = File(filesDir, "rootfs")
+                if (rootfsDir.isDirectory) {
+                    runCatching { runtimeManager.syncResolvConf(dnsServers) }
+                }
+            }
+        }
+        networkMonitorScope.launch(Dispatchers.IO) {
+            networkMonitor.validatedOnlineEvents.collect { status ->
+                if (!status.isOnline) return@collect
+                runCatching {
+                    val prefs = preferences
+                    if (prefs.pendingDeferredBackup.value &&
+                        prefs.webdavAutoSyncEnabled.value &&
+                        prefs.webdavServerUrl.value.isNotBlank()
+                    ) {
+                        BackupSyncService.start(this@AgyntApp)
+                    }
+                }
+            }
+        }
 
         startupInitJob = appScope.launch(Dispatchers.IO) {
             val prefs = preferences
@@ -439,6 +469,10 @@ class AgyntApp : Application() {
     }
 
     override fun onTerminate() {
+        if (::networkMonitor.isInitialized) {
+            networkMonitor.stop()
+        }
+        networkMonitorScope.cancel()
         appScope.cancel()
         if (ntfyPushSubscriberDelegate.isInitialized()) {
             ntfyPushSubscriber.stop()

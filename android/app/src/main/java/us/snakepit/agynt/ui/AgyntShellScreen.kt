@@ -538,6 +538,10 @@ private fun ChatConsoleRoute(
     val activeWorkspacePath by vm.activeWorkspacePath.collectAsState()
     val activeAttachMode by vm.activeAttachMode.collectAsState()
     val isReconnecting by vm.isReconnecting.collectAsState()
+    val isWaitingForNetwork by vm.isWaitingForNetwork.collectAsState()
+    val networkStatus by vm.networkStatus.collectAsState()
+    val activeOfflineQueuedPrompts by vm.activeOfflineQueuedPrompts.collectAsState()
+    val editingOfflineQueuedPromptId by vm.editingOfflineQueuedPromptId.collectAsState()
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val pendingActionGuard by vm.pendingActionGuard.collectAsState()
@@ -620,6 +624,15 @@ private fun ChatConsoleRoute(
         parentConversationId = activeParentConversationId,
         parentConversationTitle = activeParentConversationTitle,
         isReconnecting = isReconnecting,
+        isOffline = !networkStatus.isOnline,
+        isWaitingForNetwork = isWaitingForNetwork,
+        offlineQueuedPrompts = activeOfflineQueuedPrompts,
+        editingOfflineQueuedPromptId = editingOfflineQueuedPromptId,
+        onEditOfflineQueuedPrompt = vm::startEditingOfflineQueuedPrompt,
+        onSaveEditedOfflineQueuedPrompt = vm::saveEditedOfflineQueuedPrompt,
+        onCancelEditOfflineQueuedPrompt = vm::cancelEditingOfflineQueuedPrompt,
+        onSendOfflineQueuedPromptNow = vm::sendOfflineQueuedPromptNow,
+        onCancelOfflineQueuedPrompt = vm::cancelOfflineQueuedPrompt,
         runtimeAwake = runtimeAwake,
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
@@ -734,6 +747,8 @@ private fun ChatConsoleRoute(
                 isStreaming = isStreaming,
                 voiceActive = voiceActive,
                 isEditing = isEditing,
+                isOffline = !networkStatus.isOnline,
+                hasQueuedPrompts = activeOfflineQueuedPrompts.isNotEmpty(),
                 onSubmitDraft = onSubmitDraft,
                 onStartVoiceMode = onStartVoiceMode,
                 onStartDictation = onStartDictation,
@@ -752,6 +767,8 @@ private fun ChatComposerRoute(
     isStreaming: Boolean,
     voiceActive: Boolean,
     isEditing: Boolean,
+    isOffline: Boolean = false,
+    hasQueuedPrompts: Boolean = false,
     onSubmitDraft: (String) -> Unit,
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
@@ -783,6 +800,8 @@ private fun ChatComposerRoute(
         voiceActive = voiceActive,
         isDictating = isDictating,
         isEditing = isEditing,
+        isOffline = isOffline,
+        hasQueuedPrompts = hasQueuedPrompts,
         onDraftChange = vm::onDraftChange,
         onSendPrompt = onSubmitDraft,
         onCancelTurn = vm::cancelTurn,
