@@ -251,22 +251,31 @@ class ProotRuntimeManager(private val context: Context) {
         appendLog("Prepared proot native libraries and symlinks.")
     }
 
-    fun syncResolvConf() {
+    fun syncResolvConf(explicitDnsServers: List<String>? = null) {
         val etcDir = File(paths.rootfsDir, "etc")
         etcDir.mkdirs()
         val dnsServers = mutableListOf<String>()
-        try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val active = cm?.activeNetwork
-            val props = if (active != null) cm.getLinkProperties(active) else null
-            props?.dnsServers?.forEach { addr ->
-                val host = addr.hostAddress?.substringBefore('%')
-                if (!host.isNullOrBlank()) {
+        if (!explicitDnsServers.isNullOrEmpty()) {
+            explicitDnsServers.forEach { raw ->
+                val host = raw.substringBefore('%').trim()
+                if (host.isNotEmpty()) {
                     dnsServers.add(host)
                 }
             }
-        } catch (_: Throwable) {
-            // Fall back to public resolvers below.
+        } else {
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val active = cm?.activeNetwork
+                val props = if (active != null) cm.getLinkProperties(active) else null
+                props?.dnsServers?.forEach { addr ->
+                    val host = addr.hostAddress?.substringBefore('%')
+                    if (!host.isNullOrBlank()) {
+                        dnsServers.add(host)
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall back to public resolvers below.
+            }
         }
         if (dnsServers.isEmpty()) {
             dnsServers.add(AgyCliContract.FALLBACK_DNS_PRIMARY)

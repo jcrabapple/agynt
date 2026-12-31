@@ -169,6 +169,9 @@ class AgyntPreferences internal constructor(
     private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
     override val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
 
+    private val _pendingDeferredBackup = MutableStateFlow(prefs.getBoolean(KEY_PENDING_DEFERRED_BACKUP, false))
+    val pendingDeferredBackup: StateFlow<Boolean> = _pendingDeferredBackup.asStateFlow()
+
     private val _cloudShareMemoryByDefault = MutableStateFlow(
         prefs.getBoolean(KEY_CLOUD_SHARE_MEMORY, true),
     )
@@ -357,17 +360,28 @@ class AgyntPreferences internal constructor(
             .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
             .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
             .remove(KEY_LAST_BACKUP_SYNCED_MS)
+            .remove(KEY_PENDING_DEFERRED_BACKUP)
             .apply()
         _webdavServerUrl.value = ""
         _webdavRemotePath.value = defaultPath
         _webdavAutoSyncEnabled.value = false
         _webdavSyncIntervalHours.value = defaultInterval
         _lastBackupSyncedAtMs.value = 0L
+        _pendingDeferredBackup.value = false
     }
 
     override fun markBackupSynced(timestampMs: Long) {
-        prefs.edit().putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs).apply()
+        prefs.edit()
+            .putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs)
+            .putBoolean(KEY_PENDING_DEFERRED_BACKUP, false)
+            .apply()
         _lastBackupSyncedAtMs.value = timestampMs
+        _pendingDeferredBackup.value = false
+    }
+
+    fun setPendingDeferredBackup(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_PENDING_DEFERRED_BACKUP, pending).apply()
+        _pendingDeferredBackup.value = pending
     }
 
     override fun setCloudShareMemoryByDefault(enabled: Boolean) {
@@ -487,6 +501,7 @@ class AgyntPreferences internal constructor(
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"
         private const val KEY_WEBDAV_SYNC_INTERVAL_HOURS = "webdav_sync_interval_hours"
         private const val KEY_LAST_BACKUP_SYNCED_MS = "last_backup_synced_ms"
+        private const val KEY_PENDING_DEFERRED_BACKUP = "webdav_pending_deferred_backup"
         private const val KEY_CLOUD_SHARE_MEMORY = "cloud_share_memory_by_default"
         private const val KEY_AUTO_DISTILL_PROJECT_SESSIONS = "auto_distill_project_sessions"
         const val DEFAULT_IDLE_MINUTES = 10

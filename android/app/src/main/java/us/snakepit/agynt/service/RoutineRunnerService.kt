@@ -515,7 +515,7 @@ class RoutineRunnerService : Service() {
         var ranAnyWork = false
 
         // 1. Drain pending queued prompts whose target 5h bucket is now healthy.
-        val pendingPrompts = app.queuedPromptStore.listPending()
+        val pendingPrompts = app.queuedPromptStore.listPending(QueuedPromptRecord.REASON_QUOTA_RESET)
             .filter { it.status == QueuedPromptRecord.STATUS_PENDING }
         for (prompt in pendingPrompts) {
             val family = QuotaBucketFamily.fromStorage(prompt.targetBucket) ?: QuotaBucketFamily.THIRD_PARTY
