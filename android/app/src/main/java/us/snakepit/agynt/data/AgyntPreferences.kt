@@ -15,10 +15,32 @@ enum class PhoneToolGroup(
     val description: String,
 ) {
     DEVICE_AND_NOTES("device_notes", "Device, Notes & Reminders", "Battery and network status, memory search, notes, reminders, and shared items"),
+    WEB_RESEARCH("web_research", "Web Search & Fetch", "Search the web and read public web pages without leaving chat"),
     CLIPBOARD("clipboard", "Clipboard", "Read clipboard and copy text with your approval"),
     CALENDAR("calendar", "Calendar", "Read upcoming events and create new events with your approval"),
     ANDROID_INTENTS("intents", "Actions & Notifications", "Open links, draft emails or texts, and post notifications with your approval"),
     ACCESSIBILITY("accessibility", "Screen Automation", "Optional Accessibility Service to read the screen, open apps, and tap, type, or scroll with your approval"),
+}
+
+enum class WebSearchProvider(
+    val storageKey: String,
+    val label: String,
+    val requiresApiKey: Boolean,
+    val requiresBaseUrl: Boolean,
+    val description: String,
+) {
+    DEFAULT_KEYLESS("default", "Default (Keyless)", false, false, "Works out of the box with no API key"),
+    BRAVE("brave", "Brave", true, false, "Fast web index via Brave Search API"),
+    TAVILY("tavily", "Tavily", true, false, "AI-optimized search via Tavily API"),
+    EXA("exa", "Exa", true, false, "Neural & semantic search via Exa API"),
+    SEARXNG("searxng", "SearXNG", false, true, "Self-hosted SearXNG endpoint"),
+    ;
+
+    companion object {
+        fun fromStorage(raw: String?): WebSearchProvider =
+            entries.firstOrNull { it.storageKey.equals(raw?.trim(), ignoreCase = true) }
+                ?: DEFAULT_KEYLESS
+    }
 }
 
 interface ThemePreferences {
@@ -81,6 +103,12 @@ interface VoicePreferences {
     fun setVoiceId(id: String?)
 }
 
+interface WebSearchPreferences {
+    val webSearchProvider: StateFlow<WebSearchProvider>
+    val webSearchSearxngUrl: StateFlow<String>
+    fun setWebSearchConfig(provider: WebSearchProvider, searxngUrl: String)
+}
+
 class AgyntPreferences internal constructor(
     private val prefs: SharedPreferences,
 ) : ThemePreferences,
@@ -88,7 +116,8 @@ class AgyntPreferences internal constructor(
     ToolGroupPreferences,
     PushPreferences,
     BackupPreferences,
-    VoicePreferences {
+    VoicePreferences,
+    WebSearchPreferences {
     constructor(context: Context) : this(
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
     )
@@ -182,6 +211,9 @@ class AgyntPreferences internal constructor(
     private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
     override val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
 
+    private val _pendingDeferredBackup = MutableStateFlow(prefs.getBoolean(KEY_PENDING_DEFERRED_BACKUP, false))
+    val pendingDeferredBackup: StateFlow<Boolean> = _pendingDeferredBackup.asStateFlow()
+
     private val _cloudShareMemoryByDefault = MutableStateFlow(
         prefs.getBoolean(KEY_CLOUD_SHARE_MEMORY, true),
     )
@@ -191,6 +223,16 @@ class AgyntPreferences internal constructor(
         prefs.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false),
     )
     override val autoDistillProjectSessions: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
+
+    private val _webSearchProvider = MutableStateFlow(
+        WebSearchProvider.fromStorage(prefs.getString(KEY_WEB_SEARCH_PROVIDER, null)),
+    )
+    override val webSearchProvider: StateFlow<WebSearchProvider> = _webSearchProvider.asStateFlow()
+
+    private val _webSearchSearxngUrl = MutableStateFlow(
+        prefs.getString(KEY_WEB_SEARCH_SEARXNG_URL, "").orEmpty(),
+    )
+    override val webSearchSearxngUrl: StateFlow<String> = _webSearchSearxngUrl.asStateFlow()
 
     override fun setThemePreset(preset: AgyntThemePreset) {
         prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
@@ -393,17 +435,28 @@ class AgyntPreferences internal constructor(
             .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
             .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
             .remove(KEY_LAST_BACKUP_SYNCED_MS)
+            .remove(KEY_PENDING_DEFERRED_BACKUP)
             .apply()
         _webdavServerUrl.value = ""
         _webdavRemotePath.value = defaultPath
         _webdavAutoSyncEnabled.value = false
         _webdavSyncIntervalHours.value = defaultInterval
         _lastBackupSyncedAtMs.value = 0L
+        _pendingDeferredBackup.value = false
     }
 
     override fun markBackupSynced(timestampMs: Long) {
-        prefs.edit().putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs).apply()
+        prefs.edit()
+            .putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs)
+            .putBoolean(KEY_PENDING_DEFERRED_BACKUP, false)
+            .apply()
         _lastBackupSyncedAtMs.value = timestampMs
+        _pendingDeferredBackup.value = false
+    }
+
+    fun setPendingDeferredBackup(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_PENDING_DEFERRED_BACKUP, pending).apply()
+        _pendingDeferredBackup.value = pending
     }
 
     override fun setCloudShareMemoryByDefault(enabled: Boolean) {
@@ -414,6 +467,16 @@ class AgyntPreferences internal constructor(
     override fun setAutoDistillProjectSessions(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, enabled).apply()
         _autoDistillProjectSessions.value = enabled
+    }
+
+    override fun setWebSearchConfig(provider: WebSearchProvider, searxngUrl: String) {
+        val cleanUrl = searxngUrl.trim().trimEnd('/')
+        prefs.edit()
+            .putString(KEY_WEB_SEARCH_PROVIDER, provider.storageKey)
+            .putString(KEY_WEB_SEARCH_SEARXNG_URL, cleanUrl)
+            .apply()
+        _webSearchProvider.value = provider
+        _webSearchSearxngUrl.value = cleanUrl
     }
 
     /**
@@ -533,15 +596,24 @@ class AgyntPreferences internal constructor(
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"
         private const val KEY_WEBDAV_SYNC_INTERVAL_HOURS = "webdav_sync_interval_hours"
         private const val KEY_LAST_BACKUP_SYNCED_MS = "last_backup_synced_ms"
+        private const val KEY_PENDING_DEFERRED_BACKUP = "webdav_pending_deferred_backup"
         private const val KEY_CLOUD_SHARE_MEMORY = "cloud_share_memory_by_default"
         private const val KEY_AUTO_DISTILL_PROJECT_SESSIONS = "auto_distill_project_sessions"
+        private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
+        private const val KEY_WEB_SEARCH_SEARXNG_URL = "web_search_searxng_url"
         const val DEFAULT_IDLE_MINUTES = 10
         const val DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh"
         const val NTFY_VAULT_KEY_REF = "ntfy_bearer_token"
         const val WEBDAV_VAULT_KEY_REF = "webdav_credentials"
         const val BACKUP_PASSPHRASE_VAULT_KEY_REF = "backup_passphrase"
+        const val WEB_SEARCH_VAULT_KEY_REF_PREFIX = "web_search_api_key_"
+
+        fun webSearchVaultKeyRef(provider: WebSearchProvider): String =
+            "$WEB_SEARCH_VAULT_KEY_REF_PREFIX${provider.storageKey}"
+
         val DEFAULT_TOOL_GROUPS: Set<PhoneToolGroup> = setOf(
             PhoneToolGroup.DEVICE_AND_NOTES,
+            PhoneToolGroup.WEB_RESEARCH,
             PhoneToolGroup.CLIPBOARD,
             PhoneToolGroup.ANDROID_INTENTS,
         )

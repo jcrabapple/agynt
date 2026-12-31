@@ -92,6 +92,15 @@ class BackupSyncService : Service() {
                 // Ensure the next backup alarm is armed BEFORE starting upload work.
                 BackupSyncScheduler.syncSchedule(app, prefs)
 
+                val isOnline = isNetworkOnlineOverride?.invoke() ?: app.networkMonitor.isOnlineNow()
+                if (!isOnline) {
+                    prefs.setPendingDeferredBackup(true)
+                    runCatching {
+                        Log.i(TAG, "No validated network available; deferring scheduled WebDAV backup until online.")
+                    }
+                    return@launch
+                }
+
                 val json = SharedClients.json
                 val vault = vaultOverride ?: app.sshKeyVault
                 val credRaw = vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem
@@ -124,9 +133,10 @@ class BackupSyncService : Service() {
                     val title = "Scheduled backup failed"
                     val body = "WebDAV backup error: $redacted"
                     runCatching {
+                        val itemId = "backup_fail_${UUID.randomUUID().toString().take(8)}"
                         app.routineStore.addInboxItem(
                             InboxItemRecord(
-                                itemId = "backup_fail_${UUID.randomUUID().toString().take(8)}",
+                                itemId = itemId,
                                 source = BackupSyncReceiver.SOURCE_BACKUP_SYNC,
                                 title = title,
                                 summaryMarkdown = body,
@@ -143,6 +153,8 @@ class BackupSyncService : Service() {
                                 title = title,
                                 body = body,
                                 conversationId = null,
+                                itemId = itemId,
+                                notificationId = AgyntNotifications.NOTIF_ID_BACKUP_STATUS,
                             ),
                         )
                         AgyntWidgets.refreshAll(app)
@@ -234,6 +246,9 @@ class BackupSyncService : Service() {
 
         @Volatile
         internal var vaultOverride: SshKeyVault? = null
+
+        @Volatile
+        internal var isNetworkOnlineOverride: (() -> Boolean)? = null
 
         internal var serviceStarter: (Context, Intent) -> Unit = { ctx, intent ->
             ContextCompat.startForegroundService(ctx, intent)
