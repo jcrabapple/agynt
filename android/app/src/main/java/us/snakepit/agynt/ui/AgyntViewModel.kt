@@ -63,6 +63,7 @@ import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
+import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.McpConnectionTester
@@ -592,6 +593,9 @@ class AgyntViewModel internal constructor(
             startNewConversation(prompt)
         },
         onPendingUndoAction = { action -> _pendingUndoAction.value = action },
+        permissionRuleStore = permissionRuleStore,
+        phoneToolRegistryProvider = { app.phoneToolRegistry },
+        onPermissionRulesChanged = { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
     )
 
@@ -686,6 +690,9 @@ class AgyntViewModel internal constructor(
     val activeRoutineRuns: StateFlow<List<RoutineRunRecord>> = routinePushCoordinator.activeRoutineRuns
     val runningRoutineIds: StateFlow<Set<String>> = routinePushCoordinator.runningRoutineIds
     val inboxItems: StateFlow<List<InboxItemRecord>> = routinePushCoordinator.inboxItems
+    val stagedActionsByInboxItem: StateFlow<Map<String, List<StagedActionRecord>>> =
+        routinePushCoordinator.stagedActionsByInboxItem
+    val executingStagedActionIds: StateFlow<Set<String>> = routinePushCoordinator.executingStagedActionIds
     val unreadInboxCount: StateFlow<Int> = routinePushCoordinator.unreadInboxCount
     val quotaSnapshot: StateFlow<AgyQuotaSnapshot?> = routinePushCoordinator.quotaSnapshot
     val quotaRefreshing: StateFlow<Boolean> = routinePushCoordinator.quotaRefreshing
@@ -4711,6 +4718,9 @@ class AgyntViewModel internal constructor(
     fun deleteRoutine(routineId: String) = routinePushCoordinator.deleteRoutine(routineId)
     fun runRoutineNow(routineId: String) = routinePushCoordinator.runRoutineNow(routineId)
     fun markInboxRead(itemId: String) = routinePushCoordinator.markInboxRead(itemId)
+    fun approveStagedAction(actionId: String) = routinePushCoordinator.approveStagedAction(actionId, saveScopedRule = false)
+    fun alwaysAllowStagedAction(actionId: String) = routinePushCoordinator.approveStagedAction(actionId, saveScopedRule = true)
+    fun dismissStagedAction(actionId: String) = routinePushCoordinator.dismissStagedAction(actionId)
     fun markAllInboxRead() = routinePushCoordinator.markAllInboxRead()
     fun deleteInboxItem(itemId: String) = routinePushCoordinator.deleteInboxItem(itemId)
     fun openInboxItem(item: InboxItemRecord) = routinePushCoordinator.openInboxItem(item)

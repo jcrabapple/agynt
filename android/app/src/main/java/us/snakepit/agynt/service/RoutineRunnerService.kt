@@ -26,9 +26,11 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.PermissionRuleMatcher
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.QuotaBucketFamily
@@ -118,6 +120,7 @@ internal data class RoutineExecOutput(
     val projectId: String?,
     val workspacePath: String,
     val agentId: String?,
+    val stagedActionIds: List<String> = emptyList(),
 )
 
 /**
@@ -342,8 +345,10 @@ class RoutineRunnerService : Service() {
         val terminalStatus: String
         val terminalSummary: String
 
+        val stagedActionIds = execOutput.stagedActionIds
         when {
             execOutput.timedOut -> {
+                app.routineStore.deleteUnlinkedStagedActions(stagedActionIds)
                 terminalStatus = "error"
                 terminalSummary = "Routine timed out before finishing."
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
@@ -351,13 +356,14 @@ class RoutineRunnerService : Service() {
             }
             !parsed.cliStatus.isNullOrBlank() &&
                 !parsed.cliStatus.equals("SUCCESS", ignoreCase = true) &&
-                parsed.text.isBlank() -> {
+                parsed.text.isBlank() &&
+                stagedActionIds.isEmpty() -> {
                 terminalStatus = "error"
                 terminalSummary = "Routine stopped (${parsed.cliStatus})."
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
-            execOutput.exitCode != 0 && parsed.text.isBlank() -> {
+            execOutput.exitCode != 0 && parsed.text.isBlank() && stagedActionIds.isEmpty() -> {
                 terminalStatus = "error"
                 terminalSummary = SecretRedactor.redact(
                     execOutput.stderr.trim()
@@ -367,7 +373,7 @@ class RoutineRunnerService : Service() {
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
-            parsed.isSilent -> {
+            parsed.isSilent && stagedActionIds.isEmpty() -> {
                 terminalStatus = "silent"
                 terminalSummary = "No alert needed ([SILENT])."
                 app.routineStore.recordRunResult(
@@ -378,7 +384,7 @@ class RoutineRunnerService : Service() {
                     conversationId = null,
                 )
             }
-            parsed.isEmpty || parsed.text.isBlank() -> {
+            (parsed.isEmpty || parsed.text.isBlank()) && stagedActionIds.isEmpty() -> {
                 terminalStatus = "error"
                 terminalSummary = SecretRedactor.redact(
                     execOutput.stderr.trim().ifBlank { "Routine finished with an empty response." },
@@ -387,8 +393,14 @@ class RoutineRunnerService : Service() {
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
             else -> {
+                val effectiveText = parsed.text.takeIf { it.isNotBlank() && !parsed.isSilent }
+                    ?: if (stagedActionIds.size == 1) {
+                        "Staged 1 action proposal for your review."
+                    } else {
+                        "Staged ${stagedActionIds.size} action proposals for your review."
+                    }
                 terminalStatus = "ok"
-                terminalSummary = AgyntMarkdownParser.toPlainPreview(parsed.text, 180)
+                terminalSummary = AgyntMarkdownParser.toPlainPreview(effectiveText, 180)
                 val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
                 app.conversationStore.upsertConversation(
                     ConversationRecord(
@@ -399,7 +411,7 @@ class RoutineRunnerService : Service() {
                         acpSessionId = parsed.conversationId,
                         workspacePath = execOutput.workspacePath,
                         title = routine.title,
-                        preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
+                        preview = AgyntMarkdownParser.toPlainPreview(effectiveText, 140),
                         status = "idle",
                         agentId = execOutput.agentId,
                         updatedAt = doneIso,
@@ -410,7 +422,7 @@ class RoutineRunnerService : Service() {
                     convId,
                     listOf(
                         TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
-                        TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
+                        TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", effectiveText),
                     ),
                 )
                 val itemId = "inbox_${UUID.randomUUID().toString().take(10)}"
@@ -419,12 +431,15 @@ class RoutineRunnerService : Service() {
                         itemId = itemId,
                         source = InboxItemRecord.SOURCE_ROUTINE,
                         title = routine.title,
-                        summaryMarkdown = parsed.text,
+                        summaryMarkdown = effectiveText,
                         conversationId = convId,
                         isRead = false,
                         createdAt = doneIso,
                     ),
                 )
+                if (stagedActionIds.isNotEmpty()) {
+                    app.routineStore.linkStagedActionsToInboxItem(stagedActionIds, itemId)
+                }
                 app.routineStore.recordRunResult(
                     routineId = routine.routineId,
                     runAtIso = doneIso,
@@ -438,7 +453,7 @@ class RoutineRunnerService : Service() {
                     notification = AgyntNotifications.buildInboxNotification(
                         context = app,
                         title = routine.title,
-                        body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
+                        body = AgyntMarkdownParser.toPlainPreview(effectiveText, 400),
                         conversationId = convId,
                     ),
                 )
@@ -895,9 +910,36 @@ class RoutineRunnerService : Service() {
 
         val routineAgentSlug = AgyCliContract.GUEST_AGENT_NAME
         app.mcpInitJob.join()
+        val stagedActionIds = java.util.Collections.synchronizedList(mutableListOf<String>())
         val routineMcpServer = app.createPersonaScopedMcpServer(
             personaSlug = routineAgentSlug,
             allowInteractiveUi = false,
+            onStageAction = { proposal ->
+                val actionId = "staged_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                val nowMs = stagedActionClockMs()
+                val matcherJson = if (proposal.allowSavedRule) {
+                    PermissionRuleMatcher.extractMatcherJson(proposal.toolName, proposal.rawArgsJson)
+                } else {
+                    null
+                }
+                val record = StagedActionRecord(
+                    actionId = actionId,
+                    inboxItemId = null,
+                    routineId = routine.routineId,
+                    toolName = proposal.toolName,
+                    headline = proposal.headline,
+                    summary = proposal.summary,
+                    rawArgsJson = proposal.rawArgsJson,
+                    matcherJson = matcherJson,
+                    allowSavedRule = proposal.allowSavedRule,
+                    status = StagedActionRecord.STATUS_PENDING,
+                    createdAt = Instant.ofEpochMilli(nowMs).toString(),
+                    expiresAtMs = nowMs + stagedActionExpirationWindowMs,
+                )
+                app.routineStore.insertStagedAction(record)
+                stagedActionIds.add(actionId)
+                true
+            },
         )
         routineMcpServer.start()
         val res = try {
@@ -923,6 +965,7 @@ class RoutineRunnerService : Service() {
             projectId = null,
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
             agentId = routineAgentSlug,
+            stagedActionIds = synchronized(stagedActionIds) { stagedActionIds.toList() },
         )
     }
 
@@ -979,6 +1022,12 @@ class RoutineRunnerService : Service() {
 
         @Volatile
         internal var executeQueuedPromptOverride: (suspend (AgyntApp, QueuedPromptRecord) -> RoutineExecOutput)? = null
+
+        @Volatile
+        var stagedActionExpirationWindowMs: Long = StagedActionRecord.DEFAULT_EXPIRATION_MS
+
+        @Volatile
+        internal var stagedActionClockMs: () -> Long = { System.currentTimeMillis() }
 
         internal fun failureNotificationId(routineId: String): Int =
             AgyntNotifications.routineFailureNotificationId(routineId)

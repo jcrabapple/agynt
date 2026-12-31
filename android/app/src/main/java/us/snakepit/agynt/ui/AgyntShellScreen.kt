@@ -973,6 +973,8 @@ private fun MindRoute(
     val runningRoutineIds by vm.runningRoutineIds.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val inboxItems by vm.inboxItems.collectAsState()
+    val stagedActionsByInboxItem by vm.stagedActionsByInboxItem.collectAsState()
+    val executingStagedActionIds by vm.executingStagedActionIds.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val quotaSnapshot by vm.quotaSnapshot.collectAsState()
     val quotaRefreshing by vm.quotaRefreshing.collectAsState()
@@ -1030,6 +1032,8 @@ private fun MindRoute(
         runningRoutineIds = runningRoutineIds,
         pinnedProjects = pinnedProjects,
         inboxItems = inboxItems,
+        stagedActionsByInboxItem = stagedActionsByInboxItem,
+        executingStagedActionIds = executingStagedActionIds,
         unreadInboxCount = unreadInboxCount,
         quotaSnapshot = quotaSnapshot,
         quotaRefreshing = quotaRefreshing,
@@ -1113,6 +1117,9 @@ private fun MindRoute(
         onPlayBriefings = onPlayBriefings,
         onPlayBriefingItem = onPlayBriefingItem,
         onMarkInboxRead = vm::markInboxRead,
+        onApproveStagedAction = vm::approveStagedAction,
+        onAlwaysAllowStagedAction = vm::alwaysAllowStagedAction,
+        onDismissStagedAction = vm::dismissStagedAction,
         onMarkAllInboxRead = vm::markAllInboxRead,
         onDeleteInboxItem = vm::deleteInboxItem,
         onSaveNtfyConfig = vm::saveNtfyConfig,

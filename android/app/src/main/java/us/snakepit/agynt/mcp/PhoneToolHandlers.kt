@@ -357,7 +357,10 @@ class PhoneToolRegistry(
         }
     }
 
-    suspend fun callTool(name: String, args: JsonObject): PhoneToolResult {
+    suspend fun callTool(name: String, args: JsonObject): PhoneToolResult =
+        callTool(name = name, args = args, preApproved = false)
+
+    suspend fun callTool(name: String, args: JsonObject, preApproved: Boolean): PhoneToolResult {
         val def = definitions.firstOrNull { it.name == name }
             ?: return PhoneToolResult("Unknown tool: $name", isError = true)
         if (def.group !in enabledGroupsProvider()) {
@@ -377,16 +380,14 @@ class PhoneToolRegistry(
                     val content = args.reqString("content")
                     if (isSensitiveWorkspaceInstructionPath(normalizedPath)) {
                         val summary = "Modify assistant instructions in $normalizedPath:\n\n${content.take(200)}"
-                        if (!approve(
-                                toolName = "notes_append",
-                                headline = "Modify assistant instructions",
-                                summary = summary,
-                                args = args,
-                                allowSavedRule = false,
-                            )
-                        ) {
-                            return denied()
-                        }
+                        approve(
+                            toolName = "notes_append",
+                            headline = "Modify assistant instructions",
+                            summary = summary,
+                            args = args,
+                            allowSavedRule = false,
+                            preApproved = preApproved,
+                        )?.let { return it }
                     }
                     PhoneToolResult(backend.notesAppend(normalizedPath, content))
                 }
@@ -399,9 +400,7 @@ class PhoneToolRegistry(
                     val formattedTrigger = localTrigger.format(DateTimeFormatter.ofPattern("EEE, MMM d · h:mm a", Locale.getDefault()))
                     val summary = "$title\n$formattedTrigger" +
                         (if (notes.isNotBlank()) "\n$notes" else "")
-                    if (!approve("reminders_create", "Create reminder", summary, args)) {
-                        return denied()
-                    }
+                    approve("reminders_create", "Create reminder", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.remindersCreate(title, notes, triggerAtMs))
                 }
                 "share_inbox_list" -> {
@@ -411,9 +410,7 @@ class PhoneToolRegistry(
                 "clipboard_read" -> PhoneToolResult(backend.clipboardRead())
                 "clipboard_write" -> {
                     val text = args.reqString("text")
-                    if (!approve("clipboard_write", "Copy text to clipboard", text.take(220), args)) {
-                        return denied()
-                    }
+                    approve("clipboard_write", "Copy text to clipboard", text.take(220), args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.clipboardWrite(text))
                 }
                 "calendar_list_events" -> {
@@ -430,9 +427,7 @@ class PhoneToolRegistry(
                     val formattedStart = localStart.format(DateTimeFormatter.ofPattern("EEE, MMM d · h:mm a", Locale.getDefault()))
                     val summary = "$title\n$formattedStart" +
                         (if (description.isNotBlank()) "\n$description" else "")
-                    if (!approve("calendar_create_event", "Create calendar event", summary, args)) {
-                        return denied()
-                    }
+                    approve("calendar_create_event", "Create calendar event", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.calendarCreateEvent(title, startMs, endMs, description))
                 }
                 "intent_open_url" -> {
@@ -441,9 +436,7 @@ class PhoneToolRegistry(
                     if (scheme != "http" && scheme != "https") {
                         return PhoneToolResult("Rejected URL scheme: only http:// and https:// are allowed.", isError = true)
                     }
-                    if (!approve("intent_open_url", "Open link in browser", url, args)) {
-                        return denied()
-                    }
+                    approve("intent_open_url", "Open link in browser", url, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.openUrl(url))
                 }
                 "intent_compose_email" -> {
@@ -453,26 +446,20 @@ class PhoneToolRegistry(
                     val summary = "To: $to" +
                         (if (subject.isNotBlank()) "\nSubject: $subject" else "") +
                         (if (body.isNotBlank()) "\n\n${body.take(200)}" else "")
-                    if (!approve("intent_compose_email", "Draft email (won't auto-send)", summary, args)) {
-                        return denied()
-                    }
+                    approve("intent_compose_email", "Draft email (won't auto-send)", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.composeEmail(to, subject, body))
                 }
                 "intent_compose_sms" -> {
                     val to = args.reqString("to")
                     val body = args.optString("body")
                     val summary = "To: $to" + (if (body.isNotBlank()) "\n\n${body.take(200)}" else "")
-                    if (!approve("intent_compose_sms", "Draft SMS (won't auto-send)", summary, args)) {
-                        return denied()
-                    }
+                    approve("intent_compose_sms", "Draft SMS (won't auto-send)", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.composeSms(to, body))
                 }
                 "notification_post" -> {
                     val title = args.reqString("title")
                     val body = args.reqString("body")
-                    if (!approve("notification_post", "Post notification", "$title\n$body", args)) {
-                        return denied()
-                    }
+                    approve("notification_post", "Post notification", "$title\n$body", args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.postNotification(title, body))
                 }
                 "remote_hosts_list" -> PhoneToolResult(backend.remoteHostsList())
@@ -494,9 +481,7 @@ class PhoneToolRegistry(
                         "Host: $hostId\nWorkspace: $workspacePath"
                     }
                     val summary = "$targetSummary\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
-                    if (!approve("dispatch_remote_task", "Start remote project task", summary, args)) {
-                        return denied()
-                    }
+                    approve("dispatch_remote_task", "Start remote project task", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background))
                 }
                 "remote_tasks_list" -> {
@@ -513,9 +498,7 @@ class PhoneToolRegistry(
                     val prompt = args.reqString("prompt")
                     val background = args["background"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
                     val summary = "Conversation: $conversationId\nMode: ${if (background) "Background run" else "Live interactive"}\n\n${prompt.take(240)}"
-                    if (!approve("remote_task_followup", "Follow up on remote task", summary, args)) {
-                        return denied()
-                    }
+                    approve("remote_task_followup", "Follow up on remote task", summary, args, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.remoteTaskFollowup(conversationId, prompt, background))
                 }
                 "screen_read_tree" -> {
@@ -547,18 +530,16 @@ class PhoneToolRegistry(
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve(
-                            toolName = "screen_tap",
-                            headline = "Tap on screen",
-                            summary = summary,
-                            args = args,
-                            allowSavedRule = false,
-                            targetBounds = ScreenBounds.parse(node?.bounds),
-                            targetPackageName = node?.packageName?.ifBlank { null },
-                        )
-                    ) {
-                        return denied()
-                    }
+                    approve(
+                        toolName = "screen_tap",
+                        headline = "Tap on screen",
+                        summary = summary,
+                        args = args,
+                        allowSavedRule = false,
+                        targetBounds = ScreenBounds.parse(node?.bounds),
+                        targetPackageName = node?.packageName?.ifBlank { null },
+                        preApproved = preApproved,
+                    )?.let { return it }
                     val liveNodeAfterApproval = backend.screenDescribeNode(nodeId)
                     if (node != null && liveNodeAfterApproval == null) {
                         return PhoneToolResult("Node '$nodeId' is no longer on screen. Call screen_read_tree again.", isError = true)
@@ -604,18 +585,16 @@ class PhoneToolRegistry(
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve(
-                            toolName = "screen_type",
-                            headline = "Type into screen field",
-                            summary = summary,
-                            rawArgsJson = safeRawArgs,
-                            allowSavedRule = false,
-                            targetBounds = ScreenBounds.parse(node?.bounds),
-                            targetPackageName = node?.packageName?.ifBlank { null },
-                        )
-                    ) {
-                        return denied()
-                    }
+                    approve(
+                        toolName = "screen_type",
+                        headline = "Type into screen field",
+                        summary = summary,
+                        rawArgsJson = safeRawArgs,
+                        allowSavedRule = false,
+                        targetBounds = ScreenBounds.parse(node?.bounds),
+                        targetPackageName = node?.packageName?.ifBlank { null },
+                        preApproved = preApproved,
+                    )?.let { return it }
                     val liveNodeAfterApproval = backend.screenDescribeNode(nodeId)
                     if (node != null && liveNodeAfterApproval == null) {
                         return PhoneToolResult("Editable node '$nodeId' is no longer on screen. Call screen_read_tree again.", isError = true)
@@ -633,9 +612,7 @@ class PhoneToolRegistry(
                     val rawDir = args.reqString("direction")
                     val dir = ScrollDirection.fromString(rawDir)
                         ?: return PhoneToolResult("Invalid scroll direction '$rawDir'. Use up, down, left, or right.", isError = true)
-                    if (!approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args, allowSavedRule = false)) {
-                        return denied()
-                    }
+                    approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args, allowSavedRule = false, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.screenScroll(dir))
                 }
                 "app_launch" -> {
@@ -650,9 +627,7 @@ class PhoneToolRegistry(
                             append("\nWarning: ${check.reason}")
                         }
                     }
-                    if (!approve("app_launch", "Open app", summary, args, allowSavedRule = false)) {
-                        return denied()
-                    }
+                    approve("app_launch", "Open app", summary, args, allowSavedRule = false, preApproved = preApproved)?.let { return it }
                     PhoneToolResult(backend.appLaunch(pkg))
                 }
                 else -> PhoneToolResult("Unhandled tool: $name", isError = true)
@@ -670,7 +645,8 @@ class PhoneToolRegistry(
         allowSavedRule: Boolean = true,
         targetBounds: ScreenBounds? = null,
         targetPackageName: String? = null,
-    ): Boolean = approve(
+        preApproved: Boolean = false,
+    ): PhoneToolResult? = approve(
         toolName = toolName,
         headline = headline,
         summary = summary,
@@ -678,6 +654,7 @@ class PhoneToolRegistry(
         allowSavedRule = allowSavedRule,
         targetBounds = targetBounds,
         targetPackageName = targetPackageName,
+        preApproved = preApproved,
     )
 
     private suspend fun approve(
@@ -688,7 +665,9 @@ class PhoneToolRegistry(
         allowSavedRule: Boolean = true,
         targetBounds: ScreenBounds? = null,
         targetPackageName: String? = null,
-    ): Boolean {
+        preApproved: Boolean = false,
+    ): PhoneToolResult? {
+        if (preApproved) return null
         val decision = actionGuardBroker.requestApproval(
             toolName = toolName,
             headline = headline,
@@ -698,10 +677,21 @@ class PhoneToolRegistry(
             targetBounds = targetBounds,
             targetPackageName = targetPackageName,
         )
-        return decision != ActionGuardDecision.DENY
+        return when (decision) {
+            ActionGuardDecision.ALLOW_ONCE,
+            ActionGuardDecision.ALLOW_ALWAYS,
+            -> null
+            ActionGuardDecision.STAGED -> staged(toolName, headline)
+            ActionGuardDecision.DENY -> denied()
+        }
     }
 
     private fun denied(): PhoneToolResult = PhoneToolResult("User denied action.", isError = true)
+
+    private fun staged(toolName: String, headline: String): PhoneToolResult = PhoneToolResult(
+        text = "Action staged in Agynt Inbox for user review: $headline ($toolName). Do not retry; include this pending proposal in your summary.",
+        isError = false,
+    )
 
     private fun parseReminderTriggerMs(args: JsonObject): Long {
         val iso = args["trigger_at_iso"]?.jsonPrimitive?.contentOrNull

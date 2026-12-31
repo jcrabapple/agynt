@@ -14,7 +14,16 @@ enum class ActionGuardDecision {
     ALLOW_ONCE,
     ALLOW_ALWAYS,
     DENY,
+    STAGED,
 }
+
+data class StagedActionProposal(
+    val toolName: String,
+    val headline: String,
+    val summary: String,
+    val rawArgsJson: String,
+    val allowSavedRule: Boolean,
+)
 
 data class PendingActionGuard(
     val requestId: String,
@@ -30,13 +39,26 @@ data class PendingActionGuard(
 /**
  * Suspends Tier 2 Android MCP tool calls until the user approves or denies them
  * through the docked plain-English Action Guard card, the accessibility overlay,
- * or an existing saved rule.
+ * or an existing saved rule. When interactive UI is unavailable during background
+ * routine runs, eligible Tier 2 calls can be staged for one-tap Inbox review.
  */
 class ActionGuardBroker(
-    private val hasAllowRule: (toolName: String) -> Boolean,
-    private val saveAllowRule: (toolName: String) -> Unit,
+    private val hasAllowRuleForCall: (toolName: String, rawArgsJson: String) -> Boolean,
+    private val saveAllowRuleForCall: (toolName: String, rawArgsJson: String) -> Unit,
     private val isInteractiveUiAvailable: () -> Boolean = { true },
+    private val onStageAction: ((StagedActionProposal) -> Boolean)? = null,
 ) {
+    constructor(
+        hasAllowRule: (toolName: String) -> Boolean,
+        saveAllowRule: (toolName: String) -> Unit,
+        isInteractiveUiAvailable: () -> Boolean = { true },
+    ) : this(
+        hasAllowRuleForCall = { toolName, _ -> hasAllowRule(toolName) },
+        saveAllowRuleForCall = { toolName, _ -> saveAllowRule(toolName) },
+        isInteractiveUiAvailable = isInteractiveUiAvailable,
+        onStageAction = null,
+    )
+
     private val mutex = Mutex()
     private val _pendingGuard = MutableStateFlow<PendingActionGuard?>(null)
     val pendingGuard: StateFlow<PendingActionGuard?> = _pendingGuard.asStateFlow()
@@ -54,16 +76,31 @@ class ActionGuardBroker(
         targetPackageName: String? = null,
     ): ActionGuardDecision {
         val effectiveAllowSavedRule = allowSavedRule && !isMandatoryOneTimeTool(toolName)
-        if (effectiveAllowSavedRule && hasAllowRule(toolName)) {
+        if (effectiveAllowSavedRule && hasAllowRuleForCall(toolName, rawArgsJson)) {
             return ActionGuardDecision.ALLOW_ALWAYS
         }
         if (!isInteractiveUiAvailable()) {
+            val stager = onStageAction
+            if (stager != null && !isExcludedFromBackgroundStaging(toolName)) {
+                val staged = stager(
+                    StagedActionProposal(
+                        toolName = toolName,
+                        headline = headline,
+                        summary = summary,
+                        rawArgsJson = rawArgsJson,
+                        allowSavedRule = effectiveAllowSavedRule,
+                    ),
+                )
+                if (staged) {
+                    return ActionGuardDecision.STAGED
+                }
+            }
             return ActionGuardDecision.DENY
         }
 
         // Serialize approval cards so two concurrent Tier 2 calls never overwrite each other.
         return mutex.withLock {
-            if (effectiveAllowSavedRule && hasAllowRule(toolName)) {
+            if (effectiveAllowSavedRule && hasAllowRuleForCall(toolName, rawArgsJson)) {
                 return@withLock ActionGuardDecision.ALLOW_ALWAYS
             }
             val requestId = "guard_${UUID.randomUUID().toString().take(8)}"
@@ -82,7 +119,7 @@ class ActionGuardBroker(
             try {
                 val decision = deferred.await()
                 if (decision == ActionGuardDecision.ALLOW_ALWAYS && effectiveAllowSavedRule) {
-                    saveAllowRule(toolName)
+                    saveAllowRuleForCall(toolName, rawArgsJson)
                 }
                 if (!effectiveAllowSavedRule && decision == ActionGuardDecision.ALLOW_ALWAYS) {
                     ActionGuardDecision.ALLOW_ONCE
@@ -120,7 +157,20 @@ class ActionGuardBroker(
             "app_launch",
         )
 
+        /**
+         * Accessibility screen automation tools bind to ephemeral live UI node IDs or
+         * current screen state that are invalid after the screen changes.
+         */
+        private val EXCLUDED_FROM_BACKGROUND_STAGING_TOOLS = setOf(
+            "screen_tap",
+            "screen_type",
+            "screen_scroll",
+        )
+
         fun isMandatoryOneTimeTool(toolName: String): Boolean =
             toolName.trim().lowercase(Locale.US) in MANDATORY_ONE_TIME_TOOLS
+
+        fun isExcludedFromBackgroundStaging(toolName: String): Boolean =
+            toolName.trim().lowercase(Locale.US) in EXCLUDED_FROM_BACKGROUND_STAGING_TOOLS
     }
 }
