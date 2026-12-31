@@ -81,30 +81,41 @@ class UnifiedPushReceiver : BroadcastReceiver() {
                     if (!markSeenIfNew(app, parsed)) {
                         return@goAsyncOn
                     }
-                    app.routineStore.addInboxItem(
-                        InboxItemRecord(
-                            itemId = "up_${UUID.randomUUID().toString().take(10)}",
-                            source = InboxItemRecord.SOURCE_PUSH_HOOK,
-                            title = parsed.title,
-                            summaryMarkdown = parsed.message,
-                            conversationId = null,
-                            isRead = false,
-                            createdAt = ConversationStore.nowIso(),
-                        ),
-                    )
-                    val notifKey = parsed.messageId ?: "${parsed.title}\u0000${parsed.message}"
-                    AgyntNotifications.safeNotify(
+                    val dispatch = RoutineTriggerDispatcher.dispatchPushAlert(
                         context = app,
-                        id = AgyntNotifications.unifiedPushNotificationId(notifKey),
-                        notification = AgyntNotifications.buildInboxNotification(
-                            context = app,
-                            title = parsed.title,
-                            body = parsed.message.take(400),
-                            conversationId = null,
-                        ),
+                        routineStore = app.routineStore,
+                        source = "unifiedpush",
+                        title = parsed.title,
+                        message = parsed.message,
+                        topic = app.preferences.ntfyTopic.value.takeIf { it.isNotBlank() },
+                        messageId = parsed.messageId,
                     )
-                    AgyntWidgets.refreshAll(app)
-                    app.onInboxChanged?.invoke()
+                    if (dispatch.triggeredCount == 0) {
+                        app.routineStore.addInboxItem(
+                            InboxItemRecord(
+                                itemId = "up_${UUID.randomUUID().toString().take(10)}",
+                                source = InboxItemRecord.SOURCE_PUSH_HOOK,
+                                title = parsed.title,
+                                summaryMarkdown = parsed.message,
+                                conversationId = null,
+                                isRead = false,
+                                createdAt = ConversationStore.nowIso(),
+                            ),
+                        )
+                        val notifKey = parsed.messageId ?: "${parsed.title}\u0000${parsed.message}"
+                        AgyntNotifications.safeNotify(
+                            context = app,
+                            id = AgyntNotifications.unifiedPushNotificationId(notifKey),
+                            notification = AgyntNotifications.buildInboxNotification(
+                                context = app,
+                                title = parsed.title,
+                                body = parsed.message.take(400),
+                                conversationId = null,
+                            ),
+                        )
+                        AgyntWidgets.refreshAll(app)
+                        app.onInboxChanged?.invoke()
+                    }
                 }
             }
         }

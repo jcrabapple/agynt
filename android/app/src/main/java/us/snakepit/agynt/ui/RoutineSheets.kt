@@ -97,13 +97,43 @@ data class RoutineDraft(
     val routineId: String? = null,
     val title: String,
     val prompt: String,
-    val schedule: String,
+    val schedule: String = "daily@07:30",
     val targetMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
     val projectId: String? = null,
     val requireWifi: Boolean = false,
     val requireCharging: Boolean = false,
     val silentUnlessNotable: Boolean = false,
     val protectQuota: Boolean = true,
+    val triggerKind: String = RoutineRecord.TRIGGER_KIND_SCHEDULE,
+    val triggerFilter: String = "",
+    val constraintPolicy: String = RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET,
+    val expiryMinutes: Int = RoutineRecord.DEFAULT_EXPIRY_MINUTES,
+    val cooldownMinutes: Int = RoutineRecord.DEFAULT_COOLDOWN_MINUTES,
+)
+
+private val triggerKindOptions: List<Pair<String, String>> = listOf(
+    RoutineRecord.TRIGGER_KIND_SCHEDULE to "Schedule",
+    RoutineRecord.TRIGGER_KIND_PUSH_ALERT to "Push alert",
+    RoutineRecord.TRIGGER_KIND_REMINDER_DUE to "Reminder",
+    RoutineRecord.TRIGGER_KIND_DEVICE_STATE to "Device state",
+)
+
+private val deviceStateFilterOptions: List<Pair<String, String>> = listOf(
+    RoutineRecord.DEVICE_STATE_WIFI_CONNECTED to "Wi-Fi connected",
+    RoutineRecord.DEVICE_STATE_CHARGING_CONNECTED to "Charging",
+    RoutineRecord.DEVICE_STATE_WIFI_AND_CHARGING to "Wi-Fi + Charging",
+)
+
+private val cooldownMinuteOptions: List<Pair<Int, String>> = listOf(
+    5 to "5m",
+    15 to "15m",
+    60 to "60m",
+)
+
+private val constraintExpiryOptions: List<Pair<Int, String>> = listOf(
+    120 to "2h",
+    360 to "6h",
+    720 to "12h",
 )
 
 private enum class ScheduleFrequencyTab(val label: String) {
@@ -141,13 +171,18 @@ internal fun validateRoutineDraft(
     prompt: String,
     builtSchedule: String?,
     targetProjectMissing: Boolean,
+    triggerKind: String = RoutineRecord.TRIGGER_KIND_SCHEDULE,
 ): RoutineDraftValidation {
     val titleError = if (title.trim().isEmpty()) "Enter a routine title." else null
     val promptError = if (prompt.trim().isEmpty()) "Enter instructions for this routine." else null
-    val scheduleError = if (builtSchedule == null) {
-        "Select at least one day of the week."
+    val scheduleError = if (triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+        if (builtSchedule == null) {
+            "Select at least one day of the week."
+        } else {
+            RoutineSchedule.validate(builtSchedule)
+        }
     } else {
-        RoutineSchedule.validate(builtSchedule)
+        null
     }
     val targetError = if (targetProjectMissing) {
         "Select an available remote SSH project or Local Assistant."
@@ -251,9 +286,45 @@ fun RoutineEditorSheet(
     val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
     val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
     val initialProtectQuota = remember(editingRoutine) { editingRoutine?.protectsQuota ?: true }
+    val initialTriggerKind = remember(editingRoutine) {
+        editingRoutine?.triggerKind ?: RoutineRecord.TRIGGER_KIND_SCHEDULE
+    }
+    val initialKeywordFilter = remember(editingRoutine) {
+        if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ||
+            editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE
+        ) {
+            editingRoutine.triggerFilter
+        } else {
+            ""
+        }
+    }
+    val initialDeviceStateFilter = remember(editingRoutine) {
+        if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE &&
+            editingRoutine.triggerFilter.isNotBlank()
+        ) {
+            editingRoutine.triggerFilter
+        } else {
+            RoutineRecord.DEVICE_STATE_WIFI_CONNECTED
+        }
+    }
+    val initialConstraintPolicy = remember(editingRoutine) {
+        editingRoutine?.constraintPolicy ?: RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET
+    }
+    val initialExpiryMinutes = remember(editingRoutine) {
+        editingRoutine?.expiryMinutes ?: RoutineRecord.DEFAULT_EXPIRY_MINUTES
+    }
+    val initialCooldownMinutes = remember(editingRoutine) {
+        editingRoutine?.cooldownMinutes ?: RoutineRecord.DEFAULT_COOLDOWN_MINUTES
+    }
 
     var title by rememberSaveable(draftKey) { mutableStateOf(initialTitle) }
     var prompt by rememberSaveable(draftKey) { mutableStateOf(initialPrompt) }
+    var triggerKind by rememberSaveable(draftKey) { mutableStateOf(initialTriggerKind) }
+    var keywordFilter by rememberSaveable(draftKey) { mutableStateOf(initialKeywordFilter) }
+    var deviceStateFilter by rememberSaveable(draftKey) { mutableStateOf(initialDeviceStateFilter) }
+    var constraintPolicy by rememberSaveable(draftKey) { mutableStateOf(initialConstraintPolicy) }
+    var expiryMinutes by rememberSaveable(draftKey) { mutableIntStateOf(initialExpiryMinutes) }
+    var cooldownMinutes by rememberSaveable(draftKey) { mutableIntStateOf(initialCooldownMinutes) }
     var frequencyName by rememberSaveable(draftKey) { mutableStateOf(initialFrequency.name) }
     val frequency = ScheduleFrequencyTab.entries.firstOrNull { it.name == frequencyName }
         ?: ScheduleFrequencyTab.DAILY
@@ -282,6 +353,12 @@ fun RoutineEditorSheet(
 
     val isDirty = title != initialTitle ||
         prompt != initialPrompt ||
+        triggerKind != initialTriggerKind ||
+        keywordFilter != initialKeywordFilter ||
+        deviceStateFilter != initialDeviceStateFilter ||
+        constraintPolicy != initialConstraintPolicy ||
+        expiryMinutes != initialExpiryMinutes ||
+        cooldownMinutes != initialCooldownMinutes ||
         frequency != initialFrequency ||
         selectedHour != initialHour ||
         selectedMinute != initialMinute ||
@@ -323,12 +400,13 @@ fun RoutineEditorSheet(
     }
     val targetProjectMissing = targetMode == ConversationRecord.MODE_PROJECT_SSH &&
         sshProjects.none { it.projectId == selectedProjectId }
-    val validation = remember(title, prompt, builtSchedule, targetProjectMissing) {
+    val validation = remember(title, prompt, builtSchedule, targetProjectMissing, triggerKind) {
         validateRoutineDraft(
             title = title,
             prompt = prompt,
             builtSchedule = builtSchedule,
             targetProjectMissing = targetProjectMissing,
+            triggerKind = triggerKind,
         )
     }
     val scheduleValidationError = validation.scheduleError
@@ -375,7 +453,7 @@ fun RoutineEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (editingRoutine != null) "Edit Routine" else "New Routine",
+                    text = if (editingRoutine != null) "Edit Routine" else "New Proactive Routine",
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
                     modifier = Modifier.semantics { heading() },
@@ -410,8 +488,32 @@ fun RoutineEditorSheet(
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                // Quick templates for new routines
-                if (editingRoutine == null) {
+                // Trigger selector (Schedule / Push alert / Reminder / Device state)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Trigger",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkSecondary,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        triggerKindOptions.forEach { (kind, label) ->
+                            FilterChip(
+                                selected = triggerKind == kind,
+                                onClick = { triggerKind = kind },
+                                label = { Text(label) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Quick templates for new scheduled routines
+                if (editingRoutine == null && triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = title == "Morning Briefing",
@@ -460,6 +562,63 @@ fun RoutineEditorSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                // Trigger-specific configuration
+                if (triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ||
+                    triggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE
+                ) {
+                    val isPush = triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = keywordFilter,
+                            onValueChange = { keywordFilter = it },
+                            label = { Text("Match keywords (optional)") },
+                            placeholder = {
+                                Text(if (isPush) "deploy, alert, error" else "standup, invoice, review")
+                            },
+                            singleLine = true,
+                            shape = AgyntShapes.compactRow,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = if (isPush) {
+                                "Runs on incoming UnifiedPush or ntfy alerts"
+                            } else {
+                                "Runs when a matching reminder becomes due"
+                            },
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.signalEmerald,
+                        )
+                    }
+                } else if (triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Device state",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            deviceStateFilterOptions.forEach { (stateKey, label) ->
+                                FilterChip(
+                                    selected = deviceStateFilter == stateKey,
+                                    onClick = { deviceStateFilter = stateKey },
+                                    label = { Text(label) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Runs when the device enters this state via WorkManager",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.signalEmerald,
+                        )
+                    }
+                }
+
                 // Prompt
                 val showPromptError = (promptTouched || attemptedSave) && validation.promptError != null
                 OutlinedTextField(
@@ -478,7 +637,33 @@ fun RoutineEditorSheet(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                // Schedule section
+                // Cooldown selector for event triggers
+                if (triggerKind != RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Cooldown",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            cooldownMinuteOptions.forEach { (mins, label) ->
+                                FilterChip(
+                                    selected = cooldownMinutes == mins,
+                                    onClick = { cooldownMinutes = mins },
+                                    label = { Text(label) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Schedule section (only when triggerKind is schedule)
+                if (triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = stringResource(R.string.routine_schedule_heading),
@@ -619,6 +804,7 @@ fun RoutineEditorSheet(
                         }
                     }
                 }
+                }
 
                 // Run target section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -728,6 +914,67 @@ fun RoutineEditorSheet(
                             label = { Text("Require charging") },
                             modifier = Modifier.heightIn(min = 48.dp),
                         )
+                    }
+                    AnimatedVisibility(visible = requireWifi || requireCharging) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(
+                                    RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET to "Wait until met",
+                                    RoutineRecord.CONSTRAINT_POLICY_SKIP_IF_UNMET to "Skip if unmet",
+                                ).forEach { (policy, label) ->
+                                    val selected = constraintPolicy == policy
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(AgyntShapes.pill)
+                                            .background(if (selected) colors.signalSky else colors.stratumRaised)
+                                            .clickable(role = Role.Tab) { constraintPolicy = policy }
+                                            .padding(horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) colors.inkInverse else colors.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            if (constraintPolicy == RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Expires after",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkSecondary,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        constraintExpiryOptions.forEach { (mins, label) ->
+                                            FilterChip(
+                                                selected = expiryMinutes == mins,
+                                                onClick = { expiryMinutes = mins },
+                                                label = { Text(label) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier
@@ -839,7 +1086,18 @@ fun RoutineEditorSheet(
                         onClick = {
                             attemptedSave = true
                             if (!validation.isValid) return@Button
-                            val finalSchedule = builtSchedule ?: return@Button
+                            val finalSchedule = if (triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+                                builtSchedule ?: return@Button
+                            } else {
+                                builtSchedule ?: "daily@07:30"
+                            }
+                            val finalFilter = when (triggerKind) {
+                                RoutineRecord.TRIGGER_KIND_DEVICE_STATE -> deviceStateFilter
+                                RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
+                                RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+                                -> keywordFilter.trim()
+                                else -> ""
+                            }
                             onSave(
                                 RoutineDraft(
                                     routineId = editingRoutine?.routineId,
@@ -856,6 +1114,11 @@ fun RoutineEditorSheet(
                                     requireCharging = requireCharging,
                                     silentUnlessNotable = silentUnlessNotable,
                                     protectQuota = protectQuota,
+                                    triggerKind = triggerKind,
+                                    triggerFilter = finalFilter,
+                                    constraintPolicy = constraintPolicy,
+                                    expiryMinutes = expiryMinutes,
+                                    cooldownMinutes = cooldownMinutes,
                                 ),
                             )
                         },
@@ -1102,8 +1365,11 @@ fun RoutineHistorySheet(
                         val (badgeBg, badgeFg, statusLabel) = when (run.status) {
                             "ok" -> Triple(colors.signalEmeraldDim, colors.signalEmerald, "ok")
                             "silent" -> Triple(colors.signalSkyDim, colors.signalSky, "silent")
+                            "queued_constraints" -> Triple(colors.signalAmberDim, colors.signalAmber, "queued_constraints")
+                            "expired_constraints" -> Triple(colors.signalAmberDim, colors.signalAmber, "expired_constraints")
                             "skipped_constraints" -> Triple(colors.signalAmberDim, colors.signalAmber, "skipped_constraints")
-                            else -> Triple(colors.signalCrimsonDim, colors.signalCrimson, "error")
+                            "deferred_quota" -> Triple(colors.signalAmberDim, colors.signalAmber, "deferred_quota")
+                            else -> Triple(colors.signalCrimsonDim, colors.signalCrimson, run.status.ifBlank { "error" })
                         }
                         Column(
                             modifier = Modifier

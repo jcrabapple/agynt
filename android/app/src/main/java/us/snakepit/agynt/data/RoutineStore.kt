@@ -23,13 +23,41 @@ data class RoutineRecord(
     val lastSummary: String? = null,
     val lastConversationId: String? = null,
     val createdAt: String,
+    val triggerKind: String = TRIGGER_KIND_SCHEDULE,
+    val triggerFilter: String = "",
+    val constraintPolicy: String = CONSTRAINT_POLICY_WAIT_UNTIL_MET,
+    val expiryMinutes: Int = DEFAULT_EXPIRY_MINUTES,
+    val cooldownMinutes: Int = DEFAULT_COOLDOWN_MINUTES,
+    val queuedConstraintsUntilIso: String? = null,
+    val lastEventTriggeredAtMs: Long? = null,
 ) {
     val protectsQuota: Boolean
         get() = quotaPolicy != QUOTA_POLICY_ALWAYS_RUN
 
+    val isEventTriggered: Boolean
+        get() = triggerKind != TRIGGER_KIND_SCHEDULE
+
+    val waitsForConstraints: Boolean
+        get() = constraintPolicy != CONSTRAINT_POLICY_SKIP_IF_UNMET
+
     companion object {
         const val QUOTA_POLICY_DEFER_CRITICAL = "defer_critical"
         const val QUOTA_POLICY_ALWAYS_RUN = "always_run"
+
+        const val TRIGGER_KIND_SCHEDULE = "schedule"
+        const val TRIGGER_KIND_PUSH_ALERT = "push_alert"
+        const val TRIGGER_KIND_REMINDER_DUE = "reminder_due"
+        const val TRIGGER_KIND_DEVICE_STATE = "device_state"
+
+        const val DEVICE_STATE_WIFI_CONNECTED = "wifi_connected"
+        const val DEVICE_STATE_CHARGING_CONNECTED = "charging_connected"
+        const val DEVICE_STATE_WIFI_AND_CHARGING = "wifi_and_charging"
+
+        const val CONSTRAINT_POLICY_WAIT_UNTIL_MET = "wait_until_met"
+        const val CONSTRAINT_POLICY_SKIP_IF_UNMET = "skip_if_unmet"
+
+        const val DEFAULT_EXPIRY_MINUTES = 360
+        const val DEFAULT_COOLDOWN_MINUTES = 15
     }
 }
 
@@ -84,6 +112,17 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("last_summary", record.lastSummary)
             put("last_conversation_id", record.lastConversationId)
             put("created_at", record.createdAt)
+            put("trigger_kind", record.triggerKind)
+            put("trigger_filter", record.triggerFilter.trim())
+            put("constraint_policy", record.constraintPolicy)
+            put("expiry_minutes", record.expiryMinutes.coerceIn(5, 1440))
+            put("cooldown_minutes", record.cooldownMinutes.coerceIn(1, 1440))
+            put("queued_constraints_until_iso", record.queuedConstraintsUntilIso)
+            if (record.lastEventTriggeredAtMs != null) {
+                put("last_event_triggered_at_ms", record.lastEventTriggeredAtMs)
+            } else {
+                putNull("last_event_triggered_at_ms")
+            }
         }
         // Update in place first so SQLite CONFLICT_REPLACE does not fire ON DELETE CASCADE on routine_runs.
         db.beginTransaction()
@@ -126,7 +165,36 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             put("enabled", if (enabled) 1 else 0)
             if (!enabled) {
                 put("deferred_until_iso", null as String?)
+                put("queued_constraints_until_iso", null as String?)
             }
+        }
+        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun listEnabledByTriggerKind(triggerKind: String): List<RoutineRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val out = mutableListOf<RoutineRecord>()
+        db.rawQuery(
+            "SELECT * FROM routines WHERE enabled = 1 AND trigger_kind = ? ORDER BY created_at DESC",
+            arrayOf(triggerKind),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.toRoutineRecord())
+        }
+        out
+    }
+
+    fun setRoutineQueuedConstraintsUntil(routineId: String, queuedUntilIso: String?) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("queued_constraints_until_iso", queuedUntilIso)
+        }
+        db.update("routines", values, "routine_id = ?", arrayOf(routineId))
+    }
+
+    fun recordEventTriggeredAt(routineId: String, triggeredAtMs: Long) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("last_event_triggered_at_ms", triggeredAtMs)
         }
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
     }
@@ -314,6 +382,14 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         lastSummary = getNullableString("last_summary"),
         lastConversationId = getNullableString("last_conversation_id"),
         createdAt = getString(getColumnIndexOrThrow("created_at")),
+        triggerKind = getNullableString("trigger_kind") ?: RoutineRecord.TRIGGER_KIND_SCHEDULE,
+        triggerFilter = getNullableString("trigger_filter").orEmpty(),
+        constraintPolicy = getNullableString("constraint_policy")
+            ?: RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET,
+        expiryMinutes = getNullableInt("expiry_minutes") ?: RoutineRecord.DEFAULT_EXPIRY_MINUTES,
+        cooldownMinutes = getNullableInt("cooldown_minutes") ?: RoutineRecord.DEFAULT_COOLDOWN_MINUTES,
+        queuedConstraintsUntilIso = getNullableString("queued_constraints_until_iso"),
+        lastEventTriggeredAtMs = getNullableLong("last_event_triggered_at_ms"),
     )
 
     private fun Cursor.toRoutineRunRecord(): RoutineRunRecord = RoutineRunRecord(
@@ -336,8 +412,21 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     )
 
     private fun Cursor.getNullableString(col: String): String? {
-        val idx = getColumnIndexOrThrow(col)
+        val idx = getColumnIndex(col)
+        if (idx < 0) return null
         return if (isNull(idx)) null else getString(idx)
+    }
+
+    private fun Cursor.getNullableInt(col: String): Int? {
+        val idx = getColumnIndex(col)
+        if (idx < 0) return null
+        return if (isNull(idx)) null else getInt(idx)
+    }
+
+    private fun Cursor.getNullableLong(col: String): Long? {
+        val idx = getColumnIndex(col)
+        if (idx < 0) return null
+        return if (isNull(idx)) null else getLong(idx)
     }
 
     companion object {

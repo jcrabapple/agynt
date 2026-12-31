@@ -331,30 +331,41 @@ class NtfyPushSubscriber(
                 }
             }
         }
-        val itemId = "push_${UUID.randomUUID().toString().take(10)}"
-        routineStore.addInboxItem(
-            InboxItemRecord(
-                itemId = itemId,
-                source = InboxItemRecord.SOURCE_PUSH_HOOK,
-                title = alert.title,
-                summaryMarkdown = alert.message,
-                conversationId = null,
-                isRead = false,
-                createdAt = ConversationStore.nowIso(),
-            ),
-        )
-        AgyntNotifications.safeNotify(
+        val dispatch = RoutineTriggerDispatcher.dispatchPushAlert(
             context = context,
-            id = notificationIdFor(alert.id),
-            notification = AgyntNotifications.buildInboxNotification(
-                context = context,
-                title = alert.title,
-                body = alert.message.take(400),
-                conversationId = null,
-            ),
+            routineStore = routineStore,
+            source = "ntfy",
+            title = alert.title,
+            message = alert.message,
+            topic = preferences.ntfyTopic.value.takeIf { it.isNotBlank() },
+            messageId = alert.id,
         )
-        AgyntWidgets.refreshAll(context)
-        onInboxUpdated()
+        if (dispatch.triggeredCount == 0) {
+            val itemId = "push_${UUID.randomUUID().toString().take(10)}"
+            routineStore.addInboxItem(
+                InboxItemRecord(
+                    itemId = itemId,
+                    source = InboxItemRecord.SOURCE_PUSH_HOOK,
+                    title = alert.title,
+                    summaryMarkdown = alert.message,
+                    conversationId = null,
+                    isRead = false,
+                    createdAt = ConversationStore.nowIso(),
+                ),
+            )
+            AgyntNotifications.safeNotify(
+                context = context,
+                id = notificationIdFor(alert.id),
+                notification = AgyntNotifications.buildInboxNotification(
+                    context = context,
+                    title = alert.title,
+                    body = alert.message.take(400),
+                    conversationId = null,
+                ),
+            )
+            AgyntWidgets.refreshAll(context)
+            onInboxUpdated()
+        }
     }
 
     companion object {

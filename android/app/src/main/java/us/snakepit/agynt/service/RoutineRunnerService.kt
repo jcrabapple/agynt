@@ -140,6 +140,8 @@ class RoutineRunnerService : Service() {
         val routineId = intent?.getStringExtra(EXTRA_ROUTINE_ID)
         val queuedPromptId = intent?.getStringExtra(EXTRA_QUEUED_PROMPT_ID)
         val forceRun = intent?.getBooleanExtra(EXTRA_FORCE_RUN, false) ?: false
+        val eventContextJson = intent?.getStringExtra(EXTRA_EVENT_CONTEXT_JSON)
+        val fromConstraintQueue = intent?.getBooleanExtra(EXTRA_FROM_CONSTRAINT_QUEUE, false) ?: false
 
         val initialTitle = when {
             action == ACTION_QUOTA_RESET_DRAIN -> "Quota Reset Sync"
@@ -243,9 +245,11 @@ class RoutineRunnerService : Service() {
 
                 // Ensure the next occurrence is armed BEFORE executing so process death or
                 // FGS timeout never loses future scheduled runs.
-                if (routine.enabled) {
+                if (routine.enabled && !fromConstraintQueue && routine.triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
                     RoutineScheduler.scheduleNextAfterFire(app, routine)
                 }
+
+                val eventContext = RoutineEventContext.fromJsonOrNull(eventContextJson)
 
                 synchronized(stateLock) {
                     if (activeRuns.containsKey(startId) && !timedOut.get()) {
@@ -256,16 +260,13 @@ class RoutineRunnerService : Service() {
 
                 val nowIso = ConversationStore.nowIso()
                 if (!forceRun && !meetsConstraints(routine.requireWifi, routine.requireCharging)) {
-                    val summary = "Skipped: waiting for required Wi-Fi/charging constraint."
-                    app.routineStore.recordRunResult(
-                        routineId = routine.routineId,
-                        runAtIso = nowIso,
-                        status = "skipped_constraints",
-                        summary = summary,
-                        conversationId = null,
+                    handleUnmetConstraints(
+                        app = app,
+                        routine = routine,
+                        nowIso = nowIso,
+                        eventContextJson = eventContextJson,
                     )
                     resultRecorded = true
-                    app.onRoutineFinished?.invoke(routine.routineId, routine.title, "skipped_constraints", summary)
                     return@launch
                 }
 
@@ -277,8 +278,11 @@ class RoutineRunnerService : Service() {
                 if (routine.deferredUntilIso != null) {
                     app.routineStore.setRoutineDeferredUntil(routine.routineId, null)
                 }
+                if (routine.queuedConstraintsUntilIso != null) {
+                    app.routineStore.setRoutineQueuedConstraintsUntil(routine.routineId, null)
+                }
 
-                runRoutineAndRecord(app, routine)
+                runRoutineAndRecord(app, routine, eventContext)
                 resultRecorded = true
                 runCatching { QuotaSyncCoordinator.refreshIfEligible(app, force = false) }
             } catch (ce: CancellationException) {
@@ -294,6 +298,7 @@ class RoutineRunnerService : Service() {
                             conversationId = null,
                         )
                     }
+                    maybeFallbackReminderNotification(app, RoutineEventContext.fromJsonOrNull(eventContextJson))
                     app.onRoutineFinished?.invoke(routineId, title, "timeout", summary)
                 }
                 throw ce
@@ -309,8 +314,11 @@ class RoutineRunnerService : Service() {
                         summary = err,
                         conversationId = null,
                     )
-                    notifyRoutineFailure(app, routineId, title, err)
-                    if (currentRoutine?.enabled == true) {
+                    val eventCtx = RoutineEventContext.fromJsonOrNull(eventContextJson)
+                    if (!maybeFallbackReminderNotification(app, eventCtx)) {
+                        notifyRoutineFailure(app, routineId, title, err)
+                    }
+                    if (currentRoutine?.enabled == true && currentRoutine.triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
                         RoutineScheduler.scheduleNextAfterFire(app, currentRoutine)
                     }
                     app.onRoutineFinished?.invoke(routineId, title, "error", err)
@@ -327,12 +335,99 @@ class RoutineRunnerService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun handleUnmetConstraints(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        nowIso: String,
+        eventContextJson: String?,
+        afterQuotaReset: Boolean = false,
+    ) {
+        val waitingLabel = RoutineConstraintQueue.formatWaitingLabel(
+            requireWifi = routine.requireWifi,
+            requireCharging = routine.requireCharging,
+        )
+        if (routine.waitsForConstraints) {
+            val nowMs = RoutineConstraintQueue.clockMs()
+            val expiryMinutes = routine.expiryMinutes.coerceIn(5, 1440)
+            val expiresAtMs = nowMs + expiryMinutes * 60_000L
+            val expiryIso = RoutineConstraintQueue.computeExpiryIso(expiresAtMs)
+            val enqueued = RoutineConstraintQueue.enqueueConstraintDeferred(
+                context = app,
+                routine = routine,
+                expiresAtMs = expiresAtMs,
+                eventContextJson = eventContextJson,
+            )
+            if (enqueued) {
+                val expiryLabel = if (expiryMinutes >= 60 && expiryMinutes % 60 == 0) {
+                    "${expiryMinutes / 60}h"
+                } else {
+                    "${expiryMinutes}m"
+                }
+                val summary = "Queued: waiting for $waitingLabel (expires in $expiryLabel)."
+                app.routineStore.setRoutineQueuedConstraintsUntil(routine.routineId, expiryIso)
+                app.routineStore.recordRunResult(
+                    routineId = routine.routineId,
+                    runAtIso = nowIso,
+                    status = RoutineConstraintQueue.STATUS_QUEUED_CONSTRAINTS,
+                    summary = summary,
+                    conversationId = null,
+                )
+                app.onRoutineFinished?.invoke(
+                    routine.routineId,
+                    routine.title,
+                    RoutineConstraintQueue.STATUS_QUEUED_CONSTRAINTS,
+                    summary,
+                )
+                return
+            }
+        }
+
+        val summary = if (afterQuotaReset) {
+            "Skipped after reset: waiting for required $waitingLabel constraint."
+        } else {
+            "Skipped: waiting for required $waitingLabel constraint."
+        }
+        app.routineStore.setRoutineQueuedConstraintsUntil(routine.routineId, null)
+        app.routineStore.recordRunResult(
+            routineId = routine.routineId,
+            runAtIso = nowIso,
+            status = "skipped_constraints",
+            summary = summary,
+            conversationId = null,
+        )
+        app.onRoutineFinished?.invoke(routine.routineId, routine.title, "skipped_constraints", summary)
+    }
+
+    private fun maybeFallbackReminderNotification(
+        app: AgyntApp,
+        eventContext: RoutineEventContext?,
+    ): Boolean {
+        val reminderId = eventContext?.reminderId?.takeIf { it.isNotBlank() } ?: return false
+        AgyntNotifications.safeNotify(
+            context = app,
+            id = AgyntNotifications.reminderNotificationId(reminderId),
+            notification = AgyntNotifications.buildReminderNotification(
+                context = app,
+                title = eventContext.title.ifBlank { "Reminder" },
+                notes = eventContext.body,
+                reminderId = reminderId,
+                conversationId = null,
+            ),
+        )
+        return true
+    }
+
     private suspend fun runRoutineAndRecord(
         app: AgyntApp,
         routine: RoutineRecord,
+        eventContext: RoutineEventContext? = null,
     ) {
+        val promptWithEvent = RoutineEventContextFormatter.buildPromptWithEventContext(
+            basePrompt = routine.prompt,
+            eventContext = eventContext,
+        )
         val effectivePrompt = RoutineCommandBuilder.buildEffectivePrompt(
-            prompt = routine.prompt,
+            prompt = promptWithEvent,
             silentUnlessNotable = routine.silentUnlessNotable,
         )
         val execOutput = executeRoutineOverride?.invoke(app, routine, effectivePrompt)
@@ -347,7 +442,9 @@ class RoutineRunnerService : Service() {
                 terminalStatus = "error"
                 terminalSummary = "Routine timed out before finishing."
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
-                notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                if (!maybeFallbackReminderNotification(app, eventContext)) {
+                    notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                }
             }
             !parsed.cliStatus.isNullOrBlank() &&
                 !parsed.cliStatus.equals("SUCCESS", ignoreCase = true) &&
@@ -355,7 +452,9 @@ class RoutineRunnerService : Service() {
                 terminalStatus = "error"
                 terminalSummary = "Routine stopped (${parsed.cliStatus})."
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
-                notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                if (!maybeFallbackReminderNotification(app, eventContext)) {
+                    notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                }
             }
             execOutput.exitCode != 0 && parsed.text.isBlank() -> {
                 terminalStatus = "error"
@@ -365,7 +464,9 @@ class RoutineRunnerService : Service() {
                         .ifBlank { "Routine exited with code ${execOutput.exitCode}" },
                 ).take(300)
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
-                notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                if (!maybeFallbackReminderNotification(app, eventContext)) {
+                    notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                }
             }
             parsed.isSilent -> {
                 terminalStatus = "silent"
@@ -384,12 +485,23 @@ class RoutineRunnerService : Service() {
                     execOutput.stderr.trim().ifBlank { "Routine finished with an empty response." },
                 ).take(300)
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
-                notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                if (!maybeFallbackReminderNotification(app, eventContext)) {
+                    notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
+                }
             }
             else -> {
                 terminalStatus = "ok"
                 terminalSummary = AgyntMarkdownParser.toPlainPreview(parsed.text, 180)
                 val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
+                val displayTitle = when {
+                    eventContext != null && eventContext.title.isNotBlank() &&
+                        eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE ->
+                        eventContext.title.take(120)
+                    eventContext != null && eventContext.title.isNotBlank() &&
+                        eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ->
+                        "${routine.title}: ${eventContext.title}".take(120)
+                    else -> routine.title
+                }
                 app.conversationStore.upsertConversation(
                     ConversationRecord(
                         conversationId = convId,
@@ -398,7 +510,7 @@ class RoutineRunnerService : Service() {
                         projectId = execOutput.projectId,
                         acpSessionId = parsed.conversationId,
                         workspacePath = execOutput.workspacePath,
-                        title = routine.title,
+                        title = displayTitle,
                         preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
                         status = "idle",
                         agentId = execOutput.agentId,
@@ -409,7 +521,7 @@ class RoutineRunnerService : Service() {
                 app.conversationStore.replaceMessages(
                     convId,
                     listOf(
-                        TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
+                        TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", promptWithEvent),
                         TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
                     ),
                 )
@@ -418,7 +530,7 @@ class RoutineRunnerService : Service() {
                     InboxItemRecord(
                         itemId = itemId,
                         source = InboxItemRecord.SOURCE_ROUTINE,
-                        title = routine.title,
+                        title = displayTitle,
                         summaryMarkdown = parsed.text,
                         conversationId = convId,
                         isRead = false,
@@ -432,16 +544,31 @@ class RoutineRunnerService : Service() {
                     summary = terminalSummary,
                     conversationId = convId,
                 )
-                AgyntNotifications.safeNotify(
-                    context = app,
-                    id = AgyntNotifications.routineResultNotificationId(itemId),
-                    notification = AgyntNotifications.buildInboxNotification(
+                val reminderId = eventContext?.reminderId?.takeIf { it.isNotBlank() }
+                if (reminderId != null) {
+                    AgyntNotifications.safeNotify(
                         context = app,
-                        title = routine.title,
-                        body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
-                        conversationId = convId,
-                    ),
-                )
+                        id = AgyntNotifications.reminderNotificationId(reminderId),
+                        notification = AgyntNotifications.buildReminderNotification(
+                            context = app,
+                            title = displayTitle,
+                            notes = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
+                            reminderId = reminderId,
+                            conversationId = convId,
+                        ),
+                    )
+                } else {
+                    AgyntNotifications.safeNotify(
+                        context = app,
+                        id = AgyntNotifications.routineResultNotificationId(itemId),
+                        notification = AgyntNotifications.buildInboxNotification(
+                            context = app,
+                            title = displayTitle,
+                            body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
+                            conversationId = convId,
+                        ),
+                    )
+                }
                 AgyntWidgets.refreshAll(app)
                 app.onInboxChanged?.invoke()
             }
@@ -497,13 +624,30 @@ class RoutineRunnerService : Service() {
         return true
     }
 
-    internal suspend fun executeRoutineForTesting(app: AgyntApp, routineId: String, forceRun: Boolean) {
+    internal suspend fun executeRoutineForTesting(
+        app: AgyntApp,
+        routineId: String,
+        forceRun: Boolean,
+        eventContext: RoutineEventContext? = null,
+    ) {
         val routine = app.routineStore.getRoutine(routineId) ?: return
         val nowIso = ConversationStore.nowIso()
+        if (!forceRun && !meetsConstraints(routine.requireWifi, routine.requireCharging)) {
+            handleUnmetConstraints(
+                app = app,
+                routine = routine,
+                nowIso = nowIso,
+                eventContextJson = eventContext?.toJson(),
+            )
+            return
+        }
         if (!forceRun && maybeDeferRoutineForQuota(app, routine, nowIso)) {
             return
         }
-        runRoutineAndRecord(app, routine)
+        if (routine.queuedConstraintsUntilIso != null) {
+            app.routineStore.setRoutineQueuedConstraintsUntil(routine.routineId, null)
+        }
+        runRoutineAndRecord(app, routine, eventContext)
     }
 
     private suspend fun handleQuotaResetDrain(app: AgyntApp) {
@@ -549,15 +693,13 @@ class RoutineRunnerService : Service() {
                 RoutineQuotaDecision.Run -> {
                     app.routineStore.setRoutineDeferredUntil(routine.routineId, null)
                     if (!meetsConstraints(routine.requireWifi, routine.requireCharging)) {
-                        val summary = "Skipped after reset: waiting for required Wi-Fi/charging constraint."
-                        app.routineStore.recordRunResult(
-                            routineId = routine.routineId,
-                            runAtIso = ConversationStore.nowIso(),
-                            status = "skipped_constraints",
-                            summary = summary,
-                            conversationId = null,
+                        handleUnmetConstraints(
+                            app = app,
+                            routine = routine,
+                            nowIso = ConversationStore.nowIso(),
+                            eventContextJson = null,
+                            afterQuotaReset = true,
                         )
-                        app.onRoutineFinished?.invoke(routine.routineId, routine.title, "skipped_constraints", summary)
                     } else {
                         runCatching { runRoutineAndRecord(app, routine) }
                         ranAnyWork = true
@@ -936,6 +1078,7 @@ class RoutineRunnerService : Service() {
     }
 
     private fun meetsConstraints(requireWifi: Boolean, requireCharging: Boolean): Boolean {
+        meetsConstraintsOverride?.let { return it(requireWifi, requireCharging) }
         if (requireWifi) {
             val cm = getSystemService(ConnectivityManager::class.java)
             val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -968,11 +1111,16 @@ class RoutineRunnerService : Service() {
         const val EXTRA_ROUTINE_ID = "routine_id"
         const val EXTRA_QUEUED_PROMPT_ID = "queued_prompt_id"
         const val EXTRA_FORCE_RUN = "force_run"
+        const val EXTRA_EVENT_CONTEXT_JSON = "event_context_json"
+        const val EXTRA_FROM_CONSTRAINT_QUEUE = "from_constraint_queue"
 
         @Volatile
         internal var serviceStarter: (Context, Intent) -> Unit = { ctx, intent ->
             ContextCompat.startForegroundService(ctx, intent)
         }
+
+        @Volatile
+        internal var meetsConstraintsOverride: ((Boolean, Boolean) -> Boolean)? = null
 
         @Volatile
         internal var executeRoutineOverride: (suspend (AgyntApp, RoutineRecord, String) -> RoutineExecOutput)? = null
@@ -987,10 +1135,18 @@ class RoutineRunnerService : Service() {
             context: Context,
             routineId: String,
             forceRun: Boolean = false,
+            eventContextJson: String? = null,
+            fromConstraintQueue: Boolean = false,
         ): Throwable? {
             val intent = Intent(context, RoutineRunnerService::class.java).apply {
                 putExtra(EXTRA_ROUTINE_ID, routineId)
                 putExtra(EXTRA_FORCE_RUN, forceRun)
+                if (!eventContextJson.isNullOrBlank()) {
+                    putExtra(EXTRA_EVENT_CONTEXT_JSON, eventContextJson)
+                }
+                if (fromConstraintQueue) {
+                    putExtra(EXTRA_FROM_CONSTRAINT_QUEUE, true)
+                }
             }
             return startServiceSafely(context, intent, "routine $routineId")
         }

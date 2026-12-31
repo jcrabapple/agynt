@@ -127,12 +127,33 @@ class RoutineAndPushCoordinator(
             emitNotice(NoticeScope.MIND, "Enter instructions for this routine.", NoticeSeverity.ERROR)
             return
         }
-        val cleanSchedule = draft.schedule.trim()
-        val validationError = RoutineSchedule.validate(cleanSchedule)
-        if (validationError != null) {
-            emitNotice(NoticeScope.MIND, validationError, NoticeSeverity.ERROR)
-            return
+        val triggerKind = draft.triggerKind.trim().ifEmpty { RoutineRecord.TRIGGER_KIND_SCHEDULE }
+        val cleanSchedule = if (triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+            val s = draft.schedule.trim()
+            val validationError = RoutineSchedule.validate(s)
+            if (validationError != null) {
+                emitNotice(NoticeScope.MIND, validationError, NoticeSeverity.ERROR)
+                return
+            }
+            s
+        } else {
+            draft.schedule.trim().ifEmpty { "daily@07:30" }
         }
+        val cleanTriggerFilter = when (triggerKind) {
+            RoutineRecord.TRIGGER_KIND_DEVICE_STATE ->
+                draft.triggerFilter.trim().ifEmpty { RoutineRecord.DEVICE_STATE_WIFI_CONNECTED }
+            RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
+            RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+            -> draft.triggerFilter.trim()
+            else -> ""
+        }
+        val cleanConstraintPolicy = if (draft.constraintPolicy == RoutineRecord.CONSTRAINT_POLICY_SKIP_IF_UNMET) {
+            RoutineRecord.CONSTRAINT_POLICY_SKIP_IF_UNMET
+        } else {
+            RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET
+        }
+        val cleanExpiryMinutes = draft.expiryMinutes.coerceIn(15, 24 * 60)
+        val cleanCooldownMinutes = draft.cooldownMinutes.coerceIn(1, 24 * 60)
         val cleanProjectId = if (draft.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
             draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
                 emitNotice(NoticeScope.MIND, "Select a pinned SSH project for remote routines.", NoticeSeverity.ERROR)
@@ -166,11 +187,22 @@ class RoutineAndPushCoordinator(
                     lastSummary = existing?.lastSummary,
                     lastConversationId = existing?.lastConversationId,
                     createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
+                    triggerKind = triggerKind,
+                    triggerFilter = cleanTriggerFilter,
+                    constraintPolicy = cleanConstraintPolicy,
+                    expiryMinutes = cleanExpiryMinutes,
+                    cooldownMinutes = cleanCooldownMinutes,
+                    queuedConstraintsUntilIso = existing?.queuedConstraintsUntilIso,
+                    lastEventTriggeredAtMs = existing?.lastEventTriggeredAtMs,
                 )
                 routineStore.upsertRoutine(rec)
                 onRoutineScheduleSync(rec, rec.enabled)
                 refreshRoutineDataSync()
-                val msg = if (existing != null) "Updated \"$cleanTitle\"." else "Scheduled \"$cleanTitle\"."
+                val msg = when {
+                    existing != null -> "Updated \"$cleanTitle\"."
+                    triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE -> "Scheduled \"$cleanTitle\"."
+                    else -> "Saved \"$cleanTitle\"."
+                }
                 emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
             }.onFailure { t ->
                 emitNotice(NoticeScope.MIND, t.message ?: "Could not save routine.", NoticeSeverity.ERROR)

@@ -105,21 +105,42 @@ object AgyntNotifications {
         context: Context,
         title: String,
         notes: String,
+        reminderId: String? = null,
+        conversationId: String? = null,
     ): Notification {
         ensureChannels(context)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!conversationId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
+            }
+            if (!reminderId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_ID, reminderId)
+            }
+            if (title.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_TITLE, title)
+            }
+            if (notes.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_NOTES, notes)
+            }
+        }
+        val reqCode = when {
+            !conversationId.isNullOrBlank() -> conversationId.hashCode()
+            !reminderId.isNullOrBlank() -> reminderNotificationId(reminderId)
+            else -> 1
         }
         val contentIntent = PendingIntent.getActivity(
             context,
-            1,
+            reqCode,
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val displayBody = notes.ifBlank { "Agynt reminder" }
         return NotificationCompat.Builder(context, CHANNEL_REMINDERS)
             .setSmallIcon(R.drawable.ic_splash)
             .setContentTitle(title)
-            .setContentText(notes.ifBlank { "Agynt reminder" })
+            .setContentText(displayBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(displayBody))
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setContentIntent(contentIntent)

@@ -200,6 +200,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV5(db)
         upgradeToV6(db)
         upgradeToV7(db)
+        upgradeToV8(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -590,6 +591,52 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun upgradeToV8(db: SQLiteDatabase) {
+        if (tableExists(db, "routines")) {
+            if (!hasColumn(db, "routines", "trigger_kind")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'schedule'",
+                )
+            }
+            if (!hasColumn(db, "routines", "trigger_filter")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN trigger_filter TEXT NOT NULL DEFAULT ''",
+                )
+            }
+            if (!hasColumn(db, "routines", "constraint_policy")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN constraint_policy TEXT NOT NULL DEFAULT 'wait_until_met'",
+                )
+            }
+            if (!hasColumn(db, "routines", "expiry_minutes")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN expiry_minutes INTEGER NOT NULL DEFAULT 360",
+                )
+            }
+            if (!hasColumn(db, "routines", "cooldown_minutes")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN cooldown_minutes INTEGER NOT NULL DEFAULT 15",
+                )
+            }
+            if (!hasColumn(db, "routines", "queued_constraints_until_iso")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN queued_constraints_until_iso TEXT",
+                )
+            }
+            if (!hasColumn(db, "routines", "last_event_triggered_at_ms")) {
+                db.execSQL(
+                    "ALTER TABLE routines ADD COLUMN last_event_triggered_at_ms INTEGER",
+                )
+            }
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_routines_enabled_trigger
+                    ON routines(enabled, trigger_kind)
+                """.trimIndent(),
+            )
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -609,6 +656,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             upgradeToV7(db)
         }
+        if (oldVersion < 8) {
+            upgradeToV8(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -618,6 +668,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 7
+        const val SCHEMA_VERSION = 8
     }
 }

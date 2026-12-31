@@ -47,6 +47,8 @@ class MainActivity : ComponentActivity() {
     private var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingVoiceIsolated by mutableStateOf(false)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
+    private var pendingReminderTitle by mutableStateOf<String?>(null)
+    private var pendingReminderNotes by mutableStateOf<String?>(null)
     private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
     private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
     private var pendingAudioIsolated by mutableStateOf(false)
@@ -198,13 +200,27 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId) {
+            LaunchedEffect(isAppReady, pendingLaunchAction, pendingOpenConversationId, pendingReminderTitle) {
                 if (!isAppReady) return@LaunchedEffect
                 val convId = pendingOpenConversationId
                 if (!convId.isNullOrBlank()) {
                     pendingOpenConversationId = null
+                    pendingReminderTitle = null
+                    pendingReminderNotes = null
                     vm.selectTab(AgyntTab.CHAT)
                     vm.openConversation(convId)
+                } else {
+                    val remTitle = pendingReminderTitle
+                    if (!remTitle.isNullOrBlank()) {
+                        val remNotes = pendingReminderNotes.orEmpty()
+                        pendingReminderTitle = null
+                        pendingReminderNotes = null
+                        vm.selectTab(AgyntTab.CHAT)
+                        vm.startNewConversation(
+                            initialPrompt = buildReminderFollowupPrompt(remTitle, remNotes),
+                            initialTitle = "Reminder: $remTitle".take(80),
+                        )
+                    }
                 }
                 val action = pendingLaunchAction
                 if (!action.isNullOrBlank()) {
@@ -284,6 +300,8 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         pendingLaunchAction?.let { outState.putString(STATE_PENDING_LAUNCH_ACTION, it) }
         pendingOpenConversationId?.let { outState.putString(STATE_PENDING_OPEN_CONVERSATION_ID, it) }
+        pendingReminderTitle?.let { outState.putString(STATE_PENDING_REMINDER_TITLE, it) }
+        pendingReminderNotes?.let { outState.putString(STATE_PENDING_REMINDER_NOTES, it) }
         pendingSaveExport?.let { (convId, options) ->
             outState.putString(STATE_PENDING_EXPORT_CONV_ID, convId)
             outState.putString(STATE_PENDING_EXPORT_FORMAT, options.format.name)
@@ -295,6 +313,8 @@ class MainActivity : ComponentActivity() {
     private fun restorePendingIntentState(savedInstanceState: Bundle) {
         pendingLaunchAction = savedInstanceState.getString(STATE_PENDING_LAUNCH_ACTION)
         pendingOpenConversationId = savedInstanceState.getString(STATE_PENDING_OPEN_CONVERSATION_ID)
+        pendingReminderTitle = savedInstanceState.getString(STATE_PENDING_REMINDER_TITLE)
+        pendingReminderNotes = savedInstanceState.getString(STATE_PENDING_REMINDER_NOTES)
         val exportConvId = savedInstanceState.getString(STATE_PENDING_EXPORT_CONV_ID)
         if (!exportConvId.isNullOrBlank()) {
             val formatName = savedInstanceState.getString(STATE_PENDING_EXPORT_FORMAT)
@@ -335,6 +355,13 @@ class MainActivity : ComponentActivity() {
             pendingOpenConversationId = it
             intent.removeExtra(EXTRA_OPEN_CONVERSATION_ID)
         }
+        intent.getStringExtra(EXTRA_REMINDER_TITLE)?.takeIf { it.isNotBlank() }?.let {
+            pendingReminderTitle = it
+            pendingReminderNotes = intent.getStringExtra(EXTRA_REMINDER_NOTES).orEmpty()
+            intent.removeExtra(EXTRA_REMINDER_ID)
+            intent.removeExtra(EXTRA_REMINDER_TITLE)
+            intent.removeExtra(EXTRA_REMINDER_NOTES)
+        }
         if (intent.hasExtra(EXTRA_ISOLATE_VOICE_SESSION)) {
             pendingVoiceIsolated = intent.getBooleanExtra(EXTRA_ISOLATE_VOICE_SESSION, false)
             intent.removeExtra(EXTRA_ISOLATE_VOICE_SESSION)
@@ -349,6 +376,9 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_LAUNCH_ACTION = "us.snakepit.agynt.extra.LAUNCH_ACTION"
         const val EXTRA_ISOLATE_VOICE_SESSION = "us.snakepit.agynt.extra.ISOLATE_VOICE_SESSION"
         const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
+        const val EXTRA_REMINDER_ID = "us.snakepit.agynt.extra.REMINDER_ID"
+        const val EXTRA_REMINDER_TITLE = "us.snakepit.agynt.extra.REMINDER_TITLE"
+        const val EXTRA_REMINDER_NOTES = "us.snakepit.agynt.extra.REMINDER_NOTES"
         const val LAUNCH_ACTION_NEW_CHAT = "new_chat"
         const val LAUNCH_ACTION_VOICE = "voice"
         const val LAUNCH_ACTION_AMBIENT_VOICE = "ambient_voice"
@@ -356,6 +386,18 @@ class MainActivity : ComponentActivity() {
 
         internal const val STATE_PENDING_LAUNCH_ACTION = "agynt_pending_launch_action"
         internal const val STATE_PENDING_OPEN_CONVERSATION_ID = "agynt_pending_open_conversation_id"
+        internal const val STATE_PENDING_REMINDER_TITLE = "agynt_pending_reminder_title"
+        internal const val STATE_PENDING_REMINDER_NOTES = "agynt_pending_reminder_notes"
+
+        internal fun buildReminderFollowupPrompt(title: String, notes: String): String = buildString {
+            append("Help me follow up on this reminder:\n\n**")
+            append(title.trim())
+            append("**")
+            if (notes.isNotBlank()) {
+                append('\n')
+                append(notes.trim())
+            }
+        }
         internal const val STATE_PENDING_EXPORT_CONV_ID = "agynt_pending_export_conv_id"
         internal const val STATE_PENDING_EXPORT_FORMAT = "agynt_pending_export_format"
         internal const val STATE_PENDING_EXPORT_REASONING = "agynt_pending_export_reasoning"
