@@ -25,6 +25,19 @@
     <string name="action_copied">Copied</string>
     <string name="action_copy_code">Copy code</string>
     <string name="action_copied_code">Copied code</string>
+    <string name="action_expand">Expand</string>
+    <string name="action_expand_code">Expand code in full-screen reader</string>
+    <string name="action_expand_table">Expand table in full-screen reader</string>
+    <string name="action_preview">Preview</string>
+    <string name="action_source">Source</string>
+    <string name="action_save_png">Save PNG</string>
+    <string name="action_save_mermaid_png">Save diagram as PNG</string>
+    <string name="action_saved">Saved</string>
+    <string name="action_wrap_on">Wrap</string>
+    <string name="action_wrap_off">No wrap</string>
+    <string name="action_toggle_word_wrap">Toggle word wrap</string>
+    <string name="action_close_reader">Close full-screen reader</string>
+    <string name="markdown_table_title">Table</string>
 
     <!-- Chat composer and timeline -->
     <string name="composer_placeholder_default">Message Agynt...</string>
