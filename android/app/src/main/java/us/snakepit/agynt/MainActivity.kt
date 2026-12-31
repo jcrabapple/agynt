@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private var pendingSaveExport by mutableStateOf<Pair<String, ExportOptions>?>(null)
     private var pendingAudioMode by mutableStateOf<VoiceRecoveryMode?>(null)
     private var pendingAudioIsolated by mutableStateOf(false)
+    private var pendingAudioAttachPriorScreen by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -86,13 +87,18 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 val targetMode = pendingAudioMode ?: VoiceRecoveryMode.VOICE
                 val isolateSession = pendingAudioIsolated
+                val attachPriorScreen = pendingAudioAttachPriorScreen
                 pendingAudioMode = null
                 pendingAudioIsolated = false
+                pendingAudioAttachPriorScreen = false
                 if (granted) {
                     if (targetMode == VoiceRecoveryMode.DICTATE) {
                         vm.startDictation()
                     } else {
-                        vm.startVoiceMode(isolateLocalSession = isolateSession)
+                        vm.startVoiceMode(
+                            isolateLocalSession = isolateSession,
+                            attachPriorScreenContext = attachPriorScreen,
+                        )
                     }
                 } else {
                     val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
@@ -120,17 +126,21 @@ class MainActivity : ComponentActivity() {
                     vm.exportConversationToUri(pending.first, pending.second, uri)
                 }
             }
-            val startVoiceWithPermission: (Boolean) -> Unit = remember(audioPermissionLauncher, vm) {
-                { isolateLocalSession ->
+            val startVoiceWithPermission: (Boolean, Boolean) -> Unit = remember(audioPermissionLauncher, vm) {
+                { isolateLocalSession, attachPriorScreenContext ->
                     val granted = ContextCompat.checkSelfPermission(
                         this@MainActivity,
                         Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
                     if (granted) {
-                        vm.startVoiceMode(isolateLocalSession = isolateLocalSession)
+                        vm.startVoiceMode(
+                            isolateLocalSession = isolateLocalSession,
+                            attachPriorScreenContext = attachPriorScreenContext,
+                        )
                     } else {
                         pendingAudioMode = VoiceRecoveryMode.VOICE
                         pendingAudioIsolated = isolateLocalSession
+                        pendingAudioAttachPriorScreen = attachPriorScreenContext
                         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
@@ -179,7 +189,7 @@ class MainActivity : ComponentActivity() {
                     } else if (mode == VoiceRecoveryMode.DICTATE) {
                         startDictationWithPermission()
                     } else {
-                        startVoiceWithPermission(false)
+                        startVoiceWithPermission(false, false)
                     }
                 }
             }
@@ -218,7 +228,7 @@ class MainActivity : ComponentActivity() {
                         LAUNCH_ACTION_AMBIENT_VOICE -> {
                             pendingVoiceIsolated = false
                             vm.selectTab(AgyntTab.CHAT)
-                            startVoiceWithPermission(true)
+                            startVoiceWithPermission(true, action == LAUNCH_ACTION_AMBIENT_VOICE)
                         }
                         LAUNCH_ACTION_INBOX -> {
                             vm.openMindSection(us.snakepit.agynt.ui.MindSection.INBOX)
@@ -232,7 +242,7 @@ class MainActivity : ComponentActivity() {
                     AgyntShellRoute(
                         bootstrapState = bootstrapState as BootstrapState.Ready,
                         vm = vm,
-                        onStartVoiceMode = { startVoiceWithPermission(false) },
+                        onStartVoiceMode = { startVoiceWithPermission(false, false) },
                         onStartDictation = startDictationWithPermission,
                         onVoiceRecoveryAction = onVoiceRecoveryAction,
                         onPlayBriefings = { startBriefingsPlayback(null) },
@@ -290,6 +300,7 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(STATE_PENDING_EXPORT_REASONING, options.includeReasoningAndTools)
         }
         pendingAudioMode?.let { outState.putString(STATE_PENDING_AUDIO_MODE, it.name) }
+        outState.putBoolean(STATE_PENDING_AUDIO_ATTACH_PRIOR_SCREEN, pendingAudioAttachPriorScreen)
     }
 
     private fun restorePendingIntentState(savedInstanceState: Bundle) {
@@ -309,6 +320,7 @@ class MainActivity : ComponentActivity() {
         if (!audioModeName.isNullOrBlank()) {
             pendingAudioMode = VoiceRecoveryMode.entries.firstOrNull { it.name == audioModeName }
         }
+        pendingAudioAttachPriorScreen = savedInstanceState.getBoolean(STATE_PENDING_AUDIO_ATTACH_PRIOR_SCREEN, false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -360,5 +372,6 @@ class MainActivity : ComponentActivity() {
         internal const val STATE_PENDING_EXPORT_FORMAT = "agynt_pending_export_format"
         internal const val STATE_PENDING_EXPORT_REASONING = "agynt_pending_export_reasoning"
         internal const val STATE_PENDING_AUDIO_MODE = "agynt_pending_audio_mode"
+        internal const val STATE_PENDING_AUDIO_ATTACH_PRIOR_SCREEN = "agynt_pending_audio_attach_prior_screen"
     }
 }

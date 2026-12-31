@@ -46,7 +46,12 @@ interface RuntimePreferences {
 
 interface ToolGroupPreferences {
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>>
+    val ambientScreenCaptureEnabled: StateFlow<Boolean>
+    val ambientExcludedPackages: StateFlow<Set<String>>
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean)
+    fun setAmbientScreenCaptureEnabled(enabled: Boolean)
+    fun addAmbientExcludedPackage(packageName: String): Boolean
+    fun removeAmbientExcludedPackage(packageName: String)
 }
 
 interface PushPreferences {
@@ -99,6 +104,14 @@ class AgyntPreferences internal constructor(
 
     private val _enabledToolGroups = MutableStateFlow(readEnabledToolGroups())
     override val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
+
+    private val _ambientScreenCaptureEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, true),
+    )
+    override val ambientScreenCaptureEnabled: StateFlow<Boolean> = _ambientScreenCaptureEnabled.asStateFlow()
+
+    private val _ambientExcludedPackages = MutableStateFlow(readAmbientExcludedPackages())
+    override val ambientExcludedPackages: StateFlow<Set<String>> = _ambientExcludedPackages.asStateFlow()
 
     private val _ntfyEnabled = MutableStateFlow(prefs.getBoolean(KEY_NTFY_ENABLED, false))
     override val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
@@ -200,6 +213,29 @@ class AgyntPreferences internal constructor(
         if (enabled) updated.add(group) else updated.remove(group)
         prefs.edit().putStringSet(KEY_TOOL_GROUPS, updated.map { it.storageKey }.toSet()).apply()
         _enabledToolGroups.value = updated
+    }
+
+    override fun setAmbientScreenCaptureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, enabled).apply()
+        _ambientScreenCaptureEnabled.value = enabled
+    }
+
+    override fun addAmbientExcludedPackage(packageName: String): Boolean {
+        val clean = packageName.trim().lowercase(java.util.Locale.US)
+        if (!us.snakepit.agynt.accessibility.AndroidPackageNameValidator.isValid(clean)) {
+            return false
+        }
+        val updated = _ambientExcludedPackages.value + clean
+        prefs.edit().putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated).apply()
+        _ambientExcludedPackages.value = updated
+        return true
+    }
+
+    override fun removeAmbientExcludedPackage(packageName: String) {
+        val clean = packageName.trim().lowercase(java.util.Locale.US)
+        val updated = _ambientExcludedPackages.value - clean
+        prefs.edit().putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated).apply()
+        _ambientExcludedPackages.value = updated
     }
 
     override fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String) {
@@ -454,6 +490,14 @@ class AgyntPreferences internal constructor(
         return raw.mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }.toSet()
     }
 
+    private fun readAmbientExcludedPackages(): Set<String> {
+        val raw = prefs.getStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, null) ?: return emptySet()
+        return raw.mapNotNull { pkg ->
+            val clean = pkg.trim().lowercase(java.util.Locale.US)
+            clean.takeIf { us.snakepit.agynt.accessibility.AndroidPackageNameValidator.isValid(it) }
+        }.toSet()
+    }
+
     private fun readThemePreset(): AgyntThemePreset {
         val raw = prefs.getString(KEY_THEME, AgyntThemePreset.OBSIDIAN.storageValue)
         return AgyntThemePreset.entries.firstOrNull { it.storageValue == raw }
@@ -466,6 +510,8 @@ class AgyntPreferences internal constructor(
         private const val KEY_KEEPALIVE = "keepalive_enabled"
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"
+        private const val KEY_AMBIENT_SCREEN_CAPTURE_ENABLED = "ambient_screen_capture_enabled"
+        private const val KEY_AMBIENT_EXCLUDED_PACKAGES = "ambient_excluded_packages"
         private const val KEY_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
         private const val KEY_PERSONALIZATION_COMPLETED = "has_completed_personalization"
         private const val KEY_NTFY_ENABLED = "ntfy_enabled"

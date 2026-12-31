@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -323,6 +324,8 @@ fun MindScreen(
     idleTimeoutMinutes: Int,
     mcpPort: Int,
     enabledToolGroups: Set<PhoneToolGroup>,
+    ambientScreenCaptureEnabled: Boolean = true,
+    ambientExcludedPackages: Set<String> = emptySet(),
     permissionRules: List<PermissionRuleRecord>,
     mcpServers: List<McpServerRecord>,
     mcpConfigDirty: Boolean,
@@ -389,6 +392,9 @@ fun MindScreen(
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onToggleAmbientScreenCapture: (Boolean) -> Unit = {},
+    onAddAmbientExcludedPackage: (String) -> Boolean = { false },
+    onRemoveAmbientExcludedPackage: (String) -> Unit = {},
     onRevokePermissionRule: (String) -> Unit,
     onSaveRoutine: (RoutineDraft) -> Unit,
     onLoadRoutineRuns: (String) -> Unit,
@@ -2079,6 +2085,119 @@ fun MindScreen(
                                                         color = if (a11yBanner.isReady) colors.signalEmerald else colors.signalAmber,
                                                     )
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+
+                                var excludedPkgInput by rememberSaveable { mutableStateOf("") }
+                                var excludedPkgError by rememberSaveable { mutableStateOf<String?>(null) }
+                                val sortedExcludedPackages = remember(ambientExcludedPackages) {
+                                    ambientExcludedPackages.sorted()
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text(
+                                            text = "Ambient screen context",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            text = "Attach a 30-second redacted snapshot of your prior app when launching Ask Agynt from Quick Settings or widgets",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.inkMuted,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = ambientScreenCaptureEnabled,
+                                        onCheckedChange = onToggleAmbientScreenCapture,
+                                    )
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Excluded apps",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = colors.inkSecondary,
+                                    )
+                                    Text(
+                                        text = "System UI, launchers, password managers, and banking apps are always excluded.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.inkMuted,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        OutlinedTextField(
+                                            value = excludedPkgInput,
+                                            onValueChange = {
+                                                excludedPkgInput = it
+                                                excludedPkgError = null
+                                            },
+                                            placeholder = { Text("com.example.app") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                val ok = onAddAmbientExcludedPackage(excludedPkgInput)
+                                                if (ok) {
+                                                    excludedPkgInput = ""
+                                                    excludedPkgError = null
+                                                } else {
+                                                    excludedPkgError = "Enter a valid Android package name (e.g. com.example.app)."
+                                                }
+                                            },
+                                            enabled = excludedPkgInput.isNotBlank(),
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text("Add", color = colors.signalSky)
+                                        }
+                                    }
+                                    excludedPkgError?.let { err ->
+                                        Text(
+                                            text = err,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.signalCrimson,
+                                        )
+                                    }
+                                    sortedExcludedPackages.forEach { pkg ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = pkg,
+                                                style = AgyntTextStyles.monoMicro,
+                                                color = colors.inkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            IconButton(
+                                                onClick = { onRemoveAmbientExcludedPackage(pkg) },
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Remove $pkg from excluded apps",
+                                                    tint = colors.inkSecondary,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
                                             }
                                         }
                                     }

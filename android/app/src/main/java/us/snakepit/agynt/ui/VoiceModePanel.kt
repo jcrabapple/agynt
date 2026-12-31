@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -23,7 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,12 +53,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +74,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.R
+import us.snakepit.agynt.accessibility.AmbientScreenContextFormatter
+import us.snakepit.agynt.accessibility.PriorScreenSnapshot
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -171,6 +183,7 @@ fun VoiceSessionScopeBadge(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceModeCallPanel(
     voiceState: VoiceModeUiState,
@@ -184,10 +197,18 @@ fun VoiceModeCallPanel(
     onMarkBriefingRead: () -> Unit = {},
     onSkipBriefing: () -> Unit = {},
     onFollowUpBriefing: () -> Unit = {},
+    onDismissPriorScreenContext: () -> Unit = {},
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
+    var showPriorScreenInspectSheet by remember { mutableStateOf(false) }
+    val attachedPriorScreen = voiceState.attachedPriorScreen
+    LaunchedEffect(attachedPriorScreen) {
+        if (attachedPriorScreen == null) {
+            showPriorScreenInspectSheet = false
+        }
+    }
     val briefingQueue = voiceState.briefingQueue
     val activeBriefing = briefingQueue?.currentItem
     val isUserTurn = voiceState.phase == VoiceModePhase.LISTENING && voiceState.partialTranscript.isNotBlank()
@@ -465,15 +486,34 @@ fun VoiceModeCallPanel(
                         VoiceInlineRetryButton(onClick = onRetryListening)
                     }
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        VoiceSessionScopeBadge(
-                            scope = voiceState.sessionScope,
-                            label = voiceState.sessionScopeLabel,
-                        )
+                    if (attachedPriorScreen != null) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PriorScreenContextChip(
+                                snapshot = attachedPriorScreen,
+                                ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
+                                onInspect = { showPriorScreenInspectSheet = true },
+                                onDismiss = onDismissPriorScreenContext,
+                            )
+                            VoiceSessionScopeBadge(
+                                scope = voiceState.sessionScope,
+                                label = voiceState.sessionScopeLabel,
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            VoiceSessionScopeBadge(
+                                scope = voiceState.sessionScope,
+                                label = voiceState.sessionScopeLabel,
+                            )
+                        }
                     }
 
                     Row(
@@ -515,6 +555,8 @@ fun VoiceModeCallPanel(
                                         "Say \"allow\", \"deny\", or \"stop\""
                                     voiceState.phase == VoiceModePhase.PROCESSING ->
                                         "Say \"stop\" to cancel · \"bye\" to end"
+                                    attachedPriorScreen != null ->
+                                        "Passwords redacted · Say 'bye' to end"
                                     else -> "Say \"read my inbox\" · \"bye\" to end"
                                 }
                                 Text(
@@ -601,6 +643,170 @@ fun VoiceModeCallPanel(
                     onClick = onOpenVoicePicker,
                 )
             }
+        }
+    }
+
+    if (showPriorScreenInspectSheet && attachedPriorScreen != null) {
+        PriorScreenContextInspectSheet(
+            snapshot = attachedPriorScreen,
+            ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
+            onRemove = {
+                showPriorScreenInspectSheet = false
+                onDismissPriorScreenContext()
+            },
+            onDismiss = { showPriorScreenInspectSheet = false },
+        )
+    }
+}
+
+@Composable
+fun PriorScreenContextChip(
+    snapshot: PriorScreenSnapshot,
+    ageSeconds: Long,
+    onInspect: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val ageLabel = AmbientScreenContextFormatter.formatAgeLabel(ageSeconds)
+    Row(
+        modifier = modifier
+            .testTag("prior_screen_context_chip")
+            .clip(AgyntShapes.pill)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .padding(start = 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Smartphone,
+            contentDescription = null,
+            tint = colors.inkSecondary,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = "${snapshot.appLabel} · $ageLabel",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "Inspect",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.signalSky,
+            maxLines = 1,
+            modifier = Modifier
+                .testTag("prior_screen_context_inspect")
+                .clip(AgyntShapes.pill)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "Inspect screen context from ${snapshot.appLabel}"
+                }
+                .clickable(onClick = onInspect)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+        Box(
+            modifier = Modifier
+                .testTag("prior_screen_context_dismiss")
+                .size(24.dp)
+                .clip(CircleShape)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "Dismiss screen context"
+                }
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = null,
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PriorScreenContextInspectSheet(
+    snapshot: PriorScreenSnapshot,
+    ageSeconds: Long,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+    val ageLabel = AmbientScreenContextFormatter.formatAgeLabel(ageSeconds)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        contentColor = colors.inkPrimary,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "${snapshot.appLabel} screen context",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    text = "${snapshot.packageName} · Captured $ageLabel · Passwords & secrets redacted",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkSecondary,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 300.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = snapshot.formattedTree,
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.inkPrimary,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onRemove,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Remove context", color = colors.signalCrimson)
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Close", color = colors.signalSky)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
         }
     }
 }

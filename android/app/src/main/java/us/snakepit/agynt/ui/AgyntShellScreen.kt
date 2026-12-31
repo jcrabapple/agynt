@@ -676,6 +676,7 @@ private fun ChatConsoleRoute(
         onMarkBriefingRead = vm::markCurrentBriefingRead,
         onSkipBriefing = vm::skipBriefing,
         onFollowUpBriefing = vm::followUpCurrentBriefing,
+        onDismissPriorScreenContext = vm::dismissAttachedPriorScreen,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onRunSystemDoctor = vm::runSystemDoctor,
@@ -962,6 +963,8 @@ private fun MindRoute(
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val ambientScreenCaptureEnabled by vm.ambientScreenCaptureEnabled.collectAsState()
+    val ambientExcludedPackages by vm.ambientExcludedPackages.collectAsState()
     val permissionRules by vm.permissionRules.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
@@ -1019,6 +1022,8 @@ private fun MindRoute(
         idleTimeoutMinutes = idleTimeoutMinutes,
         mcpPort = vm.mcpPort,
         enabledToolGroups = enabledToolGroups,
+        ambientScreenCaptureEnabled = ambientScreenCaptureEnabled,
+        ambientExcludedPackages = ambientExcludedPackages,
         permissionRules = permissionRules,
         mcpServers = mcpServers,
         mcpConfigDirty = mcpConfigDirty,
@@ -1088,6 +1093,9 @@ private fun MindRoute(
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
         onToggleToolGroup = vm::setToolGroupEnabled,
+        onToggleAmbientScreenCapture = vm::setAmbientScreenCaptureEnabled,
+        onAddAmbientExcludedPackage = vm::addAmbientExcludedPackage,
+        onRemoveAmbientExcludedPackage = vm::removeAmbientExcludedPackage,
         onRevokePermissionRule = vm::revokePermissionRule,
         onLoadMcpServerSecret = vm::loadMcpServerSecret,
         onSaveMcpServer = vm::saveMcpServer,

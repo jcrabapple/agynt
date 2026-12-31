@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import us.snakepit.agynt.accessibility.PriorScreenSnapshot
 import java.util.Locale
 import java.util.UUID
 
@@ -153,6 +155,8 @@ data class VoiceModeUiState(
     val sessionScopeLabel: String = "Local Voice",
     val briefingQueue: VoiceBriefingQueueState? = null,
     val isPlaybackOnly: Boolean = false,
+    val attachedPriorScreen: PriorScreenSnapshot? = null,
+    val attachedPriorScreenAgeSeconds: Long = 0L,
 )
 
 enum class VoiceRecoveryAction {
@@ -992,6 +996,8 @@ class AndroidVoiceEngine(
     private fun isRecognitionAvailable(): Boolean =
         speechAvailabilityChecker?.invoke(appContext) ?: SpeechRecognizer.isRecognitionAvailable(appContext)
 
+    internal var elapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() }
+
     fun setSessionScope(scope: VoiceSessionScope, label: String) {
         if (isReleased) return
         _state.update {
@@ -1000,6 +1006,30 @@ class AndroidVoiceEngine(
                 sessionScopeLabel = label,
             )
         }
+    }
+
+    fun setAttachedPriorScreen(snapshot: PriorScreenSnapshot?) {
+        if (isReleased) return
+        val nowMs = elapsedRealtimeProvider()
+        val fresh = snapshot?.takeIf { it.isFresh(nowMs) }
+        _state.update {
+            it.copy(
+                attachedPriorScreen = fresh,
+                attachedPriorScreenAgeSeconds = fresh?.ageSeconds(nowMs) ?: 0L,
+            )
+        }
+    }
+
+    fun consumeAttachedPriorScreenIfFresh(): PriorScreenSnapshot? {
+        val current = _state.value.attachedPriorScreen ?: return null
+        val nowMs = elapsedRealtimeProvider()
+        _state.update {
+            it.copy(
+                attachedPriorScreen = null,
+                attachedPriorScreenAgeSeconds = 0L,
+            )
+        }
+        return current.takeIf { it.isFresh(nowMs) }
     }
 
     fun setBriefingQueue(queue: VoiceBriefingQueueState?) {
@@ -1230,6 +1260,8 @@ class AndroidVoiceEngine(
                 isRetryPaused = false,
                 speakingMessageId = null,
                 briefingQueue = null,
+                attachedPriorScreen = null,
+                attachedPriorScreenAgeSeconds = 0L,
             )
         }
         abandonAudioFocusIfIdle()
@@ -1836,7 +1868,16 @@ class AndroidVoiceEngine(
             override fun run() {
                 if (_state.value.isActive && voiceStartedAtMs > 0L) {
                     val secs = ((System.currentTimeMillis() - voiceStartedAtMs) / 1000L).coerceAtLeast(0L)
-                    _state.update { it.copy(elapsedSeconds = secs) }
+                    val nowElapsed = elapsedRealtimeProvider()
+                    _state.update { st ->
+                        val attached = st.attachedPriorScreen
+                        val stillFresh = attached?.takeIf { it.isFresh(nowElapsed) }
+                        st.copy(
+                            elapsedSeconds = secs,
+                            attachedPriorScreen = stillFresh,
+                            attachedPriorScreenAgeSeconds = stillFresh?.ageSeconds(nowElapsed) ?: 0L,
+                        )
+                    }
                     mainHandler.postDelayed(this, 1000L)
                 }
             }

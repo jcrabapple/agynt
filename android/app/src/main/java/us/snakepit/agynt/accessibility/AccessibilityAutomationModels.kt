@@ -109,7 +109,7 @@ object SensitiveUiActionDetector {
     private val paymentKeywordRegexes = compileKeywordRegexes(paymentKeywords)
     private val destructiveKeywordRegexes = compileKeywordRegexes(destructiveKeywords)
 
-    private val sensitivePackageTokens = setOf(
+    internal val financialPackageTokens = setOf(
         "bank",
         "wallet",
         "venmo",
@@ -118,6 +118,9 @@ object SensitiveUiActionDetector {
         "zelle",
         "chase",
         "banking",
+    )
+
+    private val sensitivePackageTokens = financialPackageTokens + setOf(
         "mms",
         "sms",
         "securesms",
@@ -136,12 +139,16 @@ object SensitiveUiActionDetector {
         "k9mail",
         "packageinstaller",
     )
-    private val exactSensitivePackages = setOf(
+
+    internal val exactFinancialPackages = setOf(
+        "com.google.android.apps.walletnfcrel",
+    )
+
+    private val exactSensitivePackages = exactFinancialPackages + setOf(
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
         "com.android.settings",
         "org.thoughtcrime.securesms",
-        "com.google.android.apps.walletnfcrel",
         "com.google.android.apps.messaging",
         "com.google.android.gm",
         "com.whatsapp",

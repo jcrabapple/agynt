@@ -666,6 +666,7 @@ internal fun ChatConsoleScreenContent(
     onMarkBriefingRead: () -> Unit = {},
     onSkipBriefing: () -> Unit = {},
     onFollowUpBriefing: () -> Unit = {},
+    onDismissPriorScreenContext: () -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -1334,27 +1335,44 @@ internal fun ChatConsoleScreenContent(
                     ) {
                         if (sessionState.items.isEmpty()) {
                             item(key = "welcome") {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(top = 72.dp, bottom = 24.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.chat_welcome_title),
-                                        style = MaterialTheme.typography.displaySmall,
-                                        color = colors.inkPrimary,
-                                        modifier = Modifier.semantics { heading() },
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.chat_welcome_subtitle),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.inkMuted,
-                                    )
-                                    if (!isProjectMode && !isCloudMode) {
-                                        Spacer(Modifier.height(16.dp))
-                                        StarterPromptChips(onSelectPrompt = onSendPrompt)
+                                val priorScreen = voiceState.attachedPriorScreen
+                                if (voiceState.isActive && priorScreen != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 32.dp, vertical = 96.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "Ready with context from ${priorScreen.appLabel}. Ask what you want to do.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.inkSecondary,
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        )
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 72.dp, bottom = 24.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.chat_welcome_title),
+                                            style = MaterialTheme.typography.displaySmall,
+                                            color = colors.inkPrimary,
+                                            modifier = Modifier.semantics { heading() },
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.chat_welcome_subtitle),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.inkMuted,
+                                        )
+                                        if (!isProjectMode && !isCloudMode) {
+                                            Spacer(Modifier.height(16.dp))
+                                            StarterPromptChips(onSelectPrompt = onSendPrompt)
+                                        }
                                     }
                                 }
                             }
@@ -1699,6 +1717,7 @@ internal fun ChatConsoleScreenContent(
                                 onMarkBriefingRead = onMarkBriefingRead,
                                 onSkipBriefing = onSkipBriefing,
                                 onFollowUpBriefing = onFollowUpBriefing,
+                                onDismissPriorScreenContext = onDismissPriorScreenContext,
                                 onEndCall = onStopVoiceMode,
                             )
                             ChatDockPanel.EDIT_BANNER -> editingMessage?.let { editing ->
