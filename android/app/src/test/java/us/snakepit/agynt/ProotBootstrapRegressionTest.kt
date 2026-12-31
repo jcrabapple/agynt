@@ -309,6 +309,27 @@ class ProotBootstrapRegressionTest {
         assertTrue(failed.message.contains("Insufficient free storage"))
     }
 
+    @Test
+    fun initializeOnLaunchSkipsBootstrapWhenAlreadyReadyAndInstalled() = runBlocking {
+        seedReadyToResumeFilesystem()
+
+        val prootInvocations = AtomicInteger(0)
+        manager.prootRunner = { _, _, _ ->
+            prootInvocations.incrementAndGet()
+            ProcessResult(exitCode = 0, stdout = batchedProbeStdout("1.8.0", authRc = 0), stderr = "")
+        }
+
+        // Initial launch bootstraps once and reaches Ready.
+        manager.initializeOnLaunch()
+        assertTrue(manager.state.value is BootstrapState.Ready)
+        assertEquals(1, prootInvocations.get())
+
+        // Warm re-launch sees Ready + READY_TO_RESUME and skips proot completely.
+        manager.initializeOnLaunch()
+        assertTrue(manager.state.value is BootstrapState.Ready)
+        assertEquals("Expected warm initializeOnLaunch() to skip redundant proot probe", 1, prootInvocations.get())
+    }
+
     private class SleepingFakeProcess(private val releaseLatch: CountDownLatch) : Process() {
         private val stdoutOut = PipedOutputStream()
         private val stdoutIn = PipedInputStream(stdoutOut, 4096)

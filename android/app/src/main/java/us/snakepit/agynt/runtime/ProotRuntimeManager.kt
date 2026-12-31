@@ -298,7 +298,11 @@ class ProotRuntimeManager(private val context: Context) {
     }
 
     suspend fun initializeOnLaunch(): Unit = withContext(Dispatchers.IO) {
-        when (RuntimeInstallProbe.evaluate(rootfsMarker, agyBinary)) {
+        val probe = RuntimeInstallProbe.evaluate(rootfsMarker, agyBinary)
+        if (probe == InstallProbeResult.READY_TO_RESUME && _state.value is BootstrapState.Ready) {
+            return@withContext
+        }
+        when (probe) {
             InstallProbeResult.READY_TO_RESUME -> bootstrap()
             InstallProbeResult.PARTIAL -> {
                 _state.value = BootstrapState.AwaitingConsent(isPartialInstall = true)

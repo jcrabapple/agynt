@@ -300,6 +300,27 @@ class AgyntViewModel internal constructor(
     private val _webSearchTestResult = MutableStateFlow<WebSearchTestResult?>(null)
     val webSearchTestResult: StateFlow<WebSearchTestResult?> = _webSearchTestResult.asStateFlow()
     val hasCompletedPersonalization: StateFlow<Boolean> = preferences.hasCompletedPersonalization
+    private val _returningUserCheckComplete = MutableStateFlow(false)
+    private val _hasExitedInitialSplash = MutableStateFlow(false)
+    private val _splashTimedOut = MutableStateFlow(false)
+    val splashTimedOut: StateFlow<Boolean> = _splashTimedOut.asStateFlow()
+    private val initialLaunchScreen: LaunchScreen = LaunchGate.resolveScreen(
+        bootstrapState = bootstrapState.value,
+        hasCompletedPersonalization = hasCompletedPersonalization.value,
+        returningUserCheckComplete = false,
+        hasExitedInitialSplash = false,
+    ).also { screen ->
+        if (screen != LaunchScreen.SPLASH) {
+            _hasExitedInitialSplash.value = true
+        }
+    }
+    private val _launchScreen = MutableStateFlow(initialLaunchScreen)
+    val launchScreen: StateFlow<LaunchScreen> = _launchScreen.asStateFlow()
+    private val _keepSplashOnScreen = MutableStateFlow(
+        LaunchGate.shouldKeepSystemSplashOnScreen(initialLaunchScreen, splashTimedOut = false),
+    )
+    val keepSplashOnScreen: StateFlow<Boolean> = _keepSplashOnScreen.asStateFlow()
+    private var splashTimeoutJob: Job? = null
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
     val ntfyTopic: StateFlow<String> = preferences.ntfyTopic
@@ -942,11 +963,11 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             app.networkMonitor.validatedOnlineEvents.collect { status ->
                 if (!status.isOnline) return@collect
+                val activeId = _activeConversationId.value
                 if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
                     _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT &&
-                    _activeConversationId.value != null
+                    activeId != null
                 ) {
-                    val activeId = _activeConversationId.value!!
                     val transportState = remoteSessionPool.get(activeId)?.controller?.state?.value?.transportState
                     val needsReconnect = _isWaitingForNetwork.value ||
                         transportState is TransportState.Error ||
@@ -1139,6 +1160,38 @@ class AgyntViewModel internal constructor(
                     idleReaper.markBusy()
                 } else if (localController.state.value.transportState is TransportState.Connected) {
                     idleReaper.markIdle()
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                bootstrapState,
+                hasCompletedPersonalization,
+                _returningUserCheckComplete,
+                _splashTimedOut,
+            ) { bs, personalized, returningDone, timedOut ->
+                Quad(bs, personalized, returningDone, timedOut)
+            }.collect { (bs, personalized, returningDone, timedOut) ->
+                val next = LaunchGate.resolveScreen(
+                    bootstrapState = bs,
+                    hasCompletedPersonalization = personalized,
+                    returningUserCheckComplete = returningDone,
+                    hasExitedInitialSplash = _hasExitedInitialSplash.value,
+                )
+                if (next != LaunchScreen.SPLASH) {
+                    _hasExitedInitialSplash.value = true
+                    splashTimeoutJob?.cancel()
+                    splashTimeoutJob = null
+                }
+                _launchScreen.value = next
+                _keepSplashOnScreen.value = LaunchGate.shouldKeepSystemSplashOnScreen(next, timedOut)
+            }
+        }
+        if (_launchScreen.value == LaunchScreen.SPLASH) {
+            splashTimeoutJob = viewModelScope.launch {
+                delay(LaunchGate.SPLASH_KEEP_ON_SCREEN_TIMEOUT_MS)
+                if (_launchScreen.value == LaunchScreen.SPLASH) {
+                    _splashTimedOut.value = true
                 }
             }
         }
@@ -5362,20 +5415,24 @@ class AgyntViewModel internal constructor(
         rerunActiveChatSearch()
         app.mcpInitJob.join()
         mindMemoryCoordinator.refreshPersonasSync()
-        if (!checkedReturningUserPersonalization) {
-            checkedReturningUserPersonalization = true
-            if (!preferences.hasCompletedPersonalization.value && backupSoulRestoreCount.value == 0) {
-                val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
-                if (
-                    PersonalizationRules.shouldAutoCompleteForReturningUser(
-                        alreadyCompleted = false,
-                        hasSavedConversations = allConvos.isNotEmpty(),
-                        hasModifiedSoul = hasModifiedSoul,
-                    )
-                ) {
-                    preferences.setPersonalizationCompleted(true)
+        try {
+            if (!checkedReturningUserPersonalization) {
+                checkedReturningUserPersonalization = true
+                if (!preferences.hasCompletedPersonalization.value && backupSoulRestoreCount.value == 0) {
+                    val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
+                    if (
+                        PersonalizationRules.shouldAutoCompleteForReturningUser(
+                            alreadyCompleted = false,
+                            hasSavedConversations = allConvos.isNotEmpty(),
+                            hasModifiedSoul = hasModifiedSoul,
+                        )
+                    ) {
+                        preferences.setPersonalizationCompleted(true)
+                    }
                 }
             }
+        } finally {
+            _returningUserCheckComplete.value = true
         }
         refreshRemoteData()
         routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)

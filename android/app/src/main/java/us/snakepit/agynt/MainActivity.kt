@@ -37,6 +37,8 @@ import us.snakepit.agynt.ui.AgyntShellRoute
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.ExportChatRoute
+import us.snakepit.agynt.ui.LaunchScreen
+import us.snakepit.agynt.ui.LaunchSplashScreen
 import us.snakepit.agynt.ui.OnboardingRoute
 import us.snakepit.agynt.ui.ShareIntakeRoute
 import us.snakepit.agynt.voice.VoiceRecoveryAction
@@ -53,8 +55,9 @@ class MainActivity : ComponentActivity() {
     private var pendingRoutedShare by mutableStateOf<PendingRoutedShare?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        splashScreen.setKeepOnScreenCondition { vm.keepSplashOnScreen.value }
         if (savedInstanceState != null) {
             restorePendingIntentState(savedInstanceState)
         } else {
@@ -64,7 +67,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val bootstrapState by vm.bootstrapState.collectAsState()
             val themePreset by vm.themePreset.collectAsState()
-            val hasCompletedPersonalization by vm.hasCompletedPersonalization.collectAsState()
+            val launchScreen by vm.launchScreen.collectAsState()
+            val splashTimedOut by vm.splashTimedOut.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
 
             LaunchedEffect(themePreset.isLight) {
@@ -185,7 +189,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val isAppReady = bootstrapState is BootstrapState.Ready && hasCompletedPersonalization
+            val isAppReady = launchScreen == LaunchScreen.SHELL && bootstrapState is BootstrapState.Ready
 
             LaunchedEffect(isAppReady) {
                 if (
@@ -239,53 +243,59 @@ class MainActivity : ComponentActivity() {
             }
 
             AgyntTheme(preset = themePreset) {
-                if (isAppReady) {
-                    AgyntShellRoute(
-                        bootstrapState = bootstrapState as BootstrapState.Ready,
-                        vm = vm,
-                        onStartVoiceMode = { startVoiceWithPermission(false) },
-                        onStartDictation = startDictationWithPermission,
-                        onVoiceRecoveryAction = onVoiceRecoveryAction,
-                        onPlayBriefings = { startBriefingsPlayback(null) },
-                        onPlayBriefingItem = startBriefingsPlayback,
-                    )
-
-                    pendingShare?.let { share ->
-                        ShareIntakeRoute(share = share, vm = vm)
+                when {
+                    launchScreen == LaunchScreen.SPLASH -> {
+                        LaunchSplashScreen(showSlowStartIndicator = splashTimedOut)
                     }
+                    isAppReady -> {
+                        AgyntShellRoute(
+                            bootstrapState = bootstrapState as BootstrapState.Ready,
+                            vm = vm,
+                            onStartVoiceMode = { startVoiceWithPermission(false) },
+                            onStartDictation = startDictationWithPermission,
+                            onVoiceRecoveryAction = onVoiceRecoveryAction,
+                            onPlayBriefings = { startBriefingsPlayback(null) },
+                            onPlayBriefingItem = startBriefingsPlayback,
+                        )
 
-                    ExportChatRoute(
-                        vm = vm,
-                        onSaveToDevice = { convoId, convoTitle, options ->
-                            pendingSaveExport = convoId to options
-                            val suggested = ConversationExporter.suggestFilename(convoTitle, options.format)
-                            when (options.format) {
-                                ExportFormat.MARKDOWN -> saveMarkdownExportLauncher.launch(suggested)
-                                ExportFormat.JSON -> saveJsonExportLauncher.launch(suggested)
-                            }
-                        },
-                        onShareFile = { convoId, convoTitle, options ->
-                            vm.prepareConversationShareFile(convoId, options) { file, format ->
-                                val uri = FileProvider.getUriForFile(
-                                    this@MainActivity,
-                                    "$packageName.fileprovider",
-                                    file,
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = format.mimeType
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    putExtra(Intent.EXTRA_SUBJECT, convoTitle)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        pendingShare?.let { share ->
+                            ShareIntakeRoute(share = share, vm = vm)
+                        }
+
+                        ExportChatRoute(
+                            vm = vm,
+                            onSaveToDevice = { convoId, convoTitle, options ->
+                                pendingSaveExport = convoId to options
+                                val suggested = ConversationExporter.suggestFilename(convoTitle, options.format)
+                                when (options.format) {
+                                    ExportFormat.MARKDOWN -> saveMarkdownExportLauncher.launch(suggested)
+                                    ExportFormat.JSON -> saveJsonExportLauncher.launch(suggested)
                                 }
-                                startActivity(Intent.createChooser(shareIntent, "Share chat"))
-                            }
-                        },
-                    )
-                } else {
-                    OnboardingRoute(
-                        bootstrapState = bootstrapState,
-                        vm = vm,
-                    )
+                            },
+                            onShareFile = { convoId, convoTitle, options ->
+                                vm.prepareConversationShareFile(convoId, options) { file, format ->
+                                    val uri = FileProvider.getUriForFile(
+                                        this@MainActivity,
+                                        "$packageName.fileprovider",
+                                        file,
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = format.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, convoTitle)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    startActivity(Intent.createChooser(shareIntent, "Share chat"))
+                                }
+                            },
+                        )
+                    }
+                    else -> {
+                        OnboardingRoute(
+                            bootstrapState = bootstrapState,
+                            vm = vm,
+                        )
+                    }
                 }
             }
         }

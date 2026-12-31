@@ -180,6 +180,7 @@
     <string name="mind_account_quota_title">Account Quota</string>
 
     <!-- Onboarding -->
+    <string name="launch_starting_agynt">Starting Agynt…</string>
     <string name="onboarding_browser_open_failed_title">Couldn\'t open a browser automatically</string>
     <string name="onboarding_browser_open_failed_body">Copy the Google sign-in link below, open it in any browser, complete sign-in, and paste the authorization code here.</string>
     <string name="onboarding_copied_signin_link">Copied sign-in link</string>
