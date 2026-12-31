@@ -88,6 +88,17 @@ class ReminderStore(private val dbHelper: AgyntDbHelper) {
         db.update("reminders", values, "reminder_id = ?", arrayOf(reminderId))
     }
 
+    fun rescheduleReminder(reminderId: String, newTriggerAtMs: Long): ReminderRecord? = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("trigger_at_ms", newTriggerAtMs)
+            put("fired", 0)
+        }
+        val updated = db.update("reminders", values, "reminder_id = ?", arrayOf(reminderId))
+        if (updated <= 0) return@synchronized null
+        getReminder(reminderId)
+    }
+
     fun deleteReminder(reminderId: String): Boolean = synchronized(lock) {
         val db = dbHelper.writableDatabase
         db.delete("reminders", "reminder_id = ?", arrayOf(reminderId)) > 0

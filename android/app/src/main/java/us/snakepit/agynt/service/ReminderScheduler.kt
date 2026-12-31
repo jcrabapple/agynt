@@ -86,13 +86,16 @@ object ReminderScheduler {
         var count = 0
         for (reminder in store.listReminders(includeFired = false)) {
             if (reminder.triggerAtMs <= nowMs) {
+                val notifId = AgyntNotifications.reminderNotificationId(reminder.reminderId)
                 val notified = AgyntNotifications.safeNotify(
                     context = context,
-                    id = AgyntNotifications.reminderNotificationId(reminder.reminderId),
+                    id = notifId,
                     notification = AgyntNotifications.buildReminderNotification(
                         context = context,
                         title = reminder.title,
                         notes = reminder.notes,
+                        reminderId = reminder.reminderId,
+                        notificationId = notifId,
                     ),
                 )
                 if (notified) {

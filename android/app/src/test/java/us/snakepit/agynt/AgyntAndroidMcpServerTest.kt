@@ -49,6 +49,10 @@ class AgyntAndroidMcpServerTest {
         override fun remindersList(includeFired: Boolean): String = "none"
         override fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String { calls.add("reminders_create:$title"); return "created" }
         override fun shareInboxList(limit: Int): String { calls.add("share_inbox_list:$limit"); return "item1" }
+        override fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String {
+            calls.add(if (unconsumedOnly) "share_inbox_list:$limit:unconsumed" else "share_inbox_list:$limit")
+            return "item1"
+        }
         override fun clipboardRead(): String = "clip"
         override fun clipboardWrite(text: String): String { calls.add("clipboard_write:$text"); return "copied" }
         override fun calendarListEvents(daysAhead: Int): String = "event1"
@@ -162,9 +166,15 @@ class AgyntAndroidMcpServerTest {
                 put("arguments", buildJsonObject { put("limit", 5) })
             })
             assertFalse(shrRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+            val shrUnconsumedRes = rpc(51, "tools/call", buildJsonObject {
+                put("name", "share_inbox_list")
+                put("arguments", buildJsonObject { put("limit", 5); put("unconsumed_only", true) })
+            })
+            assertFalse(shrUnconsumedRes["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
             assertTrue("device_status" in backend.calls)
             assertTrue("notes_append:MEMORY.md" in backend.calls)
             assertTrue("share_inbox_list:5" in backend.calls)
+            assertTrue("share_inbox_list:5:unconsumed" in backend.calls)
 
             // reminders_create requires Action Guard approval (SEC-05)
             val remDeniedJob = async(Dispatchers.IO) {

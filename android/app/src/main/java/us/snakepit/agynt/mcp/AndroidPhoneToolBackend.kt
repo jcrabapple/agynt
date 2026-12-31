@@ -47,6 +47,7 @@ class AndroidPhoneToolBackend(
         throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
     },
     private val conversationStore: ConversationStore? = null,
+    private val webResearchEngine: WebResearchEngine = WebResearchEngine(),
 ) : PhoneToolBackend {
     constructor(
         context: Context,
@@ -196,7 +197,10 @@ class AndroidPhoneToolBackend(
     }
 
     override fun shareInboxList(limit: Int): String =
-        formatShareInboxRecords(shareInboxStore.listRecent(limit))
+        shareInboxList(limit, unconsumedOnly = false)
+
+    override fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String =
+        formatShareInboxRecords(shareInboxStore.listRecent(limit, unconsumedOnly))
 
     override fun clipboardRead(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -270,6 +274,12 @@ class AndroidPhoneToolBackend(
         context.startActivity(intent)
         return "Opened $url"
     }
+
+    override fun webSearch(query: String, maxResults: Int): String =
+        webResearchEngine.webSearch(query = query, maxResults = maxResults)
+
+    override fun webFetch(url: String, maxChars: Int): String =
+        webResearchEngine.webFetch(url = url, maxChars = maxChars)
 
     override fun composeEmail(to: String, subject: String, body: String): String {
         val intent = Intent(Intent.ACTION_SENDTO).apply {

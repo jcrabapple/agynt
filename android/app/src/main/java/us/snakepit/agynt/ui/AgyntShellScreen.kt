@@ -33,6 +33,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -103,13 +104,23 @@ fun ShareIntakeRoute(
 ) {
     val activeConversationId by vm.activeConversationId.collectAsState()
     val activeConversationMode by vm.activeConversationMode.collectAsState()
+    val pinnedProjects by vm.pinnedProjects.collectAsState()
     val hasActiveLocalChat = activeConversationId != null &&
         activeConversationMode == ConversationRecord.MODE_ASSISTANT_LOCAL
     ShareIntakeSheet(
         payload = share,
         workspaceDir = vm.workspaceDir,
+        pinnedProjects = pinnedProjects,
         hasActiveLocalChat = hasActiveLocalChat,
-        onAskAgynt = vm::askAgyntAboutShare,
+        onSend = { payload, instruction, destination, useCurrentChat ->
+            vm.askAgyntAboutShare(
+                payload = payload,
+                instruction = instruction,
+                useCurrentChat = useCurrentChat,
+                projectId = destination.projectId,
+            )
+        },
+        onQueueForLater = vm::queuePendingShare,
         onSaveToNotes = vm::saveShareToNotes,
         onDismiss = vm::dismissPendingShare,
     )
@@ -527,6 +538,10 @@ private fun ChatConsoleRoute(
     val activeWorkspacePath by vm.activeWorkspacePath.collectAsState()
     val activeAttachMode by vm.activeAttachMode.collectAsState()
     val isReconnecting by vm.isReconnecting.collectAsState()
+    val isWaitingForNetwork by vm.isWaitingForNetwork.collectAsState()
+    val networkStatus by vm.networkStatus.collectAsState()
+    val activeOfflineQueuedPrompts by vm.activeOfflineQueuedPrompts.collectAsState()
+    val editingOfflineQueuedPromptId by vm.editingOfflineQueuedPromptId.collectAsState()
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val pendingActionGuard by vm.pendingActionGuard.collectAsState()
@@ -609,6 +624,15 @@ private fun ChatConsoleRoute(
         parentConversationId = activeParentConversationId,
         parentConversationTitle = activeParentConversationTitle,
         isReconnecting = isReconnecting,
+        isOffline = !networkStatus.isOnline,
+        isWaitingForNetwork = isWaitingForNetwork,
+        offlineQueuedPrompts = activeOfflineQueuedPrompts,
+        editingOfflineQueuedPromptId = editingOfflineQueuedPromptId,
+        onEditOfflineQueuedPrompt = vm::startEditingOfflineQueuedPrompt,
+        onSaveEditedOfflineQueuedPrompt = vm::saveEditedOfflineQueuedPrompt,
+        onCancelEditOfflineQueuedPrompt = vm::cancelEditingOfflineQueuedPrompt,
+        onSendOfflineQueuedPromptNow = vm::sendOfflineQueuedPromptNow,
+        onCancelOfflineQueuedPrompt = vm::cancelOfflineQueuedPrompt,
         runtimeAwake = runtimeAwake,
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
@@ -723,6 +747,8 @@ private fun ChatConsoleRoute(
                 isStreaming = isStreaming,
                 voiceActive = voiceActive,
                 isEditing = isEditing,
+                isOffline = !networkStatus.isOnline,
+                hasQueuedPrompts = activeOfflineQueuedPrompts.isNotEmpty(),
                 onSubmitDraft = onSubmitDraft,
                 onStartVoiceMode = onStartVoiceMode,
                 onStartDictation = onStartDictation,
@@ -741,6 +767,8 @@ private fun ChatComposerRoute(
     isStreaming: Boolean,
     voiceActive: Boolean,
     isEditing: Boolean,
+    isOffline: Boolean = false,
+    hasQueuedPrompts: Boolean = false,
     onSubmitDraft: (String) -> Unit,
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
@@ -772,6 +800,8 @@ private fun ChatComposerRoute(
         voiceActive = voiceActive,
         isDictating = isDictating,
         isEditing = isEditing,
+        isOffline = isOffline,
+        hasQueuedPrompts = hasQueuedPrompts,
         onDraftChange = vm::onDraftChange,
         onSendPrompt = onSubmitDraft,
         onCancelTurn = vm::cancelTurn,
@@ -963,6 +993,16 @@ private fun MindRoute(
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val webSearchProvider by vm.webSearchProvider.collectAsState()
+    val webSearchSearxngUrl by vm.webSearchSearxngUrl.collectAsState()
+    val webSearchSavedKeyProviders by vm.webSearchSavedKeyProviders.collectAsState()
+    val webSearchTestInProgress by vm.webSearchTestInProgress.collectAsState()
+    val webSearchTestResult by vm.webSearchTestResult.collectAsState()
+    LaunchedEffect(selectedMindSection) {
+        if (selectedMindSection == MindSection.TOOLS) {
+            vm.refreshWebSearchSavedKeys()
+        }
+    }
     val permissionRules by vm.permissionRules.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
@@ -1021,6 +1061,11 @@ private fun MindRoute(
         idleTimeoutMinutes = idleTimeoutMinutes,
         mcpPort = vm.mcpPort,
         enabledToolGroups = enabledToolGroups,
+        webSearchProvider = webSearchProvider,
+        webSearchSearxngUrl = webSearchSearxngUrl,
+        webSearchSavedKeyProviders = webSearchSavedKeyProviders,
+        webSearchTestInProgress = webSearchTestInProgress,
+        webSearchTestResult = webSearchTestResult,
         permissionRules = permissionRules,
         mcpServers = mcpServers,
         mcpConfigDirty = mcpConfigDirty,
@@ -1093,6 +1138,9 @@ private fun MindRoute(
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
         onToggleToolGroup = vm::setToolGroupEnabled,
+        onSaveWebSearchConfig = vm::saveWebSearchConfig,
+        onTestWebSearchConnection = vm::testWebSearchConnection,
+        onClearWebSearchTestResult = vm::clearWebSearchTestResult,
         onRevokePermissionRule = vm::revokePermissionRule,
         onLoadMcpServerSecret = vm::loadMcpServerSecret,
         onSaveMcpServer = vm::saveMcpServer,

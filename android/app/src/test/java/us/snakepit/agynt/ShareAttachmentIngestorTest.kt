@@ -345,6 +345,29 @@ class ShareAttachmentIngestorTest {
         assertEquals("Extract action items", mixedChips.first().label)
     }
 
+    @Test
+    fun providesContextualPromptChipsForStackTracesUrlsAndGeneralText() {
+        val stackPayload = PendingSharePayload(
+            text = "FATAL EXCEPTION: main\njava.lang.NullPointerException: missing extra\n\tat us.snakepit.agynt.MainActivity.onCreate(MainActivity.kt:55)",
+        )
+        val stackChips = SharePromptFormatter.quickPromptsFor(stackPayload)
+        assertEquals(listOf("Debug trace", "Explain root cause", "Summarize"), stackChips.map { it.label })
+        assertTrue(SharePromptFormatter.defaultInstructionFor(stackPayload).contains("root cause", ignoreCase = true))
+
+        val urlPayload = PendingSharePayload(
+            text = "https://github.com/jcrabapple/agynt/issues/412",
+            subject = "Issue #412",
+        )
+        val urlChips = SharePromptFormatter.quickPromptsFor(urlPayload)
+        assertEquals(listOf("Review link", "Summarize", "Extract action items"), urlChips.map { it.label })
+
+        val textPayload = PendingSharePayload(
+            text = "Let's finalize the release checklist before Friday afternoon.",
+        )
+        val textChips = SharePromptFormatter.quickPromptsFor(textPayload)
+        assertEquals(listOf("Summarize", "Extract action items", "Draft reply"), textChips.map { it.label })
+    }
+
     class FakeShareContentProvider : ContentProvider() {
         override fun onCreate(): Boolean = true
 
