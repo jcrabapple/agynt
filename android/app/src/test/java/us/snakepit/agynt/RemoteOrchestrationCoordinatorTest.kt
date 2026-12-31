@@ -622,11 +622,11 @@ class RemoteOrchestrationCoordinatorTest {
         assertEquals(0, ChatFindEngine.findEntryIndexForMessageSeq(items, entries, messageSeq = 3))
     }
 
-    // ── SQLite Schema v8 Verification ────────────────────────────────────────
+    // ── SQLite Schema v9 Verification ────────────────────────────────────────
 
     @Test
-    fun sqliteSchemaVersion8CreatesOrchestrationBatchTables() {
-        assertEquals(8, AgyntDbHelper.SCHEMA_VERSION)
+    fun sqliteSchemaVersion9CreatesOrchestrationBatchTables() {
+        assertEquals(9, AgyntDbHelper.SCHEMA_VERSION)
         val db: SQLiteDatabase = app.dbHelper.readableDatabase
         val tables = mutableSetOf<String>()
         db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { cursor ->

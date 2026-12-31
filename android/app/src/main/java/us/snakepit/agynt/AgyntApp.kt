@@ -9,10 +9,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import us.snakepit.agynt.acp.PermissionDecision
+import us.snakepit.agynt.backup.BackupSyncService
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
+import us.snakepit.agynt.network.NetworkConnectivityMonitor
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.SharedClients
+import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.McpServerStore
@@ -33,6 +38,8 @@ import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
 import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import us.snakepit.agynt.mcp.WebResearchEngine
+import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
 import us.snakepit.agynt.runtime.AgyAuthFlow
@@ -102,6 +109,9 @@ class AgyntApp : Application() {
     }
     lateinit var foregroundTracker: AppForegroundTracker
         private set
+    private val networkMonitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    lateinit var networkMonitor: NetworkConnectivityMonitor
+        private set
     val actionGuardBroker: ActionGuardBroker by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         ActionGuardBroker(
             hasAllowRule = { toolName ->
@@ -113,6 +123,27 @@ class AgyntApp : Application() {
             isInteractiveUiAvailable = { isInteractiveChatActive },
         )
     }
+    val webResearchEngine: WebResearchEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        WebResearchEngine(
+            httpClient = SharedClients.okHttp,
+            configProvider = {
+                val provider = preferences.webSearchProvider.value
+                val apiKey = if (provider.requiresApiKey) {
+                    runCatching {
+                        mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                WebSearchConfig(
+                    provider = provider,
+                    apiKey = apiKey,
+                    searxngUrl = preferences.webSearchSearxngUrl.value,
+                )
+            },
+        )
+    }
+
     private fun createPhoneToolBackend(): AndroidPhoneToolBackend = AndroidPhoneToolBackend(
         context = this,
         workspaceManager = workspaceManager,
@@ -151,6 +182,7 @@ class AgyntApp : Application() {
                 remoteOrchestrationCoordinator.sendRemoteTaskFollowup(conversationId, prompt, background)
             }
         },
+        webResearchEngine = webResearchEngine,
     )
 
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -279,6 +311,12 @@ class AgyntApp : Application() {
     var onStopActiveSession: (() -> Unit)? = null
 
     @Volatile
+    var onResolveAcpPermission: ((conversationId: String, requestId: String, decision: PermissionDecision, isRemoteHandoff: Boolean) -> Boolean)? = null
+
+    @Volatile
+    var onDispatchInlineReply: ((conversationId: String?, itemId: String?, replyText: String) -> Boolean)? = null
+
+    @Volatile
     var isSessionActive: Boolean = false
 
     @Volatile
@@ -343,6 +381,31 @@ class AgyntApp : Application() {
         }
         remoteTaskFollowupDispatcher = { conversationId, prompt, background ->
             remoteOrchestrationCoordinator.sendRemoteTaskFollowup(conversationId, prompt, background)
+        }
+        networkMonitor = NetworkConnectivityMonitor(this, networkMonitorScope)
+        networkMonitor.start()
+
+        networkMonitorScope.launch(Dispatchers.IO) {
+            networkMonitor.dnsChanges.collect { dnsServers ->
+                val rootfsDir = File(filesDir, "rootfs")
+                if (rootfsDir.isDirectory) {
+                    runCatching { runtimeManager.syncResolvConf(dnsServers) }
+                }
+            }
+        }
+        networkMonitorScope.launch(Dispatchers.IO) {
+            networkMonitor.validatedOnlineEvents.collect { status ->
+                if (!status.isOnline) return@collect
+                runCatching {
+                    val prefs = preferences
+                    if (prefs.pendingDeferredBackup.value &&
+                        prefs.webdavAutoSyncEnabled.value &&
+                        prefs.webdavServerUrl.value.isNotBlank()
+                    ) {
+                        BackupSyncService.start(this@AgyntApp)
+                    }
+                }
+            }
         }
 
         startupInitJob = appScope.launch(Dispatchers.IO) {
@@ -453,6 +516,10 @@ class AgyntApp : Application() {
     }
 
     override fun onTerminate() {
+        if (::networkMonitor.isInitialized) {
+            networkMonitor.stop()
+        }
+        networkMonitorScope.cancel()
         appScope.cancel()
         if (ntfyPushSubscriberDelegate.isInitialized()) {
             ntfyPushSubscriber.stop()

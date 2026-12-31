@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
@@ -36,8 +37,11 @@ import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.SshKeyVault
+import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.AgyntSessionService
+import us.snakepit.agynt.service.InlineAcpPermissionPrompt
 import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.SshAuthConfig
@@ -884,7 +888,7 @@ internal class RemoteOrchestrationCoordinator(
                 }
                 val cardStatus = mapSessionStatusToCardStatus(st)
                 if (cardStatus != null) {
-                    notifyParentOfChildTransition(
+                    handleChildTransitionSync(
                         childConversationId = conversationId,
                         targetLabel = host.label,
                         targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
@@ -976,7 +980,7 @@ internal class RemoteOrchestrationCoordinator(
                 }
                 val cardStatus = mapSessionStatusToCardStatus(st)
                 if (cardStatus != null) {
-                    notifyParentOfChildTransition(
+                    handleChildTransitionSync(
                         childConversationId = conversationId,
                         targetLabel = label,
                         targetType = TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT,
@@ -999,6 +1003,10 @@ internal class RemoteOrchestrationCoordinator(
         val handle = pool.get(targetConversationId)
         val ctrl = handle?.controller ?: return
         ctrl.resolvePermission(requestId, decision)
+        AgyntNotifications.cancel(
+            context,
+            AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
+        )
         val parentId = conversationStore.getConversation(targetConversationId)?.parentConversationId
             ?: uiBridge?.activeConversationId
         updateParentHandoffCard(parentId, targetConversationId) { card ->
@@ -1259,6 +1267,32 @@ internal class RemoteOrchestrationCoordinator(
                 createdAt = ConversationStore.nowIso(),
             ),
         )
+        if (isApproval) {
+            val isInForeground = (context as? AgyntApp)?.foregroundTracker?.isInForeground?.value == true
+            if (!isInForeground || uiBridge?.activeConversationId != childConversationId) {
+                val notifId = AgyntNotifications.acpApprovalNotificationId(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                )
+                val prompt = InlineAcpPermissionPrompt(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                    sessionLabel = prefix,
+                    toolTitle = SecretRedactor.redact(pendingPerm.title),
+                    commandPreview = SecretRedactor.redact(pendingPerm.summary),
+                    isRemoteHandoff = true,
+                )
+                AgyntNotifications.safeNotify(
+                    context = context,
+                    id = notifId,
+                    notification = AgyntNotifications.buildAcpApprovalNotification(
+                        context = context,
+                        prompt = prompt,
+                        notificationId = notifId,
+                    ),
+                )
+            }
+        }
         onInboxChanged()
         uiBridge?.onRefreshConversationsAndInbox()
 
@@ -1266,7 +1300,9 @@ internal class RemoteOrchestrationCoordinator(
             if (uiBridge?.isParentConversationStreaming(parentConvId) == true) {
                 pendingSynthesisBatchIds.computeIfAbsent(parentConvId) { mutableListOf() }.add(updatedBatch.batchId)
             } else {
-                executeSynthesisIfEligible(updatedBatch.batchId, manual = false)
+                appScope.launch(ioDispatcher) {
+                    executeSynthesisIfEligible(updatedBatch.batchId, manual = false)
+                }
             }
         }
     }
