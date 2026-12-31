@@ -26,6 +26,7 @@ import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
+import us.snakepit.agynt.acp.AssistantVersionMeta
 import us.snakepit.agynt.acp.ChatErrorMapper
 import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
@@ -3305,6 +3306,80 @@ class AgyntViewModel internal constructor(
         executeRewindAndSend(plan)
     }
 
+    fun switchAssistantVersion(messageId: String, targetVersionIndex: Int) {
+        if (isTurnBusy()) return
+        val activeId = _activeConversationId.value ?: return
+        val currentItems = _sessionState.value.items
+        val target = currentItems.firstOrNull {
+            it.id == messageId && it is TimelineItem.AssistantMessage
+        } as? TimelineItem.AssistantMessage ?: return
+        val groupId = target.versionGroupId?.takeIf { it.isNotBlank() } ?: return
+        if (target.versionCount <= 1 || targetVersionIndex !in 1..target.versionCount || targetVersionIndex == target.versionIndex) {
+            return
+        }
+
+        if (voiceState.value.speakingMessageId == messageId) {
+            voiceEngine.stopStandaloneSpeech()
+        }
+        persistenceScheduler.cancel(activeId)
+        val activeMode = _activeConversationMode.value
+
+        viewModelScope.launch {
+            val switched = withContext(ioDispatcher) {
+                conversationStore.switchActiveAssistantVersion(activeId, groupId, targetVersionIndex)
+            } ?: return@launch
+
+            val updatedItems = MessageActionsHelper.applySwitchedAssistantVersion(
+                items = _sessionState.value.items,
+                targetMessageId = messageId,
+                switchedMessageId = switched.messageId,
+                switchedText = switched.contentMarkdown,
+                versionGroupId = groupId,
+                versionIndex = switched.versionIndex,
+                versionCount = switched.versionCount,
+            ) ?: return@launch
+
+            val preview = updatedItems.lastOrNull {
+                it is TimelineItem.AssistantMessage || it is TimelineItem.UserMessage
+            }?.let {
+                when (it) {
+                    is TimelineItem.AssistantMessage -> it.text
+                    is TimelineItem.UserMessage -> it.text.ifBlank {
+                        it.attachments.firstOrNull()?.let { att -> "Attachment: ${att.displayName}" }.orEmpty()
+                    }
+                    else -> ""
+                }
+            }.orEmpty().let { AgyntMarkdownParser.toPlainPreview(it, 140) }
+
+            withContext(ioDispatcher) {
+                conversationStore.syncMessages(activeId, updatedItems)
+                conversationStore.getConversation(activeId)?.let { existing ->
+                    conversationStore.upsertConversation(
+                        existing.copy(
+                            acpSessionId = null,
+                            preview = preview.ifBlank { existing.preview },
+                            updatedAt = ConversationStore.nowIso(),
+                        ),
+                    )
+                }
+                refreshConversationListsForMode(activeMode)
+            }
+
+            when (activeMode) {
+                ConversationRecord.MODE_PROJECT_SSH,
+                ConversationRecord.MODE_PROJECT_CLOUD,
+                -> remoteSessionPool.get(activeId)?.controller?.replaceTimelineItems(updatedItems, clearSessionId = true)
+                else -> localController.replaceTimelineItems(updatedItems, clearSessionId = true)
+            }
+            if (_activeConversationId.value == activeId) {
+                _sessionState.value = _sessionState.value.copy(
+                    sessionId = null,
+                    items = updatedItems,
+                )
+            }
+        }
+    }
+
     private fun executeRewindAndSend(plan: RewindPlan) {
         val activeId = _activeConversationId.value ?: return
         voiceEngine.stopStandaloneSpeech()
@@ -3313,18 +3388,34 @@ class AgyntViewModel internal constructor(
         val wirePrompt = MessageActionsHelper.buildSeededPrompt(plan.retainedItems, plan.promptToSend)
         val mode = _activeConversationMode.value
 
+        suspend fun prepareRewindStorage(): AssistantVersionMeta? = withContext(ioDispatcher) {
+            val archived = plan.archivedAssistantMessage
+            val groupId = plan.versionGroupId
+            val versionMeta = if (archived != null && !groupId.isNullOrBlank()) {
+                val reservation = conversationStore.archiveAssistantVersion(activeId, groupId, archived)
+                AssistantVersionMeta(
+                    groupId = reservation.groupId,
+                    versionIndex = reservation.nextVersionIndex,
+                    versionCount = reservation.totalVersionCount,
+                )
+            } else {
+                null
+            }
+            val preserveGroups = versionMeta?.let { setOf(it.groupId) } ?: emptySet()
+            conversationStore.replaceMessages(activeId, plan.retainedItems, preserveVersionGroups = preserveGroups)
+            conversationStore.getConversation(activeId)?.let { existing ->
+                conversationStore.upsertConversation(
+                    existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
+                )
+            }
+            versionMeta
+        }
+
         if (mode == ConversationRecord.MODE_PROJECT_SSH) {
             val hostId = _activeHostId.value ?: return
             val workspace = _activeWorkspacePath.value ?: "~"
             viewModelScope.launch {
-                withContext(ioDispatcher) {
-                    conversationStore.replaceMessages(activeId, plan.retainedItems)
-                    conversationStore.getConversation(activeId)?.let { existing ->
-                        conversationStore.upsertConversation(
-                            existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
-                        )
-                    }
-                }
+                val versionMeta = prepareRewindStorage()
                 val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) } ?: run {
                     noticeChannel.emit(NoticeScope.CHAT, "Remote host no longer exists.", NoticeSeverity.ERROR)
                     return@launch
@@ -3346,6 +3437,7 @@ class AgyntViewModel internal constructor(
                         existingSid = null,
                         prompt = plan.promptToSend,
                         wirePrompt = wirePrompt,
+                        assistantVersionMeta = versionMeta,
                     )
                     return@launch
                 }
@@ -3367,7 +3459,12 @@ class AgyntViewModel internal constructor(
                             )
                         }
                     }
-                    ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                    ctrl.sendPrompt(
+                        text = plan.promptToSend,
+                        wirePromptText = wirePrompt,
+                        attachments = plan.attachments,
+                        assistantVersionMeta = versionMeta,
+                    )
                 } catch (t: Throwable) {
                     noticeChannel.emit(NoticeScope.CHAT, t.message ?: "SSH session reset failed.", NoticeSeverity.ERROR)
                 }
@@ -3379,14 +3476,7 @@ class AgyntViewModel internal constructor(
             val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
             val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
             viewModelScope.launch {
-                withContext(ioDispatcher) {
-                    conversationStore.replaceMessages(activeId, plan.retainedItems)
-                    conversationStore.getConversation(activeId)?.let { existing ->
-                        conversationStore.upsertConversation(
-                            existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
-                        )
-                    }
-                }
+                val versionMeta = prepareRewindStorage()
                 try {
                     val ctrl = ensureCloudController(activeId, projectName, agyVer, null)
                     val sid = ctrl.startFreshSessionWithItems(projectName ?: "default", currentTitle, plan.retainedItems)
@@ -3398,7 +3488,12 @@ class AgyntViewModel internal constructor(
                         }
                     }
                     try {
-                        ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                        ctrl.sendPrompt(
+                            text = plan.promptToSend,
+                            wirePromptText = wirePrompt,
+                            attachments = plan.attachments,
+                            assistantVersionMeta = versionMeta,
+                        )
                     } finally {
                         val updatedSid = ctrl.state.value.sessionId
                         if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
@@ -3422,14 +3517,7 @@ class AgyntViewModel internal constructor(
 
         viewModelScope.launch {
             localController.replaceTimelineItems(plan.retainedItems)
-            withContext(ioDispatcher) {
-                conversationStore.replaceMessages(activeId, plan.retainedItems)
-                conversationStore.getConversation(activeId)?.let { existing ->
-                    conversationStore.upsertConversation(
-                        existing.copy(acpSessionId = null, updatedAt = ConversationStore.nowIso()),
-                    )
-                }
-            }
+            val versionMeta = prepareRewindStorage()
             try {
                 val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(activePersonaSlug.value)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
@@ -3450,7 +3538,12 @@ class AgyntViewModel internal constructor(
                         )
                     }
                 }
-                ctrl.sendPrompt(plan.promptToSend, wirePrompt, plan.attachments)
+                ctrl.sendPrompt(
+                    text = plan.promptToSend,
+                    wirePromptText = wirePrompt,
+                    attachments = plan.attachments,
+                    assistantVersionMeta = versionMeta,
+                )
             } catch (t: Throwable) {
                 noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Failed to re-seed local agy session.", NoticeSeverity.ERROR)
             }

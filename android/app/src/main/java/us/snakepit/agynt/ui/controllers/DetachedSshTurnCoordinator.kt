@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import us.snakepit.agynt.acp.ChatErrorMapper
+import us.snakepit.agynt.acp.AssistantVersionMeta
 import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.CloudStreamEvent
 import us.snakepit.agynt.acp.ExecutionTarget
@@ -82,6 +83,7 @@ class DetachedSshTurnCoordinator(
         existingSid: String?,
         prompt: String,
         wirePrompt: String = prompt,
+        assistantVersionMeta: AssistantVersionMeta? = null,
     ) {
         detachedJob?.cancel()
         detachedConvId = conversationId
@@ -108,6 +110,7 @@ class DetachedSshTurnCoordinator(
                 wirePrompt = wirePrompt,
                 initialItems = baseItems,
                 isHandoffBackground = false,
+                assistantVersionMeta = assistantVersionMeta,
             )
         }
     }
@@ -180,6 +183,7 @@ class DetachedSshTurnCoordinator(
         wirePrompt: String,
         initialItems: List<TimelineItem>,
         isHandoffBackground: Boolean,
+        assistantVersionMeta: AssistantVersionMeta? = null,
     ) {
         val textCoalescer = SshClientManager.DetachedTextCoalescer()
         val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
@@ -198,7 +202,15 @@ class DetachedSshTurnCoordinator(
             out.addAll(initialItems)
             out.addAll(toolsSnapshot)
             if (includeAssistant && text.isNotEmpty()) {
-                out.add(TimelineItem.AssistantMessage(assistantId, text))
+                out.add(
+                    TimelineItem.AssistantMessage(
+                        id = assistantId,
+                        text = text,
+                        versionGroupId = assistantVersionMeta?.groupId,
+                        versionIndex = assistantVersionMeta?.versionIndex ?: 1,
+                        versionCount = assistantVersionMeta?.versionCount ?: 1,
+                    ),
+                )
             }
             return out
         }

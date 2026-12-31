@@ -88,6 +88,12 @@ data class TokenUsage(
     val size: Long = 0L,
 )
 
+data class AssistantVersionMeta(
+    val groupId: String,
+    val versionIndex: Int,
+    val versionCount: Int,
+)
+
 sealed interface TimelineItem {
     val id: String
 
@@ -100,6 +106,9 @@ sealed interface TimelineItem {
     data class AssistantMessage(
         override val id: String,
         val text: String,
+        val versionGroupId: String? = null,
+        val versionIndex: Int = 1,
+        val versionCount: Int = 1,
     ) : TimelineItem
 
     data class ThoughtBlock(

@@ -641,6 +641,7 @@ private fun ChatConsoleRoute(
         onAppendFileMention = onAppendFileMention,
         onEditAndResend = vm::editAndResendMessage,
         onRegenerateMessage = vm::regenerateAssistantMessage,
+        onSwitchAssistantVersion = vm::switchAssistantVersion,
         onForkAtMessage = vm::forkConversationAtMessage,
         onDeleteMessage = vm::deleteMessage,
         onSaveToMemory = vm::saveMessageToMemory,

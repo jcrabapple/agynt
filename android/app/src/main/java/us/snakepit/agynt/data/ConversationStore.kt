@@ -22,6 +22,22 @@ data class ComposerDraft(
     val attachments: List<ComposerAttachment> = emptyList(),
 )
 
+data class AssistantResponseVersion(
+    val groupId: String,
+    val versionIndex: Int,
+    val versionCount: Int,
+    val messageId: String,
+    val contentMarkdown: String,
+    val isActive: Boolean,
+    val createdAt: String,
+)
+
+data class AssistantVersionReservation(
+    val groupId: String,
+    val nextVersionIndex: Int,
+    val totalVersionCount: Int,
+)
+
 data class ConversationWidgetRow(
     val conversationId: String,
     val mode: String,
@@ -296,7 +312,11 @@ class ConversationStore(
         }
     }
 
-    fun replaceMessages(conversationId: String, items: List<TimelineItem>): Unit = synchronized(lock) {
+    fun replaceMessages(
+        conversationId: String,
+        items: List<TimelineItem>,
+        preserveVersionGroups: Set<String> = emptySet(),
+    ): Unit = synchronized(lock) {
         val db = dbHelper.writableDatabase
         val ts = nowIso()
         persistedMessageHashes.remove(conversationId)
@@ -304,6 +324,7 @@ class ConversationStore(
         try {
             db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
             db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
+            val activeGroupIds = mutableSetOf<String>()
             items.forEachIndexed { idx, item ->
                 val seq = idx + 1
                 val (role, content, meta) = encodeTimelineItem(item)
@@ -317,15 +338,266 @@ class ConversationStore(
                 }
                 db.insert("messages", null, values)
 
+                if (item is TimelineItem.AssistantMessage && !item.versionGroupId.isNullOrBlank()) {
+                    activeGroupIds.add(item.versionGroupId)
+                    if (item.versionCount > 1) {
+                        upsertActiveAssistantVersionRow(db, conversationId, item, ts)
+                    }
+                }
+
                 val searchableBody = extractSearchableBody(item)
                 if (searchableBody.isNotBlank()) {
                     insertSearchIndexRow(db, conversationId, seq, role, "", searchableBody)
                 }
             }
+            pruneOrphanedVersionGroups(db, conversationId, activeGroupIds + preserveVersionGroups)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun archiveAssistantVersion(
+        conversationId: String,
+        groupId: String,
+        assistantMessage: TimelineItem.AssistantMessage,
+    ): AssistantVersionReservation = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val ts = nowIso()
+        db.beginTransaction()
+        try {
+            val existingIndices = mutableListOf<Int>()
+            db.rawQuery(
+                """
+                SELECT version_index
+                FROM message_response_versions
+                WHERE conversation_id = ? AND turn_group_id = ?
+                ORDER BY version_index ASC
+                """.trimIndent(),
+                arrayOf(conversationId, groupId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    existingIndices.add(c.getInt(0))
+                }
+            }
+
+            val metaJson = buildJsonObject {
+                put("id", assistantMessage.id)
+                put("versionGroupId", groupId)
+            }.toString()
+
+            val nextVersionIndex: Int
+            if (existingIndices.isEmpty()) {
+                val values = ContentValues().apply {
+                    put("conversation_id", conversationId)
+                    put("turn_group_id", groupId)
+                    put("version_index", 1)
+                    put("message_id", assistantMessage.id)
+                    put("content_markdown", assistantMessage.text)
+                    put("metadata_json", metaJson)
+                    put("is_active", 0)
+                    put("created_at", ts)
+                }
+                db.insert("message_response_versions", null, values)
+                nextVersionIndex = 2
+            } else {
+                val deactivateValues = ContentValues().apply { put("is_active", 0) }
+                db.update(
+                    "message_response_versions",
+                    deactivateValues,
+                    "conversation_id = ? AND turn_group_id = ?",
+                    arrayOf(conversationId, groupId),
+                )
+                val currentIdx = assistantMessage.versionIndex
+                if (currentIdx in existingIndices) {
+                    val updateValues = ContentValues().apply {
+                        put("message_id", assistantMessage.id)
+                        put("content_markdown", assistantMessage.text)
+                        put("metadata_json", metaJson)
+                        put("is_active", 0)
+                    }
+                    db.update(
+                        "message_response_versions",
+                        updateValues,
+                        "conversation_id = ? AND turn_group_id = ? AND version_index = ?",
+                        arrayOf(conversationId, groupId, currentIdx.toString()),
+                    )
+                    nextVersionIndex = existingIndices.max() + 1
+                } else {
+                    val archivedIdx = existingIndices.max() + 1
+                    val values = ContentValues().apply {
+                        put("conversation_id", conversationId)
+                        put("turn_group_id", groupId)
+                        put("version_index", archivedIdx)
+                        put("message_id", assistantMessage.id)
+                        put("content_markdown", assistantMessage.text)
+                        put("metadata_json", metaJson)
+                        put("is_active", 0)
+                        put("created_at", ts)
+                    }
+                    db.insert("message_response_versions", null, values)
+                    nextVersionIndex = archivedIdx + 1
+                }
+            }
+
+            db.setTransactionSuccessful()
+            AssistantVersionReservation(
+                groupId = groupId,
+                nextVersionIndex = nextVersionIndex,
+                totalVersionCount = nextVersionIndex,
+            )
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun listAssistantVersions(
+        conversationId: String,
+        groupId: String,
+    ): List<AssistantResponseVersion> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val raw = mutableListOf<AssistantResponseVersion>()
+        db.rawQuery(
+            """
+            SELECT version_index, message_id, content_markdown, is_active, created_at
+            FROM message_response_versions
+            WHERE conversation_id = ? AND turn_group_id = ?
+            ORDER BY version_index ASC
+            """.trimIndent(),
+            arrayOf(conversationId, groupId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                raw.add(
+                    AssistantResponseVersion(
+                        groupId = groupId,
+                        versionIndex = c.getInt(0),
+                        versionCount = 0,
+                        messageId = c.getString(1),
+                        contentMarkdown = c.getString(2),
+                        isActive = c.getInt(3) != 0,
+                        createdAt = c.getString(4),
+                    ),
+                )
+            }
+        }
+        val total = raw.size
+        raw.map { it.copy(versionCount = total) }
+    }
+
+    fun switchActiveAssistantVersion(
+        conversationId: String,
+        groupId: String,
+        targetVersionIndex: Int,
+    ): AssistantResponseVersion? = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val versions = mutableListOf<AssistantResponseVersion>()
+            db.rawQuery(
+                """
+                SELECT version_index, message_id, content_markdown, is_active, created_at
+                FROM message_response_versions
+                WHERE conversation_id = ? AND turn_group_id = ?
+                ORDER BY version_index ASC
+                """.trimIndent(),
+                arrayOf(conversationId, groupId),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    versions.add(
+                        AssistantResponseVersion(
+                            groupId = groupId,
+                            versionIndex = c.getInt(0),
+                            versionCount = 0,
+                            messageId = c.getString(1),
+                            contentMarkdown = c.getString(2),
+                            isActive = c.getInt(3) != 0,
+                            createdAt = c.getString(4),
+                        ),
+                    )
+                }
+            }
+            val target = versions.firstOrNull { it.versionIndex == targetVersionIndex } ?: return@synchronized null
+            val deactivateValues = ContentValues().apply { put("is_active", 0) }
+            db.update(
+                "message_response_versions",
+                deactivateValues,
+                "conversation_id = ? AND turn_group_id = ?",
+                arrayOf(conversationId, groupId),
+            )
+            val activateValues = ContentValues().apply { put("is_active", 1) }
+            db.update(
+                "message_response_versions",
+                activateValues,
+                "conversation_id = ? AND turn_group_id = ? AND version_index = ?",
+                arrayOf(conversationId, groupId, targetVersionIndex.toString()),
+            )
+            db.setTransactionSuccessful()
+            target.copy(versionCount = versions.size, isActive = true)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun upsertActiveAssistantVersionRow(
+        db: SQLiteDatabase,
+        conversationId: String,
+        item: TimelineItem.AssistantMessage,
+        ts: String,
+    ) {
+        val groupId = item.versionGroupId?.takeIf { it.isNotBlank() } ?: return
+        if (item.versionCount <= 1) return
+        val deactivateValues = ContentValues().apply { put("is_active", 0) }
+        db.update(
+            "message_response_versions",
+            deactivateValues,
+            "conversation_id = ? AND turn_group_id = ? AND version_index != ?",
+            arrayOf(conversationId, groupId, item.versionIndex.toString()),
+        )
+        val metaJson = buildJsonObject {
+            put("id", item.id)
+            put("versionGroupId", groupId)
+        }.toString()
+        val updateValues = ContentValues().apply {
+            put("message_id", item.id)
+            put("content_markdown", item.text)
+            put("metadata_json", metaJson)
+            put("is_active", 1)
+        }
+        val updated = db.update(
+            "message_response_versions",
+            updateValues,
+            "conversation_id = ? AND turn_group_id = ? AND version_index = ?",
+            arrayOf(conversationId, groupId, item.versionIndex.toString()),
+        )
+        if (updated == 0) {
+            val insertValues = ContentValues(updateValues).apply {
+                put("conversation_id", conversationId)
+                put("turn_group_id", groupId)
+                put("version_index", item.versionIndex)
+                put("created_at", ts)
+            }
+            db.insert("message_response_versions", null, insertValues)
+        }
+    }
+
+    private fun pruneOrphanedVersionGroups(
+        db: SQLiteDatabase,
+        conversationId: String,
+        retainedGroupIds: Set<String>,
+    ) {
+        if (retainedGroupIds.isEmpty()) {
+            db.delete("message_response_versions", "conversation_id = ?", arrayOf(conversationId))
+            return
+        }
+        val placeholders = retainedGroupIds.joinToString(",") { "?" }
+        val args = Array(retainedGroupIds.size + 1) { idx ->
+            if (idx == 0) conversationId else retainedGroupIds.elementAt(idx - 1)
+        }
+        db.delete(
+            "message_response_versions",
+            "conversation_id = ? AND turn_group_id NOT IN ($placeholders)",
+            args,
+        )
     }
 
     fun syncMessages(conversationId: String, items: List<TimelineItem>): SyncMessagesResult = synchronized(lock) {
@@ -403,6 +675,9 @@ class ConversationStore(
                         put("created_at", ts)
                     }
                     db.insert("messages", null, values)
+                    if (item is TimelineItem.AssistantMessage && !item.versionGroupId.isNullOrBlank() && item.versionCount > 1) {
+                        upsertActiveAssistantVersionRow(db, conversationId, item, ts)
+                    }
                     val body = searchableBodies[idx]
                     val ftsRowId = if (body.isNotBlank()) {
                         insertSearchIndexRow(db, conversationId, seq, role, "", body)
@@ -478,6 +753,9 @@ class ConversationStore(
                     db.insert("messages", null, insertValues)
                     inserted++
                 }
+                if (item is TimelineItem.AssistantMessage && !item.versionGroupId.isNullOrBlank() && item.versionCount > 1) {
+                    upsertActiveAssistantVersionRow(db, conversationId, item, ts)
+                }
                 val oldFp = existing[idx]
                 val newFp = newHashes[idx]
                 val newFtsRowId = if (!oldFp.searchableEquals(newFp) || rowsAffected == 0) {
@@ -508,6 +786,9 @@ class ConversationStore(
                         put("created_at", ts)
                     }
                     db.insert("messages", null, values)
+                    if (item is TimelineItem.AssistantMessage && !item.versionGroupId.isNullOrBlank() && item.versionCount > 1) {
+                        upsertActiveAssistantVersionRow(db, conversationId, item, ts)
+                    }
                     val body = searchableBodies[idx]
                     val ftsRowId = if (body.isNotBlank()) {
                         insertSearchIndexRow(db, conversationId, seq, role, "", body)
@@ -546,6 +827,8 @@ class ConversationStore(
                         )
                     }
                 }
+                val retainedGroups = items.mapNotNull { (it as? TimelineItem.AssistantMessage)?.versionGroupId }.toSet()
+                pruneOrphanedVersionGroups(db, conversationId, retainedGroups)
             }
 
             db.setTransactionSuccessful()
@@ -828,6 +1111,31 @@ class ConversationStore(
                 ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
             }
         }
+        val versionsByGroup = mutableMapOf<String, MutableList<AssistantResponseVersion>>()
+        db.rawQuery(
+            """
+            SELECT turn_group_id, version_index, message_id, content_markdown, is_active, created_at
+            FROM message_response_versions
+            WHERE conversation_id = ?
+            ORDER BY turn_group_id ASC, version_index ASC
+            """.trimIndent(),
+            arrayOf(conversationId),
+        ).use { vc ->
+            while (vc.moveToNext()) {
+                val gid = vc.getString(0)
+                versionsByGroup.getOrPut(gid) { mutableListOf() }.add(
+                    AssistantResponseVersion(
+                        groupId = gid,
+                        versionIndex = vc.getInt(1),
+                        versionCount = 0,
+                        messageId = vc.getString(2),
+                        contentMarkdown = vc.getString(3),
+                        isActive = vc.getInt(4) != 0,
+                        createdAt = vc.getString(5),
+                    ),
+                )
+            }
+        }
         db.rawQuery(
             "SELECT seq, role, content_markdown, metadata_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
             arrayOf(conversationId),
@@ -837,7 +1145,23 @@ class ConversationStore(
                 val role = c.getString(1)
                 val content = c.getString(2)
                 val metaRaw = c.getString(3)
-                val item = decodeTimelineItem(seq, role, content, metaRaw)
+                val decoded = decodeTimelineItem(seq, role, content, metaRaw)
+                val item = if (decoded is TimelineItem.AssistantMessage && !decoded.versionGroupId.isNullOrBlank()) {
+                    val groupVersions = versionsByGroup[decoded.versionGroupId]
+                    if (groupVersions != null && groupVersions.isNotEmpty()) {
+                        val active = groupVersions.firstOrNull { it.isActive } ?: groupVersions.last()
+                        decoded.copy(
+                            id = active.messageId,
+                            text = active.contentMarkdown,
+                            versionIndex = active.versionIndex,
+                            versionCount = groupVersions.size,
+                        )
+                    } else {
+                        decoded.copy(versionIndex = 1, versionCount = 1)
+                    }
+                } else {
+                    decoded
+                }
                 out.add(item)
                 if (contiguous) {
                     if (seq == expectedSeq) {
@@ -1002,7 +1326,18 @@ class ConversationStore(
                 mixString("assistant")
                 mixString(item.id)
                 mixString(item.text)
-                MessageRowFingerprint(h1, h2, item.text.length, item.id.length, bodyHash, bodyLen, ftsRowId)
+                mixString(item.versionGroupId.orEmpty())
+                mixString(item.versionIndex.toString())
+                mixString(item.versionCount.toString())
+                MessageRowFingerprint(
+                    h1,
+                    h2,
+                    item.text.length,
+                    item.id.length + item.versionIndex * 31 + item.versionCount,
+                    bodyHash,
+                    bodyLen,
+                    ftsRowId,
+                )
             }
             is TimelineItem.ThoughtBlock -> {
                 mixString("thought")
@@ -1081,7 +1416,14 @@ class ConversationStore(
         is TimelineItem.AssistantMessage -> Triple(
             "assistant",
             item.text,
-            buildJsonObject { put("id", item.id) },
+            buildJsonObject {
+                put("id", item.id)
+                item.versionGroupId?.let { put("versionGroupId", it) }
+                if (item.versionCount > 1) {
+                    put("versionIndex", item.versionIndex)
+                    put("versionCount", item.versionCount)
+                }
+            },
         )
         is TimelineItem.ThoughtBlock -> Triple(
             "thought",
@@ -1147,7 +1489,13 @@ class ConversationStore(
                 }.orEmpty()
                 TimelineItem.UserMessage(id = id, text = content, attachments = attachments)
             }
-            "assistant" -> TimelineItem.AssistantMessage(id = id, text = content)
+            "assistant" -> TimelineItem.AssistantMessage(
+                id = id,
+                text = content,
+                versionGroupId = meta["versionGroupId"]?.jsonPrimitive?.contentOrNull,
+                versionIndex = meta["versionIndex"]?.jsonPrimitive?.intOrNull ?: 1,
+                versionCount = meta["versionCount"]?.jsonPrimitive?.intOrNull ?: 1,
+            )
             "thought" -> TimelineItem.ThoughtBlock(id = id, text = content)
             "tool" -> TimelineItem.ToolCallBlock(
                 id = id,

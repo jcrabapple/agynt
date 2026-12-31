@@ -200,6 +200,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV5(db)
         upgradeToV6(db)
         upgradeToV7(db)
+        upgradeToV8(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -590,6 +591,32 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun upgradeToV8(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS message_response_versions (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id      TEXT NOT NULL,
+                turn_group_id        TEXT NOT NULL,
+                version_index        INTEGER NOT NULL,
+                message_id           TEXT NOT NULL,
+                content_markdown     TEXT NOT NULL DEFAULT '',
+                metadata_json        TEXT NOT NULL DEFAULT '{}',
+                is_active            INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                UNIQUE (conversation_id, turn_group_id, version_index)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_message_response_versions_conv_group
+                ON message_response_versions(conversation_id, turn_group_id, version_index ASC)
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -609,6 +636,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 7) {
             upgradeToV7(db)
         }
+        if (oldVersion < 8) {
+            upgradeToV8(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -618,6 +648,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 7
+        const val SCHEMA_VERSION = 8
     }
 }
