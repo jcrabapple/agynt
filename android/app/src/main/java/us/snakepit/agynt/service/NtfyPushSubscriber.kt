@@ -343,14 +343,17 @@ class NtfyPushSubscriber(
                 createdAt = ConversationStore.nowIso(),
             ),
         )
+        val notifId = notificationIdFor(alert.id)
         AgyntNotifications.safeNotify(
             context = context,
-            id = notificationIdFor(alert.id),
+            id = notifId,
             notification = AgyntNotifications.buildInboxNotification(
                 context = context,
                 title = alert.title,
                 body = alert.message.take(400),
                 conversationId = null,
+                itemId = itemId,
+                notificationId = notifId,
             ),
         )
         AgyntWidgets.refreshAll(context)

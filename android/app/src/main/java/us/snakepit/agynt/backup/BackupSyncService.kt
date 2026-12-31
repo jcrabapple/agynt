@@ -124,9 +124,10 @@ class BackupSyncService : Service() {
                     val title = "Scheduled backup failed"
                     val body = "WebDAV backup error: $redacted"
                     runCatching {
+                        val itemId = "backup_fail_${UUID.randomUUID().toString().take(8)}"
                         app.routineStore.addInboxItem(
                             InboxItemRecord(
-                                itemId = "backup_fail_${UUID.randomUUID().toString().take(8)}",
+                                itemId = itemId,
                                 source = BackupSyncReceiver.SOURCE_BACKUP_SYNC,
                                 title = title,
                                 summaryMarkdown = body,
@@ -143,6 +144,8 @@ class BackupSyncService : Service() {
                                 title = title,
                                 body = body,
                                 conversationId = null,
+                                itemId = itemId,
+                                notificationId = AgyntNotifications.NOTIF_ID_BACKUP_STATUS,
                             ),
                         )
                         AgyntWidgets.refreshAll(app)

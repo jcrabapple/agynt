@@ -79,6 +79,7 @@ import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyCliContract
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.AndroidSystemDoctorProbe
@@ -786,6 +787,20 @@ class AgyntViewModel internal constructor(
         app.onStopActiveSession = {
             cancelTurn()
         }
+        app.onResolveAcpPermission = { conversationId, requestId, decision, isRemoteHandoff ->
+            resolveAcpPermissionFromNotification(
+                conversationId = conversationId,
+                requestId = requestId,
+                decision = decision,
+                isRemoteHandoff = isRemoteHandoff,
+            )
+        }
+        app.onDispatchInlineReply = { conversationId, _, replyText ->
+            dispatchInlineReplyFromNotification(
+                conversationId = conversationId,
+                replyText = replyText,
+            )
+        }
         app.onRoutineFinished = { routineId, title, status, summary ->
             routinePushCoordinator.markRoutineFinished(routineId)
             viewModelScope.launch(ioDispatcher) {
@@ -918,6 +933,19 @@ class AgyntViewModel internal constructor(
                     } else {
                         null
                     }
+                    val inlineAcpFallback = if (guard == null && st.pendingPermission != null && !inForeground) {
+                        val perm = st.pendingPermission
+                        us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+                            conversationId = activeId.orEmpty(),
+                            requestId = perm.requestId,
+                            sessionLabel = st.title.ifBlank { "Agynt" },
+                            toolTitle = SecretRedactor.redact(perm.title),
+                            commandPreview = SecretRedactor.redact(perm.summary),
+                            isRemoteHandoff = false,
+                        )
+                    } else {
+                        null
+                    }
 
                     val voiceSt = voiceEngine.state.value
                     if (voiceSt.isActive) {
@@ -973,9 +1001,10 @@ class AgyntViewModel internal constructor(
                             subtitle = notifSubtitle,
                             needsAttention = needsApproval,
                             inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
                             conversationId = notifConvId,
                         )
-                    } else if (inlineFallback != null) {
+                    } else if (inlineFallback != null || inlineAcpFallback != null) {
                         idleReaper.markBusy()
                         val fallbackNotif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
                             context = app,
@@ -983,6 +1012,7 @@ class AgyntViewModel internal constructor(
                             subtitle = "Waiting for your approval",
                             needsAttention = true,
                             inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
                             conversationId = activeId,
                         )
                         us.snakepit.agynt.service.AgyntNotifications.safeNotify(
@@ -2214,15 +2244,78 @@ class AgyntViewModel internal constructor(
         val handle = remoteSessionPool.get(targetConversationId)
         val ctrl = handle?.controller ?: return
         ctrl.resolvePermission(requestId, decision)
-        val parentId = _activeConversationId.value
-        val nextStatus = if (decision == PermissionDecision.DENY) "running" else "running"
-        updateParentHandoffCard(parentId, targetConversationId) { card ->
+        us.snakepit.agynt.service.AgyntNotifications.cancel(
+            app,
+            us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
+        )
+        val nextStatus = "running"
+        val cardTransform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard = { card ->
             card.copy(
                 status = nextStatus,
                 pendingApprovalId = null,
                 pendingApprovalTitle = null,
             )
         }
+        viewModelScope.launch(ioDispatcher) {
+            val parentId = conversationStore.getConversation(targetConversationId)?.parentConversationId
+                ?: _activeConversationId.value
+            updateParentHandoffCard(parentId, targetConversationId, cardTransform)
+        }
+    }
+
+    private fun resolveAcpPermissionFromNotification(
+        conversationId: String,
+        requestId: String,
+        decision: PermissionDecision,
+        isRemoteHandoff: Boolean,
+    ): Boolean {
+        if (isRemoteHandoff || (conversationId.isNotBlank() && remoteSessionPool.get(conversationId) != null)) {
+            if (remoteSessionPool.get(conversationId) == null) return false
+            resolveHandoffPermission(conversationId, requestId, decision)
+            return true
+        }
+        val activeCtrl = currentController()
+        if (activeCtrl.resolvePermission(requestId, decision)) {
+            return true
+        }
+        if (activeCtrl !== localController && localController.resolvePermission(requestId, decision)) {
+            return true
+        }
+        if (conversationId.isNotBlank()) {
+            val remoteCtrl = remoteSessionPool.get(conversationId)?.controller
+            if (remoteCtrl != null && remoteCtrl.resolvePermission(requestId, decision)) {
+                resolveHandoffPermission(conversationId, requestId, decision)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun dispatchInlineReplyFromNotification(
+        conversationId: String?,
+        replyText: String,
+    ): Boolean {
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty() || conversationId.isNullOrBlank()) return false
+        if (_activeConversationId.value == conversationId) {
+            val ctrl = currentController()
+            if (ctrl.state.value.transportState is TransportState.Connected) {
+                viewModelScope.launch {
+                    sendPromptInternal(cleanReply, bypassQuotaGuard = true)
+                }
+                return true
+            }
+        }
+        val remoteCtrl = remoteSessionPool.get(conversationId)?.controller
+        if (remoteCtrl != null && remoteCtrl.state.value.transportState is TransportState.Connected) {
+            viewModelScope.launch {
+                runCatching {
+                    remoteCtrl.sendPrompt(text = cleanReply, wirePromptText = cleanReply)
+                }
+            }
+            return true
+        }
+        return false
     }
 
     private fun launchDetachedRemoteTurn(
@@ -2483,6 +2576,31 @@ class AgyntViewModel internal constructor(
                     createdAt = ConversationStore.nowIso(),
                 ),
             )
+            if (isApproval &&
+                (!foregroundTracker.isInForeground.value || _activeConversationId.value != childConversationId)
+            ) {
+                val notifId = us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                )
+                val prompt = us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                    sessionLabel = prefix,
+                    toolTitle = SecretRedactor.redact(pendingPerm.title),
+                    commandPreview = SecretRedactor.redact(pendingPerm.summary),
+                    isRemoteHandoff = true,
+                )
+                us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+                    context = app,
+                    id = notifId,
+                    notification = us.snakepit.agynt.service.AgyntNotifications.buildAcpApprovalNotification(
+                        context = app,
+                        prompt = prompt,
+                        notificationId = notifId,
+                    ),
+                )
+            }
             routinePushCoordinator.refreshRoutineDataSync()
         }
     }
@@ -4819,6 +4937,8 @@ class AgyntViewModel internal constructor(
         app.onRoutineFinished = null
         app.onQuotaQueueChanged = null
         app.onStopActiveSession = null
+        app.onResolveAcpPermission = null
+        app.onDispatchInlineReply = null
         app.isSessionActive = false
         app.isInteractiveChatActive = false
         voiceEngine.release()
