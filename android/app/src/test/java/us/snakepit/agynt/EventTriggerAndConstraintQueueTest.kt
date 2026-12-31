@@ -112,9 +112,9 @@ class EventTriggerAndConstraintQueueTest {
                 """.trimIndent(),
             )
 
-            app.dbHelper.onUpgrade(db, 7, 8)
+            app.dbHelper.onUpgrade(db, 8, 9)
             // Idempotent if called again
-            app.dbHelper.onUpgrade(db, 7, 8)
+            app.dbHelper.onUpgrade(db, 8, 9)
 
             db.rawQuery(
                 "SELECT trigger_kind, trigger_filter, constraint_policy, expiry_minutes, cooldown_minutes, queued_constraints_until_iso, last_event_triggered_at_ms FROM routines WHERE routine_id = 'rt_legacy'",

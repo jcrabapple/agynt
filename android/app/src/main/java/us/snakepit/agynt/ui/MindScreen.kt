@@ -140,6 +140,7 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RoutineRecord
@@ -294,6 +295,11 @@ internal fun resolveNtfyStatusDisplay(
 
 private val idleOptions = listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never")
 
+data class WebSearchTestResult(
+    val success: Boolean,
+    val message: String,
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MindScreen(
@@ -326,6 +332,11 @@ fun MindScreen(
     idleTimeoutMinutes: Int,
     mcpPort: Int,
     enabledToolGroups: Set<PhoneToolGroup>,
+    webSearchProvider: WebSearchProvider = WebSearchProvider.DEFAULT_KEYLESS,
+    webSearchSearxngUrl: String = "",
+    webSearchSavedKeyProviders: Set<WebSearchProvider> = emptySet(),
+    webSearchTestInProgress: Boolean = false,
+    webSearchTestResult: WebSearchTestResult? = null,
     permissionRules: List<PermissionRuleRecord>,
     mcpServers: List<McpServerRecord>,
     mcpConfigDirty: Boolean,
@@ -392,6 +403,9 @@ fun MindScreen(
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
+    onSaveWebSearchConfig: (WebSearchProvider, String?, String, Boolean) -> Unit = { _, _, _, _ -> },
+    onTestWebSearchConnection: (WebSearchProvider, String?, String) -> Unit = { _, _, _ -> },
+    onClearWebSearchTestResult: () -> Unit = {},
     onRevokePermissionRule: (String) -> Unit,
     onSaveRoutine: (RoutineDraft) -> Unit,
     onLoadRoutineRuns: (String) -> Unit,
@@ -2163,6 +2177,20 @@ fun MindScreen(
                                     }
                                 }
                             }
+                        }
+
+                        // Web Search configuration (keyless default + optional API providers)
+                        item(key = "web_search_config") {
+                            WebSearchConfigCard(
+                                activeProvider = webSearchProvider,
+                                savedSearxngUrl = webSearchSearxngUrl,
+                                savedKeyProviders = webSearchSavedKeyProviders,
+                                testInProgress = webSearchTestInProgress,
+                                testResult = webSearchTestResult,
+                                onSave = onSaveWebSearchConfig,
+                                onTestSearch = onTestWebSearchConnection,
+                                onClearTestResult = onClearWebSearchTestResult,
+                            )
                         }
 
                         // External MCP Servers
