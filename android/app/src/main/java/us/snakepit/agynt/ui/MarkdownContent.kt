@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +87,9 @@ sealed interface AgyntMdBlock {
     data class Heading(val level: Int, val text: String) : AgyntMdBlock
     data class Paragraph(val text: String) : AgyntMdBlock
     data class CodeFence(val language: String, val code: String, val isClosed: Boolean) : AgyntMdBlock
+    data class MathBlock(val expression: String, val isClosed: Boolean) : AgyntMdBlock
+    data class MermaidBlock(val diagram: String, val isClosed: Boolean) : AgyntMdBlock
+    data class HtmlPreviewBlock(val language: String, val source: String, val isClosed: Boolean) : AgyntMdBlock
     data class ListBlock(
         val ordered: Boolean,
         val items: List<String>,
@@ -327,11 +331,82 @@ object AgyntMarkdownParser {
                 }
                 val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
                 i = afterBlank.nextIndex
+                val body = codeLines.joinToString("\n")
+                val normalizedLang = lang.trim().lowercase().substringBefore(' ').substringBefore('{')
+                val fencedBlock: AgyntMdBlock = when (normalizedLang) {
+                    "mermaid" -> AgyntMdBlock.MermaidBlock(
+                        diagram = body,
+                        isClosed = closed,
+                    )
+                    "html", "svg" -> AgyntMdBlock.HtmlPreviewBlock(
+                        language = normalizedLang,
+                        source = body,
+                        isClosed = closed,
+                    )
+                    else -> AgyntMdBlock.CodeFence(
+                        language = lang,
+                        code = body,
+                        isClosed = closed,
+                    )
+                }
                 spans.add(
                     ParsedBlockSpan(
-                        block = AgyntMdBlock.CodeFence(
-                            language = lang,
-                            code = codeLines.joinToString("\n"),
+                        block = fencedBlock,
+                        startOffset = blockStart,
+                        endOffset = lastLine.nextOffset,
+                        firstLineTerminated = firstTerminated,
+                        lastLineTerminated = lastLine.hasCompleteTerminator,
+                        followedByCompletedBlankLine = hasBlank,
+                        afterBlankOffset = afterBlank.completedBlankEndOffset,
+                    ),
+                )
+                continue
+            }
+
+            // Display math block $$...$$ (single-line or multi-line, tolerant of unclosed streaming blocks)
+            if (trimmed.startsWith("$$")) {
+                val blockStart = lineObj.startOffset
+                val firstTerminated = lineObj.hasCompleteTerminator
+                val afterOpen = trimmed.removePrefix("$$")
+                val sameLineClose = afterOpen.indexOf("$$")
+                val mathLines = mutableListOf<String>()
+                var closed = false
+                var lastLine = lineObj
+                if (sameLineClose >= 0) {
+                    val expr = afterOpen.substring(0, sameLineClose).trim()
+                    if (expr.isNotEmpty()) mathLines.add(expr)
+                    closed = true
+                    i++
+                } else {
+                    if (afterOpen.trim().isNotEmpty()) {
+                        mathLines.add(afterOpen.trim())
+                    }
+                    i++
+                    while (i < lines.size) {
+                        lastLine = lines[i]
+                        val curTrimmed = lines[i].text.trim()
+                        if (curTrimmed.startsWith("$$")) {
+                            closed = true
+                            i++
+                            break
+                        }
+                        if (curTrimmed.endsWith("$$") && curTrimmed.length >= 2) {
+                            val beforeClose = curTrimmed.removeSuffix("$$").trim()
+                            if (beforeClose.isNotEmpty()) mathLines.add(beforeClose)
+                            closed = true
+                            i++
+                            break
+                        }
+                        mathLines.add(lines[i].text)
+                        i++
+                    }
+                }
+                val (hasBlank, afterBlank) = consumeTrailingBlanks(lines, i, lastLine.nextOffset)
+                i = afterBlank.nextIndex
+                spans.add(
+                    ParsedBlockSpan(
+                        block = AgyntMdBlock.MathBlock(
+                            expression = mathLines.joinToString("\n").trim(),
                             isClosed = closed,
                         ),
                         startOffset = blockStart,
@@ -547,6 +622,7 @@ object AgyntMarkdownParser {
                         !rowText.contains('|') ||
                         rowTrim.startsWith("```") ||
                         rowTrim.startsWith("~~~") ||
+                        rowTrim.startsWith("$$") ||
                         rowTrim.startsWith(">") ||
                         (isHrCandidate(rowTrim) && hrRegex.matches(rowText)) ||
                         (isHeadingCandidate(rowTrim) && headingRegex.matches(rowTrim)) ||
@@ -592,6 +668,7 @@ object AgyntMarkdownParser {
                 if (curTrim.isBlank() ||
                     curTrim.startsWith("```") ||
                     curTrim.startsWith("~~~") ||
+                    curTrim.startsWith("$$") ||
                     curTrim.startsWith(">") ||
                     (isHrCandidate(curTrim) && hrRegex.matches(cur)) ||
                     (isHeadingCandidate(curTrim) && headingRegex.matches(curTrim)) ||
@@ -868,6 +945,9 @@ class IncrementalMarkdownParser {
             val isSelfClosed = when (val b = span.block) {
                 is AgyntMdBlock.Heading, AgyntMdBlock.Rule -> span.lastLineTerminated
                 is AgyntMdBlock.CodeFence -> b.isClosed && span.lastLineTerminated
+                is AgyntMdBlock.MathBlock -> b.isClosed && span.lastLineTerminated
+                is AgyntMdBlock.MermaidBlock -> b.isClosed && span.lastLineTerminated
+                is AgyntMdBlock.HtmlPreviewBlock -> b.isClosed && span.lastLineTerminated
                 else -> false
             }
             val isFollowedByStableBoundary = span.followedByCompletedBlankLine ||
@@ -906,7 +986,7 @@ class IncrementalMarkdownParser {
 }
 
 private val inlineTokenRegex = Regex(
-    """(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^\s)]+)\))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)""",
+    """(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^\s)]+)\))|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<!\\)\$\$[^$\n]+?\$\$)|((?<!\\)\$(?!\s)[^$\n]*?[^\s$]\$(?!\d))""",
 )
 
 internal var onInlineSpanBuiltForTest: ((String) -> Unit)? = null
@@ -990,6 +1070,18 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: A
                     appendInlineMarkdown(token.substring(1, token.length - 1), colors)
                 }
             }
+            token.startsWith("$$") && token.endsWith("$$") && token.length > 4 -> {
+                val expr = token.substring(2, token.length - 2)
+                InlineMathFormatter.run {
+                    appendFormattedInlineMath(expr, colors)
+                }
+            }
+            token.startsWith("$") && token.endsWith("$") && token.length > 2 -> {
+                val expr = token.substring(1, token.length - 1)
+                InlineMathFormatter.run {
+                    appendFormattedInlineMath(expr, colors)
+                }
+            }
             else -> append(token)
         }
         cursor = match.range.last + 1
@@ -1002,7 +1094,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: A
 private fun hasInlineMarkdownTrigger(text: String): Boolean {
     for (i in text.indices) {
         when (text[i]) {
-            '`', '[', '*', '~' -> return true
+            '`', '[', '*', '~', '$' -> return true
         }
     }
     return false
@@ -1157,7 +1249,10 @@ fun MarkdownContent(
                             )
                         }
                     }
-                    is AgyntMdBlock.CodeFence -> CodeFenceCard(block.language, block.code)
+                    is AgyntMdBlock.CodeFence -> CodeFenceCard(block.language, block.code, block.isClosed)
+                    is AgyntMdBlock.MathBlock -> MathBlockCard(block.expression, block.isClosed)
+                    is AgyntMdBlock.MermaidBlock -> MermaidCard(block.diagram, block.isClosed)
+                    is AgyntMdBlock.HtmlPreviewBlock -> HtmlPreviewCard(block.language, block.source, block.isClosed)
                     AgyntMdBlock.Rule -> HorizontalDivider(color = colors.hairline)
                 }
             }
@@ -1189,15 +1284,105 @@ private fun MarkdownTableCard(
 ) {
     val columnCount = block.headers.size
     if (columnCount == 0) return
-    val rowCount = 1 + block.rows.size
 
-    Box(
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var expanded by remember(block) { mutableStateOf(false) }
+    var copied by remember(block) { mutableStateOf(false) }
+    var resetJob by remember(block) { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(block) {
+        onDispose {
+            resetJob?.cancel()
+            resetJob = null
+        }
+    }
+
+    val expandLabel = stringResource(R.string.action_expand)
+    val expandTableA11y = stringResource(R.string.action_expand_table)
+    val copyLabel = stringResource(R.string.action_copy)
+    val copiedLabel = stringResource(R.string.action_copied)
+    val tableTitle = stringResource(R.string.markdown_table_title)
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
             .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-            .horizontalScroll(rememberScrollState()),
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.stratumRaised)
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "${tableTitle.lowercase()} · ${block.rows.size}×$columnCount",
+                style = AgyntTextStyles.monoMicro,
+                color = colors.inkSecondary,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CardActionPill(
+                    label = expandLabel,
+                    icon = Icons.Rounded.OpenInFull,
+                    a11yDescription = expandTableA11y,
+                    colors = colors,
+                    onClick = { expanded = true },
+                )
+                CardActionPill(
+                    label = if (copied) copiedLabel else copyLabel,
+                    icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    a11yDescription = if (copied) copiedLabel else copyLabel,
+                    colors = colors,
+                    highlighted = copied,
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("table", formatTableAsMarkdown(block)))
+                        copied = true
+                        resetJob = launchCodeFenceCopyReset(scope, resetJob) {
+                            copied = false
+                        }
+                    },
+                )
+            }
+        }
+        HorizontalDivider(color = colors.hairline)
+        MarkdownTableBody(
+            block = block,
+            colors = colors,
+            wordWrap = false,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    if (expanded) {
+        MarkdownTableFullScreenReader(
+            block = block,
+            onDismiss = { expanded = false },
+        )
+    }
+}
+
+@Composable
+internal fun MarkdownTableBody(
+    block: AgyntMdBlock.Table,
+    colors: AgyntColors,
+    wordWrap: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val columnCount = block.headers.size
+    if (columnCount == 0) return
+    val rowCount = 1 + block.rows.size
+
+    Box(
+        modifier = modifier
+            .then(if (wordWrap) Modifier else Modifier.horizontalScroll(rememberScrollState())),
     ) {
         Layout(
             content = {
@@ -1274,35 +1459,43 @@ private fun MarkdownTableCard(
             val maxColWidthPx = 220.dp.roundToPx()
             val dividerHeightPx = 1.dp.roundToPx().coerceAtLeast(1)
 
-            // First pass: measure cells up to maxColWidthPx to determine natural column widths
-            val probeConstraints = Constraints(minWidth = 0, maxWidth = maxColWidthPx)
-            val colWidths = IntArray(columnCount) { minColWidthPx }
-            for (r in 0 until rowCount) {
-                for (c in 0 until columnCount) {
-                    val m = cellMeasurables[r * columnCount + c]
-                    val naturalWidth = m.maxIntrinsicWidth(Constraints.Infinity)
-                    val clamped = naturalWidth.coerceIn(minColWidthPx, maxColWidthPx)
-                    if (clamped > colWidths[c]) {
-                        colWidths[c] = clamped
+            val colWidths = IntArray(columnCount)
+            val totalWidth: Int
+            if (wordWrap && constraints.hasBoundedWidth && constraints.maxWidth > 0) {
+                totalWidth = constraints.maxWidth
+                val baseCol = (totalWidth / columnCount).coerceAtLeast(1)
+                for (c in 0 until columnCount) colWidths[c] = baseCol
+                colWidths[columnCount - 1] += (totalWidth - colWidths.sum())
+            } else {
+                // First pass: measure cells up to maxColWidthPx to determine natural column widths
+                for (c in 0 until columnCount) colWidths[c] = minColWidthPx
+                for (r in 0 until rowCount) {
+                    for (c in 0 until columnCount) {
+                        val m = cellMeasurables[r * columnCount + c]
+                        val naturalWidth = m.maxIntrinsicWidth(Constraints.Infinity)
+                        val clamped = naturalWidth.coerceIn(minColWidthPx, maxColWidthPx)
+                        if (clamped > colWidths[c]) {
+                            colWidths[c] = clamped
+                        }
                     }
                 }
-            }
 
-            val totalWidth = colWidths.sum().coerceAtLeast(constraints.minWidth)
-            // Distribute any extra width proportionally if the table is narrower than minWidth
-            val naturalSum = colWidths.sum()
-            if (totalWidth > naturalSum && columnCount > 0) {
-                val extraPerCol = (totalWidth - naturalSum) / columnCount
-                for (c in 0 until columnCount) {
-                    colWidths[c] += extraPerCol
+                totalWidth = colWidths.sum().coerceAtLeast(constraints.minWidth)
+                // Distribute any extra width proportionally if the table is narrower than minWidth
+                val naturalSum = colWidths.sum()
+                if (totalWidth > naturalSum && columnCount > 0) {
+                    val extraPerCol = (totalWidth - naturalSum) / columnCount
+                    for (c in 0 until columnCount) {
+                        colWidths[c] += extraPerCol
+                    }
+                    colWidths[columnCount - 1] += (totalWidth - colWidths.sum())
                 }
-                colWidths[columnCount - 1] += (totalWidth - colWidths.sum())
             }
 
             // Second pass: measure each cell with its exact column width
             val cellPlaceables = Array(rowCount) { r ->
                 Array(columnCount) { c ->
-                    val cellConstraints = probeConstraints.copy(
+                    val cellConstraints = Constraints(
                         minWidth = colWidths[c],
                         maxWidth = colWidths[c],
                     )
@@ -1346,11 +1539,16 @@ private fun MarkdownTableCard(
 }
 
 @Composable
-internal fun CodeFenceCard(language: String, code: String) {
+internal fun CodeFenceCard(
+    language: String,
+    code: String,
+    isClosed: Boolean = true,
+) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
+    var expanded by remember(code) { mutableStateOf(false) }
     var resetJob by remember(code) { mutableStateOf<Job?>(null) }
 
     DisposableEffect(code) {
@@ -1364,6 +1562,12 @@ internal fun CodeFenceCard(language: String, code: String) {
     val copiedLabel = stringResource(R.string.action_copied)
     val copyCodeA11y = stringResource(R.string.action_copy_code)
     val copiedCodeA11y = stringResource(R.string.action_copied_code)
+    val expandLabel = stringResource(R.string.action_expand)
+    val expandCodeA11y = stringResource(R.string.action_expand_code)
+
+    val highlightedCode = remember(language, code, colors) {
+        SyntaxHighlighter.highlight(code, language, colors)
+    }
 
     Column(
         modifier = Modifier
@@ -1385,16 +1589,24 @@ internal fun CodeFenceCard(language: String, code: String) {
                 style = AgyntTextStyles.monoMicro,
                 color = colors.inkSecondary,
             )
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(AgyntShapes.pill)
-                    .semantics(mergeDescendants = true) {
-                        role = Role.Button
-                        contentDescription = if (copied) copiedCodeA11y else copyCodeA11y
-                        liveRegion = LiveRegionMode.Polite
-                    }
-                    .clickable {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CardActionPill(
+                    label = expandLabel,
+                    icon = Icons.Rounded.OpenInFull,
+                    a11yDescription = expandCodeA11y,
+                    colors = colors,
+                    onClick = { expanded = true },
+                )
+                CardActionPill(
+                    label = if (copied) copiedLabel else copyLabel,
+                    icon = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    a11yDescription = if (copied) copiedCodeA11y else copyCodeA11y,
+                    colors = colors,
+                    highlighted = copied,
+                    onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                         copied = true
@@ -1402,38 +1614,10 @@ internal fun CodeFenceCard(language: String, code: String) {
                             copied = false
                         }
                     },
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(AgyntShapes.pill)
-                        .then(
-                            if (copied) {
-                                Modifier
-                                    .background(colors.signalEmeraldDim)
-                                    .border(1.dp, colors.signalEmerald.copy(alpha = 0.4f), AgyntShapes.pill)
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        tint = if (copied) colors.signalEmerald else colors.inkSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = if (copied) copiedLabel else copyLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (copied) colors.signalEmerald else colors.inkSecondary,
-                    )
-                }
+                )
             }
         }
+        HorizontalDivider(color = colors.hairline)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1441,10 +1625,18 @@ internal fun CodeFenceCard(language: String, code: String) {
                 .padding(12.dp),
         ) {
             Text(
-                text = code,
+                text = highlightedCode,
                 style = AgyntTextStyles.monoCode,
                 color = colors.inkPrimary,
             )
         }
+    }
+
+    if (expanded) {
+        MarkdownCodeFullScreenReader(
+            language = language,
+            code = code,
+            onDismiss = { expanded = false },
+        )
     }
 }

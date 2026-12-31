@@ -4,8 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -88,6 +90,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.rounded.Mic
@@ -191,6 +194,7 @@ import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
@@ -526,7 +530,10 @@ internal fun resolveChatConnectionStatusLabel(
     isReconnecting: Boolean,
     projectAttachMode: RemoteAttachMode,
     transportState: TransportState,
+    isOffline: Boolean = false,
+    isWaitingForNetwork: Boolean = false,
 ): String = when {
+    isCloudMode && isOffline -> "Waiting for network"
     isCloudMode -> when (transportState) {
         TransportState.Connected -> "Connected"
         TransportState.Connecting -> "Connecting"
@@ -534,6 +541,7 @@ internal fun resolveChatConnectionStatusLabel(
         is TransportState.Error -> "Connection failed"
         TransportState.Disconnected -> "Standby"
     }
+    isProjectMode && (isWaitingForNetwork || isOffline) -> "Waiting for network"
     isProjectMode && isReconnecting -> "Reconnecting"
     isProjectMode && transportState is TransportState.Error -> "Connection failed"
     isProjectMode && projectAttachMode == RemoteAttachMode.SERVER_DETACHED -> "Detached"
@@ -544,6 +552,7 @@ internal fun resolveChatConnectionStatusLabel(
         is TransportState.Error -> "Connection failed"
         TransportState.Disconnected -> "Disconnected"
     }
+    isOffline -> "Offline"
     else -> "Ready"
 }
 
@@ -556,6 +565,8 @@ internal fun formatRemoteHeaderSubtitle(
     projectAttachMode: RemoteAttachMode,
     transportState: TransportState,
     sessionId: String? = null,
+    isOffline: Boolean = false,
+    isWaitingForNetwork: Boolean = false,
 ): String {
     val statusLabel = resolveChatConnectionStatusLabel(
         isCloudMode = isCloudMode,
@@ -563,11 +574,14 @@ internal fun formatRemoteHeaderSubtitle(
         isReconnecting = isReconnecting,
         projectAttachMode = projectAttachMode,
         transportState = transportState,
+        isOffline = isOffline,
+        isWaitingForNetwork = isWaitingForNetwork,
     )
     return if (isCloudMode) {
         val repo = projectWorkspacePath?.ifBlank { "default" } ?: "default"
         val isSynced = !sessionId.isNullOrBlank() && !sessionId.startsWith("cloud_")
         when {
+            isOffline -> "Cloud · $repo · $statusLabel"
             transportState is TransportState.Error -> "Cloud · $repo · $statusLabel"
             isSynced -> "Cloud · $repo · Synced"
             else -> "Cloud · $repo"
@@ -576,6 +590,29 @@ internal fun formatRemoteHeaderSubtitle(
         val folder = projectWorkspacePath?.trimEnd('/')?.substringAfterLast('/').orEmpty().ifEmpty { "~" }
         "${projectHostLabel ?: "Remote"} · $folder · $statusLabel"
     }
+}
+
+internal fun formatOfflineConnectivityStripLabel(
+    isOffline: Boolean,
+    isWaitingForNetwork: Boolean,
+    isProjectMode: Boolean,
+    queuedCount: Int,
+): String = when {
+    isOffline && (isProjectMode || isWaitingForNetwork) && queuedCount > 0 ->
+        "Offline · Auto-reconnect armed · $queuedCount queued"
+    isOffline && (isProjectMode || isWaitingForNetwork) ->
+        "Offline · Auto-reconnect armed"
+    isOffline && queuedCount > 0 ->
+        "Offline · $queuedCount queued"
+    isOffline ->
+        "Offline · Prompts will queue"
+    isWaitingForNetwork && queuedCount > 0 ->
+        "Waiting for network · $queuedCount queued"
+    isWaitingForNetwork ->
+        "Waiting for network · Auto-reconnect armed"
+    queuedCount > 0 ->
+        "Back online · $queuedCount queued"
+    else -> ""
 }
 
 internal fun formatLocalPersonaLabel(personaName: String, runtimeAwake: Boolean): String {
@@ -600,6 +637,15 @@ internal fun ChatConsoleScreenContent(
     parentConversationId: String? = null,
     parentConversationTitle: String? = null,
     isReconnecting: Boolean,
+    isOffline: Boolean = false,
+    isWaitingForNetwork: Boolean = false,
+    offlineQueuedPrompts: List<QueuedPromptRecord> = emptyList(),
+    editingOfflineQueuedPromptId: String? = null,
+    onEditOfflineQueuedPrompt: (String) -> Unit = {},
+    onSaveEditedOfflineQueuedPrompt: (String, String) -> Unit = { _, _ -> },
+    onCancelEditOfflineQueuedPrompt: () -> Unit = {},
+    onSendOfflineQueuedPromptNow: (String) -> Unit = {},
+    onCancelOfflineQueuedPrompt: (String) -> Unit = {},
     runtimeAwake: Boolean,
     bootstrapLogs: List<String>,
     doctorReport: DoctorReport? = null,
@@ -1066,8 +1112,10 @@ internal fun ChatConsoleScreenContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val isErrorState = sessionState.transportState is TransportState.Error && !isReconnecting
+                        val isWaitingState = (isProjectMode && (isWaitingForNetwork || isOffline)) || (isCloudMode && isOffline)
+                        val isErrorState = sessionState.transportState is TransportState.Error && !isReconnecting && !isWaitingState
                         val dotColor = when {
+                            isWaitingState -> colors.signalAmber
                             isCloudMode && isErrorState -> colors.signalCrimson
                             isCloudMode -> colors.signalViolet
                             isProjectMode && isReconnecting -> colors.signalAmber
@@ -1085,6 +1133,8 @@ internal fun ChatConsoleScreenContent(
                             projectAttachMode = projectAttachMode,
                             transportState = sessionState.transportState,
                             sessionId = sessionState.sessionId,
+                            isOffline = isOffline,
+                            isWaitingForNetwork = isWaitingForNetwork,
                         )
                         Box(
                             modifier = Modifier
@@ -1413,6 +1463,9 @@ internal fun ChatConsoleScreenContent(
                                         is TimelineItem.AssistantMessage -> {
                                             val isItemStreaming = isStreaming && item.id == lastAssistantId
                                             val isItemSpeaking = voiceState.speakingMessageId == item.id
+                                            val citations = remember(sessionState.items, item.id) {
+                                                WebCitationExtractor.extractTurnCitations(sessionState.items, item.id)
+                                            }
                                             Column(modifier = Modifier.fillMaxWidth()) {
                                                 Box(
                                                     modifier = Modifier
@@ -1427,6 +1480,12 @@ internal fun ChatConsoleScreenContent(
                                                         ),
                                                 ) {
                                                     MarkdownContent(item.text)
+                                                }
+                                                if (citations.isNotEmpty()) {
+                                                    WebCitationSourcesRow(
+                                                        citations = citations,
+                                                        onOpenUrl = { url -> openCitationInCustomTab(context, url) },
+                                                    )
                                                 }
                                                 if (!isItemStreaming) {
                                                     AssistantMessageActionRow(
@@ -1502,7 +1561,7 @@ internal fun ChatConsoleScreenContent(
                                                         )
                                                     }
                                                 },
-                                                label = "${item.title} · $statusDisplay",
+                                                label = "${WebCitationExtractor.formatWebToolTitle(item.title)} · $statusDisplay",
                                                 body = item.detail.ifBlank { "kind: ${item.kind}" },
                                                 mono = true,
                                                 highlightTerms = activeHighlightTerms,
@@ -1769,10 +1828,46 @@ internal fun ChatConsoleScreenContent(
                             },
                         )
                     }
+                    if (isOffline || isWaitingForNetwork || offlineQueuedPrompts.isNotEmpty()) {
+                        OfflineOutboxDockTray(
+                            isOffline = isOffline,
+                            isWaitingForNetwork = isWaitingForNetwork,
+                            isProjectMode = isProjectMode,
+                            queuedPrompts = offlineQueuedPrompts,
+                            editingPromptId = editingOfflineQueuedPromptId,
+                            onEdit = onEditOfflineQueuedPrompt,
+                            onSendNow = onSendOfflineQueuedPromptNow,
+                            onCancel = onCancelOfflineQueuedPrompt,
+                        )
+                    }
+                    if (editingOfflineQueuedPromptId != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.signalAmber.copy(alpha = 0.12f))
+                                .border(1.dp, colors.signalAmber.copy(alpha = 0.3f), AgyntShapes.compactRow)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Editing queued prompt",
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.signalAmber,
+                            )
+                            TextButton(
+                                onClick = onCancelEditOfflineQueuedPrompt,
+                                modifier = Modifier.heightIn(min = 36.dp),
+                            ) {
+                                Text("Cancel", color = colors.inkSecondary)
+                            }
+                        }
+                    }
                     composer(
                         isStreaming,
                         voiceState.isActive,
-                        editingMessage != null,
+                        editingMessage != null || editingOfflineQueuedPromptId != null,
                         {
                             fileFilter = ""
                             showFilePickerSheet = true
@@ -1782,6 +1877,12 @@ internal fun ChatConsoleScreenContent(
                         userScrolledAway = false
                         unseenEntriesCount = 0
                         val text = rawText.trim()
+                        val editingQueuedId = editingOfflineQueuedPromptId
+                        if (editingQueuedId != null) {
+                            if (text.isEmpty()) return@composer
+                            onSaveEditedOfflineQueuedPrompt(editingQueuedId, text)
+                            return@composer
+                        }
                         val editing = editingMessage
                         if (editing != null) {
                             if (text.isEmpty()) return@composer
@@ -2454,6 +2555,75 @@ private sealed interface PendingTruncateAction {
 }
 
 @Composable
+internal fun WebCitationSourcesRow(
+    citations: List<WebCitation>,
+    onOpenUrl: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "Sources",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.inkSecondary,
+        )
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(citations, key = { it.url }) { citation ->
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 38.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(colors.stratumRaised)
+                        .border(1.dp, colors.controlOutline, AgyntShapes.pill)
+                        .clickable { onOpenUrl(citation.url) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = citation.displayLabel(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun openCitationInCustomTab(context: Context, url: String) {
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+    val launched = runCatching {
+        CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+            .launchUrl(context, uri)
+        true
+    }.getOrDefault(false)
+    if (!launched) {
+        runCatching {
+            val fallback = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(fallback)
+        }
+    }
+}
+
+@Composable
 private fun AssistantMessageActionRow(
     messageId: String,
     isSpeaking: Boolean,
@@ -2787,6 +2957,8 @@ internal fun ChatComposerBar(
     voiceActive: Boolean,
     isDictating: Boolean = false,
     isEditing: Boolean = false,
+    isOffline: Boolean = false,
+    hasQueuedPrompts: Boolean = false,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
@@ -3020,6 +3192,8 @@ internal fun ChatComposerBar(
             val placeholderText = when {
                 isEditing -> stringResource(R.string.composer_placeholder_edit)
                 isDictating -> stringResource(R.string.composer_placeholder_dictating)
+                isOffline && hasQueuedPrompts -> stringResource(R.string.composer_placeholder_offline_another)
+                isOffline -> stringResource(R.string.composer_placeholder_offline)
                 else -> stringResource(R.string.composer_placeholder_default)
             }
             val addContentDesc = stringResource(R.string.composer_attachments_actions)
@@ -3107,6 +3281,29 @@ internal fun ChatComposerBar(
                             containerColor = colors.signalCrimsonDim,
                             onClick = onCancelTurn,
                         )
+                    } else if (isOffline && !isEditing) {
+                        val queueBg = if (canSend) colors.signalAmber else colors.stratumRaised
+                        val queueFg = if (canSend) colors.inkInverse else colors.inkMuted
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .clip(AgyntShapes.pill)
+                                .background(queueBg)
+                                .clickable(enabled = canSend) {
+                                    if (canSend) {
+                                        manualSlashPickerOpen = false
+                                        onSendPrompt(draftText.trim())
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.composer_queue_action),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = queueFg,
+                            )
+                        }
                     } else {
                         ComposerCircleButton(
                             icon = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
@@ -5529,3 +5726,184 @@ internal fun SwitchWorkspaceSheet(
         }
     }
 }
+
+@Composable
+private fun OfflineOutboxDockTray(
+    isOffline: Boolean,
+    isWaitingForNetwork: Boolean,
+    isProjectMode: Boolean,
+    queuedPrompts: List<QueuedPromptRecord>,
+    editingPromptId: String?,
+    onEdit: (String) -> Unit,
+    onSendNow: (String) -> Unit,
+    onCancel: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var expanded by remember(queuedPrompts.isNotEmpty()) { mutableStateOf(queuedPrompts.isNotEmpty()) }
+    val stripLabel = formatOfflineConnectivityStripLabel(
+        isOffline = isOffline,
+        isWaitingForNetwork = isWaitingForNetwork,
+        queuedCount = queuedPrompts.size,
+        isProjectMode = isProjectMode,
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.signalAmber.copy(alpha = 0.08f))
+            .border(1.dp, colors.signalAmber.copy(alpha = 0.28f), AgyntShapes.compactRow)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (queuedPrompts.isNotEmpty()) {
+                        Modifier.clickable { expanded = !expanded }
+                    } else {
+                        Modifier
+                    },
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(colors.signalAmber),
+            )
+            Text(
+                text = stripLabel,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.signalAmber,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (queuedPrompts.isNotEmpty()) {
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = if (expanded) "Collapse offline queue" else "Expand offline queue",
+                    tint = colors.signalAmber,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        if (expanded && queuedPrompts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                queuedPrompts.forEach { record ->
+                    val isEditingThis = record.promptId == editingPromptId
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(
+                                width = 1.dp,
+                                color = if (isEditingThis) colors.signalAmber else colors.hairline,
+                                shape = AgyntShapes.compactRow,
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = record.promptText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (isEditingThis) {
+                                Text(
+                                    text = "EDITING",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.signalAmber,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.stratumElevated)
+                                    .clickable { onEdit(record.promptId) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit queued prompt",
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "Edit",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkSecondary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.signalAmber.copy(alpha = 0.16f))
+                                    .clickable { onSendNow(record.promptId) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = "Send queued prompt now",
+                                    tint = colors.signalAmber,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "Send now",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.signalAmber,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.stratumElevated)
+                                    .clickable { onCancel(record.promptId) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Cancel queued prompt",
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "Cancel",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

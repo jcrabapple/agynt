@@ -485,14 +485,17 @@ class RoutineRunnerService : Service() {
                     summary = terminalSummary,
                     conversationId = convId,
                 )
+                val notifId = AgyntNotifications.routineResultNotificationId(itemId)
                 AgyntNotifications.safeNotify(
                     context = app,
-                    id = AgyntNotifications.routineResultNotificationId(itemId),
+                    id = notifId,
                     notification = AgyntNotifications.buildInboxNotification(
                         context = app,
                         title = routine.title,
                         body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
                         conversationId = convId,
+                        itemId = itemId,
+                        notificationId = notifId,
                     ),
                 )
                 AgyntWidgets.refreshAll(app)
@@ -568,7 +571,7 @@ class RoutineRunnerService : Service() {
         var ranAnyWork = false
 
         // 1. Drain pending queued prompts whose target 5h bucket is now healthy.
-        val pendingPrompts = app.queuedPromptStore.listPending()
+        val pendingPrompts = app.queuedPromptStore.listPending(QueuedPromptRecord.REASON_QUOTA_RESET)
             .filter { it.status == QueuedPromptRecord.STATUS_PENDING }
         for (prompt in pendingPrompts) {
             val family = QuotaBucketFamily.fromStorage(prompt.targetBucket) ?: QuotaBucketFamily.THIRD_PARTY
@@ -702,14 +705,17 @@ class RoutineRunnerService : Service() {
                 ),
             )
             app.queuedPromptStore.markCompleted(prompt.promptId, doneIso)
+            val notifId = AgyntNotifications.routineResultNotificationId(itemId)
             AgyntNotifications.safeNotify(
                 context = app,
-                id = AgyntNotifications.routineResultNotificationId(itemId),
+                id = notifId,
                 notification = AgyntNotifications.buildInboxNotification(
                     context = app,
                     title = "Queued prompt ready: $title",
                     body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
                     conversationId = prompt.conversationId,
+                    itemId = itemId,
+                    notificationId = notifId,
                 ),
             )
             AgyntWidgets.refreshAll(app)

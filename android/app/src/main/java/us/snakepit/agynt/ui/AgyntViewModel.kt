@@ -18,12 +18,17 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.network.NetworkStatus
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
 import us.snakepit.agynt.acp.ChatErrorMapper
@@ -57,7 +62,9 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
+import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -68,6 +75,8 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.McpConnectionTester
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
+import us.snakepit.agynt.mcp.WebResearchEngine
+import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.CompiledMemoryBrief
@@ -80,6 +89,7 @@ import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyCliContract
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.AndroidSystemDoctorProbe
@@ -282,7 +292,36 @@ class AgyntViewModel internal constructor(
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
+    val webSearchProvider: StateFlow<WebSearchProvider> = preferences.webSearchProvider
+    val webSearchSearxngUrl: StateFlow<String> = preferences.webSearchSearxngUrl
+    private val _webSearchSavedKeyProviders = MutableStateFlow<Set<WebSearchProvider>>(emptySet())
+    val webSearchSavedKeyProviders: StateFlow<Set<WebSearchProvider>> = _webSearchSavedKeyProviders.asStateFlow()
+    private val _webSearchTestInProgress = MutableStateFlow(false)
+    val webSearchTestInProgress: StateFlow<Boolean> = _webSearchTestInProgress.asStateFlow()
+    private val _webSearchTestResult = MutableStateFlow<WebSearchTestResult?>(null)
+    val webSearchTestResult: StateFlow<WebSearchTestResult?> = _webSearchTestResult.asStateFlow()
     val hasCompletedPersonalization: StateFlow<Boolean> = preferences.hasCompletedPersonalization
+    private val _returningUserCheckComplete = MutableStateFlow(false)
+    private val _hasExitedInitialSplash = MutableStateFlow(false)
+    private val _splashTimedOut = MutableStateFlow(false)
+    val splashTimedOut: StateFlow<Boolean> = _splashTimedOut.asStateFlow()
+    private val initialLaunchScreen: LaunchScreen = LaunchGate.resolveScreen(
+        bootstrapState = bootstrapState.value,
+        hasCompletedPersonalization = hasCompletedPersonalization.value,
+        returningUserCheckComplete = false,
+        hasExitedInitialSplash = false,
+    ).also { screen ->
+        if (screen != LaunchScreen.SPLASH) {
+            _hasExitedInitialSplash.value = true
+        }
+    }
+    private val _launchScreen = MutableStateFlow(initialLaunchScreen)
+    val launchScreen: StateFlow<LaunchScreen> = _launchScreen.asStateFlow()
+    private val _keepSplashOnScreen = MutableStateFlow(
+        LaunchGate.shouldKeepSystemSplashOnScreen(initialLaunchScreen, splashTimedOut = false),
+    )
+    val keepSplashOnScreen: StateFlow<Boolean> = _keepSplashOnScreen.asStateFlow()
+    private var splashTimeoutJob: Job? = null
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
     val ntfyTopic: StateFlow<String> = preferences.ntfyTopic
@@ -321,6 +360,22 @@ class AgyntViewModel internal constructor(
 
     private val _queuedPrompts = MutableStateFlow<List<QueuedPromptRecord>>(emptyList())
     val queuedPrompts: StateFlow<List<QueuedPromptRecord>> = _queuedPrompts.asStateFlow()
+
+    val networkStatus: StateFlow<NetworkStatus> = app.networkMonitor.status
+
+    private val _offlineQueuedPrompts = MutableStateFlow<List<QueuedPromptRecord>>(emptyList())
+    val offlineQueuedPrompts: StateFlow<List<QueuedPromptRecord>> = _offlineQueuedPrompts.asStateFlow()
+
+    private val _editingOfflineQueuedPromptId = MutableStateFlow<String?>(null)
+    val editingOfflineQueuedPromptId: StateFlow<String?> = _editingOfflineQueuedPromptId.asStateFlow()
+
+    private val offlineDrainMutex = Mutex()
+
+    @Volatile
+    internal var offlinePromptDispatcherOverride: (suspend (QueuedPromptRecord) -> Boolean)? = null
+
+    @Volatile
+    internal var reconnectRemoteOverride: (() -> Unit)? = null
 
     private val _interceptedQuotaPrompt = MutableStateFlow<String?>(null)
 
@@ -406,6 +461,21 @@ class AgyntViewModel internal constructor(
 
     private val _isReconnecting = MutableStateFlow(false)
     val isReconnecting: StateFlow<Boolean> = _isReconnecting.asStateFlow()
+
+    private val _isWaitingForNetwork = MutableStateFlow(false)
+    val isWaitingForNetwork: StateFlow<Boolean> = _isWaitingForNetwork.asStateFlow()
+
+    val activeOfflineQueuedPrompts: StateFlow<List<QueuedPromptRecord>> = combine(
+        _offlineQueuedPrompts,
+        _activeConversationId,
+        _activeConversationMode,
+    ) { allOffline, convId, mode ->
+        if (convId == null) {
+            emptyList()
+        } else {
+            allOffline.filter { it.conversationId == convId && it.mode == mode }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _activeDraft = MutableStateFlow(restoredDraft)
     val activeDraft: StateFlow<String> = _activeDraft.asStateFlow()
@@ -787,6 +857,20 @@ class AgyntViewModel internal constructor(
         app.onStopActiveSession = {
             cancelTurn()
         }
+        app.onResolveAcpPermission = { conversationId, requestId, decision, isRemoteHandoff ->
+            resolveAcpPermissionFromNotification(
+                conversationId = conversationId,
+                requestId = requestId,
+                decision = decision,
+                isRemoteHandoff = isRemoteHandoff,
+            )
+        }
+        app.onDispatchInlineReply = { conversationId, _, replyText ->
+            dispatchInlineReplyFromNotification(
+                conversationId = conversationId,
+                replyText = replyText,
+            )
+        }
         app.onRoutineFinished = { routineId, title, status, summary ->
             routinePushCoordinator.markRoutineFinished(routineId)
             viewModelScope.launch(ioDispatcher) {
@@ -815,7 +899,7 @@ class AgyntViewModel internal constructor(
         }
         app.onQuotaQueueChanged = { convId ->
             viewModelScope.launch(Dispatchers.IO) {
-                _queuedPrompts.value = queuedPromptStore.listPending()
+                refreshQueuedPromptListsSync()
                 routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)
                 refreshConversationLists()
                 if (convId != null && convId == _activeConversationId.value) {
@@ -870,6 +954,31 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             activeConversationId.collect { convId ->
                 app.isInteractiveChatActive = convId != null
+                _isWaitingForNetwork.value = false
+                _editingOfflineQueuedPromptId.value = null
+                if (convId != null) {
+                    triggerOfflineQueueDrainIfReady()
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.networkMonitor.validatedOnlineEvents.collect { status ->
+                if (!status.isOnline) return@collect
+                val activeId = _activeConversationId.value
+                if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
+                    _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT &&
+                    activeId != null
+                ) {
+                    val transportState = remoteSessionPool.get(activeId)?.controller?.state?.value?.transportState
+                    val needsReconnect = _isWaitingForNetwork.value ||
+                        transportState is TransportState.Error ||
+                        transportState is TransportState.Disconnected
+                    if (needsReconnect && !_isReconnecting.value) {
+                        _isWaitingForNetwork.value = false
+                        reconnectRemoteOverride?.invoke() ?: reconnectRemote()
+                    }
+                }
+                triggerOfflineQueueDrainIfReady()
             }
         }
         viewModelScope.launch {
@@ -915,6 +1024,19 @@ class AgyntViewModel internal constructor(
                             headline = guard.headline,
                             summary = guard.summary,
                             isSensitive = guard.isSensitive,
+                        )
+                    } else {
+                        null
+                    }
+                    val inlineAcpFallback = if (guard == null && st.pendingPermission != null && !inForeground) {
+                        val perm = st.pendingPermission
+                        us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+                            conversationId = activeId.orEmpty(),
+                            requestId = perm.requestId,
+                            sessionLabel = st.title.ifBlank { "Agynt" },
+                            toolTitle = SecretRedactor.redact(perm.title),
+                            commandPreview = SecretRedactor.redact(perm.summary),
+                            isRemoteHandoff = false,
                         )
                     } else {
                         null
@@ -974,9 +1096,10 @@ class AgyntViewModel internal constructor(
                             subtitle = notifSubtitle,
                             needsAttention = needsApproval,
                             inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
                             conversationId = notifConvId,
                         )
-                    } else if (inlineFallback != null) {
+                    } else if (inlineFallback != null || inlineAcpFallback != null) {
                         idleReaper.markBusy()
                         val fallbackNotif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
                             context = app,
@@ -984,6 +1107,7 @@ class AgyntViewModel internal constructor(
                             subtitle = "Waiting for your approval",
                             needsAttention = true,
                             inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
                             conversationId = activeId,
                         )
                         us.snakepit.agynt.service.AgyntNotifications.safeNotify(
@@ -1037,6 +1161,38 @@ class AgyntViewModel internal constructor(
                     idleReaper.markBusy()
                 } else if (localController.state.value.transportState is TransportState.Connected) {
                     idleReaper.markIdle()
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                bootstrapState,
+                hasCompletedPersonalization,
+                _returningUserCheckComplete,
+                _splashTimedOut,
+            ) { bs, personalized, returningDone, timedOut ->
+                Quad(bs, personalized, returningDone, timedOut)
+            }.collect { (bs, personalized, returningDone, timedOut) ->
+                val next = LaunchGate.resolveScreen(
+                    bootstrapState = bs,
+                    hasCompletedPersonalization = personalized,
+                    returningUserCheckComplete = returningDone,
+                    hasExitedInitialSplash = _hasExitedInitialSplash.value,
+                )
+                if (next != LaunchScreen.SPLASH) {
+                    _hasExitedInitialSplash.value = true
+                    splashTimeoutJob?.cancel()
+                    splashTimeoutJob = null
+                }
+                _launchScreen.value = next
+                _keepSplashOnScreen.value = LaunchGate.shouldKeepSystemSplashOnScreen(next, timedOut)
+            }
+        }
+        if (_launchScreen.value == LaunchScreen.SPLASH) {
+            splashTimeoutJob = viewModelScope.launch {
+                delay(LaunchGate.SPLASH_KEEP_ON_SCREEN_TIMEOUT_MS)
+                if (_launchScreen.value == LaunchScreen.SPLASH) {
+                    _splashTimedOut.value = true
                 }
             }
         }
@@ -1233,23 +1389,81 @@ class AgyntViewModel internal constructor(
 
     fun dismissPendingShare() = setPendingShareState(null)
 
+    fun queuePendingShare(payload: PendingSharePayload) {
+        setPendingShareState(null)
+        if (payload.shareId != null) {
+            noticeChannel.emit(NoticeScope.CHAT, "Queued for later", NoticeSeverity.INFO)
+        }
+    }
+
     fun askAgyntAboutShare(
         payload: PendingSharePayload,
         instruction: String,
         useCurrentChat: Boolean = false,
+        projectId: String? = null,
     ) {
         setPendingShareState(null)
         val prompt = SharePromptFormatter.buildAskPrompt(payload, instruction)
         if (prompt.isBlank()) return
-        payload.shareId?.let { id -> viewModelScope.launch(ioDispatcher) { shareInboxStore.markConsumed(id) } }
+        dispatchRoutedShare(
+            shareId = payload.shareId,
+            prompt = prompt,
+            projectId = projectId,
+            useCurrentChat = useCurrentChat,
+        )
+    }
+
+    fun dispatchRoutedShare(
+        shareId: String?,
+        prompt: String,
+        projectId: String? = null,
+        useCurrentChat: Boolean = false,
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank()) return
+        shareId?.takeIf { it.isNotBlank() }?.let { id ->
+            viewModelScope.launch(ioDispatcher) { shareInboxStore.markConsumed(id) }
+        }
         setCurrentTabState(AgyntTab.CHAT)
+        val cleanProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanProjectId != null) {
+            viewModelScope.launch(ioDispatcher) {
+                val project = remoteHostStore.getProject(cleanProjectId)
+                if (project != null) {
+                    remoteHostStore.touchProject(project.projectId)
+                    refreshRemoteData()
+                    if (project.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT) {
+                        startCloudProjectChat(
+                            projectName = project.workspacePath,
+                            projectId = project.projectId,
+                            initialPrompt = cleanPrompt,
+                        )
+                        return@launch
+                    }
+                    val hostId = project.hostId
+                    val host = hostId?.let { remoteHostStore.getHost(it) }
+                    if (host != null) {
+                        startHostChat(
+                            host = host,
+                            workspacePath = project.workspacePath,
+                            attachMode = RemoteAttachMode.fromStorage(project.defaultAttachMode),
+                            projectId = project.projectId,
+                            initialPrompt = cleanPrompt,
+                        )
+                        return@launch
+                    }
+                }
+                startNewConversation(cleanPrompt)
+            }
+            return
+        }
         val canUseCurrentLocal = useCurrentChat &&
             _activeConversationId.value != null &&
             _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
         if (canUseCurrentLocal) {
-            sendPrompt(prompt)
+            sendPrompt(cleanPrompt)
         } else {
-            startNewConversation(prompt)
+            startNewConversation(cleanPrompt)
         }
     }
 
@@ -1477,6 +1691,12 @@ class AgyntViewModel internal constructor(
                     _sessionState.value = st
                 }
                 _runtimeAwake.value = st.transportState is TransportState.Connected
+                if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL &&
+                    st.transportState is TransportState.Connected &&
+                    st.status == "idle"
+                ) {
+                    triggerOfflineQueueDrainIfReady()
+                }
             }
         }
     }
@@ -2215,15 +2435,78 @@ class AgyntViewModel internal constructor(
         val handle = remoteSessionPool.get(targetConversationId)
         val ctrl = handle?.controller ?: return
         ctrl.resolvePermission(requestId, decision)
-        val parentId = _activeConversationId.value
-        val nextStatus = if (decision == PermissionDecision.DENY) "running" else "running"
-        updateParentHandoffCard(parentId, targetConversationId) { card ->
+        us.snakepit.agynt.service.AgyntNotifications.cancel(
+            app,
+            us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
+        )
+        val nextStatus = "running"
+        val cardTransform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard = { card ->
             card.copy(
                 status = nextStatus,
                 pendingApprovalId = null,
                 pendingApprovalTitle = null,
             )
         }
+        viewModelScope.launch(ioDispatcher) {
+            val parentId = conversationStore.getConversation(targetConversationId)?.parentConversationId
+                ?: _activeConversationId.value
+            updateParentHandoffCard(parentId, targetConversationId, cardTransform)
+        }
+    }
+
+    private fun resolveAcpPermissionFromNotification(
+        conversationId: String,
+        requestId: String,
+        decision: PermissionDecision,
+        isRemoteHandoff: Boolean,
+    ): Boolean {
+        if (isRemoteHandoff || (conversationId.isNotBlank() && remoteSessionPool.get(conversationId) != null)) {
+            if (remoteSessionPool.get(conversationId) == null) return false
+            resolveHandoffPermission(conversationId, requestId, decision)
+            return true
+        }
+        val activeCtrl = currentController()
+        if (activeCtrl.resolvePermission(requestId, decision)) {
+            return true
+        }
+        if (activeCtrl !== localController && localController.resolvePermission(requestId, decision)) {
+            return true
+        }
+        if (conversationId.isNotBlank()) {
+            val remoteCtrl = remoteSessionPool.get(conversationId)?.controller
+            if (remoteCtrl != null && remoteCtrl.resolvePermission(requestId, decision)) {
+                resolveHandoffPermission(conversationId, requestId, decision)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun dispatchInlineReplyFromNotification(
+        conversationId: String?,
+        replyText: String,
+    ): Boolean {
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty() || conversationId.isNullOrBlank()) return false
+        if (_activeConversationId.value == conversationId) {
+            val ctrl = currentController()
+            if (ctrl.state.value.transportState is TransportState.Connected) {
+                viewModelScope.launch {
+                    sendPromptInternal(cleanReply, bypassQuotaGuard = true)
+                }
+                return true
+            }
+        }
+        val remoteCtrl = remoteSessionPool.get(conversationId)?.controller
+        if (remoteCtrl != null && remoteCtrl.state.value.transportState is TransportState.Connected) {
+            viewModelScope.launch {
+                runCatching {
+                    remoteCtrl.sendPrompt(text = cleanReply, wirePromptText = cleanReply)
+                }
+            }
+            return true
+        }
+        return false
     }
 
     private fun launchDetachedRemoteTurn(
@@ -2484,6 +2767,31 @@ class AgyntViewModel internal constructor(
                     createdAt = ConversationStore.nowIso(),
                 ),
             )
+            if (isApproval &&
+                (!foregroundTracker.isInForeground.value || _activeConversationId.value != childConversationId)
+            ) {
+                val notifId = us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                )
+                val prompt = us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+                    conversationId = childConversationId,
+                    requestId = pendingPerm.requestId,
+                    sessionLabel = prefix,
+                    toolTitle = SecretRedactor.redact(pendingPerm.title),
+                    commandPreview = SecretRedactor.redact(pendingPerm.summary),
+                    isRemoteHandoff = true,
+                )
+                us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+                    context = app,
+                    id = notifId,
+                    notification = us.snakepit.agynt.service.AgyntNotifications.buildAcpApprovalNotification(
+                        context = app,
+                        prompt = prompt,
+                        notificationId = notifId,
+                    ),
+                )
+            }
             routinePushCoordinator.refreshRoutineDataSync()
         }
     }
@@ -3056,7 +3364,7 @@ class AgyntViewModel internal constructor(
                 updatedAt = nowIso,
             )
             queuedPromptStore.enqueue(record)
-            _queuedPrompts.value = queuedPromptStore.listPending()
+            refreshQueuedPromptListsSync()
             QuotaResetScheduler.syncResetAlarm(
                 context = app,
                 snapshot = quotaSnapshot.value,
@@ -3081,10 +3389,198 @@ class AgyntViewModel internal constructor(
     fun cancelQueuedPrompt(promptId: String) {
         viewModelScope.launch(ioDispatcher) {
             queuedPromptStore.deletePrompt(promptId)
-            _queuedPrompts.value = queuedPromptStore.listPending()
+            refreshQueuedPromptListsSync()
             QuotaResetScheduler.syncFromStoredState(app)
             noticeChannel.emit(NoticeScope.MIND, "Removed queued prompt.", NoticeSeverity.INFO)
         }
+    }
+
+    private fun refreshQueuedPromptListsSync() {
+        _queuedPrompts.value = queuedPromptStore.listPending(QueuedPromptRecord.REASON_QUOTA_RESET)
+        _offlineQueuedPrompts.value = queuedPromptStore.listPending(QueuedPromptRecord.REASON_OFFLINE)
+    }
+
+    fun startEditingOfflineQueuedPrompt(promptId: String) {
+        val target = _offlineQueuedPrompts.value.firstOrNull { it.promptId == promptId } ?: return
+        _editingOfflineQueuedPromptId.value = promptId
+        onDraftChange(target.promptText)
+    }
+
+    fun cancelEditingOfflineQueuedPrompt() {
+        if (_editingOfflineQueuedPromptId.value != null) {
+            _editingOfflineQueuedPromptId.value = null
+            onDraftChange("")
+            triggerOfflineQueueDrainIfReady()
+        }
+    }
+
+    fun saveEditedOfflineQueuedPrompt(promptId: String, newText: String) {
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) return
+        _editingOfflineQueuedPromptId.value = null
+        onDraftChange("")
+        viewModelScope.launch(ioDispatcher) {
+            queuedPromptStore.updatePromptText(promptId, trimmed)
+            refreshQueuedPromptListsSync()
+            withContext(Dispatchers.Main.immediate) {
+                triggerOfflineQueueDrainIfReady()
+            }
+        }
+    }
+
+    fun cancelOfflineQueuedPrompt(promptId: String) {
+        if (_editingOfflineQueuedPromptId.value == promptId) {
+            _editingOfflineQueuedPromptId.value = null
+            onDraftChange("")
+        }
+        viewModelScope.launch(ioDispatcher) {
+            queuedPromptStore.deletePrompt(promptId)
+            refreshQueuedPromptListsSync()
+        }
+    }
+
+    fun sendOfflineQueuedPromptNow(promptId: String) {
+        if (!app.networkMonitor.isOnlineNow()) {
+            noticeChannel.emit(NoticeScope.CHAT, "Offline — prompt will send automatically when signal returns.", NoticeSeverity.INFO)
+            return
+        }
+        if (_editingOfflineQueuedPromptId.value == promptId) {
+            _editingOfflineQueuedPromptId.value = null
+        }
+        viewModelScope.launch {
+            offlineDrainMutex.withLock {
+                val record = withContext(ioDispatcher) { queuedPromptStore.getPrompt(promptId) } ?: return@withLock
+                if (record.queueReason != QueuedPromptRecord.REASON_OFFLINE || record.status != QueuedPromptRecord.STATUS_PENDING) {
+                    return@withLock
+                }
+                val activeId = _activeConversationId.value
+                val activeMode = _activeConversationMode.value
+                if (record.conversationId != activeId || record.mode != activeMode) {
+                    return@withLock
+                }
+                val marked = withContext(ioDispatcher) { queuedPromptStore.markRunning(record.promptId) }
+                if (!marked) return@withLock
+                withContext(ioDispatcher) { refreshQueuedPromptListsSync() }
+                val dispatched = dispatchOfflineQueuedRecord(record)
+                withContext(ioDispatcher) {
+                    if (dispatched) {
+                        queuedPromptStore.markCompleted(record.promptId)
+                    } else {
+                        queuedPromptStore.resetRunningToPending(record.promptId)
+                    }
+                    refreshQueuedPromptListsSync()
+                }
+            }
+        }
+    }
+
+    private fun enqueueOfflinePrompt(
+        conversationId: String,
+        promptText: String,
+        attachments: List<ComposerAttachment> = emptyList(),
+        selectedSkills: List<SkillEntry> = emptyList(),
+    ) {
+        val nowIso = ConversationStore.nowIso()
+        val mode = _activeConversationMode.value
+        val hostId = _activeHostId.value
+        val workspacePath = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE
+        val title = _sessionState.value.title.ifBlank { "Chat" }
+        clearDraftAfterDispatch(conversationId, promptText, attachments, selectedSkills)
+        viewModelScope.launch(ioDispatcher) {
+            val conv = conversationStore.getConversation(conversationId)
+            val record = QueuedPromptRecord(
+                promptId = "off_${UUID.randomUUID().toString().take(8)}",
+                conversationId = conversationId,
+                conversationTitle = conv?.title?.ifBlank { title } ?: title,
+                mode = conv?.mode ?: mode,
+                hostId = conv?.hostId ?: hostId,
+                projectId = conv?.projectId,
+                workspacePath = conv?.workspacePath ?: workspacePath,
+                agentId = conv?.agentId ?: activePersonaSlug.value,
+                modelId = conv?.modelId,
+                targetBucket = "",
+                promptText = promptText,
+                scheduledForIso = null,
+                scheduledForMs = 0L,
+                status = QueuedPromptRecord.STATUS_PENDING,
+                createdAt = nowIso,
+                updatedAt = nowIso,
+                queueReason = QueuedPromptRecord.REASON_OFFLINE,
+            )
+            queuedPromptStore.enqueue(record)
+            refreshQueuedPromptListsSync()
+        }
+    }
+
+    internal fun triggerOfflineQueueDrainIfReady() {
+        viewModelScope.launch {
+            drainOfflineQueueIfReady()
+        }
+    }
+
+    internal suspend fun drainOfflineQueueIfReady() {
+        offlineDrainMutex.withLock {
+            if (!app.networkMonitor.isOnlineNow()) return
+            val activeId = _activeConversationId.value ?: return
+            val activeMode = _activeConversationMode.value
+            if (isTurnBusy()) return
+            if (!isActiveTransportConnectedForDrain(activeId, activeMode)) return
+
+            val pending = withContext(ioDispatcher) {
+                queuedPromptStore.listPendingForConversation(activeId, QueuedPromptRecord.REASON_OFFLINE)
+            }
+            val next = pending.firstOrNull { record ->
+                record.status == QueuedPromptRecord.STATUS_PENDING &&
+                    record.mode == activeMode &&
+                    record.promptId != _editingOfflineQueuedPromptId.value
+            } ?: return
+
+            val marked = withContext(ioDispatcher) { queuedPromptStore.markRunning(next.promptId) }
+            if (!marked) return
+            withContext(ioDispatcher) { refreshQueuedPromptListsSync() }
+
+            val dispatched = dispatchOfflineQueuedRecord(next)
+            withContext(ioDispatcher) {
+                if (dispatched) {
+                    queuedPromptStore.markCompleted(next.promptId)
+                } else {
+                    queuedPromptStore.resetRunningToPending(next.promptId)
+                }
+                refreshQueuedPromptListsSync()
+            }
+        }
+    }
+
+    private fun isActiveTransportConnectedForDrain(conversationId: String, mode: String): Boolean {
+        if (offlinePromptDispatcherOverride != null) {
+            val st = _sessionState.value.transportState
+            return st is TransportState.Connected
+        }
+        return when (mode) {
+            ConversationRecord.MODE_PROJECT_SSH -> {
+                remoteSessionPool.get(conversationId)?.controller?.state?.value?.transportState is TransportState.Connected
+            }
+            ConversationRecord.MODE_PROJECT_CLOUD -> {
+                val ctrlState = remoteSessionPool.get(conversationId)?.controller?.state?.value?.transportState
+                ctrlState is TransportState.Connected || ctrlState == null
+            }
+            else -> {
+                localController.state.value.transportState is TransportState.Connected
+            }
+        }
+    }
+
+    private suspend fun dispatchOfflineQueuedRecord(record: QueuedPromptRecord): Boolean {
+        offlinePromptDispatcherOverride?.let { override ->
+            return runCatching { override(record) }.getOrDefault(false)
+        }
+        if (!app.networkMonitor.isOnlineNow()) return false
+        sendPromptInternal(
+            text = record.promptText,
+            bypassQuotaGuard = false,
+            bypassOfflineQueue = true,
+        )
+        return true
     }
 
     fun setQuotaAutoSyncEnabled(enabled: Boolean) {
@@ -3107,7 +3603,11 @@ class AgyntViewModel internal constructor(
         )
     }
 
-    private fun sendPromptInternal(text: String, bypassQuotaGuard: Boolean) {
+    private fun sendPromptInternal(
+        text: String,
+        bypassQuotaGuard: Boolean,
+        bypassOfflineQueue: Boolean = false,
+    ) {
         if (voiceEngine.state.value.isDictating) {
             voiceEngine.stopDictation()
         }
@@ -3131,6 +3631,12 @@ class AgyntViewModel internal constructor(
         }
         val activeId = _activeConversationId.value ?: run {
             startNewConversation(trimmed)
+            return
+        }
+        if (!bypassOfflineQueue && !app.networkMonitor.isOnlineNow() && trimmed.isNotEmpty()) {
+            _interceptedQuotaPrompt.value = null
+            _composerNotice.value = null
+            enqueueOfflinePrompt(activeId, trimmed, attachments, selectedSkills)
             return
         }
         if (!bypassQuotaGuard && trimmed.isNotEmpty()) {
@@ -3778,6 +4284,12 @@ class AgyntViewModel internal constructor(
                         state = st,
                     )
                 }
+                if (st.transportState is TransportState.Connected && isViewingThis) {
+                    _isWaitingForNetwork.value = false
+                    if (st.status == "idle") {
+                        triggerOfflineQueueDrainIfReady()
+                    }
+                }
                 if (st.transportState is TransportState.Error &&
                     _activeConversationId.value == conversationId &&
                     !_isReconnecting.value &&
@@ -3834,17 +4346,26 @@ class AgyntViewModel internal constructor(
         )
     }
 
-    private fun scheduleRemoteReconnect() {
+    internal fun scheduleRemoteReconnect() {
         val convId = _activeConversationId.value ?: return
-        val handle = remoteSessionPool.get(convId) ?: return
-        handle.reconnectJob?.cancel()
+        val handle = remoteSessionPool.get(convId)
+        handle?.reconnectJob?.cancel()
+        if (!app.networkMonitor.isOnlineNow()) {
+            _isReconnecting.value = false
+            _isWaitingForNetwork.value = true
+            _chatRecoveryState.value = null
+            return
+        }
+        if (handle == null) return
         handle.reconnectJob = viewModelScope.launch {
             _isReconnecting.value = true
+            _isWaitingForNetwork.value = false
             try {
                 val outcome = SshExecAcpTransport.runReconnectWithBackoff(
                     delaysMs = SshExecAcpTransport.RECONNECT_BACKOFF_DELAYS_MS,
                     shouldContinue = {
-                        _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
+                        app.networkMonitor.isOnlineNow() &&
+                            _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
                             _activeConversationId.value == convId &&
                             _activeWorkspacePath.value != null &&
                             remoteSessionPool.get(convId)?.controller != null
@@ -3864,20 +4385,35 @@ class AgyntViewModel internal constructor(
                 }
                 when (outcome) {
                     SshExecAcpTransport.ReconnectOutcome.Reconnected -> {
+                        _isWaitingForNetwork.value = false
                         _chatRecoveryState.value = null
+                        triggerOfflineQueueDrainIfReady()
                     }
-                    SshExecAcpTransport.ReconnectOutcome.Aborted -> Unit
+                    SshExecAcpTransport.ReconnectOutcome.Aborted -> {
+                        if (!app.networkMonitor.isOnlineNow() &&
+                            _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
+                            _activeConversationId.value == convId
+                        ) {
+                            _isWaitingForNetwork.value = true
+                            _chatRecoveryState.value = null
+                        }
+                    }
                     is SshExecAcpTransport.ReconnectOutcome.Exhausted -> {
                         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
                             _activeConversationId.value == convId
                         ) {
-                            val transportErr = (remoteSessionPool.get(convId)?.controller?.state?.value?.transportState as? TransportState.Error)?.message
-                            _chatRecoveryState.value = ChatErrorMapper.forSshReconnectExhausted(
-                                lastError = outcome.lastError,
-                                rawMessage = transportErr,
-                                hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
-                                canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
-                            )
+                            _isWaitingForNetwork.value = true
+                            if (app.networkMonitor.isOnlineNow()) {
+                                val transportErr = (remoteSessionPool.get(convId)?.controller?.state?.value?.transportState as? TransportState.Error)?.message
+                                _chatRecoveryState.value = ChatErrorMapper.forSshReconnectExhausted(
+                                    lastError = outcome.lastError,
+                                    rawMessage = transportErr,
+                                    hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
+                                    canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                                )
+                            } else {
+                                _chatRecoveryState.value = null
+                            }
                         }
                     }
                 }
@@ -3930,14 +4466,22 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }.onSuccess {
+                    _isWaitingForNetwork.value = false
                     _chatRecoveryState.value = null
+                    triggerOfflineQueueDrainIfReady()
                 }.onFailure { t ->
-                    _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
-                        throwable = t,
-                        mode = ConversationRecord.MODE_PROJECT_SSH,
-                        hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
-                        canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
-                    )
+                    if (!app.networkMonitor.isOnlineNow()) {
+                        _isWaitingForNetwork.value = true
+                        _chatRecoveryState.value = null
+                    } else {
+                        _isWaitingForNetwork.value = true
+                        _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                            throwable = t,
+                            mode = ConversationRecord.MODE_PROJECT_SSH,
+                            hasDraft = _activeDraft.value.isNotBlank() || !lastFailedPrompt.isNullOrBlank(),
+                            canSwitchToBackground = _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT,
+                        )
+                    }
                 }
             }
             _isReconnecting.value = false
@@ -4000,6 +4544,7 @@ class AgyntViewModel internal constructor(
     private fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
         val all = remoteSessionPool.removeAll()
         _isReconnecting.value = false
+        _isWaitingForNetwork.value = false
         _runningCloudConversationId.value = null
         teardownRemoteHandles(all, cancelExecutionJob = true, teardownScope = teardownScope)
     }
@@ -4093,6 +4638,122 @@ class AgyntViewModel internal constructor(
     }
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
+
+    fun refreshWebSearchSavedKeys() {
+        viewModelScope.launch(ioDispatcher) {
+            val saved = WebSearchProvider.entries
+                .filter { it.requiresApiKey }
+                .filter { provider ->
+                    runCatching {
+                        !mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken.isNullOrBlank()
+                    }.getOrDefault(false)
+                }
+                .toSet()
+            _webSearchSavedKeyProviders.value = saved
+        }
+    }
+
+    fun saveWebSearchConfig(
+        provider: WebSearchProvider,
+        apiKeyInput: String?,
+        searxngUrl: String,
+        clearApiKey: Boolean = false,
+    ) {
+        val cleanUrl = searxngUrl.trim().trimEnd('/')
+        if (provider == WebSearchProvider.SEARXNG && cleanUrl.isNotEmpty()) {
+            val validScheme = runCatching { WebResearchEngine.validateHttpScheme(cleanUrl) }.isSuccess
+            if (!validScheme) {
+                noticeChannel.emit(NoticeScope.MIND, "SearXNG URL must start with http:// or https://.", NoticeSeverity.ERROR)
+                return
+            }
+        }
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                preferences.setWebSearchConfig(provider, cleanUrl)
+                if (provider.requiresApiKey) {
+                    val keyRef = AgyntPreferences.webSearchVaultKeyRef(provider)
+                    val trimmedKey = apiKeyInput?.trim().orEmpty()
+                    when {
+                        clearApiKey -> mcpSecretVault.deleteSecret(keyRef)
+                        trimmedKey.isNotEmpty() -> mcpSecretVault.storeSecret(
+                            keyRef,
+                            StoredMcpSecret(bearerToken = trimmedKey),
+                        )
+                    }
+                }
+                val saved = WebSearchProvider.entries
+                    .filter { it.requiresApiKey }
+                    .filter { p ->
+                        runCatching {
+                            !mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(p))?.bearerToken.isNullOrBlank()
+                        }.getOrDefault(false)
+                    }
+                    .toSet()
+                _webSearchSavedKeyProviders.value = saved
+                _webSearchTestResult.value = null
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Saved web search settings (${provider.label}).",
+                    NoticeSeverity.SUCCESS,
+                )
+            }.onFailure { err ->
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Failed to save web search settings: ${err.message ?: err::class.java.simpleName}",
+                    NoticeSeverity.ERROR,
+                )
+            }
+        }
+    }
+
+    fun testWebSearchConnection(
+        provider: WebSearchProvider,
+        apiKeyOverride: String?,
+        searxngUrl: String,
+    ) {
+        if (_webSearchTestInProgress.value) return
+        _webSearchTestInProgress.value = true
+        _webSearchTestResult.value = null
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val resolvedKey = when {
+                    !provider.requiresApiKey -> null
+                    !apiKeyOverride.isNullOrBlank() -> apiKeyOverride.trim()
+                    else -> runCatching {
+                        mcpSecretVault.loadSecret(AgyntPreferences.webSearchVaultKeyRef(provider))?.bearerToken
+                    }.getOrNull()
+                }
+                val draftConfig = WebSearchConfig(
+                    provider = provider,
+                    apiKey = resolvedKey,
+                    searxngUrl = searxngUrl.trim().trimEnd('/'),
+                )
+                val outcome = app.webResearchEngine.executeSearch(
+                    query = "Android Kotlin",
+                    maxResults = 2,
+                    config = draftConfig,
+                    allowFallback = false,
+                )
+                val msg = if (outcome.results.isEmpty()) {
+                    "${provider.label} responded with 0 results."
+                } else {
+                    "${provider.label} connected (${outcome.results.size} result${if (outcome.results.size == 1) "" else "s"})."
+                }
+                _webSearchTestResult.value = WebSearchTestResult(success = true, message = msg)
+            } catch (t: Throwable) {
+                _webSearchTestResult.value = WebSearchTestResult(
+                    success = false,
+                    message = "${provider.label} test failed: ${t.message ?: t::class.java.simpleName}",
+                )
+            } finally {
+                _webSearchTestInProgress.value = false
+            }
+        }
+    }
+
+    fun clearWebSearchTestResult() {
+        _webSearchTestResult.value = null
+    }
 
     // ── Persona, Memory & Skills (Delegated) ─────────────────────────────────
 
@@ -4669,6 +5330,27 @@ class AgyntViewModel internal constructor(
 
     internal fun voiceEngineForTesting(): AndroidVoiceEngine = voiceEngine
 
+    internal fun setRemoteHostForTesting(
+        hostId: String,
+        hostLabel: String,
+        workspacePath: String,
+        conversationId: String = "conv_ssh_test",
+    ) {
+        _activeConversationId.value = conversationId
+        _activeConversationMode.value = ConversationRecord.MODE_PROJECT_SSH
+        _activeHostId.value = hostId
+        _activeHostLabel.value = hostLabel
+        _activeWorkspacePath.value = workspacePath
+    }
+
+    internal fun setTransportStateForTesting(state: TransportState) {
+        _sessionState.value = _sessionState.value.copy(transportState = state)
+    }
+
+    internal fun triggerScheduleRemoteReconnectForTesting() {
+        scheduleRemoteReconnect()
+    }
+
     private fun handleDictationPartial(partial: String) {
         setActiveDraftState(VoiceSpeechFormatter.mergeDictationText(dictationBaseDraft, partial))
     }
@@ -4776,24 +5458,28 @@ class AgyntViewModel internal constructor(
         rerunActiveChatSearch()
         app.mcpInitJob.join()
         mindMemoryCoordinator.refreshPersonasSync()
-        if (!checkedReturningUserPersonalization) {
-            checkedReturningUserPersonalization = true
-            if (!preferences.hasCompletedPersonalization.value && backupSoulRestoreCount.value == 0) {
-                val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
-                if (
-                    PersonalizationRules.shouldAutoCompleteForReturningUser(
-                        alreadyCompleted = false,
-                        hasSavedConversations = allConvos.isNotEmpty(),
-                        hasModifiedSoul = hasModifiedSoul,
-                    )
-                ) {
-                    preferences.setPersonalizationCompleted(true)
+        try {
+            if (!checkedReturningUserPersonalization) {
+                checkedReturningUserPersonalization = true
+                if (!preferences.hasCompletedPersonalization.value && backupSoulRestoreCount.value == 0) {
+                    val hasModifiedSoul = runCatching { workspaceManager.hasModifiedSoul() }.getOrDefault(false)
+                    if (
+                        PersonalizationRules.shouldAutoCompleteForReturningUser(
+                            alreadyCompleted = false,
+                            hasSavedConversations = allConvos.isNotEmpty(),
+                            hasModifiedSoul = hasModifiedSoul,
+                        )
+                    ) {
+                        preferences.setPersonalizationCompleted(true)
+                    }
                 }
             }
+        } finally {
+            _returningUserCheckComplete.value = true
         }
         refreshRemoteData()
         routinePushCoordinator.refreshRoutineDataSync(refreshWidgets = false)
-        _queuedPrompts.value = queuedPromptStore.listPending()
+        refreshQueuedPromptListsSync()
         mindMemoryCoordinator.refreshMemoryFilesSync()
         mindMemoryCoordinator.syncSkillsList()
         mcpDiagnosticsCoordinator.refreshPermissionRulesSync()
@@ -4862,6 +5548,8 @@ class AgyntViewModel internal constructor(
         app.onRoutineFinished = null
         app.onQuotaQueueChanged = null
         app.onStopActiveSession = null
+        app.onResolveAcpPermission = null
+        app.onDispatchInlineReply = null
         app.isSessionActive = false
         app.isInteractiveChatActive = false
         voiceEngine.release()

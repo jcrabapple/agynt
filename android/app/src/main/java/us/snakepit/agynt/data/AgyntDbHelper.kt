@@ -9,9 +9,12 @@ import org.json.JSONObject
  * Local SQLite (WAL) database matching docs/SPEC.md D13.
  * Zero private keys, passphrases, or OAuth tokens are ever stored here.
  */
-class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
+class AgyntDbHelper(
+    context: Context,
+    dbName: String = DB_NAME,
+) : SQLiteOpenHelper(
     context,
-    DB_NAME,
+    dbName,
     null,
     SCHEMA_VERSION,
 ) {
@@ -202,6 +205,7 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         upgradeToV6(db)
         upgradeToV7(db)
         upgradeToV8(db)
+        upgradeToV9(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -593,6 +597,22 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
     }
 
     private fun upgradeToV8(db: SQLiteDatabase) {
+        if (tableExists(db, "queued_prompts") && !hasColumn(db, "queued_prompts", "queue_reason")) {
+            db.execSQL(
+                "ALTER TABLE queued_prompts ADD COLUMN queue_reason TEXT NOT NULL DEFAULT 'quota_reset'",
+            )
+        }
+        if (tableExists(db, "queued_prompts")) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_queued_prompts_reason_conv_created
+                    ON queued_prompts(queue_reason, conversation_id, status, created_at ASC)
+                """.trimIndent(),
+            )
+        }
+    }
+
+    private fun upgradeToV9(db: SQLiteDatabase) {
         if (tableExists(db, "routines") && !hasColumn(db, "routines", "skill_slugs")) {
             db.execSQL(
                 "ALTER TABLE routines ADD COLUMN skill_slugs TEXT NOT NULL DEFAULT ''",
@@ -622,6 +642,9 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 8) {
             upgradeToV8(db)
         }
+        if (oldVersion < 9) {
+            upgradeToV9(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -631,6 +654,6 @@ class AgyntDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
     }
 }
