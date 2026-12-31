@@ -103,13 +103,23 @@ fun ShareIntakeRoute(
 ) {
     val activeConversationId by vm.activeConversationId.collectAsState()
     val activeConversationMode by vm.activeConversationMode.collectAsState()
+    val pinnedProjects by vm.pinnedProjects.collectAsState()
     val hasActiveLocalChat = activeConversationId != null &&
         activeConversationMode == ConversationRecord.MODE_ASSISTANT_LOCAL
     ShareIntakeSheet(
         payload = share,
         workspaceDir = vm.workspaceDir,
+        pinnedProjects = pinnedProjects,
         hasActiveLocalChat = hasActiveLocalChat,
-        onAskAgynt = vm::askAgyntAboutShare,
+        onSend = { payload, instruction, destination, useCurrentChat ->
+            vm.askAgyntAboutShare(
+                payload = payload,
+                instruction = instruction,
+                useCurrentChat = useCurrentChat,
+                projectId = destination.projectId,
+            )
+        },
+        onQueueForLater = vm::queuePendingShare,
         onSaveToNotes = vm::saveShareToNotes,
         onDismiss = vm::dismissPendingShare,
     )

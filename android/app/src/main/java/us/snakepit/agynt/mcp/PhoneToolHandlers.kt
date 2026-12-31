@@ -45,6 +45,7 @@ interface PhoneToolBackend {
     fun remindersList(includeFired: Boolean): String
     fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String
     fun shareInboxList(limit: Int): String
+    fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String = shareInboxList(limit)
     fun clipboardRead(): String
     fun clipboardWrite(text: String): String
     fun calendarListEvents(daysAhead: Int): String
@@ -147,6 +148,7 @@ class PhoneToolRegistry(
             description = "List recent items shared into Agynt from other Android apps.",
             inputSchema = objectSchema(
                 "limit" to buildJsonObject { put("type", "integer"); put("description", "Max items (default 10)") },
+                "unconsumed_only" to buildJsonObject { put("type", "boolean"); put("description", "Return only unconsumed queued shares (default false)") },
             ),
         ),
         // Clipboard
@@ -406,7 +408,8 @@ class PhoneToolRegistry(
                 }
                 "share_inbox_list" -> {
                     val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 10
-                    PhoneToolResult(backend.shareInboxList(limit))
+                    val unconsumedOnly = args["unconsumed_only"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                    PhoneToolResult(backend.shareInboxList(limit, unconsumedOnly))
                 }
                 "clipboard_read" -> PhoneToolResult(backend.clipboardRead())
                 "clipboard_write" -> {

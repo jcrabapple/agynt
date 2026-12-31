@@ -5,6 +5,12 @@ import android.net.Uri
 import android.os.Build
 import java.util.Locale
 
+enum class ShareContentCategory(val badgeLabel: String) {
+    URL("Link"),
+    STACK_TRACE_OR_CODE("Stack trace"),
+    GENERAL_TEXT("Text"),
+}
+
 data class PendingSharePayload(
     val shareId: String? = null,
     val text: String = "",
@@ -13,6 +19,7 @@ data class PendingSharePayload(
     val uris: List<Uri> = emptyList(),
     val attachments: List<SharedAttachment> = emptyList(),
     val ingestionWarnings: List<String> = emptyList(),
+    val category: ShareContentCategory = ShareIntentParser.classify(text, subject),
 ) {
     val hasContent: Boolean
         get() = text.isNotBlank() || !subject.isNullOrBlank() || uris.isNotEmpty() || attachments.isNotEmpty()
@@ -40,6 +47,68 @@ object ShareIntentParser {
         "us.snakepit.agynt.fileprovider",
         "us.snakepit.agynt.debug.fileprovider",
     )
+
+    private val URL_REGEX = Regex("""https?://[^\s<>()]+""", RegexOption.IGNORE_CASE)
+    private val STACK_TRACE_FRAME_REGEX = Regex("""(?m)^\s*at\s+[\w.$<>]+\([^)]+\)""")
+    private val EXCEPTION_REGEX = Regex("""\b[\w.]*(?:Exception|Error|Throwable)\b(?::|\s+in\b)""")
+    private val PYTHON_TRACEBACK_REGEX = Regex("""Traceback \(most recent call last\):|File "[^"]+", line \d+""")
+    private val GO_OR_RUST_PANIC_REGEX = Regex("""(?m)^(?:panic:|goroutine \d+ \[|thread '[^']+' panicked at)""")
+    private val CODE_KEYWORD_REGEX = Regex("""(?m)^\s*(?:fun |class |interface |object |val |var |def |function |const |let |import |package |export |public |private |protected |return |async |#include\b)""")
+
+    fun classify(text: String, subject: String? = null): ShareContentCategory {
+        val combined = buildString {
+            val cleanSubject = subject?.trim().orEmpty()
+            val cleanText = text.trim()
+            if (cleanSubject.isNotEmpty()) append(cleanSubject)
+            if (cleanText.isNotEmpty()) {
+                if (isNotEmpty()) append('\n')
+                append(cleanText)
+            }
+        }.trim()
+
+        if (combined.isEmpty()) return ShareContentCategory.GENERAL_TEXT
+
+        if (looksLikeStackTraceOrCode(combined)) {
+            return ShareContentCategory.STACK_TRACE_OR_CODE
+        }
+
+        if (looksLikeUrl(text.trim(), subject?.trim().orEmpty())) {
+            return ShareContentCategory.URL
+        }
+
+        return ShareContentCategory.GENERAL_TEXT
+    }
+
+    private fun looksLikeStackTraceOrCode(content: String): Boolean {
+        if (content.contains("FATAL EXCEPTION", ignoreCase = true)) return true
+        if (content.contains("Caused by:")) return true
+        if (STACK_TRACE_FRAME_REGEX.containsMatchIn(content)) return true
+        if (PYTHON_TRACEBACK_REGEX.containsMatchIn(content)) return true
+        if (GO_OR_RUST_PANIC_REGEX.containsMatchIn(content)) return true
+        if (EXCEPTION_REGEX.containsMatchIn(content)) return true
+        if (content.contains("```")) return true
+
+        val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.size >= 2) {
+            val codeKeywordLines = lines.count { CODE_KEYWORD_REGEX.containsMatchIn(it) }
+            val hasBracesOrSemicolons = (content.contains('{') && content.contains('}')) ||
+                lines.count { it.endsWith(";") } >= 2
+            if (codeKeywordLines >= 2 || (codeKeywordLines >= 1 && hasBracesOrSemicolons)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun looksLikeUrl(text: String, subject: String): Boolean {
+        val target = text.ifEmpty { subject }
+        if (target.isEmpty()) return false
+        val match = URL_REGEX.find(target) ?: return false
+        // Entire trimmed text is a URL, or the URL is the primary content (short title/share prefix + link).
+        if (match.value.length == target.length) return true
+        val nonUrlRemainder = target.replace(URL_REGEX, "").trim()
+        return nonUrlRemainder.length <= 160 && target.lines().size <= 3
+    }
 
     private fun normalizeAuthority(authority: String?): String =
         authority?.substringAfterLast('@')?.trim()?.lowercase(Locale.ROOT).orEmpty()
