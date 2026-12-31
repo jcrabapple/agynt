@@ -14,13 +14,16 @@ class ReminderReceiver : BroadcastReceiver() {
         goAsyncOn(app.appScope) {
             val reminder = app.reminderStore.getReminder(reminderId) ?: return@goAsyncOn
             if (reminder.fired) return@goAsyncOn
+            val notifId = AgyntNotifications.reminderNotificationId(reminderId)
             val notified = AgyntNotifications.safeNotify(
                 context = app,
-                id = AgyntNotifications.reminderNotificationId(reminderId),
+                id = notifId,
                 notification = AgyntNotifications.buildReminderNotification(
                     context = app,
                     title = reminder.title,
                     notes = reminder.notes,
+                    reminderId = reminderId,
+                    notificationId = notifId,
                 ),
             )
             if (notified) {

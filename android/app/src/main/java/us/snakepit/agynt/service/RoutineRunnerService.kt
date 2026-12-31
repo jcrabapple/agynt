@@ -432,14 +432,17 @@ class RoutineRunnerService : Service() {
                     summary = terminalSummary,
                     conversationId = convId,
                 )
+                val notifId = AgyntNotifications.routineResultNotificationId(itemId)
                 AgyntNotifications.safeNotify(
                     context = app,
-                    id = AgyntNotifications.routineResultNotificationId(itemId),
+                    id = notifId,
                     notification = AgyntNotifications.buildInboxNotification(
                         context = app,
                         title = routine.title,
                         body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
                         conversationId = convId,
+                        itemId = itemId,
+                        notificationId = notifId,
                     ),
                 )
                 AgyntWidgets.refreshAll(app)
@@ -649,14 +652,17 @@ class RoutineRunnerService : Service() {
                 ),
             )
             app.queuedPromptStore.markCompleted(prompt.promptId, doneIso)
+            val notifId = AgyntNotifications.routineResultNotificationId(itemId)
             AgyntNotifications.safeNotify(
                 context = app,
-                id = AgyntNotifications.routineResultNotificationId(itemId),
+                id = notifId,
                 notification = AgyntNotifications.buildInboxNotification(
                     context = app,
                     title = "Queued prompt ready: $title",
                     body = AgyntMarkdownParser.toPlainPreview(parsed.text, 400),
                     conversationId = prompt.conversationId,
+                    itemId = itemId,
+                    notificationId = notifId,
                 ),
             )
             AgyntWidgets.refreshAll(app)

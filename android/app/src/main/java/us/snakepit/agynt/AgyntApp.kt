@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.data.AgyntDbHelper
@@ -259,6 +260,12 @@ class AgyntApp : Application() {
 
     @Volatile
     var onStopActiveSession: (() -> Unit)? = null
+
+    @Volatile
+    var onResolveAcpPermission: ((conversationId: String, requestId: String, decision: PermissionDecision, isRemoteHandoff: Boolean) -> Boolean)? = null
+
+    @Volatile
+    var onDispatchInlineReply: ((conversationId: String?, itemId: String?, replyText: String) -> Boolean)? = null
 
     @Volatile
     var isSessionActive: Boolean = false

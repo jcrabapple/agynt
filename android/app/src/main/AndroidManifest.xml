@@ -104,6 +104,11 @@
             android:exported="false" />
 
         <receiver
+            android:name=".service.NotificationActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
             android:name=".service.ReminderReceiver"
             android:enabled="true"
             android:exported="false" />
