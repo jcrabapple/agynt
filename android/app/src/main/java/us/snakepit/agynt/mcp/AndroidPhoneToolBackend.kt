@@ -323,7 +323,7 @@ class AndroidPhoneToolBackend(
                 project.workspacePath.ifBlank { "default" },
                 cleanProjectId,
                 prompt,
-                false,
+                background,
             )
         }
         val cleanHostId = hostId?.trim()?.takeIf { it.isNotEmpty() }

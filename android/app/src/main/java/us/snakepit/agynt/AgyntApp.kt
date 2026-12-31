@@ -16,6 +16,7 @@ import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.McpServerStore
+import us.snakepit.agynt.data.OrchestrationBatchStore
 import us.snakepit.agynt.data.PermissionRuleStore
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaStore
@@ -33,6 +34,7 @@ import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.runtime.SecretRedactor
@@ -77,6 +79,10 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServerStore: McpServerStore
         private set
+    lateinit var orchestrationBatchStore: OrchestrationBatchStore
+        private set
+    internal lateinit var remoteOrchestrationCoordinator: RemoteOrchestrationCoordinator
+        private set
     val sshKeyVault: SshKeyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
     }
@@ -115,23 +121,35 @@ class AgyntApp : Application() {
         remoteHostStore = remoteHostStore,
         onDispatchRemoteTask = { hostId, workspacePath, projectId, prompt, background ->
             val handler = remoteTaskDispatcher
-                ?: throw IllegalStateException("Agynt UI is not ready to start remote tasks.")
-            handler(hostId, workspacePath, projectId, prompt, background)
+            if (handler != null) {
+                handler(hostId, workspacePath, projectId, prompt, background)
+            } else {
+                remoteOrchestrationCoordinator.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background)
+            }
         },
         onRemoteTasksList = { limit, parentConversationId ->
             val handler = remoteTasksLister
-                ?: throw IllegalStateException("Agynt UI is not ready to list remote tasks.")
-            handler(limit, parentConversationId)
+            if (handler != null) {
+                handler(limit, parentConversationId)
+            } else {
+                remoteOrchestrationCoordinator.listRemoteTasks(limit, parentConversationId)
+            }
         },
         onRemoteTaskStatus = { conversationId ->
             val handler = remoteTaskStatusProvider
-                ?: throw IllegalStateException("Agynt UI is not ready to inspect remote tasks.")
-            handler(conversationId)
+            if (handler != null) {
+                handler(conversationId)
+            } else {
+                remoteOrchestrationCoordinator.getRemoteTaskStatus(conversationId)
+            }
         },
         onRemoteTaskFollowup = { conversationId, prompt, background ->
             val handler = remoteTaskFollowupDispatcher
-                ?: throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
-            handler(conversationId, prompt, background)
+            if (handler != null) {
+                handler(conversationId, prompt, background)
+            } else {
+                remoteOrchestrationCoordinator.sendRemoteTaskFollowup(conversationId, prompt, background)
+            }
         },
     )
 
@@ -295,8 +313,37 @@ class AgyntApp : Application() {
         queuedPromptStore = QueuedPromptStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         mcpServerStore = McpServerStore(dbHelper)
+        orchestrationBatchStore = OrchestrationBatchStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
+        remoteOrchestrationCoordinator = RemoteOrchestrationCoordinator(
+            context = this,
+            appScope = appScope,
+            conversationStore = conversationStore,
+            remoteHostStore = remoteHostStore,
+            routineStore = routineStore,
+            batchStore = orchestrationBatchStore,
+            sshClient = sshClientManager,
+            sshKeyVault = sshKeyVault,
+            runtimeManagerProvider = { runtimeManager },
+            workspaceManagerProvider = { workspaceManager },
+            preferencesProvider = { preferences },
+            onSyncMcpConfig = { syncMcpConfig() },
+            onInboxChanged = { onInboxChanged?.invoke() },
+            onSessionActiveChanged = { active -> isSessionActive = active },
+        )
+        remoteTaskDispatcher = { hostId, workspacePath, projectId, prompt, background ->
+            remoteOrchestrationCoordinator.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background)
+        }
+        remoteTasksLister = { limit, parentConversationId ->
+            remoteOrchestrationCoordinator.listRemoteTasks(limit, parentConversationId)
+        }
+        remoteTaskStatusProvider = { conversationId ->
+            remoteOrchestrationCoordinator.getRemoteTaskStatus(conversationId)
+        }
+        remoteTaskFollowupDispatcher = { conversationId, prompt, background ->
+            remoteOrchestrationCoordinator.sendRemoteTaskFollowup(conversationId, prompt, background)
+        }
 
         startupInitJob = appScope.launch(Dispatchers.IO) {
             val prefs = preferences

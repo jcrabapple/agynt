@@ -1002,7 +1002,9 @@ class ConversationStore(
                 mixString("assistant")
                 mixString(item.id)
                 mixString(item.text)
-                MessageRowFingerprint(h1, h2, item.text.length, item.id.length, bodyHash, bodyLen, ftsRowId)
+                mixString(item.synthesizedFromHostsCount?.toString().orEmpty())
+                mixString(item.synthesisBatchId.orEmpty())
+                MessageRowFingerprint(h1, h2, item.text.length, item.id.length + (item.synthesizedFromHostsCount ?: 0), bodyHash, bodyLen, ftsRowId)
             }
             is TimelineItem.ThoughtBlock -> {
                 mixString("thought")
@@ -1044,11 +1046,12 @@ class ConversationStore(
                 mixString(item.changedFilesCount.toString())
                 mixString(item.pendingApprovalId.orEmpty())
                 mixString(item.pendingApprovalTitle.orEmpty())
+                mixString(item.batchId.orEmpty())
                 MessageRowFingerprint(
                     h1,
                     h2,
                     item.promptPreview.length + item.outcomeSummary.orEmpty().length + item.errorMessage.orEmpty().length,
-                    item.status.length + item.changedFilesCount + item.pendingApprovalId.orEmpty().length,
+                    item.status.length + item.changedFilesCount + item.pendingApprovalId.orEmpty().length + item.batchId.orEmpty().length,
                     bodyHash,
                     bodyLen,
                     ftsRowId,
@@ -1081,7 +1084,11 @@ class ConversationStore(
         is TimelineItem.AssistantMessage -> Triple(
             "assistant",
             item.text,
-            buildJsonObject { put("id", item.id) },
+            buildJsonObject {
+                put("id", item.id)
+                item.synthesizedFromHostsCount?.let { put("synthesizedFromHostsCount", it) }
+                item.synthesisBatchId?.let { put("synthesisBatchId", it) }
+            },
         )
         is TimelineItem.ThoughtBlock -> Triple(
             "thought",
@@ -1125,6 +1132,7 @@ class ConversationStore(
                 if (item.changedFilesCount > 0) put("changedFilesCount", item.changedFilesCount)
                 item.pendingApprovalId?.let { put("pendingApprovalId", it) }
                 item.pendingApprovalTitle?.let { put("pendingApprovalTitle", it) }
+                item.batchId?.let { put("batchId", it) }
             },
         )
     }
@@ -1147,7 +1155,12 @@ class ConversationStore(
                 }.orEmpty()
                 TimelineItem.UserMessage(id = id, text = content, attachments = attachments)
             }
-            "assistant" -> TimelineItem.AssistantMessage(id = id, text = content)
+            "assistant" -> TimelineItem.AssistantMessage(
+                id = id,
+                text = content,
+                synthesizedFromHostsCount = meta["synthesizedFromHostsCount"]?.jsonPrimitive?.intOrNull,
+                synthesisBatchId = meta["synthesisBatchId"]?.jsonPrimitive?.contentOrNull,
+            )
             "thought" -> TimelineItem.ThoughtBlock(id = id, text = content)
             "tool" -> TimelineItem.ToolCallBlock(
                 id = id,
@@ -1170,6 +1183,7 @@ class ConversationStore(
                 changedFilesCount = meta["changedFilesCount"]?.jsonPrimitive?.intOrNull ?: 0,
                 pendingApprovalId = meta["pendingApprovalId"]?.jsonPrimitive?.contentOrNull,
                 pendingApprovalTitle = meta["pendingApprovalTitle"]?.jsonPrimitive?.contentOrNull,
+                batchId = meta["batchId"]?.jsonPrimitive?.contentOrNull,
             )
             else -> TimelineItem.SystemNotice(
                 id = id,

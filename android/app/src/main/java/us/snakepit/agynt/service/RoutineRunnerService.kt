@@ -335,8 +335,9 @@ class RoutineRunnerService : Service() {
             prompt = routine.prompt,
             silentUnlessNotable = routine.silentUnlessNotable,
         )
+        val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
         val execOutput = executeRoutineOverride?.invoke(app, routine, effectivePrompt)
-            ?: executeRoutine(app, routine, effectivePrompt)
+            ?: executeRoutine(app, routine, effectivePrompt, convId)
         val parsed = RoutineOutputParser.parse(execOutput.stdout)
         val doneIso = ConversationStore.nowIso()
         val terminalStatus: String
@@ -389,7 +390,11 @@ class RoutineRunnerService : Service() {
             else -> {
                 terminalStatus = "ok"
                 terminalSummary = AgyntMarkdownParser.toPlainPreview(parsed.text, 180)
-                val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
+                val existingItems = app.conversationStore.loadMessages(convId)
+                val handoffCards = existingItems.filterIsInstance<TimelineItem.HandoffCard>()
+                val synthesisMsgs = existingItems.filter {
+                    it is TimelineItem.AssistantMessage && it.synthesisBatchId != null
+                }
                 app.conversationStore.upsertConversation(
                     ConversationRecord(
                         conversationId = convId,
@@ -406,13 +411,13 @@ class RoutineRunnerService : Service() {
                         createdAt = doneIso,
                     ),
                 )
-                app.conversationStore.replaceMessages(
-                    convId,
-                    listOf(
-                        TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
-                        TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
-                    ),
-                )
+                val combinedMessages = buildList {
+                    add(TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt))
+                    addAll(handoffCards)
+                    add(TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text))
+                    addAll(synthesisMsgs)
+                }
+                app.conversationStore.replaceMessages(convId, combinedMessages)
                 val itemId = "inbox_${UUID.randomUUID().toString().take(10)}"
                 app.routineStore.addInboxItem(
                     InboxItemRecord(
@@ -851,6 +856,7 @@ class RoutineRunnerService : Service() {
         app: AgyntApp,
         routine: RoutineRecord,
         effectivePrompt: String,
+        routineConversationId: String,
     ): RoutineExecOutput {
         if (routine.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
             val projectId = routine.projectId?.trim()?.takeIf { it.isNotEmpty() }
@@ -895,6 +901,21 @@ class RoutineRunnerService : Service() {
 
         val routineAgentSlug = AgyCliContract.GUEST_AGENT_NAME
         app.mcpInitJob.join()
+        val startIso = ConversationStore.nowIso()
+        app.conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = routineConversationId,
+                mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                workspacePath = AgyCliContract.GUEST_WORKSPACE,
+                title = routine.title,
+                preview = routine.prompt.take(120),
+                status = "streaming",
+                agentId = routineAgentSlug,
+                updatedAt = startIso,
+                createdAt = startIso,
+            ),
+        )
+        app.remoteOrchestrationCoordinator.beginHeadlessParentTurn(routineConversationId)
         val routineMcpServer = app.createPersonaScopedMcpServer(
             personaSlug = routineAgentSlug,
             allowInteractiveUi = false,
@@ -909,6 +930,7 @@ class RoutineRunnerService : Service() {
             )
         } finally {
             withContext(NonCancellable) {
+                runCatching { app.remoteOrchestrationCoordinator.endHeadlessParentTurn(routineConversationId) }
                 runCatching { routineMcpServer.stop() }
                 runCatching { app.syncMcpConfig() }
             }

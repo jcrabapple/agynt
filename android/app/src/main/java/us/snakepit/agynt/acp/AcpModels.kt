@@ -100,6 +100,8 @@ sealed interface TimelineItem {
     data class AssistantMessage(
         override val id: String,
         val text: String,
+        val synthesizedFromHostsCount: Int? = null,
+        val synthesisBatchId: String? = null,
     ) : TimelineItem
 
     data class ThoughtBlock(
@@ -138,6 +140,7 @@ sealed interface TimelineItem {
         val changedFilesCount: Int = 0,
         val pendingApprovalId: String? = null,
         val pendingApprovalTitle: String? = null,
+        val batchId: String? = null,
     ) : TimelineItem {
         companion object {
             const val TARGET_REMOTE_SSH = "remote_ssh"

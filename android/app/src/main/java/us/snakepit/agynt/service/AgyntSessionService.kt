@@ -28,6 +28,7 @@ class AgyntSessionService : Service() {
             isRunning = false
             (applicationContext as? AgyntApp)?.let { app ->
                 app.isSessionActive = false
+                runCatching { app.remoteOrchestrationCoordinator.onSessionServiceTimeout() }
                 runCatching { app.onStopActiveSession?.invoke() }
             }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -98,6 +99,7 @@ class AgyntSessionService : Service() {
         isRunning = false
         (applicationContext as? AgyntApp)?.let { app ->
             app.isSessionActive = false
+            runCatching { app.remoteOrchestrationCoordinator.onSessionServiceTimeout() }
             runCatching { app.onStopActiveSession?.invoke() }
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

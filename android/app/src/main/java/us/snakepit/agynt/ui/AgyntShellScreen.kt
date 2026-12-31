@@ -560,6 +560,7 @@ private fun ChatConsoleRoute(
     val preFlightQuotaGuard by vm.preFlightQuotaGuard.collectAsState()
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
+    val orchestrationBatches by vm.orchestrationBatches.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -662,6 +663,9 @@ private fun ChatConsoleRoute(
         onResolvePermission = vm::resolvePermission,
         onResolveHandoffPermission = vm::resolveHandoffPermission,
         onFollowUpHandoff = onFollowUpHandoff,
+        orchestrationBatches = orchestrationBatches,
+        onToggleBatchAutoSynthesize = vm::setBatchAutoSynthesize,
+        onSynthesizeBatchNow = vm::synthesizeBatchNow,
         onResolveQuestion = vm::resolveQuestion,
         onResolveActionGuard = vm::resolveActionGuard,
         onStopVoiceMode = vm::stopVoiceMode,

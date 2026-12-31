@@ -188,6 +188,7 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
+import us.snakepit.agynt.data.OrchestrationBatchRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
@@ -220,6 +221,12 @@ sealed interface ChatDisplayEntry {
         override val key: String,
         val tools: List<TimelineItem.ToolCallBlock>,
     ) : ChatDisplayEntry
+
+    data class OrchestrationBatchGroup(
+        override val key: String,
+        val batchId: String,
+        val cards: List<TimelineItem.HandoffCard>,
+    ) : ChatDisplayEntry
 }
 
 private fun isCompletedReadTool(item: TimelineItem): Boolean =
@@ -228,11 +235,32 @@ private fun isCompletedReadTool(item: TimelineItem): Boolean =
         (item.kind.equals("read", ignoreCase = true) || item.title.startsWith("File "))
 
 fun groupChatTimeline(items: List<TimelineItem>): List<ChatDisplayEntry> {
+    val batchCardsById = linkedMapOf<String, MutableList<TimelineItem.HandoffCard>>()
+    for (item in items) {
+        if (item is TimelineItem.HandoffCard && !item.batchId.isNullOrBlank()) {
+            batchCardsById.getOrPut(item.batchId) { mutableListOf() }.add(item)
+        }
+    }
+    val emittedBatchIds = mutableSetOf<String>()
+
     val out = mutableListOf<ChatDisplayEntry>()
     var i = 0
     while (i < items.size) {
         val item = items[i]
-        if (isCompletedReadTool(item)) {
+        if (item is TimelineItem.HandoffCard && !item.batchId.isNullOrBlank()) {
+            val bId = item.batchId
+            if (emittedBatchIds.add(bId)) {
+                val groupedCards = batchCardsById[bId].orEmpty()
+                out.add(
+                    ChatDisplayEntry.OrchestrationBatchGroup(
+                        key = "batch_$bId",
+                        batchId = bId,
+                        cards = groupedCards,
+                    ),
+                )
+            }
+            i++
+        } else if (isCompletedReadTool(item)) {
             val run = mutableListOf<TimelineItem.ToolCallBlock>()
             while (i < items.size && isCompletedReadTool(items[i])) {
                 run.add(items[i] as TimelineItem.ToolCallBlock)
@@ -652,6 +680,9 @@ internal fun ChatConsoleScreenContent(
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveHandoffPermission: (String, String, PermissionDecision) -> Unit = { _, _, _ -> },
     onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = {},
+    orchestrationBatches: Map<String, OrchestrationBatchRecord> = emptyMap(),
+    onToggleBatchAutoSynthesize: (String, Boolean) -> Unit = { _, _ -> },
+    onSynthesizeBatchNow: (String) -> Unit = {},
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onStopVoiceMode: () -> Unit,
@@ -881,6 +912,7 @@ internal fun ChatConsoleScreenContent(
                 else -> 0
             }
             is ChatDisplayEntry.ToolGroup -> last.tools.size
+            is ChatDisplayEntry.OrchestrationBatchGroup -> last.cards.size
             null -> 0
         }
     }
@@ -1397,6 +1429,16 @@ internal fun ChatConsoleScreenContent(
                                         highlightTerms = activeHighlightTerms,
                                         forceExpanded = isActiveMatch,
                                     )
+                                    is ChatDisplayEntry.OrchestrationBatchGroup -> OrchestrationBatchCard(
+                                        batchId = entry.batchId,
+                                        cards = entry.cards,
+                                        batchRecord = orchestrationBatches[entry.batchId],
+                                        onOpenHost = onOpenConversation,
+                                        onFollowUp = onFollowUpHandoff,
+                                        onResolveApproval = onResolveHandoffPermission,
+                                        onToggleAutoSynthesize = onToggleBatchAutoSynthesize,
+                                        onSynthesizeNow = onSynthesizeBatchNow,
+                                    )
                                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
                                         is TimelineItem.UserMessage -> ChatUserBubble(
                                             messageId = item.id,
@@ -1412,7 +1454,28 @@ internal fun ChatConsoleScreenContent(
                                         is TimelineItem.AssistantMessage -> {
                                             val isItemStreaming = isStreaming && item.id == lastAssistantId
                                             val isItemSpeaking = voiceState.speakingMessageId == item.id
+                                            val synthHostsCount = item.synthesizedFromHostsCount
                                             Column(modifier = Modifier.fillMaxWidth()) {
+                                                if (synthHostsCount != null && synthHostsCount > 0) {
+                                                    val hostWord = if (synthHostsCount == 1) "host" else "hosts"
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.padding(bottom = 6.dp),
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(7.dp)
+                                                                .clip(CircleShape)
+                                                                .background(colors.signalEmerald),
+                                                        )
+                                                        Text(
+                                                            text = "Synthesized from $synthHostsCount $hostWord",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.signalEmerald,
+                                                        )
+                                                    }
+                                                }
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -3506,6 +3569,317 @@ private fun HandoffLinkCard(
                     ),
                 ) {
                     Text("Follow up")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrchestrationBatchCard(
+    batchId: String,
+    cards: List<TimelineItem.HandoffCard>,
+    batchRecord: OrchestrationBatchRecord?,
+    onOpenHost: (String) -> Unit,
+    onFollowUp: (TimelineItem.HandoffCard) -> Unit,
+    onResolveApproval: (String, String, PermissionDecision) -> Unit,
+    onToggleAutoSynthesize: (String, Boolean) -> Unit,
+    onSynthesizeNow: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val hostWord = if (cards.size == 1) "host" else "hosts"
+    val autoSynthesize = batchRecord?.autoSynthesize ?: true
+    val batchStatus = batchRecord?.status ?: OrchestrationBatchRecord.STATUS_RUNNING
+    val isSynthesizing = batchStatus == OrchestrationBatchRecord.STATUS_SYNTHESIZING
+    val isSynthesized = batchStatus == OrchestrationBatchRecord.STATUS_SYNTHESIZED ||
+        batchRecord?.synthesisTriggered == true && !isSynthesizing && !batchRecord.synthesizedMessageId.isNullOrBlank()
+    val hasCompletedAny = cards.any { it.status.lowercase(Locale.US) in setOf("completed", "error") }
+    val allTerminal = cards.isNotEmpty() && cards.all { it.status.lowercase(Locale.US) in setOf("completed", "error") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow),
+    ) {
+        // Header row: "Orchestration Batch · N hosts" + inline "Auto-synthesize" toggle
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Orchestration Batch · ${cards.size} $hostWord",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "Auto-synthesize",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkSecondary,
+                maxLines = 1,
+            )
+            Switch(
+                checked = autoSynthesize,
+                onCheckedChange = { enabled -> onToggleAutoSynthesize(batchId, enabled) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalEmerald,
+                    uncheckedThumbColor = colors.inkSecondary,
+                    uncheckedTrackColor = colors.stratumElevated,
+                    uncheckedBorderColor = colors.hairline,
+                ),
+            )
+        }
+
+        // Per-host rows
+        cards.forEach { card ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(colors.hairline),
+            )
+            val isCloud = card.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT
+            val accentColor = if (isCloud) colors.signalViolet else colors.signalEmerald
+            val accentDim = if (isCloud) colors.signalVioletDim else colors.signalEmeraldDim
+            val pathDisplay = if (isCloud && !card.workspacePath.startsWith("cloud://")) {
+                "cloud://${card.workspacePath}"
+            } else {
+                card.workspacePath
+            }
+            val statusLower = card.status.lowercase(Locale.US)
+            val statusLabel = when (statusLower) {
+                "completed" -> "Completed"
+                "needs approval" -> "Needs approval"
+                "error" -> "Error"
+                "running" -> "Running"
+                else -> "Starting"
+            }
+            val statusTextColor = when (statusLower) {
+                "completed" -> colors.signalEmerald
+                "needs approval" -> colors.signalAmber
+                "error" -> colors.signalCrimson
+                "running" -> colors.signalSky
+                else -> colors.inkSecondary
+            }
+            val statusBgColor = when (statusLower) {
+                "completed" -> colors.signalEmeraldDim.copy(alpha = 0.7f)
+                "needs approval" -> colors.signalAmberDim.copy(alpha = 0.7f)
+                "error" -> colors.signalCrimsonDim.copy(alpha = 0.7f)
+                "running" -> colors.signalSkyDim.copy(alpha = 0.7f)
+                else -> colors.stratumElevated
+            }
+            val statusBorderColor = when (statusLower) {
+                "completed" -> colors.signalEmerald.copy(alpha = 0.45f)
+                "needs approval" -> colors.signalAmber.copy(alpha = 0.45f)
+                "error" -> colors.signalCrimson.copy(alpha = 0.45f)
+                "running" -> colors.signalSky.copy(alpha = 0.45f)
+                else -> colors.hairline
+            }
+            val detailText = when {
+                statusLower == "error" && !card.errorMessage.isNullOrBlank() -> card.errorMessage
+                !card.outcomeSummary.isNullOrBlank() -> {
+                    if (card.changedFilesCount > 0) {
+                        val fileWord = if (card.changedFilesCount == 1) "file" else "files"
+                        "${card.outcomeSummary} · ${card.changedFilesCount} $fileWord changed"
+                    } else {
+                        card.outcomeSummary
+                    }
+                }
+                else -> card.promptPreview
+            }
+            val showInlineApproval = statusLower == "needs approval" && !card.pendingApprovalId.isNullOrBlank()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenHost(card.targetConversationId) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(AgyntShapes.compactRow)
+                            .background(accentDim.copy(alpha = 0.65f))
+                            .border(1.dp, accentColor.copy(alpha = 0.35f), AgyntShapes.compactRow),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (isCloud) Icons.Rounded.CloudQueue else Icons.Rounded.Terminal,
+                            contentDescription = if (isCloud) "Cloud Agent" else "SSH Host",
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = card.hostLabel,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(statusBgColor)
+                                    .border(1.dp, statusBorderColor, AgyntShapes.pill)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = statusTextColor,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        if (pathDisplay.isNotBlank()) {
+                            Text(
+                                text = pathDisplay,
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (detailText.isNotBlank()) {
+                            Text(
+                                text = detailText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (statusLower == "error") colors.signalCrimson else colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                val pendingReqId = card.pendingApprovalId
+                if (showInlineApproval && !pendingReqId.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = { onResolveApproval(card.targetConversationId, pendingReqId, PermissionDecision.ALLOW_ONCE) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalAmber,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text("Approve", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { onResolveApproval(card.targetConversationId, pendingReqId, PermissionDecision.DENY) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            border = BorderStroke(1.dp, colors.hairline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.stratumElevated,
+                                contentColor = colors.inkPrimary,
+                            ),
+                        ) {
+                            Text("Deny", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer actions
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(colors.hairline),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (cards.isNotEmpty()) {
+                TextButton(
+                    onClick = { onOpenHost(cards.first().targetConversationId) },
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(
+                        text = "Inspect hosts",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkPrimary,
+                    )
+                }
+            }
+            if (isSynthesizing) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.signalEmerald,
+                        trackColor = colors.signalEmeraldDim,
+                    )
+                    Text(
+                        text = "Synthesizing…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalEmerald,
+                    )
+                }
+            } else if (!isSynthesized) {
+                TextButton(
+                    onClick = { onSynthesizeNow(batchId) },
+                    enabled = hasCompletedAny || !allTerminal,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(
+                        text = "Synthesize now",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalEmerald,
+                    )
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            if (cards.isNotEmpty()) {
+                TextButton(
+                    onClick = { onFollowUp(cards.last()) },
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(
+                        text = "Run follow-up",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
                 }
             }
         }

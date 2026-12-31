@@ -55,6 +55,7 @@ import us.snakepit.agynt.data.ExportOptions
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
+import us.snakepit.agynt.data.OrchestrationBatchRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
@@ -78,6 +79,8 @@ import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
+import us.snakepit.agynt.orchestration.RemoteOrchestrationUiBridge
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -260,7 +263,135 @@ class AgyntViewModel internal constructor(
     private var localController: AcpSessionController = createLocalController(localTransport)
     private var localStateObserverJob: Job? = null
 
-    private val remoteSessionPool = RemoteSessionPool(maxHandles = RemoteSessionPool.DEFAULT_MAX_HANDLES)
+    private val orchestrationCoordinator: RemoteOrchestrationCoordinator = app.remoteOrchestrationCoordinator
+    private val remoteSessionPool: RemoteSessionPool
+        get() = orchestrationCoordinator.pool
+    val orchestrationBatches: StateFlow<Map<String, OrchestrationBatchRecord>> = orchestrationCoordinator.batchesById
+
+    private val orchestrationUiBridge = object : RemoteOrchestrationUiBridge {
+        override val activeConversationId: String?
+            get() = _activeConversationId.value
+        override val activeConversationMode: String
+            get() = _activeConversationMode.value
+        override val activeAttachMode: RemoteAttachMode
+            get() = _activeAttachMode.value
+        override val activeAgyVersion: String
+            get() = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
+        override val projectMemorySelectedFiles: Set<String>
+            get() = this@AgyntViewModel.projectMemorySelectedFiles.value
+        override val isReconnecting: Boolean
+            get() = _isReconnecting.value
+
+        override fun isParentConversationStreaming(parentConversationId: String): Boolean {
+            if (_activeConversationId.value != parentConversationId ||
+                _activeConversationMode.value != ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                return false
+            }
+            val st = localController.state.value.status
+            return st == "streaming" || st == "connecting" || st == "awaiting_approval"
+        }
+
+        override fun onChildSessionStateChanged(conversationId: String, mode: String, state: SessionUiState) {
+            if (_activeConversationMode.value == mode && _activeConversationId.value == conversationId) {
+                _sessionState.value = state
+            }
+        }
+
+        override fun onChildWorkspaceResolved(conversationId: String, resolvedWorkspace: String) {
+            if (_activeConversationId.value == conversationId) {
+                _activeWorkspacePath.value = resolvedWorkspace
+                savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedWorkspace
+            }
+        }
+
+        override fun onParentTimelineAppend(parentConversationId: String, item: TimelineItem) {
+            if (_activeConversationId.value == parentConversationId &&
+                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                localController.appendExternalItem(item)
+            }
+        }
+
+        override fun onParentHandoffCardUpdated(
+            parentConversationId: String,
+            targetConversationId: String,
+            transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
+        ) {
+            if (_activeConversationId.value == parentConversationId &&
+                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                localController.updateHandoffCard(targetConversationId, transform)
+            }
+        }
+
+        override fun onScheduleRemoteReconnect(conversationId: String) {
+            scheduleRemoteReconnect()
+        }
+
+        override fun onRefreshConversationsAndInbox() {
+            viewModelScope.launch(ioDispatcher) {
+                refreshAllData()
+                routinePushCoordinator.refreshRoutineDataSync()
+            }
+        }
+
+        override fun onRunningCloudConversationChanged(conversationId: String?) {
+            _runningCloudConversationId.value = conversationId
+        }
+
+        override suspend fun tryRunInteractiveSynthesis(
+            parentConversationId: String,
+            batch: OrchestrationBatchRecord,
+            synthesisPrompt: String,
+        ): String? {
+            if (_activeConversationId.value != parentConversationId ||
+                _activeConversationMode.value != ConversationRecord.MODE_ASSISTANT_LOCAL
+            ) {
+                return null
+            }
+            if (isLocalSessionBusy()) return null
+            val record = withContext(ioDispatcher) { conversationStore.getConversation(parentConversationId) }
+            val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record?.agentId ?: activePersonaSlug.value)
+            val ctrl = ensureLocalControllerForPersona(resolvedSlug)
+            val existingSessionId = record?.acpSessionId
+            val targetSid = existingSessionId ?: ctrl.state.value.sessionId
+            val currentSid = ctrl.state.value.sessionId
+            val sid = if (
+                ctrl.state.value.transportState is TransportState.Connected &&
+                !currentSid.isNullOrBlank() &&
+                (targetSid == null || targetSid == currentSid)
+            ) {
+                currentSid
+            } else {
+                ctrl.attachOrResume(
+                    acpSessionId = targetSid,
+                    cwd = AgyCliContract.GUEST_WORKSPACE,
+                )
+            }
+            withContext(ioDispatcher) {
+                conversationStore.getConversation(parentConversationId)?.let { existing ->
+                    if (existing.acpSessionId != sid || existing.agentId != resolvedSlug) {
+                        conversationStore.upsertConversation(
+                            existing.copy(
+                                acpSessionId = sid,
+                                agentId = resolvedSlug,
+                                updatedAt = ConversationStore.nowIso(),
+                            ),
+                        )
+                    }
+                }
+            }
+            ctrl.sendPrompt(
+                text = "",
+                wirePromptText = synthesisPrompt,
+                appendUserMessage = false,
+            )
+            val taggedId = ctrl.tagLatestAssistantMessageAsSynthesis(batch.batchId, batch.tasks.size)
+            persistActiveConversation(parentConversationId, ctrl.state.value)
+            return taggedId
+        }
+    }
     private var lastSpokenMessageId: String? = null
     private var wasStreamingForVoice: Boolean = false
     private var wasTurnActiveForQuota: Boolean = false
@@ -760,18 +891,13 @@ class AgyntViewModel internal constructor(
     internal fun remoteSessionPoolForTesting(): RemoteSessionPool = remoteSessionPool
 
     init {
-        app.remoteTaskDispatcher = { hostId, workspacePath, projectId, prompt, background ->
-            handleMcpRemoteDispatch(hostId, workspacePath, projectId, prompt, background)
+        if (remoteTransportFactory != null) {
+            orchestrationCoordinator.remoteTransportFactory = remoteTransportFactory
         }
-        app.remoteTasksLister = { limit, parentConversationId ->
-            handleMcpRemoteTasksList(limit, parentConversationId)
+        if (cloudTransportFactory != null) {
+            orchestrationCoordinator.cloudTransportFactory = cloudTransportFactory
         }
-        app.remoteTaskStatusProvider = { conversationId ->
-            handleMcpRemoteTaskStatus(conversationId)
-        }
-        app.remoteTaskFollowupDispatcher = { conversationId, prompt, background ->
-            handleMcpRemoteTaskFollowup(conversationId, prompt, background)
-        }
+        orchestrationCoordinator.attachUiBridge(orchestrationUiBridge)
         app.onInboxChanged = {
             viewModelScope.launch(ioDispatcher) {
                 routinePushCoordinator.refreshRoutineDataSync()
@@ -1471,11 +1597,21 @@ class AgyntViewModel internal constructor(
     private fun observeLocalController(ctrl: AcpSessionController) {
         localStateObserverJob?.cancel()
         localStateObserverJob = viewModelScope.launch {
+            var wasStreaming = false
             ctrl.state.collect { st ->
                 if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
                     _sessionState.value = st
                 }
                 _runtimeAwake.value = st.transportState is TransportState.Connected
+                val nowStreaming = st.status == "streaming" || st.status == "connecting" || st.status == "awaiting_approval"
+                if (wasStreaming && !nowStreaming) {
+                    if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+                        _activeConversationId.value?.let { parentId ->
+                            orchestrationCoordinator.onParentTurnEnded(parentId)
+                        }
+                    }
+                }
+                wasStreaming = nowStreaming
             }
         }
     }
@@ -1634,857 +1770,44 @@ class AgyntViewModel internal constructor(
         projectId: String?,
         prompt: String,
         background: Boolean,
-    ): String {
-        val cleanProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() }
-        val pinnedProject = cleanProjectId?.let {
-            remoteHostStore.getProject(it) ?: throw IllegalArgumentException("Unknown project_id: $it")
-        }
-        val isCloudTarget = pinnedProject?.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
-        val parentConvId = _activeConversationId.value
-        val now = ConversationStore.nowIso()
+    ): String = orchestrationCoordinator.dispatchRemoteTask(
+        hostId = hostId,
+        workspacePath = workspacePath,
+        projectId = projectId,
+        prompt = prompt,
+        background = background,
+    )
 
-        if (isCloudTarget) {
-            val newConvId = "cconv_${UUID.randomUUID().toString().take(12)}"
-            val cleanProjectName = pinnedProject.workspacePath.trim().takeIf { it.isNotEmpty() && it != "default" }
-            val displayPath = "cloud://${cleanProjectName ?: "default"}"
-            val title = pinnedProject.label.ifBlank { cleanProjectName ?: "Cloud Agent" }
+    internal fun handleMcpRemoteTasksList(limit: Int, parentConversationId: String?): String =
+        orchestrationCoordinator.listRemoteTasks(limit, parentConversationId)
 
-            conversationStore.upsertConversation(
-                ConversationRecord(
-                    conversationId = newConvId,
-                    mode = ConversationRecord.MODE_PROJECT_CLOUD,
-                    hostId = null,
-                    projectId = pinnedProject.projectId,
-                    workspacePath = cleanProjectName ?: "default",
-                    title = title,
-                    preview = prompt.take(120),
-                    status = "connecting",
-                    parentConversationId = parentConvId,
-                    updatedAt = now,
-                    createdAt = now,
-                ),
-            )
-            val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
-            val handoffWirePrompt = if (preferences.cloudShareMemoryByDefault.value) {
-                val brief = runCatching {
-                    workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value)
-                }.getOrNull()
-                ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                    rawPrompt = prompt,
-                    brief = brief,
-                    isFirstTurn = true,
-                    sharingEnabled = true,
-                )
-            } else {
-                prompt
-            }
-
-            if (parentConvId != null && _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
-                val card = TimelineItem.HandoffCard(
-                    id = "ho_${UUID.randomUUID().toString().take(8)}",
-                    targetConversationId = newConvId,
-                    hostLabel = title,
-                    workspacePath = displayPath,
-                    promptPreview = prompt.take(160),
-                    status = "starting",
-                    targetType = TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT,
-                )
-                localController.appendExternalItem(card)
-                conversationStore.appendMessage(parentConvId, card)
-            }
-
-            val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
-            val ctrl = ensureCloudController(
-                conversationId = newConvId,
-                projectName = cleanProjectName,
-                agyVersion = agyVer,
-                cachedSid = null,
-                projectId = pinnedProject.projectId,
-                targetLabel = title,
-            )
-            val execJob = viewModelScope.launch {
-                withContext(ioDispatcher) { refreshAllData() }
-                try {
-                    val sid = ctrl.attachOrResume(null, cleanProjectName ?: "default")
-                    withContext(ioDispatcher) {
-                        conversationStore.getConversation(newConvId)?.let { existing ->
-                            conversationStore.upsertConversation(
-                                existing.copy(
-                                    acpSessionId = sid,
-                                    updatedAt = ConversationStore.nowIso(),
-                                ),
-                            )
-                        }
-                    }
-                    ctrl.sendPrompt(text = prompt, wirePromptText = handoffWirePrompt)
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    val errMsg = t.message ?: "Cloud Agent dispatch failed."
-                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
-                    if (ctrl.state.value.items.none { it is TimelineItem.UserMessage }) {
-                        ctrl.appendExternalItem(userMsg)
-                    }
-                    ctrl.appendExternalItem(errItem)
-                    val errState = ctrl.state.value.copy(status = "error", errorMessage = errMsg)
-                    persistCloudBackgroundSnapshot(newConvId, cleanProjectName, errState)
-                    notifyParentOfChildTransition(
-                        childConversationId = newConvId,
-                        targetLabel = title,
-                        targetType = TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT,
-                        status = "error",
-                        state = errState,
-                    )
-                }
-            }
-            remoteSessionPool.get(newConvId)?.executionJob = execJob
-            return "Dispatched task to Cloud Agent $title ($displayPath) as conversation $newConvId. A live handoff card has been added to chat."
-        }
-
-        val resolvedHostId = pinnedProject?.hostId
-            ?: hostId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw IllegalArgumentException("Provide either project_id or host_id with workspace_path.")
-        val host = remoteHostStore.getHost(resolvedHostId)
-            ?: throw IllegalArgumentException("Unknown remote host: $resolvedHostId")
-        val resolvedWorkspace = workspacePath?.trim()?.takeIf { it.isNotEmpty() }
-            ?: pinnedProject?.workspacePath?.takeIf { it.isNotBlank() }
-            ?: host.defaultWorkspace
-        val newConvId = "pconv_${UUID.randomUUID().toString().take(12)}"
-        val folderName = resolvedWorkspace.trimEnd('/').substringAfterLast('/').ifEmpty { host.label }
-
-        conversationStore.upsertConversation(
-            ConversationRecord(
-                conversationId = newConvId,
-                mode = ConversationRecord.MODE_PROJECT_SSH,
-                hostId = host.hostId,
-                projectId = pinnedProject?.projectId,
-                workspacePath = resolvedWorkspace,
-                title = folderName,
-                preview = prompt.take(120),
-                status = "connecting",
-                parentConversationId = parentConvId,
-                updatedAt = now,
-                createdAt = now,
-            ),
-        )
-        val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
-        val handoffWirePrompt = if (host.shareMemoryByDefault) {
-            val brief = runCatching {
-                workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value)
-            }.getOrNull()
-            ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                rawPrompt = prompt,
-                brief = brief,
-                isFirstTurn = true,
-                sharingEnabled = true,
-            )
-        } else {
-            prompt
-        }
-        if (background) {
-            conversationStore.replaceMessages(newConvId, listOf(userMsg))
-        }
-
-        if (parentConvId != null && _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
-            val card = TimelineItem.HandoffCard(
-                id = "ho_${UUID.randomUUID().toString().take(8)}",
-                targetConversationId = newConvId,
-                hostLabel = host.label,
-                workspacePath = resolvedWorkspace,
-                promptPreview = prompt.take(160),
-                status = if (background) "running (detached)" else "starting",
-                targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-            )
-            localController.appendExternalItem(card)
-            conversationStore.appendMessage(parentConvId, card)
-        }
-
-        if (background) {
-            launchDetachedRemoteTurn(
-                conversationId = newConvId,
-                host = host,
-                workspacePath = resolvedWorkspace,
-                existingSid = null,
-                priorItems = emptyList(),
-                prompt = prompt,
-                wirePrompt = handoffWirePrompt,
-                isFollowup = false,
-            )
-        } else {
-            val execJob = viewModelScope.launch {
-                withContext(ioDispatcher) { refreshAllData() }
-                val auth = hostProjectsCoordinator.loadAuthForHost(host)
-                if (auth == null) {
-                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
-                    val errItems = listOf(userMsg, errItem)
-                    withContext(ioDispatcher) {
-                        conversationStore.replaceMessages(newConvId, errItems)
-                        conversationStore.getConversation(newConvId)?.let { existing ->
-                            conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                        }
-                        refreshAllData()
-                    }
-                    if (_activeConversationId.value == newConvId) {
-                        _sessionState.value = _sessionState.value.copy(items = errItems, status = "error", errorMessage = errItem.message)
-                    }
-                    notifyParentOfChildTransition(
-                        childConversationId = newConvId,
-                        targetLabel = host.label,
-                        targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                        status = "error",
-                        state = SessionUiState(items = errItems, status = "error", errorMessage = errItem.message),
-                    )
-                    return@launch
-                }
-
-                var ctrl: AcpSessionController? = null
-                try {
-                    ctrl = ensureRemoteController(
-                        conversationId = newConvId,
-                        host = host,
-                        auth = auth,
-                        workspace = resolvedWorkspace,
-                        cachedSid = null,
-                        cancelHandoffJob = false,
-                    )
-                    ctrl.initialize()
-                    val transport = remoteSessionPool.get(newConvId)?.transport
-                    val resolvedCwd = (transport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: resolvedWorkspace
-                    remoteSessionPool.get(newConvId)?.workspacePath = resolvedCwd
-                    val sid = ctrl.attachOrResume(null, resolvedCwd)
-                    withContext(ioDispatcher) {
-                        conversationStore.getConversation(newConvId)?.let { existing ->
-                            conversationStore.upsertConversation(
-                                existing.copy(
-                                    acpSessionId = sid,
-                                    workspacePath = resolvedCwd,
-                                    updatedAt = ConversationStore.nowIso(),
-                                ),
-                            )
-                        }
-                    }
-                    if (_activeConversationId.value == newConvId) {
-                        _activeWorkspacePath.value = resolvedCwd
-                        savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
-                    }
-                    ctrl.sendPrompt(text = prompt, wirePromptText = handoffWirePrompt)
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    val errMsg = t.message ?: "Remote dispatch failed."
-                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
-                    val errState = if (ctrl != null) {
-                        if (ctrl.state.value.items.none { it is TimelineItem.UserMessage }) {
-                            ctrl.appendExternalItem(userMsg)
-                        }
-                        ctrl.appendExternalItem(errItem)
-                        ctrl.state.value.copy(status = "error", errorMessage = errMsg).also {
-                            persistRemoteBackgroundSnapshot(newConvId, host.hostId, resolvedWorkspace, it)
-                        }
-                    } else {
-                        val errItems = listOf(userMsg, errItem)
-                        withContext(ioDispatcher) {
-                            conversationStore.replaceMessages(newConvId, errItems)
-                            conversationStore.getConversation(newConvId)?.let { existing ->
-                                conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                            }
-                            refreshAllData()
-                        }
-                        if (_activeConversationId.value == newConvId) {
-                            _sessionState.value = _sessionState.value.copy(items = errItems, status = "error", errorMessage = errMsg)
-                        }
-                        SessionUiState(items = errItems, status = "error", errorMessage = errMsg)
-                    }
-                    notifyParentOfChildTransition(
-                        childConversationId = newConvId,
-                        targetLabel = host.label,
-                        targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                        status = "error",
-                        state = errState,
-                    )
-                }
-            }
-            val handle = remoteSessionPool.get(newConvId)
-            if (handle != null) {
-                handle.executionJob = execJob
-            } else {
-                val placeholder = RemoteSessionHandle(
-                    conversationId = newConvId,
-                    mode = ConversationRecord.MODE_PROJECT_SSH,
-                    hostId = host.hostId,
-                    projectId = pinnedProject?.projectId,
-                    targetLabel = host.label,
-                    workspacePath = resolvedWorkspace,
-                    executionJob = execJob,
-                )
-                val evicted = remoteSessionPool.put(placeholder, protectedConversationId = _activeConversationId.value)
-                teardownRemoteHandles(evicted)
-            }
-        }
-        return "Dispatched task to ${host.label} ($resolvedWorkspace) as conversation $newConvId. A live handoff card has been added to chat."
-    }
-
-    internal fun handleMcpRemoteTasksList(limit: Int, parentConversationId: String?): String {
-        val all = conversationStore.listConversations(null)
-            .filter {
-                it.mode == ConversationRecord.MODE_PROJECT_SSH || it.mode == ConversationRecord.MODE_PROJECT_CLOUD
-            }
-            .filter { parentConversationId == null || it.parentConversationId == parentConversationId }
-            .take(limit.coerceIn(1, 50))
-        if (all.isEmpty()) {
-            return if (parentConversationId != null) {
-                "No remote tasks found for parent conversation $parentConversationId."
-            } else {
-                "No remote tasks found."
-            }
-        }
-        return all.joinToString("\n\n") { rec ->
-            val liveHandle = remoteSessionPool.get(rec.conversationId)
-            val liveState = liveHandle?.controller?.state?.value
-            val status = liveState?.status ?: if (liveHandle?.executionJob?.isActive == true) "streaming" else rec.status
-            val targetType = if (rec.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-                PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
-            } else {
-                PinnedProjectRecord.TARGET_REMOTE_SSH
-            }
-            buildString {
-                appendLine("conversation_id: ${rec.conversationId}")
-                appendLine("target_type: $targetType")
-                appendLine("title: ${rec.title}")
-                rec.hostId?.let { appendLine("host_id: $it") }
-                rec.projectId?.let { appendLine("project_id: $it") }
-                appendLine("workspace_path: ${rec.workspacePath}")
-                appendLine("status: $status")
-                rec.parentConversationId?.let { appendLine("parent_conversation_id: $it") }
-                liveState?.pendingPermission?.let { perm ->
-                    appendLine("pending_approval: ${perm.title} (request_id=${perm.requestId})")
-                }
-                if (rec.preview.isNotBlank()) appendLine("preview: ${rec.preview}")
-                appendLine("updated_at: ${rec.updatedAt}")
-            }.trimEnd()
-        }
-    }
-
-    internal fun handleMcpRemoteTaskStatus(conversationId: String): String {
-        val rec = conversationStore.getConversation(conversationId)
-            ?: throw IllegalArgumentException("Unknown remote conversation_id: $conversationId")
-        val liveHandle = remoteSessionPool.get(conversationId)
-        val liveState = liveHandle?.controller?.state?.value
-        val items = liveState?.items?.takeIf { it.isNotEmpty() } ?: conversationStore.loadMessages(conversationId)
-        val status = when {
-            liveState != null -> liveState.status
-            liveHandle?.executionJob?.isActive == true -> "streaming"
-            else -> rec.status
-        }
-        val targetType = if (rec.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-            PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
-        } else {
-            PinnedProjectRecord.TARGET_REMOTE_SSH
-        }
-        val changedFiles = RemoteOutcomeExtractor.extractChangedFiles(items)
-        val latestReply = RemoteOutcomeExtractor.extractLatestReply(items, maxChars = 1800)
-        val errorText = liveState?.let { RemoteOutcomeExtractor.extractLatestError(it) }
-            ?: (items.lastOrNull { it is TimelineItem.SystemNotice && it.isError } as? TimelineItem.SystemNotice)?.message
-        return buildString {
-            appendLine("conversation_id: ${rec.conversationId}")
-            appendLine("target_type: $targetType")
-            appendLine("title: ${rec.title}")
-            rec.hostId?.let { appendLine("host_id: $it") }
-            rec.projectId?.let { appendLine("project_id: $it") }
-            appendLine("workspace_path: ${rec.workspacePath}")
-            appendLine("status: $status")
-            rec.parentConversationId?.let { appendLine("parent_conversation_id: $it") }
-            liveState?.pendingPermission?.let { perm ->
-                appendLine("pending_approval_id: ${perm.requestId}")
-                appendLine("pending_approval_title: ${perm.title}")
-                appendLine("pending_approval_kind: ${perm.kind}")
-            }
-            liveState?.pendingQuestion?.let { q ->
-                appendLine("pending_question: ${q.message}")
-            }
-            appendLine("changed_files_count: ${changedFiles.size}")
-            if (changedFiles.isNotEmpty()) {
-                appendLine("changed_files: ${changedFiles.take(15).joinToString(", ")}")
-            }
-            if (!errorText.isNullOrBlank()) {
-                appendLine("error: $errorText")
-            }
-            if (!latestReply.isNullOrBlank()) {
-                appendLine("latest_reply:")
-                appendLine(latestReply)
-            }
-        }.trimEnd()
-    }
+    internal fun handleMcpRemoteTaskStatus(conversationId: String): String =
+        orchestrationCoordinator.getRemoteTaskStatus(conversationId)
 
     internal fun handleMcpRemoteTaskFollowup(
         conversationId: String,
         prompt: String,
         background: Boolean = false,
-    ): String {
-        val rec = conversationStore.getConversation(conversationId)
-            ?: throw IllegalArgumentException("Unknown remote conversation_id: $conversationId")
-        if (rec.mode != ConversationRecord.MODE_PROJECT_SSH && rec.mode != ConversationRecord.MODE_PROJECT_CLOUD) {
-            throw IllegalArgumentException("Conversation $conversationId is not a remote Project Mode conversation.")
-        }
-        val cleanPrompt = prompt.trim().ifEmpty {
-            throw IllegalArgumentException("Follow-up prompt cannot be empty.")
-        }
-
-        val targetType = if (rec.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-            TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT
-        } else {
-            TimelineItem.HandoffCard.TARGET_REMOTE_SSH
-        }
-        val nextCardStatus = if (background && rec.mode == ConversationRecord.MODE_PROJECT_SSH) "running (detached)" else "running"
-        updateParentHandoffCard(rec.parentConversationId, conversationId) { card ->
-            card.copy(
-                status = nextCardStatus,
-                errorMessage = null,
-                pendingApprovalId = null,
-                pendingApprovalTitle = null,
-            )
-        }
-        remoteSessionPool.get(conversationId)?.apply {
-            lastTerminalNotificationKey = null
-            lastApprovalNotificationId = null
-        }
-
-        if (rec.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-            val cleanProjectName = rec.workspacePath.takeUnless { it == "default" || it.isBlank() }
-            val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
-            val ctrl = ensureCloudController(
-                conversationId = conversationId,
-                projectName = cleanProjectName,
-                agyVersion = agyVer,
-                cachedSid = rec.acpSessionId,
-                projectId = rec.projectId,
-                targetLabel = rec.title,
-            )
-            val execJob = viewModelScope.launch {
-                try {
-                    val currentSid = ctrl.state.value.sessionId
-                    val targetSid = rec.acpSessionId ?: currentSid
-                    val sid = if (
-                        ctrl.state.value.transportState is TransportState.Connected &&
-                        !currentSid.isNullOrBlank() &&
-                        (targetSid == null || targetSid == currentSid)
-                    ) {
-                        currentSid
-                    } else {
-                        ctrl.attachOrResume(targetSid, cleanProjectName ?: "default")
-                    }
-                    withContext(ioDispatcher) {
-                        conversationStore.getConversation(conversationId)?.let { existing ->
-                            if (existing.acpSessionId != sid) {
-                                conversationStore.upsertConversation(existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()))
-                            }
-                        }
-                    }
-                    ctrl.sendPrompt(text = cleanPrompt, wirePromptText = cleanPrompt)
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    val errMsg = t.message ?: "Cloud Agent follow-up failed."
-                    val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
-                    ctrl.appendExternalItem(errItem)
-                    val errState = ctrl.state.value.copy(status = "error", errorMessage = errMsg)
-                    persistCloudBackgroundSnapshot(conversationId, rec.workspacePath, errState)
-                    notifyParentOfChildTransition(
-                        childConversationId = conversationId,
-                        targetLabel = rec.title,
-                        targetType = targetType,
-                        status = "error",
-                        state = errState,
-                    )
-                }
-            }
-            remoteSessionPool.get(conversationId)?.executionJob = execJob
-            return "Sent follow-up to Cloud Agent conversation $conversationId."
-        }
-
-        val hostId = rec.hostId ?: throw IllegalArgumentException("SSH conversation $conversationId is missing host_id.")
-        val host = remoteHostStore.getHost(hostId)
-            ?: throw IllegalArgumentException("Unknown remote host: $hostId")
-        val priorItems = remoteSessionPool.get(conversationId)?.controller?.state?.value?.items
-            ?.takeIf { it.isNotEmpty() }
-            ?: conversationStore.loadMessages(conversationId)
-
-        if (background) {
-            launchDetachedRemoteTurn(
-                conversationId = conversationId,
-                host = host,
-                workspacePath = rec.workspacePath,
-                existingSid = rec.acpSessionId,
-                priorItems = priorItems,
-                prompt = cleanPrompt,
-                wirePrompt = cleanPrompt,
-                isFollowup = true,
-            )
-            return "Sent detached follow-up to ${host.label} conversation $conversationId."
-        }
-
-        val execJob = viewModelScope.launch {
-            val auth = hostProjectsCoordinator.loadAuthForHost(host)
-            if (auth == null) {
-                val errMsg = "SSH key not found in vault."
-                val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
-                val updatedItems = priorItems + errItem
-                withContext(ioDispatcher) {
-                    conversationStore.replaceMessages(conversationId, updatedItems)
-                    conversationStore.getConversation(conversationId)?.let { existing ->
-                        conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                    }
-                    refreshAllData()
-                }
-                notifyParentOfChildTransition(
-                    childConversationId = conversationId,
-                    targetLabel = host.label,
-                    targetType = targetType,
-                    status = "error",
-                    state = SessionUiState(items = updatedItems, status = "error", errorMessage = errMsg),
-                )
-                return@launch
-            }
-            var ctrl: AcpSessionController? = null
-            try {
-                ctrl = ensureRemoteController(
-                    conversationId = conversationId,
-                    host = host,
-                    auth = auth,
-                    workspace = rec.workspacePath,
-                    cachedSid = rec.acpSessionId,
-                    cancelHandoffJob = false,
-                )
-                if (ctrl.state.value.items.isEmpty() && priorItems.isNotEmpty()) {
-                    ctrl.restoreCachedView(rec.acpSessionId, rec.title, priorItems)
-                }
-                if (ctrl.state.value.transportState !is TransportState.Connected) {
-                    ctrl.initialize()
-                }
-                val transport = remoteSessionPool.get(conversationId)?.transport
-                val resolvedCwd = (transport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: rec.workspacePath
-                val targetSid = rec.acpSessionId ?: ctrl.state.value.sessionId
-                val currentSid = ctrl.state.value.sessionId
-                val sid = if (
-                    ctrl.state.value.transportState is TransportState.Connected &&
-                    !currentSid.isNullOrBlank() &&
-                    (targetSid == null || targetSid == currentSid)
-                ) {
-                    currentSid
-                } else {
-                    ctrl.attachOrResume(targetSid, resolvedCwd)
-                }
-                withContext(ioDispatcher) {
-                    conversationStore.getConversation(conversationId)?.let { existing ->
-                        if (existing.acpSessionId != sid || existing.workspacePath != resolvedCwd) {
-                            conversationStore.upsertConversation(
-                                existing.copy(acpSessionId = sid, workspacePath = resolvedCwd, updatedAt = ConversationStore.nowIso()),
-                            )
-                        }
-                    }
-                }
-                ctrl.sendPrompt(text = cleanPrompt, wirePromptText = cleanPrompt)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                val errMsg = t.message ?: "Remote follow-up failed."
-                val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", errMsg, isError = true)
-                val errState = if (ctrl != null) {
-                    ctrl.appendExternalItem(errItem)
-                    ctrl.state.value.copy(status = "error", errorMessage = errMsg).also {
-                        persistRemoteBackgroundSnapshot(conversationId, host.hostId, rec.workspacePath, it)
-                    }
-                } else {
-                    SessionUiState(items = priorItems + errItem, status = "error", errorMessage = errMsg)
-                }
-                notifyParentOfChildTransition(
-                    childConversationId = conversationId,
-                    targetLabel = host.label,
-                    targetType = targetType,
-                    status = "error",
-                    state = errState,
-                )
-            }
-        }
-        remoteSessionPool.get(conversationId)?.executionJob = execJob
-        return "Sent follow-up to ${host.label} conversation $conversationId."
-    }
+    ): String = orchestrationCoordinator.sendRemoteTaskFollowup(
+        conversationId = conversationId,
+        prompt = prompt,
+        background = background,
+    )
 
     fun resolveHandoffPermission(
         targetConversationId: String,
         requestId: String,
         decision: PermissionDecision,
     ) {
-        val handle = remoteSessionPool.get(targetConversationId)
-        val ctrl = handle?.controller ?: return
-        ctrl.resolvePermission(requestId, decision)
-        val parentId = _activeConversationId.value
-        val nextStatus = if (decision == PermissionDecision.DENY) "running" else "running"
-        updateParentHandoffCard(parentId, targetConversationId) { card ->
-            card.copy(
-                status = nextStatus,
-                pendingApprovalId = null,
-                pendingApprovalTitle = null,
-            )
-        }
+        orchestrationCoordinator.resolveHandoffPermission(targetConversationId, requestId, decision)
     }
 
-    private fun launchDetachedRemoteTurn(
-        conversationId: String,
-        host: RemoteHostRecord,
-        workspacePath: String,
-        existingSid: String?,
-        priorItems: List<TimelineItem>,
-        prompt: String,
-        wirePrompt: String,
-        isFollowup: Boolean,
-    ) {
-        val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
-        val baseItems = if (isFollowup) priorItems + userMsg else listOf(userMsg)
-        val execJob = viewModelScope.launch(ioDispatcher) {
-            if (isFollowup) {
-                conversationStore.replaceMessages(conversationId, baseItems)
-            }
-            refreshAllData()
-            val auth = hostProjectsCoordinator.loadAuthForHost(host)
-            if (auth == null) {
-                val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
-                val errItems = baseItems + errItem
-                conversationStore.replaceMessages(conversationId, errItems)
-                conversationStore.getConversation(conversationId)?.let { existing ->
-                    conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                }
-                if (_activeConversationId.value == conversationId) {
-                    _sessionState.value = _sessionState.value.copy(items = errItems, status = "error", errorMessage = errItem.message)
-                }
-                notifyParentOfChildTransition(
-                    childConversationId = conversationId,
-                    targetLabel = host.label,
-                    targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                    status = "error",
-                    state = SessionUiState(items = errItems, status = "error", errorMessage = errItem.message),
-                )
-                refreshAllData()
-                return@launch
-            }
-
-            var outText = ""
-            var convSid: String? = existingSid
-            val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
-            val outcome = runCatching {
-                sshClient.runDetachedServerTurn(
-                    host = host,
-                    auth = auth,
-                    workspacePath = workspacePath,
-                    acpSessionId = existingSid,
-                    prompt = wirePrompt,
-                    onTextDelta = { chunk ->
-                        outText += chunk
-                        if (_activeConversationId.value == conversationId) {
-                            _sessionState.value = _sessionState.value.copy(
-                                sessionId = convSid,
-                                items = baseItems + TimelineItem.AssistantMessage(assistantId, outText),
-                                status = "streaming",
-                            )
-                        }
-                    },
-                    onSessionId = { convSid = it },
-                )
-            }
-            val finalItems = baseItems.toMutableList()
-            if (outText.isNotBlank()) finalItems.add(TimelineItem.AssistantMessage(assistantId, outText))
-            var finalStatus = "idle"
-            var errMsg: String? = null
-            outcome.onSuccess { res ->
-                if (res.exitCode != 0 && outText.isBlank()) {
-                    finalStatus = "error"
-                    val detachedError = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }
-                    errMsg = detachedError
-                    finalItems.add(
-                        TimelineItem.SystemNotice(
-                            "err_${UUID.randomUUID().toString().take(6)}",
-                            detachedError,
-                            isError = true,
-                        ),
-                    )
-                }
-            }.onFailure { t ->
-                if (t is CancellationException) throw t
-                finalStatus = "error"
-                val failureMsg = t.message ?: "Detached SSH error"
-                errMsg = failureMsg
-                finalItems.add(
-                    TimelineItem.SystemNotice(
-                        "err_${UUID.randomUUID().toString().take(6)}",
-                        failureMsg,
-                        isError = true,
-                    ),
-                )
-            }
-            conversationStore.replaceMessages(conversationId, finalItems)
-            conversationStore.getConversation(conversationId)?.let { existing ->
-                conversationStore.upsertConversation(
-                    existing.copy(
-                        acpSessionId = convSid ?: existing.acpSessionId,
-                        preview = outText.take(120).ifBlank { existing.preview },
-                        status = finalStatus,
-                        updatedAt = ConversationStore.nowIso(),
-                    ),
-                )
-            }
-            if (_activeConversationId.value == conversationId) {
-                _sessionState.value = _sessionState.value.copy(
-                    sessionId = convSid,
-                    items = finalItems,
-                    status = finalStatus,
-                    errorMessage = errMsg,
-                )
-            }
-            notifyParentOfChildTransition(
-                childConversationId = conversationId,
-                targetLabel = host.label,
-                targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                status = if (finalStatus == "error") "error" else "completed",
-                state = SessionUiState(
-                    sessionId = convSid,
-                    items = finalItems,
-                    status = finalStatus,
-                    errorMessage = errMsg,
-                ),
-            )
-            refreshAllData()
-        }
-        val handle = RemoteSessionHandle(
-            conversationId = conversationId,
-            mode = ConversationRecord.MODE_PROJECT_SSH,
-            hostId = host.hostId,
-            targetLabel = host.label,
-            workspacePath = workspacePath,
-            executionJob = execJob,
-            isDetached = true,
-        )
-        val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted)
+    fun setBatchAutoSynthesize(batchId: String, enabled: Boolean) {
+        orchestrationCoordinator.setBatchAutoSynthesize(batchId, enabled)
     }
 
-    private fun updateParentHandoffCard(
-        parentConversationId: String?,
-        targetConversationId: String,
-        transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
-    ) {
-        if (parentConversationId == null) {
-            localController.updateHandoffCard(targetConversationId, transform)
-            return
-        }
-        if (_activeConversationId.value == parentConversationId &&
-            _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
-        ) {
-            localController.updateHandoffCard(targetConversationId, transform)
-        }
-        viewModelScope.launch(ioDispatcher) {
-            conversationStore.updateHandoffCard(parentConversationId, targetConversationId, transform)
-        }
-    }
-
-    private fun notifyParentOfChildTransition(
-        childConversationId: String,
-        targetLabel: String,
-        targetType: String,
-        status: String,
-        state: SessionUiState,
-    ) {
-        viewModelScope.launch(ioDispatcher) {
-            val childRecord = conversationStore.getConversation(childConversationId)
-            val parentConvId = childRecord?.parentConversationId ?: return@launch
-            val changedFiles = RemoteOutcomeExtractor.extractChangedFiles(state.items)
-            val conciseOutcome = RemoteOutcomeExtractor.extractConciseOutcome(state.items)
-            val errorText = if (status == "error") RemoteOutcomeExtractor.extractLatestError(state) else null
-            val pendingPerm = if (status == "needs approval") state.pendingPermission else null
-
-            val cardTransform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard = { card ->
-                card.copy(
-                    status = status,
-                    targetType = targetType,
-                    outcomeSummary = conciseOutcome ?: card.outcomeSummary,
-                    errorMessage = if (status == "error") (errorText ?: "Remote task failed.") else null,
-                    changedFilesCount = changedFiles.size.takeIf { it > 0 } ?: card.changedFilesCount,
-                    pendingApprovalId = pendingPerm?.requestId,
-                    pendingApprovalTitle = pendingPerm?.title,
-                )
-            }
-            if (_activeConversationId.value == parentConvId &&
-                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
-            ) {
-                localController.updateHandoffCard(childConversationId, cardTransform)
-            }
-            conversationStore.updateHandoffCard(parentConvId, childConversationId, cardTransform)
-
-            val handle = remoteSessionPool.get(childConversationId)
-            val isTerminal = status == "completed" || status == "error"
-            val isApproval = status == "needs approval" && pendingPerm != null
-            if (!isTerminal && !isApproval) return@launch
-
-            if (isApproval) {
-                val approvalId = pendingPerm.requestId
-                if (handle?.lastApprovalNotificationId == approvalId) return@launch
-                handle?.lastApprovalNotificationId = approvalId
-            } else {
-                val terminalKey = "$status:${state.items.size}:${conciseOutcome.orEmpty()}:${errorText.orEmpty()}"
-                if (handle?.lastTerminalNotificationKey == terminalKey) return@launch
-                handle?.lastTerminalNotificationKey = terminalKey
-            }
-
-            val prefix = if (targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT) {
-                "Cloud Agent · $targetLabel"
-            } else {
-                "Remote · $targetLabel"
-            }
-            val filesSuffix = if (changedFiles.isNotEmpty()) {
-                " (${changedFiles.size} file${if (changedFiles.size == 1) "" else "s"} changed)"
-            } else {
-                ""
-            }
-            val noticeText = when (status) {
-                "completed" -> "$prefix completed$filesSuffix: ${conciseOutcome ?: "Task finished."}"
-                "error" -> "$prefix failed: ${errorText ?: "Remote execution error."}"
-                else -> "$prefix needs approval: ${pendingPerm?.title ?: "Permission requested."}"
-            }
-            val noticeItem = TimelineItem.SystemNotice(
-                id = "ho_notice_${UUID.randomUUID().toString().take(8)}",
-                message = noticeText,
-                isError = status == "error",
-            )
-            if (_activeConversationId.value == parentConvId &&
-                _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
-            ) {
-                localController.appendExternalItem(noticeItem)
-            }
-            conversationStore.appendMessage(parentConvId, noticeItem)
-
-            val inboxTitle = when (status) {
-                "completed" -> "$prefix completed"
-                "error" -> "$prefix failed"
-                else -> "$prefix needs approval"
-            }
-            val inboxSummary = buildString {
-                when (status) {
-                    "completed" -> append(conciseOutcome ?: "Task finished.")
-                    "error" -> append(errorText ?: "Remote execution error.")
-                    else -> append(pendingPerm?.title ?: "Approval required.")
-                }
-                if (changedFiles.isNotEmpty()) {
-                    append("\n\nChanged files (${changedFiles.size}): ${changedFiles.take(8).joinToString(", ")}")
-                }
-            }
-            routineStore.addInboxItem(
-                InboxItemRecord(
-                    itemId = "ho_inbox_${UUID.randomUUID().toString().take(10)}",
-                    source = InboxItemRecord.SOURCE_REMOTE_HANDOFF,
-                    title = inboxTitle,
-                    summaryMarkdown = inboxSummary,
-                    conversationId = childConversationId,
-                    isRead = false,
-                    createdAt = ConversationStore.nowIso(),
-                ),
-            )
-            routinePushCoordinator.refreshRoutineDataSync()
-        }
+    fun synthesizeBatchNow(batchId: String) {
+        orchestrationCoordinator.synthesizeBatchNow(batchId)
     }
 
     fun setChatModeFilter(filter: ChatModeFilter) {
@@ -3158,6 +2481,7 @@ class AgyntViewModel internal constructor(
 
         val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
         val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
+        orchestrationCoordinator.beginParentTurn(activeId)
         viewModelScope.launch {
             val record = withContext(ioDispatcher) { conversationStore.getConversation(activeId) }
             val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record?.agentId ?: activePersonaSlug.value)
@@ -3692,84 +3016,16 @@ class AgyntViewModel internal constructor(
         workspace: String,
         cachedSid: String?,
         cancelHandoffJob: Boolean = true,
-    ): AcpSessionController {
-        val existingHandle = remoteSessionPool.get(conversationId)
-        if (existingHandle?.controller != null && existingHandle.mode == ConversationRecord.MODE_PROJECT_SSH) {
-            remoteSessionPool.touch(conversationId)
-            return existingHandle.controller
-        }
-        val transport = remoteTransportFactory?.invoke(host, auth, workspace) ?: SshExecAcpTransport(
-            sshClient = sshClient,
-            host = host,
-            auth = auth,
-            workspacePath = workspace,
-        )
-        val ctrl = AcpSessionController(
-            transport = transport,
-            target = ExecutionTarget.RemoteSsh(host.hostId, workspace, _activeAttachMode.value),
-            clientName = "agynt-android",
-            clientVersion = BuildConfig.VERSION_NAME,
-            scope = app.appScope,
-        )
-        if (_activeConversationId.value == conversationId) {
-            ctrl.restoreCachedView(
-                acpSessionId = cachedSid ?: _sessionState.value.sessionId,
-                title = _sessionState.value.title,
-                items = _sessionState.value.items,
-            )
-        }
-        val handle = RemoteSessionHandle(
-            conversationId = conversationId,
-            mode = ConversationRecord.MODE_PROJECT_SSH,
-            hostId = host.hostId,
-            targetLabel = host.label,
-            workspacePath = workspace,
-            controller = ctrl,
-            transport = transport,
-        )
-        handle.observerJob = viewModelScope.launch {
-            ctrl.state.collect { st ->
-                remoteSessionPool.touch(conversationId)
-                val resolvedPath = (transport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
-                handle.workspacePath = resolvedPath
-                val isViewingThis = _activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH &&
-                    _activeConversationId.value == conversationId
-                if (isViewingThis) {
-                    _sessionState.value = st
-                }
-                if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
-                    persistRemoteBackgroundSnapshot(conversationId, host.hostId, resolvedPath, st)
-                }
-                val cardStatus = when (st.status) {
-                    "connecting" -> "starting"
-                    "streaming" -> "running"
-                    "awaiting_approval" -> "needs approval"
-                    "error" -> "error"
-                    "idle" -> if (st.items.any { it is TimelineItem.AssistantMessage || it is TimelineItem.ToolCallBlock }) "completed" else null
-                    else -> null
-                }
-                if (cardStatus != null) {
-                    notifyParentOfChildTransition(
-                        childConversationId = conversationId,
-                        targetLabel = host.label,
-                        targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                        status = cardStatus,
-                        state = st,
-                    )
-                }
-                if (st.transportState is TransportState.Error &&
-                    _activeConversationId.value == conversationId &&
-                    !_isReconnecting.value &&
-                    _activeAttachMode.value == RemoteAttachMode.ACP_DIRECT
-                ) {
-                    scheduleRemoteReconnect()
-                }
-            }
-        }
-        val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted, cancelExecutionJob = cancelHandoffJob)
-        return ctrl
-    }
+    ): AcpSessionController = orchestrationCoordinator.ensureRemoteController(
+        conversationId = conversationId,
+        host = host,
+        auth = auth,
+        workspace = workspace,
+        cachedSid = cachedSid,
+        cancelHandoffJob = cancelHandoffJob,
+        cachedTitle = if (_activeConversationId.value == conversationId) _sessionState.value.title else null,
+        cachedItems = if (_activeConversationId.value == conversationId) _sessionState.value.items else null,
+    )
 
     private fun persistRemoteBackgroundSnapshot(
         conversationId: String,
@@ -3951,29 +3207,11 @@ class AgyntViewModel internal constructor(
         cancelExecutionJob: Boolean = true,
         teardownScope: CoroutineScope = app.appScope,
     ) {
-        var clearedRunningCloud = false
-        handles.forEach { handle ->
-            if (handle.conversationId == _runningCloudConversationId.value) {
-                clearedRunningCloud = true
-            }
-            handle.reconnectJob?.cancel()
-            handle.reconnectJob = null
-            if (cancelExecutionJob) {
-                handle.executionJob?.cancel()
-                handle.executionJob = null
-            }
-            handle.observerJob?.cancel()
-            handle.observerJob = null
-            val ctrl = handle.controller
-            if (ctrl != null) {
-                teardownScope.launch(ioDispatcher + NonCancellable) {
-                    runCatching { ctrl.disconnectPreservingView() }
-                }
-            }
-        }
-        if (clearedRunningCloud) {
-            refreshRunningCloudConversationId()
-        }
+        orchestrationCoordinator.teardownRemoteHandles(
+            handles = handles,
+            cancelExecutionJob = cancelExecutionJob,
+            teardownScope = teardownScope,
+        )
     }
 
     private fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
@@ -4359,84 +3597,16 @@ class AgyntViewModel internal constructor(
         cachedSid: String?,
         projectId: String? = null,
         targetLabel: String? = null,
-    ): AcpSessionController {
-        val existingHandle = remoteSessionPool.get(conversationId)
-        if (existingHandle?.controller != null && existingHandle.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-            remoteSessionPool.touch(conversationId)
-            return existingHandle.controller
-        }
-        val transport = cloudTransportFactory?.invoke(projectName, agyVersion) ?: CloudRemoteAgentTransport(
-            runtimeManager = runtimeManager,
-            projectName = projectName,
-            agyVersion = agyVersion,
-            onBeforeRun = { app.syncMcpConfig() },
-        )
-        val ctrl = AcpSessionController(
-            transport = transport,
-            target = ExecutionTarget.CloudRemoteAgent(projectName),
-            clientName = "agynt-android",
-            clientVersion = BuildConfig.VERSION_NAME,
-            scope = app.appScope,
-        )
-        if (_activeConversationId.value == conversationId) {
-            ctrl.restoreCachedView(
-                acpSessionId = cachedSid ?: _sessionState.value.sessionId,
-                title = _sessionState.value.title,
-                items = _sessionState.value.items,
-            )
-        }
-        val label = targetLabel?.takeIf { it.isNotBlank() }
-            ?: projectName?.takeIf { it.isNotBlank() }
-            ?: "Cloud Agent"
-        val handle = RemoteSessionHandle(
-            conversationId = conversationId,
-            mode = ConversationRecord.MODE_PROJECT_CLOUD,
-            projectId = projectId,
-            targetLabel = label,
-            workspacePath = projectName ?: "default",
-            controller = ctrl,
-            transport = transport,
-        )
-        handle.observerJob = viewModelScope.launch {
-            ctrl.state.collect { st ->
-                remoteSessionPool.touch(conversationId)
-                val isViewingThis = _activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD &&
-                    _activeConversationId.value == conversationId
-                if (isViewingThis) {
-                    _sessionState.value = st
-                }
-                if (ConversationPersistenceScheduler.shouldPersistRemoteInBackground(isViewingThis, st)) {
-                    persistCloudBackgroundSnapshot(conversationId, projectName, st)
-                }
-                val isRunning = st.status == "connecting" || st.status == "streaming" || st.status == "awaiting_approval"
-                if (isRunning) {
-                    _runningCloudConversationId.value = conversationId
-                } else if (_runningCloudConversationId.value == conversationId) {
-                    refreshRunningCloudConversationId()
-                }
-                val cardStatus = when (st.status) {
-                    "connecting" -> "starting"
-                    "streaming" -> "running"
-                    "awaiting_approval" -> "needs approval"
-                    "error" -> "error"
-                    "idle" -> if (st.items.any { it is TimelineItem.AssistantMessage || it is TimelineItem.ToolCallBlock }) "completed" else null
-                    else -> null
-                }
-                if (cardStatus != null) {
-                    notifyParentOfChildTransition(
-                        childConversationId = conversationId,
-                        targetLabel = label,
-                        targetType = TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT,
-                        status = cardStatus,
-                        state = st,
-                    )
-                }
-            }
-        }
-        val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted)
-        return ctrl
-    }
+    ): AcpSessionController = orchestrationCoordinator.ensureCloudController(
+        conversationId = conversationId,
+        projectName = projectName,
+        agyVersion = agyVersion,
+        cachedSid = cachedSid,
+        projectId = projectId,
+        targetLabel = targetLabel,
+        cachedTitle = if (_activeConversationId.value == conversationId) _sessionState.value.title else null,
+        cachedItems = if (_activeConversationId.value == conversationId) _sessionState.value.items else null,
+    )
 
     private fun detachLocalControllerForCleared(teardownScope: CoroutineScope = app.appScope) {
         localStateObserverJob?.cancel()
@@ -4809,26 +3979,32 @@ class AgyntViewModel internal constructor(
     override fun onCleared() {
         keystrokeCoordinator.flushAllDraftsForShutdown()
         persistenceScheduler.flushAllForShutdown()
-        app.remoteTaskDispatcher = null
-        app.remoteTasksLister = null
-        app.remoteTaskStatusProvider = null
-        app.remoteTaskFollowupDispatcher = null
         app.onInboxChanged = null
         app.onPushStateChanged = null
         app.onBackupSyncFinished = null
         app.onRoutineFinished = null
         app.onQuotaQueueChanged = null
         app.onStopActiveSession = null
-        app.isSessionActive = false
         app.isInteractiveChatActive = false
         voiceEngine.release()
         idleReaper.cancel()
         actionGuardBroker.cancelAll()
         hostProjectsCoordinator.cancelOngoingWork()
         detachLocalControllerForCleared(teardownScope = app.appScope)
-        detachAllRemoteSessions(teardownScope = app.appScope)
-        sshClient.closeAll()
-        AgyntSessionService.stop(app)
+        orchestrationCoordinator.detachUiBridge(orchestrationUiBridge)
+        orchestrationCoordinator.onUiCleared(teardownScope = app.appScope)
+        val hasBackgroundRemote = orchestrationCoordinator.hasActiveBackgroundSessions()
+        if (!hasBackgroundRemote) {
+            if (remoteTransportFactory != null && orchestrationCoordinator.remoteTransportFactory === remoteTransportFactory) {
+                orchestrationCoordinator.remoteTransportFactory = null
+            }
+            if (cloudTransportFactory != null && orchestrationCoordinator.cloudTransportFactory === cloudTransportFactory) {
+                orchestrationCoordinator.cloudTransportFactory = null
+            }
+            app.isSessionActive = false
+            sshClient.closeAll()
+            AgyntSessionService.stop(app)
+        }
         authFlow.cancel()
         super.onCleared()
     }
