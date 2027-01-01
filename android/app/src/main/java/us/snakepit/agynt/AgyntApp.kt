@@ -323,6 +323,12 @@ class AgyntApp : Application() {
     var onStopActiveSession: (() -> Unit)? = null
 
     @Volatile
+    var onVoiceCockpitMediaAction: ((us.snakepit.agynt.voice.VoiceCockpitMediaAction) -> Unit)? = null
+
+    @Volatile
+    var onVoiceCockpitTimeout: (() -> Unit)? = null
+
+    @Volatile
     var onResolveAcpPermission: ((conversationId: String, requestId: String, decision: PermissionDecision, isRemoteHandoff: Boolean) -> Boolean)? = null
 
     @Volatile

@@ -719,6 +719,10 @@ internal fun ChatConsoleScreenContent(
     onSkipBriefing: () -> Unit = {},
     onFollowUpBriefing: () -> Unit = {},
     onDismissPriorScreenContext: () -> Unit = {},
+    onToggleVoiceScreenOffCockpit: (Boolean) -> Unit = {},
+    onResolveVoiceQueuedApproval: (us.snakepit.agynt.voice.VoiceApprovalQueueItem, Boolean) -> Unit = { _, _ -> },
+    onSkipVoiceQueuedApproval: () -> Unit = {},
+    onSwitchVoiceSessionFocus: (String) -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -1786,6 +1790,10 @@ internal fun ChatConsoleScreenContent(
                                 onSkipBriefing = onSkipBriefing,
                                 onFollowUpBriefing = onFollowUpBriefing,
                                 onDismissPriorScreenContext = onDismissPriorScreenContext,
+                                onToggleScreenOffCockpit = onToggleVoiceScreenOffCockpit,
+                                onResolveQueuedApproval = onResolveVoiceQueuedApproval,
+                                onSkipQueuedApproval = onSkipVoiceQueuedApproval,
+                                onSwitchSessionFocus = onSwitchVoiceSessionFocus,
                                 onEndCall = onStopVoiceMode,
                             )
                             ChatDockPanel.EDIT_BANNER -> editingMessage?.let { editing ->

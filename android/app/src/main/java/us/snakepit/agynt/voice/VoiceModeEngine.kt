@@ -3,6 +3,8 @@ package us.snakepit.agynt.voice
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Bundle
@@ -156,6 +158,11 @@ data class VoiceModeUiState(
     val isPlaybackOnly: Boolean = false,
     val attachedPriorScreen: PriorScreenSnapshot? = null,
     val attachedPriorScreenAgeSeconds: Long = 0L,
+    val screenOffCockpitEnabled: Boolean = true,
+    val audioRouteLabel: String = "Phone",
+    val isBluetoothRoute: Boolean = false,
+    val approvalQueue: List<VoiceApprovalQueueItem> = emptyList(),
+    val activeSessions: List<VoiceActiveSessionItem> = emptyList(),
 )
 
 enum class VoiceRecoveryAction {
@@ -267,6 +274,11 @@ object VoiceLabelFormatter {
 sealed interface VoiceTurnAction {
     data object None : VoiceTurnAction
     data class KeepWorking(val hint: String) : VoiceTurnAction
+    data class SpeakApproval(
+        val approvalKey: String,
+        val spokenPrompt: String,
+        val hint: String = "Waiting for your approval...",
+    ) : VoiceTurnAction
     data class Speak(val messageId: String, val text: String) : VoiceTurnAction
     data object ResumeListening : VoiceTurnAction
 }
@@ -280,8 +292,21 @@ object VoiceTurnCoordinator {
         lastAssistantId: String?,
         lastAssistantText: String?,
         lastSpokenMessageId: String?,
+        activeApprovalKey: String? = null,
+        activeApprovalPrompt: String? = null,
+        lastSpokenApprovalKey: String? = null,
     ): VoiceTurnAction {
-        if (needsApproval) {
+        if (!activeApprovalKey.isNullOrBlank() &&
+            !activeApprovalPrompt.isNullOrBlank() &&
+            activeApprovalKey != lastSpokenApprovalKey
+        ) {
+            return VoiceTurnAction.SpeakApproval(
+                approvalKey = activeApprovalKey,
+                spokenPrompt = activeApprovalPrompt,
+                hint = "Waiting for your approval...",
+            )
+        }
+        if (needsApproval || !activeApprovalKey.isNullOrBlank()) {
             return VoiceTurnAction.KeepWorking("Waiting for your approval...")
         }
         if (status == "streaming" || status == "connecting") {
@@ -378,6 +403,9 @@ sealed interface VoiceIntent {
     data object EndCall : VoiceIntent
     data object StopTurn : VoiceIntent
     data class PermissionDecision(val decision: String) : VoiceIntent
+    data object NextQueuedApproval : VoiceIntent
+    data object ListActiveSessions : VoiceIntent
+    data class SwitchSessionFocus(val targetQuery: String) : VoiceIntent
     data object ReadBriefings : VoiceIntent
     data object NextBriefing : VoiceIntent
     data object SkipBriefing : VoiceIntent
@@ -504,6 +532,36 @@ object VoiceCommandParser {
         "drill in",
     )
 
+    private val listSessionsPhrases = setOf(
+        "what is running",
+        "what's running",
+        "whats running",
+        "list sessions",
+        "list active sessions",
+        "active sessions",
+        "status check",
+        "session status",
+        "agent status",
+        "what are the agents doing",
+        "what agents are running",
+    )
+
+    private val nextQueuedApprovalPhrases = setOf(
+        "next",
+        "next approval",
+        "next item",
+        "next request",
+        "next one",
+        "skip",
+        "skip approval",
+        "skip this",
+        "skip it",
+    )
+
+    private val switchFocusRegex = Regex(
+        "^(?:switch(?:\\s+voice)?(?:\\s+focus)?\\s+to|focus(?:\\s+on)?|talk\\s+to)\\s+(.+)$",
+    )
+
     fun parseUtterance(
         utterance: String,
         hasPendingPermission: Boolean,
@@ -520,6 +578,9 @@ object VoiceCommandParser {
         }
 
         if (hasPendingPermission) {
+            if (norm in nextQueuedApprovalPhrases) {
+                return VoiceIntent.NextQueuedApproval
+            }
             if (norm.contains("deny") ||
                 norm == "no" ||
                 norm.startsWith("no ") ||
@@ -538,6 +599,18 @@ object VoiceCommandParser {
             }
             if (norm.contains("allow") || norm == "yes" || norm == "approve" || norm == "go ahead" || norm == "proceed") {
                 return VoiceIntent.PermissionDecision("allow_once")
+            }
+        }
+
+        if (norm in listSessionsPhrases) {
+            return VoiceIntent.ListActiveSessions
+        }
+
+        val switchMatch = switchFocusRegex.matchEntire(norm)
+        if (switchMatch != null) {
+            val target = switchMatch.groupValues[1].trim()
+            if (target.isNotBlank()) {
+                return VoiceIntent.SwitchSessionFocus(target)
             }
         }
 
@@ -627,6 +700,7 @@ class AndroidVoiceEngine(
     context: Context,
     initialSpeed: Float = 1.0f,
     initialVoiceId: String? = null,
+    initialScreenOffCockpitEnabled: Boolean = true,
     private val onDictationPartial: (String) -> Unit = {},
     private val onDictationFinal: (String) -> Unit = {},
     private val onVoiceModeUtterance: (String) -> Unit,
@@ -634,14 +708,18 @@ class AndroidVoiceEngine(
     private val onVoiceRecoveryError: (VoiceRecoveryBannerState) -> Unit = {},
     private val onSpeedChanged: (Float) -> Unit = {},
     private val onVoiceSelected: (String) -> Unit = {},
+    private val onScreenOffCockpitChanged: (Boolean) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioDeviceCallback: AudioDeviceCallback? = null
 
     private val _state = MutableStateFlow(
         VoiceModeUiState(
             speed = initialSpeed.coerceIn(0.75f, 2.0f),
             selectedVoiceId = initialVoiceId,
+            screenOffCockpitEnabled = initialScreenOffCockpitEnabled,
         ),
     )
     val state: StateFlow<VoiceModeUiState> = _state.asStateFlow()
@@ -970,15 +1048,28 @@ class AndroidVoiceEngine(
         }
     }
 
-    fun onAppBackgrounded() {
+    fun onAppBackgrounded(preserveVoiceCockpit: Boolean = false) {
         runOnMain {
             if (isReleased) return@runOnMain
-            pausedByTransientAudioFocus = false
             val st = _state.value
+            if (st.isDictating) {
+                stopDictationInternal()
+            }
+            if (st.isActive && preserveVoiceCockpit) {
+                // Keep Voice Cockpit listening and TTS playback alive under AgyntSessionService.
+                if (
+                    activeStandaloneUtteranceId != null ||
+                    pendingStandaloneSpeech != null ||
+                    activePreviewUtteranceId != null ||
+                    _state.value.speakingMessageId != null
+                ) {
+                    stopStandaloneSpeech()
+                }
+                return@runOnMain
+            }
+            pausedByTransientAudioFocus = false
             if (st.isActive) {
                 stopVoiceModeInternal()
-            } else if (st.isDictating) {
-                stopDictationInternal()
             }
             if (
                 activeStandaloneUtteranceId != null ||
@@ -990,6 +1081,63 @@ class AndroidVoiceEngine(
             }
             abandonAudioFocusIfIdle()
         }
+    }
+
+    fun setScreenOffCockpitEnabled(enabled: Boolean) {
+        if (isReleased) return
+        _state.update { it.copy(screenOffCockpitEnabled = enabled) }
+        onScreenOffCockpitChanged(enabled)
+    }
+
+    fun setApprovalQueue(items: List<VoiceApprovalQueueItem>) {
+        if (isReleased) return
+        _state.update { it.copy(approvalQueue = items) }
+    }
+
+    fun setActiveSessions(sessions: List<VoiceActiveSessionItem>) {
+        if (isReleased) return
+        _state.update { it.copy(activeSessions = sessions) }
+    }
+
+    fun refreshAudioRoute() {
+        if (isReleased) return
+        val devices = runCatching {
+            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.map { it.type }.orEmpty()
+        }.getOrDefault(emptyList())
+        val (label, isBluetooth) = VoiceAudioRouteResolver.resolve(devices)
+        _state.update {
+            if (it.audioRouteLabel == label && it.isBluetoothRoute == isBluetooth) {
+                it
+            } else {
+                it.copy(audioRouteLabel = label, isBluetoothRoute = isBluetooth)
+            }
+        }
+    }
+
+    private fun registerAudioRouteMonitor() {
+        val am = audioManager ?: return
+        if (audioDeviceCallback != null) {
+            refreshAudioRoute()
+            return
+        }
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                refreshAudioRoute()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                refreshAudioRoute()
+            }
+        }
+        audioDeviceCallback = callback
+        runCatching { am.registerAudioDeviceCallback(callback, mainHandler) }
+        refreshAudioRoute()
+    }
+
+    private fun unregisterAudioRouteMonitor() {
+        val cb = audioDeviceCallback ?: return
+        audioDeviceCallback = null
+        runCatching { audioManager?.unregisterAudioDeviceCallback(cb) }
     }
 
     private fun refreshAvailableVoices() {
@@ -1115,11 +1263,13 @@ class AndroidVoiceEngine(
                     next.copy(statusHint = defaultListeningHint(next))
                 }
                 startElapsedTimer()
+                registerAudioRouteMonitor()
                 return@runOnMain
             }
             pausedByTransientAudioFocus = false
             if (_state.value.isActive) {
                 initializeTtsIfNeeded()
+                registerAudioRouteMonitor()
                 consecutiveErrorCount = 0
                 consecutiveRecoverableCount = 0
                 _state.update {
@@ -1164,6 +1314,7 @@ class AndroidVoiceEngine(
             }
             if (startListeningInternal()) {
                 startElapsedTimer()
+                registerAudioRouteMonitor()
             } else if (allowPlaybackOnly) {
                 _state.update {
                     val next = it.copy(
@@ -1177,6 +1328,7 @@ class AndroidVoiceEngine(
                     next.copy(statusHint = defaultListeningHint(next))
                 }
                 startElapsedTimer()
+                registerAudioRouteMonitor()
             } else {
                 val failureMsg = _state.value.errorMessage ?: VoiceErrorMapper.START_FAILED_MESSAGE
                 voiceStartedAtMs = 0L
@@ -1270,6 +1422,7 @@ class AndroidVoiceEngine(
 
     private fun stopVoiceModeInternal() {
         stopElapsedTimer()
+        unregisterAudioRouteMonitor()
         stopListeningInternal()
         stopAllTtsInternal()
         pausedByTransientAudioFocus = false
@@ -1966,6 +2119,7 @@ class AndroidVoiceEngine(
         mainHandler.removeCallbacksAndMessages(null)
         runOnMain {
             stopElapsedTimer()
+            unregisterAudioRouteMonitor()
             stopListeningInternal()
             stopAllTtsInternal()
             audioFocusController.abandonFocus()

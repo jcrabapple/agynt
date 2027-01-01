@@ -95,9 +95,17 @@
     <string name="voice_mute_agent">Mute Agynt</string>
     <string name="voice_unmute_agent">Unmute Agynt</string>
     <string name="voice_end_call">End voice mode</string>
+    <string name="voice_end_short">End</string>
     <string name="voice_tap_to_interrupt">Tap to interrupt</string>
     <string name="voice_choose_voice">Choose voice</string>
     <string name="voice_sheet_title">Choose Agynt\'s voice</string>
+    <string name="voice_screen_off_cockpit_title">Screen-off cockpit</string>
+    <string name="voice_screen_off_cockpit_subtitle">Mic &amp; earbud controls stay active when locked</string>
+    <string name="voice_needs_approval">Needs approval</string>
+    <string name="voice_on_screen_only">On-screen only</string>
+    <string name="voice_next_queued">Next</string>
+    <string name="voice_switch_focus">Switch focus</string>
+    <string name="voice_earbud_hint">Earbud: Tap to mute · Double-tap to approve</string>
 
     <!-- External MCP and Routines -->
     <string name="mcp_servers_title">External MCP Servers</string>

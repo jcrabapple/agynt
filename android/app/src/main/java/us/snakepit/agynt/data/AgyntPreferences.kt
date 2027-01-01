@@ -100,8 +100,10 @@ interface BackupPreferences {
 interface VoicePreferences {
     val voiceSpeed: StateFlow<Float>
     val voiceId: StateFlow<String?>
+    val voiceScreenOffCockpitEnabled: StateFlow<Boolean>
     fun setVoiceSpeed(speed: Float)
     fun setVoiceId(id: String?)
+    fun setVoiceScreenOffCockpitEnabled(enabled: Boolean)
 }
 
 interface WebSearchPreferences {
@@ -307,6 +309,14 @@ class AgyntPreferences private constructor(
             return voiceSpeedFlow
         }
 
+    private val _voiceScreenOffCockpitEnabled = MutableStateFlow(true)
+    private val voiceScreenOffCockpitEnabledFlow: StateFlow<Boolean> = _voiceScreenOffCockpitEnabled.asStateFlow()
+    override val voiceScreenOffCockpitEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return voiceScreenOffCockpitEnabledFlow
+        }
+
     private val _voiceId = MutableStateFlow<String?>(null)
     private val voiceIdFlow: StateFlow<String?> = _voiceId.asStateFlow()
     override val voiceId: StateFlow<String?>
@@ -484,6 +494,9 @@ class AgyntPreferences private constructor(
                 }
                 if (KEY_VOICE_ID !in dirtyKeysBeforeHydrate) {
                     _voiceId.value = sp.getString(KEY_VOICE_ID, null)
+                }
+                if (KEY_VOICE_SCREEN_OFF_COCKPIT !in dirtyKeysBeforeHydrate) {
+                    _voiceScreenOffCockpitEnabled.value = sp.getBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, true)
                 }
                 if (KEY_PERSONALIZATION_COMPLETED !in dirtyKeysBeforeHydrate) {
                     _hasCompletedPersonalization.value = sp.getBoolean(KEY_PERSONALIZATION_COMPLETED, false)
@@ -829,6 +842,14 @@ class AgyntPreferences private constructor(
         )
     }
 
+    override fun setVoiceScreenOffCockpitEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_VOICE_SCREEN_OFF_COCKPIT),
+            inMemoryUpdate = { _voiceScreenOffCockpitEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, enabled) },
+        )
+    }
+
     override var hasPromptedNotifications: Boolean
         get() {
             ensureHydratedIfBackground()
@@ -1102,6 +1123,7 @@ class AgyntPreferences private constructor(
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
+        private const val KEY_VOICE_SCREEN_OFF_COCKPIT = "voice_screen_off_cockpit"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"
         private const val KEY_WEBDAV_REMOTE_PATH = "webdav_remote_path"
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"

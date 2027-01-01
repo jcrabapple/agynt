@@ -1,5 +1,6 @@
 package us.snakepit.agynt
 
+import android.media.AudioDeviceInfo
 import android.speech.SpeechRecognizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,19 +11,24 @@ import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.ui.applySlashCommand
 import us.snakepit.agynt.ui.filterSlashCommands
 import us.snakepit.agynt.ui.resolveVoiceStatusLabel
+import us.snakepit.agynt.voice.VoiceAudioRouteResolver
 import us.snakepit.agynt.voice.VoiceBriefingItem
 import us.snakepit.agynt.voice.VoiceBriefingQueue
+import us.snakepit.agynt.voice.VoiceCockpitMediaAction
+import us.snakepit.agynt.voice.VoiceCockpitResolvedMediaAction
 import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceDescriptor
 import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
 import us.snakepit.agynt.voice.VoiceLabelFormatter
+import us.snakepit.agynt.voice.VoiceMediaButtonMapper
 import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryMode
 import us.snakepit.agynt.voice.VoiceRetryPolicy
 import us.snakepit.agynt.voice.VoiceSpeechFormatter
+import us.snakepit.agynt.voice.VoiceSupervisionQueue
 import us.snakepit.agynt.voice.VoiceTurnAction
 import us.snakepit.agynt.voice.VoiceTurnCoordinator
 import java.util.Locale
@@ -386,5 +392,210 @@ class VoiceModeLogicTest {
 
         val interactiveListening = interactiveMuted.copy(micMuted = false)
         assertEquals("Listening", resolveVoiceStatusLabel(interactiveListening))
+    }
+
+    @Test
+    fun parsesCrossSessionVoiceCockpitIntents() {
+        assertEquals(
+            VoiceIntent.ListActiveSessions,
+            VoiceCommandParser.parseUtterance("What is running?", hasPendingPermission = false, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.ListActiveSessions,
+            VoiceCommandParser.parseUtterance("list active sessions", hasPendingPermission = false, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.SwitchSessionFocus("cloud agent"),
+            VoiceCommandParser.parseUtterance("switch to Cloud Agent", hasPendingPermission = false, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.SwitchSessionFocus("prod ssh"),
+            VoiceCommandParser.parseUtterance("focus on prod-ssh", hasPendingPermission = false, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.NextQueuedApproval,
+            VoiceCommandParser.parseUtterance("next approval", hasPendingPermission = true, isTurnActive = false),
+        )
+        assertEquals(
+            VoiceIntent.NextQueuedApproval,
+            VoiceCommandParser.parseUtterance("skip", hasPendingPermission = true, isTurnActive = false),
+        )
+        // Without a pending approval, "skip" remains a regular prompt
+        assertEquals(
+            VoiceIntent.PromptText("skip"),
+            VoiceCommandParser.parseUtterance("skip", hasPendingPermission = false, isTurnActive = false),
+        )
+    }
+
+    @Test
+    fun emitsSpeakApprovalOncePerQueuedApprovalInTurnCoordinator() {
+        val prompt = "Cloud Agent asks to run pytest tests/auth. Say allow once or deny."
+        assertEquals(
+            VoiceTurnAction.SpeakApproval("bg_acp:conv_1:req_1", prompt),
+            VoiceTurnCoordinator.resolve(
+                status = "idle",
+                needsApproval = true,
+                wasStreamingForVoice = false,
+                isEngineProcessing = false,
+                lastAssistantId = null,
+                lastAssistantText = null,
+                lastSpokenMessageId = null,
+                activeApprovalKey = "bg_acp:conv_1:req_1",
+                activeApprovalPrompt = prompt,
+                lastSpokenApprovalKey = null,
+            ),
+        )
+        // Same approval key should not repeat the spoken prompt
+        assertEquals(
+            VoiceTurnAction.KeepWorking("Waiting for your approval..."),
+            VoiceTurnCoordinator.resolve(
+                status = "idle",
+                needsApproval = true,
+                wasStreamingForVoice = false,
+                isEngineProcessing = false,
+                lastAssistantId = null,
+                lastAssistantText = null,
+                lastSpokenMessageId = null,
+                activeApprovalKey = "bg_acp:conv_1:req_1",
+                activeApprovalPrompt = prompt,
+                lastSpokenApprovalKey = "bg_acp:conv_1:req_1",
+            ),
+        )
+    }
+
+    @Test
+    fun queuesCrossSessionApprovalsRedactsSecretsAndFlagsHighRiskItems() {
+        val queue = VoiceSupervisionQueue()
+
+        val safeRemote = VoiceSupervisionQueue.createAcpPermissionItem(
+            conversationId = "conv_cloud_1",
+            requestId = "req_1",
+            sessionLabel = "Cloud Agent · api-refactor",
+            toolTitle = "Run pytest",
+            commandPreview = "pytest tests/auth/ --token ghp_1234567890abcdefghijklmnopqrstuv",
+            isRemoteHandoff = true,
+        )
+        val destructiveRemote = VoiceSupervisionQueue.createAcpPermissionItem(
+            conversationId = "conv_ssh_1",
+            requestId = "req_2",
+            sessionLabel = "Remote · prod-ssh",
+            toolTitle = "Shell command",
+            commandPreview = "sudo rm -rf /var/tmp/build",
+            isRemoteHandoff = true,
+        )
+        val mandatoryGuard = VoiceSupervisionQueue.createActionGuardItem(
+            conversationId = "conv_local_1",
+            requestId = "guard_1",
+            sessionLabel = "Phone · Local",
+            toolName = "screen_tap",
+            headline = "Tap checkout button",
+            summary = "Tap Confirm payment on screen",
+            isSensitive = true,
+        )
+
+        // Secret redaction
+        assertFalse(safeRemote.commandPreview.contains("ghp_1234567890"))
+        assertFalse(safeRemote.requiresOnScreenConfirmation)
+        // High-risk guardrails
+        assertTrue(destructiveRemote.requiresOnScreenConfirmation)
+        assertTrue(mandatoryGuard.requiresOnScreenConfirmation)
+
+        // Spoken prompts redact secrets and reflect on-screen confirmation requirement
+        val safePrompt = VoiceSupervisionQueue.formatSpokenApprovalPrompt(safeRemote)
+        assertTrue(safePrompt.contains("Say allow once or deny"))
+        assertFalse(safePrompt.contains("ghp_1234567890"))
+        val guardPrompt = VoiceSupervisionQueue.formatSpokenApprovalPrompt(mandatoryGuard)
+        assertTrue(guardPrompt.contains("On-screen confirmation is required"))
+
+        // FIFO ordering and skipToNext rotation
+        queue.sync(listOf(safeRemote, destructiveRemote, mandatoryGuard))
+        assertEquals(safeRemote.key, queue.activeItem()?.key)
+        assertEquals(destructiveRemote.key, queue.skipToNext()?.key)
+        assertEquals(mandatoryGuard.key, queue.skipToNext()?.key)
+        assertEquals(safeRemote.key, queue.skipToNext()?.key)
+
+        // Removing an item preserves remaining FIFO order
+        queue.sync(listOf(destructiveRemote, mandatoryGuard))
+        assertEquals(listOf(destructiveRemote.key, mandatoryGuard.key), queue.snapshot().map { it.key })
+    }
+
+    @Test
+    fun mapsEarbudMediaButtonsAndAudioRoutesAccurately() {
+        // PLAY_PAUSE interrupts TTS while speaking, otherwise toggles mic mute
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.INTERRUPT_TTS,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.PLAY_PAUSE,
+                isSpeaking = true,
+                hasPendingApproval = false,
+                hasQueuedBriefing = false,
+            ),
+        )
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.TOGGLE_MIC_MUTE,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.PLAY_PAUSE,
+                isSpeaking = false,
+                hasPendingApproval = false,
+                hasQueuedBriefing = false,
+            ),
+        )
+
+        // NEXT approves active pending item, or advances to next queued event / briefing
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.APPROVE_ACTIVE,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.NEXT,
+                isSpeaking = false,
+                hasPendingApproval = true,
+                hasQueuedBriefing = false,
+            ),
+        )
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.NEXT_QUEUED_EVENT,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.NEXT,
+                isSpeaking = false,
+                hasPendingApproval = false,
+                hasQueuedBriefing = true,
+            ),
+        )
+
+        // PREVIOUS denies pending approval
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.DENY_ACTIVE,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.PREVIOUS,
+                isSpeaking = false,
+                hasPendingApproval = true,
+                hasQueuedBriefing = false,
+            ),
+        )
+
+        // STOP interrupts TTS if speaking, otherwise ends voice mode
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.INTERRUPT_TTS,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.STOP,
+                isSpeaking = true,
+                hasPendingApproval = false,
+                hasQueuedBriefing = false,
+            ),
+        )
+        assertEquals(
+            VoiceCockpitResolvedMediaAction.END_VOICE_MODE,
+            VoiceMediaButtonMapper.resolve(
+                action = VoiceCockpitMediaAction.STOP,
+                isSpeaking = false,
+                hasPendingApproval = false,
+                hasQueuedBriefing = false,
+            ),
+        )
+
+        // Audio route resolution
+        assertEquals("Earbuds" to true, VoiceAudioRouteResolver.resolve(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
+        assertEquals("Earbuds" to true, VoiceAudioRouteResolver.resolve(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)))
+        assertEquals("Headphones" to false, VoiceAudioRouteResolver.resolve(listOf(AudioDeviceInfo.TYPE_WIRED_HEADSET)))
+        assertEquals("Phone" to false, VoiceAudioRouteResolver.resolve(listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)))
     }
 }
