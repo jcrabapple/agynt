@@ -1308,30 +1308,10 @@ internal fun ChatConsoleScreenContent(
                         )
                     }
                     if (!parentConversationId.isNullOrBlank()) {
-                        AgyntActionChip(
+                        ParentThreadBackPill(
+                            parentTitle = parentConversationTitle,
                             onClick = { onOpenConversation(parentConversationId) },
-                            modifier = Modifier
-                                .clip(AgyntShapes.pill)
-                                .background(colors.stratumRaised)
-                                .border(1.dp, colors.hairline, AgyntShapes.pill),
-                            minHeight = Dp.Unspecified,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = null,
-                                tint = colors.signalSky,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = "From ${parentConversationTitle?.takeIf { it.isNotBlank() } ?: "Assistant"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.signalSky,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        )
                     }
                 }
             }
@@ -2216,27 +2196,9 @@ internal fun ChatConsoleScreenContent(
                         }
                     }
                     if (editingOfflineQueuedPromptId != null) {
-                        AccessibleStatusBanner(
-                            severity = NoticeSeverity.INFO,
-                            containerColor = colors.signalAmber.copy(alpha = 0.12f),
-                            borderColor = colors.signalAmber.copy(alpha = 0.3f),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            trailing = {
-                                TextButton(
-                                    onClick = onCancelEditOfflineQueuedPrompt,
-                                    modifier = Modifier.heightIn(min = 36.dp),
-                                ) {
-                                    Text("Cancel", color = colors.inkSecondary)
-                                }
-                            },
-                        ) {
-                            Text(
-                                text = "Editing queued prompt",
-                                style = AgyntTextStyles.monoMicro,
-                                color = colors.signalAmber,
-                            )
-                        }
+                        EditQueuedPromptBanner(
+                            onCancel = onCancelEditOfflineQueuedPrompt,
+                        )
                     }
                     composer(
                         isStreaming,
@@ -3112,13 +3074,11 @@ internal fun WebCitationSourcesRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(citations, key = { it.url }) { citation ->
-                AgyntActionChip(
+                AccessiblePillTarget(
                     onClick = { onOpenUrl(citation.url) },
-                    modifier = Modifier
-                        .clip(AgyntShapes.pill)
-                        .background(colors.stratumRaised)
-                        .border(1.dp, colors.controlOutline, AgyntShapes.pill),
-                    minHeight = 38.dp,
+                    shape = AgyntShapes.pill,
+                    containerColor = colors.stratumRaised,
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -3907,29 +3867,15 @@ internal fun ChatComposerBar(
                             onClick = onCancelTurn,
                         )
                     } else if (isOffline && !isEditing) {
-                        val queueBg = if (canSend) colors.signalAmber else colors.stratumRaised
-                        val queueFg = if (canSend) colors.inkInverse else colors.inkMuted
-                        AgyntActionChip(
+                        OfflineQueueActionPill(
+                            enabled = canSend,
                             onClick = {
                                 if (canSend) {
                                     manualSlashPickerOpen = false
                                     onSendPrompt(draftText.trim())
                                 }
                             },
-                            enabled = canSend,
-                            modifier = Modifier
-                                .clip(AgyntShapes.pill)
-                                .background(queueBg),
-                            minHeight = 40.dp,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.composer_queue_action),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = queueFg,
-                            )
-                        }
+                        )
                     } else {
                         ComposerCircleButton(
                             icon = if (isEditing) Icons.Rounded.Check else Icons.Rounded.ArrowUpward,
@@ -6899,7 +6845,93 @@ internal fun SwitchWorkspaceSheet(
 }
 
 @Composable
-private fun OfflineOutboxDockTray(
+internal fun ParentThreadBackPill(
+    parentTitle: String?,
+    onClick: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    AccessiblePillTarget(
+        onClick = onClick,
+        shape = AgyntShapes.pill,
+        containerColor = colors.stratumRaised,
+        border = BorderStroke(1.dp, colors.hairline),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = null,
+            tint = colors.signalSky,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = "From ${parentTitle?.takeIf { it.isNotBlank() } ?: "Assistant"}",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.signalSky,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+internal fun EditQueuedPromptBanner(
+    onCancel: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    AccessibleStatusBanner(
+        severity = NoticeSeverity.INFO,
+        containerColor = colors.signalAmber.copy(alpha = 0.12f),
+        borderColor = colors.signalAmber.copy(alpha = 0.3f),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        trailing = {
+            AccessiblePillTarget(
+                onClick = onCancel,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "Cancel",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkSecondary,
+                )
+            }
+        },
+    ) {
+        Text(
+            text = "Editing queued prompt",
+            style = AgyntTextStyles.monoMicro,
+            color = colors.signalAmber,
+        )
+    }
+}
+
+@Composable
+internal fun OfflineQueueActionPill(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val queueBg = if (enabled) colors.signalAmber else colors.stratumRaised
+    val queueFg = if (enabled) colors.inkInverse else colors.inkMuted
+    AccessiblePillTarget(
+        onClick = onClick,
+        enabled = enabled,
+        shape = AgyntShapes.pill,
+        containerColor = queueBg,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = stringResource(R.string.composer_queue_action),
+            style = MaterialTheme.typography.labelLarge,
+            color = queueFg,
+        )
+    }
+}
+
+@Composable
+internal fun OfflineOutboxDockTray(
     isOffline: Boolean,
     isWaitingForNetwork: Boolean,
     isProjectMode: Boolean,
@@ -6932,11 +6964,10 @@ private fun OfflineOutboxDockTray(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (queuedPrompts.isNotEmpty()) {
-            AgyntActionRow(
+            AccessibleRowTarget(
                 onClick = { expanded = !expanded },
                 stateDescription = agyntExpandedStateDescription(expanded),
                 modifier = Modifier.fillMaxWidth(),
-                minHeight = Dp.Unspecified,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
@@ -7030,12 +7061,10 @@ private fun OfflineOutboxDockTray(
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            AgyntActionChip(
+                            AccessiblePillTarget(
                                 onClick = { onEdit(record.promptId) },
-                                modifier = Modifier
-                                    .clip(AgyntShapes.pill)
-                                    .background(colors.stratumElevated),
-                                minHeight = Dp.Unspecified,
+                                shape = AgyntShapes.pill,
+                                containerColor = colors.stratumElevated,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -7051,12 +7080,10 @@ private fun OfflineOutboxDockTray(
                                     color = colors.inkSecondary,
                                 )
                             }
-                            AgyntActionChip(
+                            AccessiblePillTarget(
                                 onClick = { onSendNow(record.promptId) },
-                                modifier = Modifier
-                                    .clip(AgyntShapes.pill)
-                                    .background(colors.signalAmber.copy(alpha = 0.16f)),
-                                minHeight = Dp.Unspecified,
+                                shape = AgyntShapes.pill,
+                                containerColor = colors.signalAmber.copy(alpha = 0.16f),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -7072,12 +7099,10 @@ private fun OfflineOutboxDockTray(
                                     color = colors.signalAmber,
                                 )
                             }
-                            AgyntActionChip(
+                            AccessiblePillTarget(
                                 onClick = { onCancel(record.promptId) },
-                                modifier = Modifier
-                                    .clip(AgyntShapes.pill)
-                                    .background(colors.stratumElevated),
-                                minHeight = Dp.Unspecified,
+                                shape = AgyntShapes.pill,
+                                containerColor = colors.stratumElevated,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -425,9 +426,10 @@ fun <T> AgyntSelectableChipRow(
     ) {
         items.forEach { item ->
             val selected = isSelected(item)
+            val enforcedMinTouch = chipMinTouchHeight.coerceAtLeast(AgyntTouchTargets.MinSize)
             Box(
                 modifier = Modifier
-                    .heightIn(min = chipMinTouchHeight)
+                    .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinTouch)
                     .semantics(mergeDescendants = true) {}
                     .selectable(
                         selected = selected,

@@ -65,6 +65,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1233,14 +1234,15 @@ internal fun DiffViewerContent(
                     DiffSection.entries.forEach { section ->
                         val count = workspace.blocksFor(section).size
                         val isSelected = selectedTab == section
-                        AgyntSelectableTab(
+                        AccessiblePillTarget(
                             selected = isSelected,
+                            role = Role.Tab,
                             onClick = { selectedTab = section },
+                            shape = AgyntShapes.pill,
+                            containerColor = if (isSelected) colors.signalSkyDim else colors.stratumWell,
+                            fillVisualWidth = true,
                             contentPadding = PaddingValues(vertical = 8.dp, horizontal = 6.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(AgyntShapes.pill)
-                                .background(if (isSelected) colors.signalSkyDim else colors.stratumWell),
+                            modifier = Modifier.weight(1f),
                         ) {
                             Text(
                                 text = "${section.label} ($count)",
@@ -1429,41 +1431,10 @@ internal fun DiffViewerContent(
                             color = colors.inkPrimary,
                         )
                         reviewQueue.forEach { comment ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(AgyntShapes.iconBox)
-                                    .background(colors.stratumRaised)
-                                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = comment.anchorReference,
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.signalSky,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = comment.note,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.inkPrimary,
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { reviewQueue.remove(comment) },
-                                    modifier = Modifier.size(36.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Remove comment",
-                                        tint = colors.inkMuted,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
+                            QueuedReviewCommentRow(
+                                comment = comment,
+                                onRemove = { reviewQueue.remove(comment) },
+                            )
                         }
                     }
                 }
@@ -1659,19 +1630,15 @@ private fun DiffRowItem(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                IconButton(
+                AccessibleIconButton(
                     onClick = { expandedFiles[cardKey] = !isExpanded },
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
-                        contentDescription = if (isExpanded) "Collapse ${row.filePath}" else "Expand ${row.filePath}",
-                        tint = if (isExpanded) colors.signalSky else colors.inkSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                    icon = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                    contentDescription = if (isExpanded) "Collapse ${row.filePath}" else "Expand ${row.filePath}",
+                    tint = if (isExpanded) colors.signalSky else colors.inkSecondary,
+                    iconSize = 18.dp,
+                )
 
-                AgyntActionRow(
+                AccessibleRowTarget(
                     onClick = {
                         expandedFiles[cardKey] = true
                         onSelectCommentTarget(resolveTargetForFileHeader(row))
@@ -1796,10 +1763,10 @@ private fun DiffRowItem(
                     )
                     .horizontalScroll(scrollState),
             ) {
-                AgyntActionRow(
+                AccessibleRowTarget(
                     onClick = { onSelectCommentTarget(resolveTargetForLine(row)) },
                     onClickLabel = "Comment on diff line",
-                    minHeight = androidx.compose.ui.unit.Dp.Unspecified,
+                    minHeight = AgyntTouchTargets.MinSize,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (row.type == DiffLineType.HUNK) 6.dp else 1.5.dp),
                     modifier = Modifier
                         .background(bg)
@@ -1876,22 +1843,20 @@ private fun DiffRowItem(
 }
 
 @Composable
-private fun CompactGitActionButton(
+internal fun CompactGitActionButton(
     label: String,
     enabled: Boolean,
     isPrimaryTint: Boolean,
     onClick: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    OutlinedButton(
+    AccessiblePillTarget(
         onClick = onClick,
         enabled = enabled,
         shape = AgyntShapes.iconBox,
         border = BorderStroke(1.dp, colors.hairlineStrong),
+        visualMinWidth = 52.dp,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        modifier = Modifier
-            .height(30.dp)
-            .widthIn(min = 52.dp),
     ) {
         Text(
             text = label,
@@ -1906,7 +1871,46 @@ private fun CompactGitActionButton(
 }
 
 @Composable
-private fun InlineReviewCommentCard(
+internal fun QueuedReviewCommentRow(
+    comment: DiffReviewComment,
+    onRemove: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.iconBox)
+            .background(colors.stratumRaised)
+            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = comment.anchorReference,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.signalSky,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = comment.note,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkPrimary,
+            )
+        }
+        AccessibleIconButton(
+            onClick = onRemove,
+            icon = Icons.Rounded.Close,
+            contentDescription = "Remove comment",
+            tint = colors.inkMuted,
+            iconSize = 16.dp,
+        )
+    }
+}
+
+@Composable
+internal fun InlineReviewCommentCard(
     target: DiffCommentTarget,
     text: String,
     onTextChange: (String) -> Unit,
@@ -1947,19 +1951,13 @@ private fun InlineReviewCommentCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(
+                AccessibleIconButton(
                     onClick = onCancel,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close comment editor",
-                        tint = colors.inkMuted,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "Close comment editor",
+                    tint = colors.inkMuted,
+                    iconSize = 16.dp,
+                )
             }
 
             OutlinedTextField(

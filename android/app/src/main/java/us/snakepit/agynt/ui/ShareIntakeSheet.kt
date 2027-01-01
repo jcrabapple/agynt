@@ -237,35 +237,27 @@ fun ShareIntakeSheetContent(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
-                Surface(
+                AccessiblePillTarget(
+                    onClick = { onSaveToNotes(payload) },
+                    enabled = enabled && hasSaveableContent,
                     shape = AgyntShapes.pill,
-                    color = colors.stratumWell,
+                    containerColor = colors.stratumWell,
                     border = BorderStroke(1.dp, colors.hairline),
-                    modifier = Modifier
-                        .clip(AgyntShapes.pill)
-                        .clickable(
-                            enabled = enabled && hasSaveableContent,
-                            role = Role.Button,
-                        ) { onSaveToNotes(payload) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.BookmarkBorder,
-                            contentDescription = null,
-                            tint = colors.inkSecondary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = "Save note",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkSecondary,
-                            maxLines = 1,
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.BookmarkBorder,
+                        contentDescription = null,
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "Save note",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                    )
                 }
             }
         }
@@ -454,7 +446,7 @@ private fun DestinationChipRow(
         label = { it.chipLabel },
         onSelect = onSelect,
         role = Role.RadioButton,
-        chipMinTouchHeight = 48.dp,
+        chipMinTouchHeight = AgyntTouchTargets.MinSize,
         chipVisualMinHeight = 34.dp,
         chipContentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
     )
