@@ -107,6 +107,8 @@ import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 
 data class HostDraftRequest(
     val hostId: String?,
@@ -216,6 +218,7 @@ fun ProjectsScreen(
     browsingLoading: Boolean,
     browsingError: String?,
     statusMessage: String?,
+    noticeSeverity: NoticeSeverity? = null,
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
     onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
@@ -316,22 +319,21 @@ fun ProjectsScreen(
 
         if (!statusMessage.isNullOrBlank()) {
             item(key = "status") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalSkyDim)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                val resolvedSeverity = noticeSeverity ?: ScopedNoticeChannel.inferSeverity(statusMessage)
+                AccessibleStatusBanner(
+                    severity = resolvedSeverity,
+                    containerColor = colors.signalSkyDim,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    trailing = {
+                        TextButton(onClick = onClearStatusMessage) { Text("OK", color = colors.signalSky) }
+                    },
                 ) {
                     Text(
                         text = statusMessage,
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.signalSky,
-                        modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = onClearStatusMessage) { Text("OK", color = colors.signalSky) }
                 }
             }
         }
@@ -1262,6 +1264,10 @@ internal fun AddRemoteHostSheet(
                                     Text(
                                         text = if (copiedKey) "Copied!" else "Copy key",
                                         color = if (copiedKey) colors.signalEmerald else colors.signalSky,
+                                        modifier = Modifier.copyFeedbackLiveRegion(
+                                            copied = copiedKey,
+                                            copiedAnnouncement = "Copied SSH public key",
+                                        ),
                                     )
                                 }
                                 TextButton(
@@ -1283,6 +1289,10 @@ internal fun AddRemoteHostSheet(
                                     Text(
                                         text = if (copiedCmd) "Copied!" else "Copy setup cmd",
                                         color = if (copiedCmd) colors.signalEmerald else colors.signalSky,
+                                        modifier = Modifier.copyFeedbackLiveRegion(
+                                            copied = copiedCmd,
+                                            copiedAnnouncement = "Copied setup command",
+                                        ),
                                     )
                                 }
                             }
@@ -1368,14 +1378,22 @@ internal fun AddRemoteHostSheet(
                     ProbeLegRow("2. Check remote assistant & sign-in", probeProgress.leg2)
                     ProbeLegRow("3. Start session handshake", probeProgress.leg3)
                     if (probeLatencyMs != null && lastProbeResult?.leg1Ok == true) {
+                        val rttLabel = stringResource(R.string.projects_probe_rtt_label, probeLatencyMs)
+                        val debouncedRtt = rememberDebouncedStatusAnnouncement(rawStatus = rttLabel)
                         Text(
-                            text = stringResource(R.string.projects_probe_rtt_label, probeLatencyMs),
+                            text = rttLabel,
                             style = AgyntTextStyles.monoMicro,
                             color = colors.signalEmerald,
+                            modifier = Modifier.statusLiveRegion(announcement = debouncedRtt),
                         )
                     }
                     if (!lastProbeResult?.errorMessage.isNullOrBlank()) {
-                        Text(lastProbeResult.errorMessage, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
+                        Text(
+                            text = lastProbeResult.errorMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalCrimson,
+                            modifier = Modifier.alertLiveRegion(),
+                        )
                     }
                     if (!lastProbeResult?.technicalDetails.isNullOrBlank()) {
                         Row(
@@ -1602,53 +1620,59 @@ private fun RemoteFolderPickerSheet(
                 }
             }
             when {
-                isLoading -> Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    LoadingIndicator(modifier = Modifier.size(20.dp), color = colors.signalSky)
-                    Text("Loading via SFTP...", style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
-                }
-                !errorMessage.isNullOrBlank() -> Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalCrimsonDim)
-                        .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.compactRow)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                isLoading -> {
+                    val sftpLoadingAnnouncement = rememberDebouncedStatusAnnouncement(
+                        rawStatus = "Loading via SFTP...",
+                    )
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        LoadingIndicator(modifier = Modifier.size(20.dp), color = colors.signalSky)
+                        Text(
+                            text = "Loading via SFTP...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.statusLiveRegion(announcement = sftpLoadingAnnouncement),
+                        )
+                    }
+                }
+                !errorMessage.isNullOrBlank() -> AccessibleStatusBanner(
+                    severity = NoticeSeverity.ERROR,
+                    containerColor = colors.signalCrimsonDim,
+                    borderColor = colors.signalCrimson.copy(alpha = 0.45f),
+                    contentPadding = PaddingValues(14.dp),
+                    bottomSpacing = 10.dp,
+                    leading = {
                         Icon(
                             imageVector = Icons.Rounded.ErrorOutline,
                             contentDescription = null,
                             tint = colors.signalCrimson,
                             modifier = Modifier.size(18.dp),
                         )
-                        Text(
-                            text = errorMessage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.inkPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Button(
-                        onClick = { onNavigate(currentPath) },
-                        shape = AgyntShapes.pill,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.signalCrimson,
-                            contentColor = colors.inkInverse,
-                        ),
-                    ) {
-                        Text("Retry")
-                    }
+                    },
+                    bottomContent = {
+                        Button(
+                            onClick = { onNavigate(currentPath) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalCrimson,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text("Retry")
+                        }
+                    },
+                ) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkPrimary,
+                    )
                 }
                 entries.isEmpty() -> Column(
                     modifier = Modifier

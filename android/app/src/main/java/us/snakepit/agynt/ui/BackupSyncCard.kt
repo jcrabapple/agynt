@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -78,6 +79,7 @@ import us.snakepit.agynt.R
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import us.snakepit.agynt.backup.SnapshotMetadata
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupSummary
@@ -285,6 +287,19 @@ fun BackupSyncCard(
                 WebDavStatusTone.INFO -> colors.signalSky
                 WebDavStatusTone.NEUTRAL -> colors.inkMuted
             }
+            val statusSeverity = when (statusDisplay.tone) {
+                WebDavStatusTone.POSITIVE -> NoticeSeverity.SUCCESS
+                WebDavStatusTone.WARNING -> NoticeSeverity.WARNING
+                WebDavStatusTone.ERROR -> NoticeSeverity.ERROR
+                WebDavStatusTone.INFO,
+                WebDavStatusTone.NEUTRAL,
+                -> NoticeSeverity.INFO
+            }
+            val rawStatusAnnouncement = if (state.busy) "${statusDisplay.text}. Syncing backup…" else statusDisplay.text
+            val debouncedStatusAnnouncement = rememberDebouncedStatusAnnouncement(
+                rawStatus = rawStatusAnnouncement,
+                immediatePredicate = { statusSeverity == NoticeSeverity.ERROR || statusSeverity == NoticeSeverity.WARNING },
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -299,6 +314,10 @@ fun BackupSyncCard(
                     text = statusDisplay.text,
                     style = AgyntTextStyles.monoMicro,
                     color = if (statusDisplay.tone == WebDavStatusTone.NEUTRAL) colors.inkSecondary else statusColor,
+                    modifier = Modifier.noticeLiveRegion(
+                        severity = statusSeverity,
+                        announcement = debouncedStatusAnnouncement,
+                    ),
                 )
             }
         }
@@ -471,21 +490,20 @@ fun BackupSyncCard(
         }
 
         if (!state.lastSkippedSecurityNotice.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.compactRow)
-                    .background(colors.signalAmberDim)
-                    .padding(12.dp),
+            AccessibleStatusBanner(
+                severity = NoticeSeverity.WARNING,
+                containerColor = colors.signalAmberDim,
+                contentPadding = PaddingValues(12.dp),
                 verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                leading = {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = colors.signalAmber,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.WarningAmber,
-                    contentDescription = null,
-                    tint = colors.signalAmber,
-                    modifier = Modifier.size(18.dp),
-                )
                 Text(
                     text = state.lastSkippedSecurityNotice,
                     style = MaterialTheme.typography.labelSmall,
@@ -863,12 +881,14 @@ private fun WebDavConfigSheet(
                     text = state.webdavConnectionMessage,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.signalEmerald,
+                    modifier = Modifier.statusLiveRegion(),
                 )
             } else if (state.webdavConnectionStatus == WebDavConnectionStatus.FAILED && !state.webdavConnectionMessage.isNullOrBlank()) {
                 Text(
                     text = state.webdavConnectionMessage,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.signalCrimson,
+                    modifier = Modifier.alertLiveRegion(),
                 )
             }
 
@@ -877,6 +897,7 @@ private fun WebDavConfigSheet(
                     text = errText,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.signalCrimson,
+                    modifier = Modifier.alertLiveRegion(),
                 )
             }
 

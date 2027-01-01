@@ -156,6 +156,10 @@ fun RedactedLogBox(
                         text = if (copied) "Copied" else "Copy",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (copied) colors.signalEmerald else colors.inkSecondary,
+                        modifier = Modifier.copyFeedbackLiveRegion(
+                            copied = copied,
+                            copiedAnnouncement = "Copied logs",
+                        ),
                     )
                 }
 
@@ -294,6 +298,9 @@ fun SystemDoctorSheet(
         report != null -> "All checks completed · Tokens and keys redacted"
         else -> "Run checks to verify runtime health · Tokens redacted"
     }
+    val debouncedSubtitle = rememberDebouncedStatusAnnouncement(
+        rawStatus = if (isRunning || report != null) subtitle else "",
+    )
 
     Column(
         modifier = Modifier
@@ -320,6 +327,11 @@ fun SystemDoctorSheet(
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkSecondary,
+                    modifier = if (isRunning || report != null) {
+                        Modifier.statusLiveRegion(announcement = debouncedSubtitle)
+                    } else {
+                        Modifier
+                    },
                 )
             }
             OutlinedButton(
@@ -375,6 +387,9 @@ fun SystemDoctorSheet(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (isRunning) {
+                        val checkingAnnouncement = rememberDebouncedStatusAnnouncement(
+                            rawStatus = "Checking rootfs, auth, MCP server, storage, and prompt size...",
+                        )
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
@@ -384,6 +399,7 @@ fun SystemDoctorSheet(
                             text = "Checking rootfs, auth, MCP server, storage, and prompt size...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
+                            modifier = Modifier.statusLiveRegion(announcement = checkingAnnouncement),
                         )
                     } else {
                         Text(
@@ -456,6 +472,10 @@ fun SystemDoctorSheet(
                     color = if (reportCopied) colors.signalEmerald else colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.copyFeedbackLiveRegion(
+                        copied = reportCopied,
+                        copiedAnnouncement = "Copied report",
+                    ),
                 )
             }
         }

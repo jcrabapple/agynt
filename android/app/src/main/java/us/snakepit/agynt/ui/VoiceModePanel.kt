@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -86,6 +87,7 @@ import us.snakepit.agynt.accessibility.PriorScreenSnapshot
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import us.snakepit.agynt.voice.VoiceActiveSessionItem
 import us.snakepit.agynt.voice.VoiceApprovalQueueItem
 import us.snakepit.agynt.voice.VoiceModePhase
@@ -103,48 +105,49 @@ fun VoiceRecoveryBanner(
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(AgyntShapes.compactRow)
-            .background(colors.signalCrimsonDim)
-            .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.compactRow)
-            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    AccessibleStatusBanner(
+        severity = NoticeSeverity.ERROR,
+        containerColor = colors.signalCrimsonDim,
+        borderColor = colors.signalCrimson.copy(alpha = 0.45f),
+        contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        modifier = modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        leading = {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = colors.signalCrimson,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = onAction,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(banner.actionLabel, color = colors.signalCrimson)
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = stringResource(R.string.action_dismiss),
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        },
     ) {
-        Icon(
-            imageVector = Icons.Rounded.ErrorOutline,
-            contentDescription = null,
-            tint = colors.signalCrimson,
-            modifier = Modifier.size(18.dp),
-        )
         Text(
             text = banner.message,
             style = MaterialTheme.typography.labelSmall,
             color = colors.inkPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
         )
-        TextButton(
-            onClick = onAction,
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) {
-            Text(banner.actionLabel, color = colors.signalCrimson)
-        }
-        IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.action_dismiss),
-                tint = colors.inkSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-        }
     }
 }
 
@@ -487,15 +490,22 @@ fun VoiceModeCallPanel(
                             rmsLevelFlow = voiceRmsLevelFlow,
                             accent = if (voiceState.phase == VoiceModePhase.SPEAKING) colors.signalSky else speakerAccent,
                         )
+                        val briefingSummaryText = activeBriefing.spokenSummary.ifBlank {
+                            voiceState.lastSpokenReply.ifBlank { voiceState.statusHint }
+                        }
+                        val debouncedBriefingStatus = rememberDebouncedStatusAnnouncement(
+                            rawStatus = "$speakerLabel. ${activeBriefing.title}. $briefingSummaryText",
+                            debounceMs = TRANSCRIPT_STATUS_DEBOUNCE_MS,
+                        )
                         Text(
-                            text = activeBriefing.spokenSummary.ifBlank {
-                                voiceState.lastSpokenReply.ifBlank { voiceState.statusHint }
-                            },
+                            text = briefingSummaryText,
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkPrimary,
                             maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .statusLiveRegion(announcement = debouncedBriefingStatus),
                         )
                     }
 
@@ -509,6 +519,7 @@ fun VoiceModeCallPanel(
                         color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkMuted,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = if (voiceState.errorMessage != null) Modifier.alertLiveRegion() else Modifier,
                     )
 
                     Row(
@@ -591,12 +602,22 @@ fun VoiceModeCallPanel(
                                         voiceState.lastSpokenReply
                                     else -> voiceState.statusHint
                                 }
+                                val hasError = voiceState.errorMessage != null
+                                val debouncedPrimaryLine = rememberDebouncedStatusAnnouncement(
+                                    rawStatus = primaryLine,
+                                    debounceMs = TRANSCRIPT_STATUS_DEBOUNCE_MS,
+                                    immediatePredicate = { hasError },
+                                )
                                 Text(
                                     text = primaryLine,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = if (voiceState.errorMessage != null) colors.signalCrimson else colors.inkPrimary,
+                                    color = if (hasError) colors.signalCrimson else colors.inkPrimary,
                                     maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.noticeLiveRegion(
+                                        severity = if (hasError) NoticeSeverity.ERROR else NoticeSeverity.INFO,
+                                        announcement = debouncedPrimaryLine,
+                                    ),
                                 )
                             }
                         }

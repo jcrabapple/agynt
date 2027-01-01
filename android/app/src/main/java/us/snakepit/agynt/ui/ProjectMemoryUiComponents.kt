@@ -140,10 +140,14 @@ fun ProjectMemoryContextChipBar(
             modifier = Modifier.weight(1f),
         )
         if (isDistilling) {
+            val savingAnnouncement = rememberDebouncedStatusAnnouncement(
+                rawStatus = "Saving session memory…",
+            )
             Text(
                 text = "Saving…",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.signalSky,
+                modifier = Modifier.statusLiveRegion(announcement = savingAnnouncement),
             )
         }
         TextButton(
@@ -435,13 +439,18 @@ fun SuggestedMemoryReviewCard(
                 tint = colors.signalAmber,
                 modifier = Modifier.size(18.dp),
             )
-            Column(modifier = Modifier.weight(1f)) {
+            val headerTitle = if (facts.size > 1) {
+                "Suggested for MEMORY.md (1 of ${facts.size})"
+            } else {
+                "Suggested for MEMORY.md"
+            }
+            AccessibleGateAnnouncement(
+                announcement = "$headerTitle. Review or edit before saving to personal memory",
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(0.dp),
+            ) {
                 Text(
-                    text = if (facts.size > 1) {
-                        "Suggested for MEMORY.md (1 of ${facts.size})"
-                    } else {
-                        "Suggested for MEMORY.md"
-                    },
+                    text = headerTitle,
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.inkPrimary,
                 )
@@ -601,12 +610,21 @@ private fun MemoryBriefSelectableRow(
                     .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
                     .padding(10.dp),
             ) {
+                val previewStatus = if (previewContent == null) {
+                    "Loading preview…"
+                } else {
+                    "Preview loaded for ${file.displayName}"
+                }
+                val debouncedPreviewStatus = rememberDebouncedStatusAnnouncement(
+                    rawStatus = previewStatus,
+                )
                 Text(
                     text = previewContent?.ifBlank { "(Empty file)" } ?: "Loading preview…",
                     style = AgyntTextStyles.monoMicro,
                     color = colors.inkSecondary,
                     maxLines = 10,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.statusLiveRegion(announcement = debouncedPreviewStatus),
                 )
             }
         }

@@ -108,7 +108,10 @@ import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
+import androidx.compose.foundation.layout.PaddingValues
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 
 internal enum class CalendarPermissionLevel {
     NONE,
@@ -196,6 +199,7 @@ fun OnboardingScreen(
     backupSoulRestoreCount: Int,
     remoteHostCount: Int,
     statusMessage: String?,
+    noticeSeverity: NoticeSeverity? = null,
     probeInProgress: Boolean,
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
@@ -226,6 +230,7 @@ fun OnboardingScreen(
             backupSoulRestoreCount = backupSoulRestoreCount,
             remoteHostCount = remoteHostCount,
             statusMessage = statusMessage,
+            noticeSeverity = noticeSeverity,
             probeInProgress = probeInProgress,
             probeProgress = probeProgress,
             lastProbeResult = lastProbeResult,
@@ -467,49 +472,52 @@ fun OnboardingScreen(
         }
 
         if (bootstrapState is BootstrapState.Failed) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.signalCrimsonDim)
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = colors.signalCrimson,
-                    )
-                    Text(
-                        text = "Setup stopped at ${bootstrapState.step}",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.signalCrimson,
-                    )
-                }
-                Text(
-                    text = bootstrapState.message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkPrimary,
-                )
-                Button(
-                    onClick = onRetryBootstrap,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalSky,
-                        contentColor = colors.inkInverse,
-                    ),
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Retry setup")
-                }
-            }
+            AccessibleStatusBanner(
+                severity = NoticeSeverity.ERROR,
+                containerColor = colors.signalCrimsonDim,
+                shape = AgyntShapes.cardExpressive,
+                contentPadding = PaddingValues(18.dp),
+                content = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = colors.signalCrimson,
+                            )
+                            Text(
+                                text = "Setup stopped at ${bootstrapState.step}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.signalCrimson,
+                            )
+                        }
+                        Text(
+                            text = bootstrapState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                },
+                bottomContent = {
+                    Button(
+                        onClick = onRetryBootstrap,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalSky,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Retry setup")
+                    }
+                },
+            )
         }
 
         if (bootstrapState is BootstrapState.AwaitingSignIn) {
@@ -636,11 +644,16 @@ fun OnboardingScreen(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
+                                val copiedLabel = stringResource(R.string.onboarding_copied_signin_link)
                                 Text(
                                     text = stringResource(
                                         if (copiedAuthUrl) R.string.onboarding_copied_signin_link else R.string.onboarding_copy_signin_link,
                                     ),
                                     color = if (copiedAuthUrl) colors.signalEmerald else colors.signalSky,
+                                    modifier = Modifier.copyFeedbackLiveRegion(
+                                        copied = copiedAuthUrl,
+                                        copiedAnnouncement = copiedLabel,
+                                    ),
                                 )
                             }
                         }
@@ -833,6 +846,7 @@ private fun MakeItYoursStep(
     backupSoulRestoreCount: Int,
     remoteHostCount: Int,
     statusMessage: String?,
+    noticeSeverity: NoticeSeverity? = null,
     probeInProgress: Boolean,
     probeProgress: SshProbeProgress = SshProbeProgress(),
     lastProbeResult: SshProbeResult?,
@@ -1003,12 +1017,11 @@ private fun MakeItYoursStep(
             }
 
             if (!statusMessage.isNullOrBlank()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalSkyDim)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                val resolvedSeverity = noticeSeverity ?: ScopedNoticeChannel.inferSeverity(statusMessage)
+                AccessibleStatusBanner(
+                    severity = resolvedSeverity,
+                    containerColor = colors.signalSkyDim,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Text(
                         text = statusMessage,

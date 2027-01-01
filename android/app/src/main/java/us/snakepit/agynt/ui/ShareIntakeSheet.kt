@@ -12,6 +12,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -74,6 +75,7 @@ import us.snakepit.agynt.service.SharedAttachment
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import java.io.File
 
 sealed interface ShareDestination {
@@ -490,24 +492,24 @@ private fun DestinationChipRow(
 @Composable
 private fun ShareWarningBanner(warnings: List<String>) {
     val colors = AgyntTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.compactRow)
-            .background(colors.signalAmberDim)
-            .border(1.dp, colors.signalAmber.copy(alpha = 0.5f), AgyntShapes.compactRow)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+    AccessibleStatusBanner(
+        severity = NoticeSeverity.WARNING,
+        containerColor = colors.signalAmberDim,
+        borderColor = colors.signalAmber.copy(alpha = 0.5f),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
+        leading = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = colors.signalAmber,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp),
+            )
+        },
     ) {
-        Icon(
-            imageVector = Icons.Rounded.WarningAmber,
-            contentDescription = null,
-            tint = colors.signalAmber,
-            modifier = Modifier
-                .padding(top = 1.dp)
-                .size(18.dp),
-        )
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = if (warnings.size == 1) "1 item could not be imported" else "${warnings.size} items could not be imported",

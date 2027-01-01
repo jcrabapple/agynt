@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -78,6 +79,7 @@ import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.theme.AgyntShapes
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 
@@ -510,12 +512,29 @@ private fun ExternalMcpServerRow(
                         .clip(CircleShape)
                         .background(statusDotColor),
                 )
+                val probeSeverity = when (server.lastTestStatus) {
+                    McpServerRecord.TEST_STATUS_ERROR -> NoticeSeverity.ERROR
+                    McpServerRecord.TEST_STATUS_OK -> NoticeSeverity.SUCCESS
+                    else -> null
+                }
+                val debouncedProbeStatus = rememberDebouncedStatusAnnouncement(
+                    rawStatus = if (probeSeverity != null) "${server.name}: $statusText" else "",
+                    immediatePredicate = { probeSeverity == NoticeSeverity.ERROR },
+                )
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.labelSmall,
                     color = statusDotColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = if (probeSeverity != null) {
+                        Modifier.noticeLiveRegion(
+                            severity = probeSeverity,
+                            announcement = debouncedProbeStatus,
+                        )
+                    } else {
+                        Modifier
+                    },
                 )
             }
         }
@@ -818,12 +837,18 @@ private fun McpServerEditorSheet(
                     .heightIn(min = 48.dp),
             ) {
                 if (testInProgress) {
+                    val testingAnnouncement = rememberDebouncedStatusAnnouncement(
+                        rawStatus = "Testing MCP server connection…",
+                    )
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Testing Connection...")
+                    Text(
+                        text = "Testing Connection...",
+                        modifier = Modifier.statusLiveRegion(announcement = testingAnnouncement),
+                    )
                 } else {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -834,12 +859,10 @@ private fun McpServerEditorSheet(
             if (testResult != null) {
                 val bg = if (testResult.success) colors.signalEmeraldDim else colors.signalCrimsonDim
                 val fg = if (testResult.success) colors.signalEmerald else colors.signalCrimson
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(bg)
-                        .padding(12.dp),
+                AccessibleStatusBanner(
+                    severity = if (testResult.success) NoticeSeverity.SUCCESS else NoticeSeverity.ERROR,
+                    containerColor = bg,
+                    contentPadding = PaddingValues(12.dp),
                 ) {
                     Text(
                         text = testResult.message,
@@ -855,12 +878,10 @@ private fun McpServerEditorSheet(
                 null
             }
             if (!inlineSaveError.isNullOrBlank()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AgyntShapes.compactRow)
-                        .background(colors.signalCrimsonDim)
-                        .padding(12.dp),
+                AccessibleStatusBanner(
+                    severity = NoticeSeverity.ERROR,
+                    containerColor = colors.signalCrimsonDim,
+                    contentPadding = PaddingValues(12.dp),
                 ) {
                     Text(
                         text = inlineSaveError,
