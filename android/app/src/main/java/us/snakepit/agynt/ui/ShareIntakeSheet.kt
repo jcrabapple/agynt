@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -447,46 +448,16 @@ private fun DestinationChipRow(
     selected: ShareDestination,
     onSelect: (ShareDestination) -> Unit,
 ) {
-    val colors = AgyntTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        destinations.forEach { destination ->
-            val isSelected = destination == selected
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .clickable(role = Role.RadioButton) { onSelect(destination) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Surface(
-                    shape = AgyntShapes.pill,
-                    color = if (isSelected) colors.signalSkyDim else colors.stratumWell,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isSelected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
-                    ),
-                    modifier = Modifier.heightIn(min = 34.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = destination.chipLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (isSelected) colors.signalSky else colors.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
+    AgyntSelectableChipRow(
+        items = destinations,
+        isSelected = { it == selected },
+        label = { it.chipLabel },
+        onSelect = onSelect,
+        role = Role.RadioButton,
+        chipMinTouchHeight = 48.dp,
+        chipVisualMinHeight = 34.dp,
+        chipContentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+    )
 }
 
 @Composable
@@ -644,45 +615,16 @@ private fun QuickPromptChipRow(
     selectedLabel: String?,
     onSelect: (ShareQuickPrompt) -> Unit,
 ) {
-    val colors = AgyntTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        prompts.forEach { chip ->
-            val selected = chip.label == selectedLabel
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clickable(role = Role.Button) { onSelect(chip) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Surface(
-                    shape = AgyntShapes.pill,
-                    color = if (selected) colors.signalSkyDim else colors.stratumWell,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (selected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
-                    ),
-                    modifier = Modifier.heightIn(min = 36.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = chip.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) colors.signalSky else colors.inkSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
-    }
+    AgyntSelectableChipRow(
+        items = prompts,
+        isSelected = { it.label == selectedLabel },
+        label = { it.label },
+        onSelect = onSelect,
+        role = Role.RadioButton,
+        chipMinTouchHeight = 48.dp,
+        chipVisualMinHeight = 36.dp,
+        chipContentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    )
 }
 
 @Composable
@@ -694,6 +636,7 @@ private fun ChatDestinationToggle(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .selectableGroup()
             .clip(AgyntShapes.pill)
             .background(colors.stratumWell)
             .border(1.dp, colors.hairline, AgyntShapes.pill)

@@ -29,6 +29,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -176,6 +177,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -1190,10 +1192,9 @@ internal fun ChatConsoleScreenContent(
                                     shape = AgyntShapes.pill,
                                 )
                                 .semantics(mergeDescendants = true) {
-                                    role = Role.Button
                                     contentDescription = "$personaStatusText. Switch persona"
                                 }
-                                .clickable(enabled = !isStreaming) { showPersonaSheet = true }
+                                .clickable(enabled = !isStreaming, role = Role.Button) { showPersonaSheet = true }
                                 .padding(horizontal = 12.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1306,19 +1307,19 @@ internal fun ChatConsoleScreenContent(
                         )
                     }
                     if (!parentConversationId.isNullOrBlank()) {
-                        Row(
+                        AgyntActionChip(
+                            onClick = { onOpenConversation(parentConversationId) },
                             modifier = Modifier
                                 .clip(AgyntShapes.pill)
                                 .background(colors.stratumRaised)
-                                .border(1.dp, colors.hairline, AgyntShapes.pill)
-                                .clickable { onOpenConversation(parentConversationId) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .border(1.dp, colors.hairline, AgyntShapes.pill),
+                            minHeight = Dp.Unspecified,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back to parent thread",
+                                contentDescription = null,
                                 tint = colors.signalSky,
                                 modifier = Modifier.size(13.dp),
                             )
@@ -1952,10 +1953,9 @@ internal fun ChatConsoleScreenContent(
                                 .padding(bottom = 8.dp)
                                 .heightIn(min = 48.dp)
                                 .semantics(mergeDescendants = true) {
-                                    role = Role.Button
                                     contentDescription = pillText
                                 }
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     userScrolledAway = false
                                     unseenEntriesCount = 0
                                     if (displayEntries.isNotEmpty()) {
@@ -2554,17 +2554,15 @@ internal fun ChatConsoleScreenContent(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         remoteFiles.forEach { filePath ->
-                            Row(
+                            AgyntActionRow(
+                                onClick = {
+                                    onAppendFileMention(filePath)
+                                    showFilePickerSheet = false
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clip(AgyntShapes.compactRow)
-                                    .clickable {
-                                        onAppendFileMention(filePath)
-                                        showFilePickerSheet = false
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .clip(AgyntShapes.compactRow),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, contentDescription = null, tint = colors.signalSky, modifier = Modifier.size(16.dp))
@@ -3113,15 +3111,14 @@ internal fun WebCitationSourcesRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(citations, key = { it.url }) { citation ->
-                Row(
+                AgyntActionChip(
+                    onClick = { onOpenUrl(citation.url) },
                     modifier = Modifier
-                        .heightIn(min = 38.dp)
                         .clip(AgyntShapes.pill)
                         .background(colors.stratumRaised)
-                        .border(1.dp, colors.controlOutline, AgyntShapes.pill)
-                        .clickable { onOpenUrl(citation.url) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .border(1.dp, colors.controlOutline, AgyntShapes.pill),
+                    minHeight = 38.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Icon(
@@ -3195,16 +3192,13 @@ private fun AssistantMessageActionRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(AgyntShapes.pill)
-                    .clickable {
-                        onCopy()
-                        copied = true
-                    }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            AgyntActionChip(
+                onClick = {
+                    onCopy()
+                    copied = true
+                },
+                modifier = Modifier.clip(AgyntShapes.pill),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(
@@ -3403,15 +3397,14 @@ private fun MessageActionSheetRow(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    Row(
+    AgyntActionRow(
+        onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
             .clip(AgyntShapes.compactRow)
-            .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .alpha(if (enabled) 1f else 0.45f),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Icon(
@@ -3755,16 +3748,14 @@ internal fun ChatComposerBar(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 activeStackedSkills.forEach { skill ->
-                    Row(
+                    AgyntActionChip(
+                        onClick = { onRemoveStackedSkill(skill.slug) },
+                        contentDescription = "Remove skill /${skill.slug}",
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
                             .clip(AgyntShapes.pill)
                             .background(colors.signalSkyDim)
-                            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
-                            .semantics { contentDescription = "Remove skill /${skill.slug}" }
-                            .clickable { onRemoveStackedSkill(skill.slug) }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
@@ -3917,19 +3908,20 @@ internal fun ChatComposerBar(
                     } else if (isOffline && !isEditing) {
                         val queueBg = if (canSend) colors.signalAmber else colors.stratumRaised
                         val queueFg = if (canSend) colors.inkInverse else colors.inkMuted
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 40.dp)
-                                .clip(AgyntShapes.pill)
-                                .background(queueBg)
-                                .clickable(enabled = canSend) {
-                                    if (canSend) {
-                                        manualSlashPickerOpen = false
-                                        onSendPrompt(draftText.trim())
-                                    }
+                        AgyntActionChip(
+                            onClick = {
+                                if (canSend) {
+                                    manualSlashPickerOpen = false
+                                    onSendPrompt(draftText.trim())
                                 }
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
+                            },
+                            enabled = canSend,
+                            modifier = Modifier
+                                .clip(AgyntShapes.pill)
+                                .background(queueBg),
+                            minHeight = 40.dp,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
                         ) {
                             Text(
                                 text = stringResource(R.string.composer_queue_action),
@@ -4884,21 +4876,18 @@ private fun ChatUserBubble(
             }
         }
         if (text.isNotBlank() && onCopy != null) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(AgyntShapes.pill)
-                    .clickable {
-                        onCopy()
-                        copied = true
-                    }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            AgyntActionChip(
+                onClick = {
+                    onCopy()
+                    copied = true
+                },
+                modifier = Modifier.clip(AgyntShapes.pill),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Icon(
                     imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    contentDescription = if (copied) "Copied message" else "Copy message",
+                    contentDescription = null,
                     tint = if (copied) colors.signalEmerald else colors.inkMuted,
                     modifier = Modifier.size(15.dp),
                 )
@@ -4982,10 +4971,9 @@ private fun ComposerCircleButton(
             .size(48.dp)
             .clip(CircleShape)
             .semantics(mergeDescendants = true) {
-                role = Role.Button
                 this.contentDescription = contentDescription
             }
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         val innerMod = Modifier
@@ -5066,12 +5054,15 @@ private fun StagedAttachmentChip(
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)
-                .clickable(onClick = onRemove),
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "Remove ${attachment.displayName}"
+                }
+                .clickable(role = Role.Button, onClick = onRemove),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
-                contentDescription = "Remove ${attachment.displayName}",
+                contentDescription = null,
                 tint = colors.inkSecondary,
                 modifier = Modifier.size(15.dp),
             )
@@ -5255,40 +5246,46 @@ private fun ComposerActionTile(
     subtitle: String? = null,
 ) {
     val colors = AgyntTheme.colors
-    Column(
+    AgyntActionRow(
+        onClick = onClick,
         modifier = modifier
             .defaultMinSize(minHeight = 84.dp)
             .clip(AgyntShapes.cardRow)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
-            .clickable(onClick = onClick)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
-        horizontalAlignment = Alignment.Start,
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow),
+        minHeight = 84.dp,
+        contentPadding = PaddingValues(14.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(Modifier.height(8.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.inkPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(22.dp),
             )
-            if (!subtitle.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = subtitle,
-                    style = AgyntTextStyles.monoMicro,
-                    color = colors.inkSecondary,
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -5332,13 +5329,11 @@ private fun ChatExpandableChip(
             .clip(AgyntShapes.compactRow)
             .background(colors.stratumBase),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        AgyntActionRow(
+            onClick = { expanded = !expanded },
+            stateDescription = agyntExpandedStateDescription(expanded),
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             icon()
@@ -5982,28 +5977,27 @@ private fun ChatQuestionGateCard(
         ) {
             question.fields.forEach { field ->
                 if (field.choices.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        modifier = Modifier.selectableGroup(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(field.title, style = MaterialTheme.typography.labelLarge, color = colors.inkSecondary)
                         field.choices.forEach { (value, label) ->
                             val selected = answers[field.key] == value
-                            Surface(
+                            AgyntRadioRow(
+                                selected = selected,
                                 onClick = { answers[field.key] = value },
-                                shape = AgyntShapes.compactRow,
-                                color = if (selected) colors.signalSkyDim else colors.stratumRaised,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp),
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(if (selected) colors.signalSkyDim else colors.stratumRaised),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.CenterStart,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) colors.signalSky else colors.inkPrimary,
-                                    )
-                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) colors.signalSky else colors.inkPrimary,
+                                )
                             }
                         }
                     }
@@ -6088,13 +6082,11 @@ private fun ChatDiagnosticsSheet(
                     .background(colors.stratumRaised)
                     .border(1.dp, colors.hairline, AgyntShapes.compactRow),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .clickable { showStorageDetails = !showStorageDetails }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                AgyntActionRow(
+                    onClick = { showStorageDetails = !showStorageDetails },
+                    stateDescription = agyntExpandedStateDescription(showStorageDetails),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
@@ -6227,20 +6219,19 @@ private fun DockedSlashPickerPanel(
                         is SlashPickerItem.QuickPhrase -> colors.signalAmber
                         else -> colors.inkSecondary
                     }
-                    Row(
+                    AgyntActionRow(
+                        onClick = { onSelectItem(item) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 52.dp)
                             .clip(AgyntShapes.compactRow)
                             .background(if (isActiveCard) colors.signalEmeraldDim else colors.stratumRaised)
                             .border(
                                 1.dp,
                                 if (isActiveCard) colors.signalEmerald.copy(alpha = 0.4f) else colors.hairline,
                                 AgyntShapes.compactRow,
-                            )
-                            .clickable { onSelectItem(item) }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            ),
+                        minHeight = 52.dp,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(
@@ -6646,15 +6637,18 @@ internal fun HandOffToProjectSheet(
                 maxLines = 5,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(
+            AgyntToggleRow(
+                checked = runInBackground,
+                onCheckedChange = { runInBackground = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
                     .clip(AgyntShapes.compactRow)
-                    .background(colors.stratumRaised)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .background(colors.stratumRaised),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                switchColors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                ),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -6669,14 +6663,6 @@ internal fun HandOffToProjectSheet(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = runInBackground,
-                    onCheckedChange = { runInBackground = it },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.inkInverse,
-                        checkedTrackColor = colors.signalSky,
-                    ),
-                )
             }
 
             val hostsById = remember(remoteHosts) { remoteHosts.associateBy { it.hostId } }
@@ -6697,21 +6683,20 @@ internal fun HandOffToProjectSheet(
                     val isCloud = proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
                     val host = proj.hostId?.let { hostsById[it] }
                     if (isCloud || host != null) {
-                        Row(
+                        AgyntActionRow(
+                            onClick = {
+                                if (isCloud) {
+                                    onHandOffToCloud(proj.workspacePath.takeIf { it.isNotBlank() }, promptText, proj.projectId)
+                                } else if (host != null) {
+                                    onHandOffToSsh(host, proj.workspacePath, promptText, runInBackground, proj.projectId)
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 52.dp)
                                 .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .clickable {
-                                    if (isCloud) {
-                                        onHandOffToCloud(proj.workspacePath.takeIf { it.isNotBlank() }, promptText, proj.projectId)
-                                    } else if (host != null) {
-                                        onHandOffToSsh(host, proj.workspacePath, promptText, runInBackground, proj.projectId)
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .background(colors.stratumRaised),
+                            minHeight = 52.dp,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
@@ -6739,17 +6724,16 @@ internal fun HandOffToProjectSheet(
                     }
                 }
                 remoteHosts.forEach { host ->
-                    Row(
+                    AgyntActionRow(
+                        onClick = {
+                            onHandOffToSsh(host, host.defaultWorkspace, promptText, runInBackground, null)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 52.dp)
                             .clip(AgyntShapes.compactRow)
-                            .background(colors.stratumRaised)
-                            .clickable {
-                                onHandOffToSsh(host, host.defaultWorkspace, promptText, runInBackground, null)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .background(colors.stratumRaised),
+                        minHeight = 52.dp,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
@@ -6833,15 +6817,14 @@ internal fun SwitchWorkspaceSheet(
                 val isCloud = proj.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
                 val hostLabel = proj.hostId?.let { hostsById[it]?.label } ?: "SSH"
                 val isCurrent = currentWorkspacePath == proj.workspacePath
-                Row(
+                AgyntActionRow(
+                    onClick = { onSelectPinnedProject(proj) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
                         .clip(AgyntShapes.compactRow)
-                        .background(if (isCurrent) colors.signalSkyDim else colors.stratumRaised)
-                        .clickable { onSelectPinnedProject(proj) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .background(if (isCurrent) colors.signalSkyDim else colors.stratumRaised),
+                    minHeight = 52.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
@@ -6863,15 +6846,14 @@ internal fun SwitchWorkspaceSheet(
                 }
             }
             remoteHosts.forEach { host ->
-                Row(
+                AgyntActionRow(
+                    onClick = { onSelectHostDefault(host) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
                         .clip(AgyntShapes.compactRow)
-                        .background(colors.stratumRaised)
-                        .clickable { onSelectHostDefault(host) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .background(colors.stratumRaised),
+                    minHeight = 52.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
@@ -6936,41 +6918,56 @@ private fun OfflineOutboxDockTray(
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(
-                    if (queuedPrompts.isNotEmpty()) {
-                        Modifier.clickable { expanded = !expanded }
-                    } else {
-                        Modifier
-                    },
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.signalAmber),
-            )
-            Text(
-                text = stripLabel,
-                style = AgyntTextStyles.monoMicro,
-                color = colors.signalAmber,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .statusLiveRegion(announcement = debouncedStripLabel),
-            )
-            if (queuedPrompts.isNotEmpty()) {
+        if (queuedPrompts.isNotEmpty()) {
+            AgyntActionRow(
+                onClick = { expanded = !expanded },
+                stateDescription = agyntExpandedStateDescription(expanded),
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = Dp.Unspecified,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalAmber),
+                )
+                Text(
+                    text = stripLabel,
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.signalAmber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .statusLiveRegion(announcement = debouncedStripLabel),
+                )
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = if (expanded) "Collapse offline queue" else "Expand offline queue",
+                    contentDescription = null,
                     tint = colors.signalAmber,
                     modifier = Modifier.size(16.dp),
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalAmber),
+                )
+                Text(
+                    text = stripLabel,
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.signalAmber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -7018,18 +7015,18 @@ private fun OfflineOutboxDockTray(
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
+                            AgyntActionChip(
+                                onClick = { onEdit(record.promptId) },
                                 modifier = Modifier
                                     .clip(AgyntShapes.pill)
-                                    .background(colors.stratumElevated)
-                                    .clickable { onEdit(record.promptId) }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .background(colors.stratumElevated),
+                                minHeight = Dp.Unspecified,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "Edit queued prompt",
+                                    contentDescription = null,
                                     tint = colors.inkSecondary,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -7039,18 +7036,18 @@ private fun OfflineOutboxDockTray(
                                     color = colors.inkSecondary,
                                 )
                             }
-                            Row(
+                            AgyntActionChip(
+                                onClick = { onSendNow(record.promptId) },
                                 modifier = Modifier
                                     .clip(AgyntShapes.pill)
-                                    .background(colors.signalAmber.copy(alpha = 0.16f))
-                                    .clickable { onSendNow(record.promptId) }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .background(colors.signalAmber.copy(alpha = 0.16f)),
+                                minHeight = Dp.Unspecified,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowUpward,
-                                    contentDescription = "Send queued prompt now",
+                                    contentDescription = null,
                                     tint = colors.signalAmber,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -7060,18 +7057,18 @@ private fun OfflineOutboxDockTray(
                                     color = colors.signalAmber,
                                 )
                             }
-                            Row(
+                            AgyntActionChip(
+                                onClick = { onCancel(record.promptId) },
                                 modifier = Modifier
                                     .clip(AgyntShapes.pill)
-                                    .background(colors.stratumElevated)
-                                    .clickable { onCancel(record.promptId) }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .background(colors.stratumElevated),
+                                minHeight = Dp.Unspecified,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Cancel queued prompt",
+                                    contentDescription = null,
                                     tint = colors.inkMuted,
                                     modifier = Modifier.size(13.dp),
                                 )

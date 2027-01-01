@@ -5,7 +5,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
@@ -841,10 +841,13 @@ private fun WebDavConfigSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Row(
+            AgyntToggleRow(
+                checked = autoSyncEnabled,
+                onCheckedChange = {
+                    autoSyncEnabled = it
+                    if (!it) configError = null
+                },
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Scheduled Background Sync", style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
@@ -854,13 +857,6 @@ private fun WebDavConfigSheet(
                         color = colors.inkMuted,
                     )
                 }
-                Switch(
-                    checked = autoSyncEnabled,
-                    onCheckedChange = {
-                        autoSyncEnabled = it
-                        if (!it) configError = null
-                    },
-                )
             }
 
             if (autoSyncEnabled) {
@@ -1294,23 +1290,23 @@ private fun RestoreBackupSheet(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         state.remoteBackups.forEach { entry ->
-                            Row(
+                            AgyntActionRow(
+                                onClick = {
+                                    if (passphrase.isBlank() && !state.hasSavedPassphrase) {
+                                        passphraseError = "Enter your backup passphrase to restore."
+                                        return@AgyntActionRow
+                                    }
+                                    passphraseError = null
+                                    pendingConfirmEntry = entry
+                                },
+                                enabled = !state.busy,
+                                onClickLabel = "Restore ${entry.name}",
+                                contentPadding = PaddingValues(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
-                                    .background(colors.stratumRaised)
-                                    .clickable(enabled = !state.busy) {
-                                        if (passphrase.isBlank() && !state.hasSavedPassphrase) {
-                                            passphraseError = "Enter your backup passphrase to restore."
-                                            return@clickable
-                                        }
-                                        passphraseError = null
-                                        pendingConfirmEntry = entry
-                                    }
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    .background(colors.stratumRaised),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CloudDownload,
@@ -1500,18 +1496,21 @@ private fun RollbackSnapshotDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkSecondary,
                 )
+                Column(
+                    modifier = Modifier.selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 snapshots.forEach { snap ->
                     val isSelected = snap.id == selectedId
-                    Row(
+                    AgyntRadioRow(
+                        selected = isSelected,
+                        onClick = { selectedId = snap.id },
+                        contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp)
                             .clip(AgyntShapes.compactRow)
-                            .background(if (isSelected) colors.signalSkyDim else colors.stratumRaised)
-                            .clickable { selectedId = snap.id }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            .background(if (isSelected) colors.signalSkyDim else colors.stratumRaised),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Restore,
@@ -1532,6 +1531,7 @@ private fun RollbackSnapshotDialog(
                             )
                         }
                     }
+                }
                 }
             }
         },

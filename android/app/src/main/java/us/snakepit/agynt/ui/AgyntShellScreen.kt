@@ -4,10 +4,10 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -414,7 +414,7 @@ internal fun AgyntAdaptiveTabsScaffold(
                 content()
 
                 // Detached 3-tab floating pill bottom navigation bar
-                Row(
+                AgyntSelectableTabBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
@@ -1295,18 +1295,15 @@ private fun FloatingNavPillItem(
     val colors = AgyntTheme.colors
     val badgeText = formatUnreadBadgeText(badgeCount)
     val itemDescription = navItemContentDescription(label, badgeCount)
-    Row(
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .clip(AgyntShapes.pill)
-            .background(if (selected) colors.signalSkyDim else colors.stratumBase)
-            .semantics(mergeDescendants = true) {
-                contentDescription = itemDescription
-            }
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    AgyntSelectableTab(
+        selected = selected,
+        onClick = onClick,
+        contentDescription = itemDescription,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .clip(AgyntShapes.pill)
+            .background(if (selected) colors.signalSkyDim else colors.stratumBase),
     ) {
         Icon(
             imageVector = icon,

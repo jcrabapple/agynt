@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -216,6 +218,7 @@ internal fun insertPromptVariableAtCursor(
     )
 }
 
+@Suppress("DEPRECATION")
 private class PromptVariableVisualTransformation(
     private val tokenColor: Color,
     private val tokenBackground: Color,
@@ -341,29 +344,30 @@ fun SwitchPersonaBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 360.dp)
+                    .selectableGroup()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 personas.forEach { persona ->
                     val isSelected = persona.slug == activePersonaSlug
                     val visual = personaVisualStyle(persona.iconKey, colors)
-                    Row(
+                    AgyntRadioRow(
+                        selected = isSelected,
+                        onClick = {
+                            onDismiss()
+                            onSelectPersona(persona)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 68.dp)
                             .clip(AgyntShapes.compactRow)
                             .background(colors.stratumRaised)
                             .border(
                                 width = if (isSelected) 1.5.dp else 1.dp,
                                 color = if (isSelected) colors.signalSky else colors.hairline,
                                 shape = AgyntShapes.compactRow,
-                            )
-                            .clickable {
-                                onDismiss()
-                                onSelectPersona(persona)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            ),
+                        minHeight = 68.dp,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Box(
@@ -402,7 +406,7 @@ fun SwitchPersonaBottomSheet(
                         if (isSelected) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected",
+                                contentDescription = null,
                                 tint = colors.signalSky,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -1739,13 +1743,11 @@ fun PromptSnippetEditorDialog(
                 )
 
                 if (kind == PromptSnippetKind.INSTRUCTION_CARD) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { enabled = !enabled },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    AgyntToggleRow(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minHeight = 48.dp,
                     ) {
                         Text(
                             text = "Auto-inject before sending",
@@ -1754,7 +1756,7 @@ fun PromptSnippetEditorDialog(
                         )
                         Switch(
                             checked = enabled,
-                            onCheckedChange = { enabled = it },
+                            onCheckedChange = null,
                         )
                     }
                 }

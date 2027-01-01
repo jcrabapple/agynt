@@ -11,6 +11,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,9 +54,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -82,13 +83,12 @@ internal fun CardActionPill(
             .heightIn(min = 48.dp)
             .clip(AgyntShapes.pill)
             .semantics(mergeDescendants = true) {
-                role = Role.Button
                 contentDescription = a11yDescription
                 if (highlighted) {
                     liveRegion = LiveRegionMode.Polite
                 }
             }
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -133,12 +133,13 @@ internal fun PreviewSourceSegmentedToggle(
             .heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
+        AgyntSelectableTabBar(
             modifier = Modifier
                 .clip(AgyntShapes.pill)
                 .background(colors.stratumWell)
                 .border(1.dp, colors.hairline, AgyntShapes.pill)
                 .padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SegmentPillButton(
@@ -164,18 +165,15 @@ private fun SegmentPillButton(
     colors: AgyntColors,
     onClick: () -> Unit,
 ) {
-    Box(
+    AgyntSelectableTab(
+        selected = isSelected,
+        onClick = onClick,
+        minHeight = Dp.Unspecified,
+        contentDescription = label,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
         modifier = Modifier
             .clip(AgyntShapes.pill)
-            .background(if (isSelected) colors.signalSky else colors.stratumWell)
-            .semantics(mergeDescendants = true) {
-                role = Role.Tab
-                selected = isSelected
-                contentDescription = label
-            }
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        contentAlignment = Alignment.Center,
+            .background(if (isSelected) colors.signalSky else colors.stratumWell),
     ) {
         Text(
             text = label,
@@ -700,10 +698,9 @@ private fun FullScreenReaderScaffold(
                                 .size(48.dp)
                                 .clip(AgyntShapes.pill)
                                 .semantics(mergeDescendants = true) {
-                                    role = Role.Button
                                     contentDescription = closeA11y
                                 }
-                                .clickable(onClick = onDismiss),
+                                .clickable(role = Role.Button, onClick = onDismiss),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -278,16 +279,13 @@ fun VoiceModeCallPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clickable {
-                        if (voiceState.phase == VoiceModePhase.SPEAKING) onInterruptSpeaking()
-                    }
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            AgyntActionRow(
+                onClick = onInterruptSpeaking,
+                enabled = voiceState.phase == VoiceModePhase.SPEAKING,
+                onClickLabel = "Interrupt speaking",
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(modifier = Modifier.size(36.dp)) {
                     Box(
@@ -387,10 +385,9 @@ fun VoiceModeCallPanel(
                 modifier = Modifier
                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     .semantics(mergeDescendants = true) {
-                        role = Role.Button
                         contentDescription = endCallLabel
                     }
-                    .clickable(onClick = onEndCall),
+                    .clickable(role = Role.Button, onClick = onEndCall),
                 contentAlignment = Alignment.Center,
             ) {
                 Row(
@@ -474,13 +471,11 @@ fun VoiceModeCallPanel(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = voiceState.phase == VoiceModePhase.SPEAKING) {
-                                onInterruptSpeaking()
-                            },
-                        verticalAlignment = Alignment.CenterVertically,
+                    AgyntActionRow(
+                        onClick = onInterruptSpeaking,
+                        enabled = voiceState.phase == VoiceModePhase.SPEAKING,
+                        onClickLabel = "Interrupt speaking",
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         VoiceEqualizerBars(
@@ -1192,10 +1187,8 @@ private fun BriefingTriageButton(
             .clip(AgyntShapes.pill)
             .background(containerColor)
             .border(1.dp, borderColor, AgyntShapes.pill)
-            .semantics(mergeDescendants = true) {
-                role = Role.Button
-            }
-            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1222,10 +1215,8 @@ private fun VoiceInterruptButton(
             .clip(AgyntShapes.pill)
             .background(colors.signalSkyDim)
             .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.pill)
-            .semantics(mergeDescendants = true) {
-                role = Role.Button
-            }
-            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1250,10 +1241,8 @@ private fun VoiceInlineRetryButton(
             .clip(AgyntShapes.pill)
             .background(colors.signalCrimsonDim)
             .border(1.dp, colors.signalCrimson.copy(alpha = 0.45f), AgyntShapes.pill)
-            .semantics(mergeDescendants = true) {
-                role = Role.Button
-            }
-            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {}
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1309,10 +1298,9 @@ private fun VoiceControlCircle(
             .size(48.dp)
             .clip(CircleShape)
             .semantics(mergeDescendants = true) {
-                role = Role.Button
                 this.contentDescription = contentDescription
             }
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -1383,27 +1371,26 @@ fun VoicePickerSheet(
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth().height(260.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(260.dp)
+                        .selectableGroup(),
                 ) {
                     items(voices, key = { it.id }) { opt ->
                         val selected = opt.id == selectedVoiceId
-                        Row(
+                        AgyntRadioRow(
+                            selected = selected,
+                            onClick = { onSelectVoice(opt.id) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
                                 .clip(AgyntShapes.compactRow)
                                 .background(if (selected) colors.signalSkyDim else colors.stratumRaised)
                                 .border(
                                     1.dp,
                                     if (selected) colors.signalSky else colors.hairline,
                                     AgyntShapes.compactRow,
-                                )
-                                .semantics(mergeDescendants = true) {
-                                    this.selected = selected
-                                }
-                                .clickable { onSelectVoice(opt.id) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
