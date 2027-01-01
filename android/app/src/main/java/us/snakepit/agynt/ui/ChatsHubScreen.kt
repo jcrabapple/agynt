@@ -55,7 +55,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.data.BuiltinPersonas
@@ -111,6 +114,8 @@ fun ChatsHubScreen(
     conversations: List<ConversationRecord>,
     projectConversations: List<ConversationRecord> = emptyList(),
     personas: List<PersonaRecord> = emptyList(),
+    selectedConversationId: String? = null,
+    isTwoPane: Boolean = false,
     modeFilter: ChatModeFilter,
     searchQuery: String,
     searchResults: List<ConversationSearchHit>,
@@ -444,6 +449,8 @@ fun ChatsHubScreen(
                         ConversationRowCard(
                             conversation = hit.conversation,
                             searchHit = hit,
+                            isSelected = selectedConversationId != null &&
+                                hit.conversation.conversationId == selectedConversationId,
                             onClick = { onOpenSearchResult(hit) },
                             onTogglePin = { onTogglePin(hit.conversation.conversationId, !hit.conversation.isPinned) },
                             onRename = {
@@ -474,6 +481,18 @@ fun ChatsHubScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = "Start a remote SSH or Cloud session from the Projects tab.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkMuted,
+                    )
+                } else if (isTwoPane) {
+                    Text(
+                        text = "No chats yet",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Start a new chat or pick a prompt from the canvas.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkMuted,
                     )
@@ -514,6 +533,8 @@ fun ChatsHubScreen(
                         conversation = convo,
                         searchHit = null,
                         persona = badgePersona,
+                        isSelected = selectedConversationId != null &&
+                            convo.conversationId == selectedConversationId,
                         onClick = { onOpenConversation(convo.conversationId) },
                         onTogglePin = { onTogglePin(convo.conversationId, !convo.isPinned) },
                         onRename = {
@@ -596,6 +617,7 @@ private fun ConversationRowCard(
     conversation: ConversationRecord,
     searchHit: ConversationSearchHit?,
     persona: PersonaRecord? = null,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
@@ -614,11 +636,18 @@ private fun ConversationRowCard(
 
     AgyntActionRow(
         onClick = onClick,
+        stateDescription = if (isSelected) "Selected" else null,
         modifier = Modifier
             .fillMaxWidth()
+            .testTag("conversation_card_${conversation.conversationId}")
+            .semantics {
+                if (isSelected) {
+                    selected = true
+                }
+            }
             .clip(AgyntShapes.cardRow)
-            .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, AgyntShapes.cardRow),
+            .background(if (isSelected) colors.signalSkyDim else colors.stratumBase)
+            .border(1.dp, if (isSelected) colors.signalSky else colors.hairline, AgyntShapes.cardRow),
         contentPadding = PaddingValues(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(8.dp),

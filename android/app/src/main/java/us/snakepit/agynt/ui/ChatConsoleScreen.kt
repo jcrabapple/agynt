@@ -741,6 +741,7 @@ internal fun ChatConsoleScreenContent(
     pendingInitialFindQuery: String? = null,
     onConsumePendingScrollTarget: () -> Unit = {},
     onExportChat: () -> Unit = {},
+    showBackButton: Boolean = true,
     onBack: () -> Unit,
     onGetCurrentDraft: () -> String = { "" },
     onDraftChange: (String) -> Unit = {},
@@ -1139,19 +1140,23 @@ internal fun ChatConsoleScreenContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(colors.stratumRaised),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.action_back),
-                    tint = colors.inkPrimary,
-                    modifier = Modifier.size(20.dp),
-                )
+            if (showBackButton) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(colors.stratumRaised),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.action_back),
+                        tint = colors.inkPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.size(48.dp))
             }
 
             val activePersona = remember(personas, activePersonaSlug) {
