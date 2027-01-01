@@ -26,6 +26,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipEntry
@@ -327,16 +329,34 @@ class WorkspaceBackupManager(
                 .toByteArray(Charsets.UTF_8)
 
             val workspaceRoot = workspaceManager.workspaceDir.canonicalFile
+            val workspaceRootPath = workspaceRoot.toPath().normalize()
             val workspaceFiles = mutableListOf<Pair<String, File>>()
-            workspaceRoot.walkTopDown().forEach { file ->
-                if (file == workspaceRoot || Files.isSymbolicLink(file.toPath())) return@forEach
-                if (file.isFile) {
-                    val rel = workspaceRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                    if (!rel.startsWith(".") && rel.substringBefore('/') !in EXCLUDED_WORKSPACE_DIRS) {
-                        workspaceFiles.add(rel to file)
+            workspaceRoot.walkTopDown()
+                .onEnter { dir ->
+                    if (dir == workspaceRoot) return@onEnter true
+                    if (Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                    if (dir.parentFile == workspaceRoot &&
+                        (dir.name.startsWith(".") || dir.name in EXCLUDED_WORKSPACE_DIRS)
+                    ) {
+                        return@onEnter false
+                    }
+                    runCatching { dir.canonicalFile.toPath().normalize().startsWith(workspaceRootPath) }
+                        .getOrDefault(false)
+                }
+                .forEach { file ->
+                    if (file == workspaceRoot) return@forEach
+                    val filePath = file.toPath()
+                    if (Files.isSymbolicLink(filePath) || !Files.isRegularFile(filePath, LinkOption.NOFOLLOW_LINKS)) {
+                        return@forEach
+                    }
+                    val canonicalFilePath = runCatching { file.canonicalFile.toPath().normalize() }
+                        .getOrNull() ?: return@forEach
+                    if (!canonicalFilePath.startsWith(workspaceRootPath)) return@forEach
+                    val rel = workspaceRootPath.relativize(canonicalFilePath).toString().replace('\\', '/')
+                    if (rel.isNotEmpty() && !rel.startsWith(".") && rel.substringBefore('/') !in EXCLUDED_WORKSPACE_DIRS) {
+                        workspaceFiles.add(rel to canonicalFilePath.toFile())
                     }
                 }
-            }
             workspaceFiles.sortBy { it.first }
 
             val checksums = linkedMapOf<String, String>()
@@ -350,7 +370,7 @@ class WorkspaceBackupManager(
 
             for ((rel, file) in workspaceFiles) {
                 val entryName = "${BackupManifest.WORKSPACE_PREFIX}$rel"
-                checksums[entryName] = sha256Hex(file)
+                checksums[entryName] = sha256Hex(file, workspaceRootPath)
                 totalBytes += file.length()
             }
 
@@ -376,7 +396,13 @@ class WorkspaceBackupManager(
                 putZipFile(zos, BackupManifest.ENTRY_DATABASE, dbSnapshotFile, nowMs)
                 putZipBytes(zos, BackupManifest.ENTRY_PREFERENCES, prefsJsonBytes, nowMs)
                 for ((rel, file) in workspaceFiles) {
-                    putZipFile(zos, "${BackupManifest.WORKSPACE_PREFIX}$rel", file, file.lastModified())
+                    putZipFile(
+                        zos,
+                        "${BackupManifest.WORKSPACE_PREFIX}$rel",
+                        file,
+                        file.lastModified(),
+                        workspaceRootPath,
+                    )
                 }
             }
             return baos.toByteArray() to stats
@@ -1537,11 +1563,34 @@ class WorkspaceBackupManager(
         zos.closeEntry()
     }
 
-    private fun putZipFile(zos: ZipOutputStream, name: String, file: File, timeMs: Long) {
+    private fun putZipFile(
+        zos: ZipOutputStream,
+        name: String,
+        file: File,
+        timeMs: Long,
+        expectedRootPath: Path? = null,
+    ) {
         val entry = ZipEntry(name).apply { time = timeMs }
         zos.putNextEntry(entry)
-        file.inputStream().buffered().use { it.copyTo(zos) }
+        val input = if (expectedRootPath != null) {
+            openRegularFileNoFollow(file, expectedRootPath)
+        } else {
+            file.inputStream()
+        }
+        input.buffered().use { it.copyTo(zos) }
         zos.closeEntry()
+    }
+
+    private fun openRegularFileNoFollow(file: File, expectedRootPath: Path): InputStream {
+        val path = file.toPath()
+        if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Refusing to read non-regular or symlinked workspace file: $file")
+        }
+        val canonicalPath = file.canonicalFile.toPath().normalize()
+        if (!canonicalPath.startsWith(expectedRootPath)) {
+            throw IOException("Refusing to read workspace file outside root: $file")
+        }
+        return Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)
     }
 
     private fun readBoundedBytes(input: InputStream, maxBytes: Long): ByteArray {
@@ -1621,10 +1670,15 @@ class WorkspaceBackupManager(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun sha256Hex(file: File): String {
+    private fun sha256Hex(file: File, expectedRootPath: Path? = null): String {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(16 * 1024)
-        file.inputStream().buffered().use { input ->
+        val inputStream = if (expectedRootPath != null) {
+            openRegularFileNoFollow(file, expectedRootPath)
+        } else {
+            file.inputStream()
+        }
+        inputStream.buffered().use { input ->
             while (true) {
                 val n = input.read(buf)
                 if (n <= 0) break

@@ -722,4 +722,103 @@ class WorkspaceBackupManagerTest {
         assertEquals(true, mcpServerStore.getServerByName("auth-api")?.enabled)
         assertEquals(listOf("auth-api"), optInOverwrite.result.mcpServersNeedingCredentials)
     }
+
+    @Test
+    fun backupAndPreRestoreSnapshotBlockSymlinkTraversalAndExcludedLinks() {
+        val workspaceDir = workspaceManager.workspaceDir
+        val notesDir = File(workspaceDir, "notes").apply { mkdirs() }
+        workspaceManager.writeFile("notes/legit.md", "# Legit Note\nSafe workspace content.\n")
+
+        // External host-only directory and file outside workspaceDir
+        val hostOnlyDir = File(tempRoot, "host_only_files").apply { mkdirs() }
+        val canaryFile = File(hostOnlyDir, "canary.txt")
+        Files.writeString(canaryFile.toPath(), "OUTSIDE_WORKSPACE_CANARY_MARKER")
+        val externalSecretFile = File(tempRoot, "external_secret.txt")
+        Files.writeString(externalSecretFile.toPath(), "EXTERNAL_FILE_SECRET_MARKER")
+
+        // Excluded directories inside workspaceDir with files
+        val incomingDir = File(workspaceDir, "incoming").apply { mkdirs() }
+        val incomingFile = File(incomingDir, "attachment.txt")
+        Files.writeString(incomingFile.toPath(), "EXCLUDED_INCOMING_MARKER")
+        val sharedDir = File(workspaceDir, "shared").apply { mkdirs() }
+        val sharedFile = File(sharedDir, "shared.txt")
+        Files.writeString(sharedFile.toPath(), "EXCLUDED_SHARED_MARKER")
+
+        // 1. Directory symlink pointing outside workspaceDir
+        Files.createSymbolicLink(File(notesDir, "symlink_escape").toPath(), hostOnlyDir.toPath())
+        // 2. File symlink pointing outside workspaceDir
+        Files.createSymbolicLink(File(notesDir, "external_file_link.md").toPath(), externalSecretFile.toPath())
+        // 3. Directory & file symlinks pointing to excluded directories (incoming / shared)
+        Files.createSymbolicLink(File(notesDir, "incoming_dir_link").toPath(), incomingDir.toPath())
+        Files.createSymbolicLink(File(notesDir, "shared_dir_link").toPath(), sharedDir.toPath())
+        Files.createSymbolicLink(File(notesDir, "incoming_file_link.md").toPath(), incomingFile.toPath())
+        // 4. Dangling symlink (must be skipped gracefully without aborting backup)
+        Files.createSymbolicLink(
+            File(notesDir, "dangling_link.md").toPath(),
+            File(tempRoot, "does_not_exist_target").toPath(),
+        )
+
+        fun readZipEntries(zipBytes: ByteArray): Map<String, String> {
+            val entries = linkedMapOf<String, String>()
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val bytes = zis.readBytes()
+                    entries[entry.name] = if (entry.name.startsWith(BackupManifest.WORKSPACE_PREFIX) ||
+                        entry.name == BackupManifest.ENTRY_MANIFEST
+                    ) {
+                        bytes.toString(Charsets.UTF_8)
+                    } else {
+                        ""
+                    }
+                    zis.closeEntry()
+                }
+            }
+            return entries
+        }
+
+        fun assertArchiveBlockedSymlinks(entries: Map<String, String>) {
+            assertTrue("workspace/SOUL.md" in entries)
+            assertTrue("workspace/notes/legit.md" in entries)
+            val forbiddenSubstrings = listOf(
+                "symlink_escape",
+                "canary.txt",
+                "external_file_link",
+                "external_secret",
+                "incoming_dir_link",
+                "shared_dir_link",
+                "incoming_file_link",
+                "dangling_link",
+                "workspace/incoming/",
+                "workspace/shared/",
+            )
+            for (name in entries.keys) {
+                for (forbidden in forbiddenSubstrings) {
+                    assertFalse("Unexpected archive entry '$name' matched '$forbidden'", name.contains(forbidden))
+                }
+            }
+            val forbiddenMarkers = listOf(
+                "OUTSIDE_WORKSPACE_CANARY_MARKER",
+                "EXTERNAL_FILE_SECRET_MARKER",
+                "EXCLUDED_INCOMING_MARKER",
+                "EXCLUDED_SHARED_MARKER",
+            )
+            for ((name, content) in entries) {
+                for (marker in forbiddenMarkers) {
+                    assertFalse("Unexpected marker '$marker' leaked in '$name'", content.contains(marker))
+                }
+            }
+        }
+
+        // Verify createEncryptedBackupBytes
+        val (encrypted, _) = backupManager.createEncryptedBackupBytes("verify-passphrase-inert")
+        val decryptedZip = BackupCrypto.decrypt(encrypted, "verify-passphrase-inert")
+        assertArchiveBlockedSymlinks(readZipEntries(decryptedZip))
+
+        // Verify createPreRestoreSnapshot
+        val snapshotMeta = backupManager.createPreRestoreSnapshot("symlink-check")
+        val snapshotFile = File(File(tempRoot, "snapshots"), snapshotMeta.fileName)
+        assertTrue(snapshotFile.isFile)
+        assertArchiveBlockedSymlinks(readZipEntries(snapshotFile.readBytes()))
+    }
 }
