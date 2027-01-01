@@ -355,6 +355,7 @@ class AgyntViewModel internal constructor(
         onVoiceSelected = { id -> preferences.setVoiceId(id) },
     )
     val voiceState: StateFlow<VoiceModeUiState> = voiceEngine.state
+    val voiceRmsLevel: StateFlow<Float> = voiceEngine.rmsLevel
 
     private val _voiceRecoveryBanner = MutableStateFlow<VoiceRecoveryBannerState?>(null)
     val voiceRecoveryBanner: StateFlow<VoiceRecoveryBannerState?> = _voiceRecoveryBanner.asStateFlow()

@@ -708,4 +708,130 @@ class VoiceModeEngineTest {
 
         engine.release()
     }
+
+    @Test
+    fun onRmsChangedDuringDictationKeepsRmsAtZeroAndEmitsNoStateChanges() {
+        val fakeFocus = FakeAudioFocusController()
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { true }
+        var activeRecognizer: SpeechRecognizer? = null
+        engine.speechRecognizerFactory = { ctx ->
+            SpeechRecognizer.createSpeechRecognizer(ctx).also { activeRecognizer = it }
+        }
+
+        engine.startDictation()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(engine.state.value.isDictating)
+        assertFalse(engine.state.value.isActive)
+        assertNotNull(activeRecognizer)
+
+        val shadowRecognizer = shadowOf(activeRecognizer!!)
+        val stateBefore = engine.state.value
+        val stateEmissions = mutableListOf<us.snakepit.agynt.voice.VoiceModeUiState>()
+        val collectJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined).launch {
+            engine.state.collect { stateEmissions.add(it) }
+        }
+        try {
+            stateEmissions.clear()
+            for (i in 1..30) {
+                shadowRecognizer.triggerOnRmsChanged(-1f + i * 0.35f)
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+            assertEquals(stateBefore, engine.state.value)
+            assertTrue(
+                "Expected zero voiceEngine.state emissions during dictation onRmsChanged, got ${stateEmissions.size}",
+                stateEmissions.isEmpty(),
+            )
+        } finally {
+            collectJob.cancel()
+            engine.release()
+        }
+    }
+
+    @Test
+    fun onRmsChangedUpdatesDedicatedFlowWhenActiveExpandedUnmutedAndResetsOnLifecycleEvents() {
+        val fakeFocus = FakeAudioFocusController()
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { true }
+        var activeRecognizer: SpeechRecognizer? = null
+        engine.speechRecognizerFactory = { ctx ->
+            SpeechRecognizer.createSpeechRecognizer(ctx).also { activeRecognizer = it }
+        }
+
+        engine.startVoiceMode()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(activeRecognizer)
+        val shadowRecognizer = shadowOf(activeRecognizer!!)
+        shadowRecognizer.triggerOnReadyForSpeech(null)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val stateEmissions = mutableListOf<us.snakepit.agynt.voice.VoiceModeUiState>()
+        val collectJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined).launch {
+            engine.state.collect { stateEmissions.add(it) }
+        }
+        try {
+            stateEmissions.clear()
+
+            // Active, expanded, unmuted -> updates rmsLevel without emitting on engine.state
+            shadowRecognizer.triggerOnRmsChanged(10f)
+            assertEquals(1f, engine.rmsLevel.value, 0.0001f)
+            assertTrue("onRmsChanged must not emit on engine.state", stateEmissions.isEmpty())
+
+            // onEndOfSpeech resets rmsLevel without emitting on engine.state
+            shadowRecognizer.triggerOnEndOfSpeech()
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+            assertTrue("onEndOfSpeech must not emit on engine.state", stateEmissions.isEmpty())
+
+            // Minimized gates out onRmsChanged and resets rmsLevel
+            shadowRecognizer.triggerOnRmsChanged(7f)
+            assertTrue(engine.rmsLevel.value > 0.5f)
+            engine.setMinimized(true)
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+            shadowRecognizer.triggerOnRmsChanged(10f)
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+
+            // Un-minimize resumes updates
+            engine.setMinimized(false)
+            shadowRecognizer.triggerOnRmsChanged(10f)
+            assertEquals(1f, engine.rmsLevel.value, 0.0001f)
+
+            // Muting mic resets rmsLevel and gates out further updates
+            engine.toggleMicMuted()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+            shadowRecognizer.triggerOnRmsChanged(10f)
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+
+            // Unmute and test onResults reset
+            engine.toggleMicMuted()
+            shadowOf(Looper.getMainLooper()).idle()
+            val resumedShadow = shadowOf(activeRecognizer)
+            resumedShadow.triggerOnRmsChanged(10f)
+            assertEquals(1f, engine.rmsLevel.value, 0.0001f)
+            resumedShadow.triggerOnResults(Bundle())
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+
+            // stopVoiceMode resets rmsLevel
+            resumedShadow.triggerOnRmsChanged(10f)
+            assertEquals(1f, engine.rmsLevel.value, 0.0001f)
+            engine.stopVoiceMode()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+        } finally {
+            collectJob.cancel()
+            engine.release()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0f, engine.rmsLevel.value, 0.0001f)
+        }
+    }
 }

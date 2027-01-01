@@ -651,6 +651,7 @@ private fun ChatConsoleRoute(
         onChatRecoveryAction = vm::handleChatRecoveryAction,
         onDismissChatRecovery = vm::dismissChatRecovery,
         voiceState = voiceState,
+        voiceRmsLevelFlow = vm.voiceRmsLevel,
         voiceRecoveryBanner = voiceRecoveryBanner,
         conversationId = activeConversationId,
         statusMessage = statusMessage,
@@ -820,12 +821,15 @@ private fun ChatComposerRoute(
     )
 }
 
+internal var onChatsHubRouteComposedForTest: (() -> Unit)? = null
+
 @Composable
-private fun ChatsHubRoute(
+internal fun ChatsHubRoute(
     vm: AgyntViewModel,
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
+    onChatsHubRouteComposedForTest?.invoke()
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val conversations by vm.conversations.collectAsState()
     val projectConversations by vm.projectConversations.collectAsState()
@@ -836,7 +840,9 @@ private fun ChatsHubRoute(
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val chatNotice by vm.chatNotice.collectAsState()
     val statusMessage = chatNotice?.message
-    val voiceState by vm.voiceState.collectAsState()
+    val initialVoiceActive = remember(vm) { vm.voiceState.value.isActive }
+    val voiceActiveFlow = remember(vm) { vm.voiceState.map { it.isActive }.distinctUntilChanged() }
+    val voiceActive by voiceActiveFlow.collectAsState(initial = initialVoiceActive)
     val voiceRecoveryBanner by vm.voiceRecoveryBanner.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
@@ -863,7 +869,7 @@ private fun ChatsHubRoute(
         searchResults = chatSearchResults,
         unreadInboxCount = unreadInboxCount,
         statusMessage = statusMessage,
-        voiceRecoveryBanner = if (!voiceState.isActive) voiceRecoveryBanner else null,
+        voiceRecoveryBanner = if (!voiceActive) voiceRecoveryBanner else null,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onNewChat = onNewChat,
