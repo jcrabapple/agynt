@@ -23,6 +23,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,6 +39,7 @@ import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.InetAddress
 import java.nio.charset.StandardCharsets
 import java.util.LinkedHashSet
 import java.util.UUID
@@ -102,6 +105,7 @@ class NtfyPushSubscriber(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // streaming NDJSON
         .build(),
+    private val allowInsecureHttpForTest: Boolean = false,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -119,6 +123,41 @@ class NtfyPushSubscriber(
 
     @Volatile
     internal var initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS
+
+    private fun validateServerUrlSyntax(rawUrl: String): HttpUrl {
+        val parsed = rawUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("Invalid ntfy server URL.")
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw SecurityException("Credentials in ntfy URL are not allowed.")
+        }
+        if (parsed.query != null || parsed.fragment != null) {
+            throw IllegalArgumentException("ntfy server URL must not contain query parameters or fragments.")
+        }
+        if (!allowInsecureHttpForTest) {
+            if (!parsed.scheme.equals("https", ignoreCase = true)) {
+                throw SecurityException("ntfy server URL must use HTTPS.")
+            }
+            val host = parsed.host.lowercase()
+            if (host == "localhost" || host == "::1") {
+                throw SecurityException("Loopback ntfy hosts are not allowed.")
+            }
+        }
+        return parsed
+    }
+
+    private fun validateServerUrl(rawUrl: String): HttpUrl {
+        val parsed = validateServerUrlSyntax(rawUrl)
+        if (!allowInsecureHttpForTest) {
+            val host = parsed.host.lowercase()
+            val resolved = runCatching { InetAddress.getAllByName(host) }.getOrNull().orEmpty()
+            for (addr in resolved) {
+                if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isAnyLocalAddress) {
+                    throw SecurityException("Disallowed ntfy target address.")
+                }
+            }
+        }
+        return parsed
+    }
 
     fun syncWithPreferences() {
         val myGen: Long
@@ -141,9 +180,27 @@ class NtfyPushSubscriber(
         val server = preferences.ntfyServerUrl.value.trim().trimEnd('/').ifEmpty {
             AgyntPreferences.DEFAULT_NTFY_SERVER_URL
         }
-        val url = "$server/$topic/json"
+        val syntaxChecked = runCatching { validateServerUrlSyntax(server) }
+        if (syntaxChecked.isFailure) {
+            val err = syntaxChecked.exceptionOrNull()
+            if (streamGeneration.get() == myGen) {
+                _lastError.value = SecretRedactor.redact(err?.message ?: "Invalid ntfy server URL.")
+            }
+            return
+        }
 
         val launched = scope.launch {
+            val validatedBase = runCatching { validateServerUrl(server) }.getOrElse { err ->
+                _isConnected.value = false
+                if (streamGeneration.get() == myGen) {
+                    _lastError.value = SecretRedactor.redact(err.message ?: "Invalid ntfy server URL.")
+                }
+                return@launch
+            }
+            val url = validatedBase.newBuilder()
+                .addPathSegment(topic)
+                .addPathSegment("json")
+                .build()
             var backoffMs = initialBackoffMs.coerceAtLeast(10L)
             while (true) {
                 coroutineContext.ensureActive()
@@ -276,10 +333,6 @@ class NtfyPushSubscriber(
             }
         }
 
-        val token = runCatching {
-            sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-
         val topic = preferences.ntfyTopic.value.trim().trim('/')
         if (topic.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Enter an ntfy topic first."))
@@ -287,7 +340,18 @@ class NtfyPushSubscriber(
         val server = preferences.ntfyServerUrl.value.trim().trimEnd('/').ifEmpty {
             AgyntPreferences.DEFAULT_NTFY_SERVER_URL
         }
-        val url = "$server/$topic"
+        val validatedBase = runCatching { validateServerUrl(server) }.getOrElse { err ->
+            return@withContext Result.failure(
+                IllegalArgumentException(SecretRedactor.redact(err.message ?: "Invalid ntfy server URL.")),
+            )
+        }
+        val url = validatedBase.newBuilder()
+            .addPathSegment(topic)
+            .build()
+
+        val token = runCatching {
+            sshKeyVault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem
+        }.getOrNull()?.takeIf { it.isNotBlank() }
 
         runCatching {
             val reqBuilder = Request.Builder()

@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteException
 import androidx.core.database.sqlite.transaction
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
@@ -36,23 +37,32 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Security diff detected between a backup archive and current local security settings
- * (`permission_rules` allow entries, `enabledToolGroups`, and widening `mcp_servers` entries).
+ * (`permission_rules` allow entries, `enabledToolGroups`, widening `mcp_servers` entries,
+ * and changed/newly-enabled ntfy or WebDAV credential endpoints).
  */
 data class BackupSecurityDiff(
     val isLegacyMemoryZip: Boolean = false,
     val addedAllowRules: List<String> = emptyList(),
     val addedToolGroups: List<PhoneToolGroup> = emptyList(),
     val addedMcpServers: List<String> = emptyList(),
+    val changedEndpoints: List<String> = emptyList(),
     val skippedAllowRules: List<String> = emptyList(),
     val skippedToolGroups: List<PhoneToolGroup> = emptyList(),
     val skippedMcpServers: List<String> = emptyList(),
+    val skippedEndpoints: List<String> = emptyList(),
     val appliedSecurityWidening: Boolean = false,
 ) {
     val hasWidening: Boolean
-        get() = addedAllowRules.isNotEmpty() || addedToolGroups.isNotEmpty() || addedMcpServers.isNotEmpty()
+        get() = addedAllowRules.isNotEmpty() ||
+            addedToolGroups.isNotEmpty() ||
+            addedMcpServers.isNotEmpty() ||
+            changedEndpoints.isNotEmpty()
 
     val hasSkippedWidening: Boolean
-        get() = skippedAllowRules.isNotEmpty() || skippedToolGroups.isNotEmpty() || skippedMcpServers.isNotEmpty()
+        get() = skippedAllowRules.isNotEmpty() ||
+            skippedToolGroups.isNotEmpty() ||
+            skippedMcpServers.isNotEmpty() ||
+            skippedEndpoints.isNotEmpty()
 }
 
 data class RestoreWithSecurityReport(
@@ -176,6 +186,7 @@ class WorkspaceBackupManager(
             createSnapshot = false,
             snapshotReason = "rollback",
             applySecurityWidening = true,
+            clearChangedEndpointCredentials = false,
         ).result
     }
 
@@ -535,6 +546,7 @@ class WorkspaceBackupManager(
         createSnapshot: Boolean,
         snapshotReason: String,
         applySecurityWidening: Boolean,
+        clearChangedEndpointCredentials: Boolean = true,
     ): RestoreWithSecurityReport {
         val stagingDir = Files.createTempDirectory("agynt_bak_stage_").toFile()
         try {
@@ -589,15 +601,33 @@ class WorkspaceBackupManager(
                 mode = mode,
             )
 
-            // 8. Apply portable preferences (keep local tool groups unless security widening is explicitly approved)
+            // 8. Apply portable preferences (keep local tool groups and ntfy/WebDAV endpoints unless security widening is explicitly approved)
             val effectivePrefs = if (applySecurityWidening) {
                 portablePrefs
             } else {
                 portablePrefs.copy(
                     enabledToolGroups = localToolGroups.map { it.storageKey }.sorted(),
+                    ntfyEnabled = preferences.ntfyEnabled.value,
+                    ntfyServerUrl = preferences.ntfyServerUrl.value,
+                    ntfyTopic = preferences.ntfyTopic.value,
+                    webdavServerUrl = preferences.webdavServerUrl.value,
+                    webdavRemotePath = preferences.webdavRemotePath.value,
+                    webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
+                    webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
                 )
             }
             preferences.applyPortablePreferences(effectivePrefs)
+
+            // If the user explicitly approved endpoint changes and a server URL changed from the local URL,
+            // clear the corresponding local vaulted credentials so old device secrets are never sent to a different host.
+            if (applySecurityWidening && clearChangedEndpointCredentials) {
+                if (computedDiff.ntfyServerUrlChanged) {
+                    runCatching { sshKeyVault.deleteKey(AgyntPreferences.NTFY_VAULT_KEY_REF) }
+                }
+                if (computedDiff.webdavServerUrlChanged) {
+                    runCatching { sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF) }
+                }
+            }
 
             // 9. Inspect restored remote_hosts & mcp_servers for missing device-bound credentials
             val hostsNeedingKeys = findHostsMissingVaultKeysLocked()
@@ -608,6 +638,7 @@ class WorkspaceBackupManager(
                     skippedAllowRules = emptyList(),
                     skippedToolGroups = emptyList(),
                     skippedMcpServers = emptyList(),
+                    skippedEndpoints = emptyList(),
                     appliedSecurityWidening = securityDiff.hasWidening,
                 )
             } else {
@@ -615,6 +646,7 @@ class WorkspaceBackupManager(
                     skippedAllowRules = securityDiff.addedAllowRules,
                     skippedToolGroups = securityDiff.addedToolGroups,
                     skippedMcpServers = securityDiff.addedMcpServers,
+                    skippedEndpoints = securityDiff.changedEndpoints,
                     appliedSecurityWidening = false,
                 )
             }
@@ -1054,6 +1086,8 @@ class WorkspaceBackupManager(
         val diff: BackupSecurityDiff,
         val flaggedMcpServerIds: Set<String>,
         val flaggedMcpServerLowerNames: Set<String>,
+        val ntfyServerUrlChanged: Boolean = false,
+        val webdavServerUrlChanged: Boolean = false,
     )
 
     private fun readAllLocalMcpServerRowsLocked(): List<LocalMcpServerSnapshot> {
@@ -1225,16 +1259,66 @@ class WorkspaceBackupManager(
             .toSet()
         val addedToolGroups = (backupGroups - localToolGroups).sortedBy { it.ordinal }
 
+        val changedEndpoints = mutableListOf<String>()
+        val defaultNtfyUrl = normalizeEndpointUrl(AgyntPreferences.DEFAULT_NTFY_SERVER_URL)
+        val localNtfyUrl = normalizeEndpointUrl(
+            preferences.ntfyServerUrl.value.ifBlank { AgyntPreferences.DEFAULT_NTFY_SERVER_URL },
+        )
+        val backupNtfyUrl = normalizeEndpointUrl(
+            portablePrefs.ntfyServerUrl.ifBlank { AgyntPreferences.DEFAULT_NTFY_SERVER_URL },
+        )
+        val rawNtfyUrlChanged = backupNtfyUrl != localNtfyUrl
+        val ntfyUrlWidening = rawNtfyUrlChanged && (portablePrefs.ntfyEnabled || backupNtfyUrl != defaultNtfyUrl)
+        val ntfyEnableWidening = portablePrefs.ntfyEnabled && !preferences.ntfyEnabled.value
+        if (ntfyUrlWidening || ntfyEnableWidening) {
+            val displayUrl = portablePrefs.ntfyServerUrl.trim().trimEnd('/').ifEmpty {
+                AgyntPreferences.DEFAULT_NTFY_SERVER_URL
+            }
+            val label = when {
+                ntfyUrlWidening && ntfyEnableWidening -> "ntfy server: $displayUrl (push enabled)"
+                ntfyUrlWidening -> "ntfy server: $displayUrl"
+                else -> "ntfy push enabled ($displayUrl)"
+            }
+            changedEndpoints.add(label)
+        }
+
+        val localWebdavUrl = normalizeEndpointUrl(preferences.webdavServerUrl.value)
+        val backupWebdavUrl = normalizeEndpointUrl(portablePrefs.webdavServerUrl)
+        val rawWebdavUrlChanged = backupWebdavUrl != localWebdavUrl
+        val webdavUrlWidening = backupWebdavUrl.isNotEmpty() && rawWebdavUrlChanged
+        val webdavAutoSyncWidening = portablePrefs.webdavAutoSyncEnabled && !preferences.webdavAutoSyncEnabled.value
+        if (webdavUrlWidening || webdavAutoSyncWidening) {
+            val displayUrl = portablePrefs.webdavServerUrl.trim().trimEnd('/')
+                .ifEmpty { preferences.webdavServerUrl.value.trim().trimEnd('/') }
+            val label = when {
+                webdavUrlWidening && webdavAutoSyncWidening -> "WebDAV server: $displayUrl (auto-sync enabled)"
+                webdavUrlWidening -> "WebDAV server: $displayUrl"
+                displayUrl.isNotEmpty() -> "WebDAV auto-sync enabled ($displayUrl)"
+                else -> "WebDAV auto-sync enabled"
+            }
+            changedEndpoints.add(label)
+        }
+
         return ComputedSecurityDiff(
             diff = BackupSecurityDiff(
                 isLegacyMemoryZip = false,
                 addedAllowRules = addedAllowRules.toList().sorted(),
                 addedToolGroups = addedToolGroups,
                 addedMcpServers = addedMcpServers.toList(),
+                changedEndpoints = changedEndpoints,
             ),
             flaggedMcpServerIds = flaggedMcpServerIds,
             flaggedMcpServerLowerNames = flaggedMcpServerLowerNames,
+            ntfyServerUrlChanged = rawNtfyUrlChanged,
+            webdavServerUrlChanged = rawWebdavUrlChanged,
         )
+    }
+
+    private fun normalizeEndpointUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed
+        return parsed.toString().trimEnd('/')
     }
 
     private fun mergeTableByTimestamp(

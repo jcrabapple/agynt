@@ -517,6 +517,7 @@ class BackupSyncCoordinator(
                     addedAllowRules = diff.addedAllowRules,
                     addedToolGroups = diff.addedToolGroups,
                     addedMcpServers = diff.addedMcpServers,
+                    changedEndpoints = diff.changedEndpoints,
                     onConfirmKeepLocal = {
                         _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
                         scope.launch {
@@ -630,6 +631,9 @@ class BackupSyncCoordinator(
                     }
                     if (securityDiff.skippedMcpServers.isNotEmpty()) {
                         parts.add("${securityDiff.skippedMcpServers.size} external MCP server(s)")
+                    }
+                    if (securityDiff.skippedEndpoints.isNotEmpty()) {
+                        parts.add("${securityDiff.skippedEndpoints.size} sync/push endpoint change(s)")
                     }
                     append(parts.joinToString(", "))
                     append(").")
