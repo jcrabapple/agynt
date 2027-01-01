@@ -926,6 +926,8 @@ class AgyntViewModel internal constructor(
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
         sshKeyVaultProvider = sshKeyVaultProvider,
         backupManagerProvider = backupManagerProvider,
+        mcpServerStore = mcpServerStore,
+        mcpSecretVaultProvider = { mcpSecretVault },
     )
 
     private val routinePushCoordinator: RoutineAndPushCoordinator = RoutineAndPushCoordinator(
@@ -1100,6 +1102,7 @@ class AgyntViewModel internal constructor(
     }
 
     val backupUiState: StateFlow<BackupUiState> = backupCoordinator.backupUiState
+    val externalImportState: StateFlow<ExternalImportUiState> = backupCoordinator.externalImportState
     val backupSoulRestoreCount: StateFlow<Int> = backupCoordinator.backupSoulRestoreCount
 
     val routines: StateFlow<List<RoutineRecord>> = routinePushCoordinator.routines
@@ -5208,6 +5211,12 @@ class AgyntViewModel internal constructor(
     ) = backupCoordinator.handleInspectedRestore(bytes, passphrase, mode, sourceLabel, diff)
     fun rollbackToSnapshot(snapshotId: String) = backupCoordinator.rollbackToSnapshot(snapshotId)
     fun dismissRestoredSshNotice() = backupCoordinator.dismissRestoredSshNotice()
+    fun openExternalImportWizard() = backupCoordinator.openExternalImportWizard()
+    fun inspectExternalImportUri(uri: Uri) = backupCoordinator.inspectExternalImportUri(uri)
+    fun commitExternalImport(selection: us.snakepit.agynt.backup.ExternalImportSelection) =
+        backupCoordinator.commitExternalImport(selection)
+    fun resetExternalImportToPicker() = backupCoordinator.resetExternalImportToPicker()
+    fun dismissExternalImport() = backupCoordinator.dismissExternalImport()
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
 

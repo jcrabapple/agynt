@@ -419,6 +419,12 @@ internal fun MindSettingsSection(
                 onRestoreFromLocalUri = actions.onRestoreFromLocalUri,
                 onRollbackSnapshot = actions.onRollbackSnapshot,
                 onDismissSshNotice = actions.onDismissRestoredSshNotice,
+                externalImportState = state.externalImportState,
+                onOpenExternalImportWizard = actions.onOpenExternalImportWizard,
+                onInspectExternalImportUri = actions.onInspectExternalImportUri,
+                onCommitExternalImport = actions.onCommitExternalImport,
+                onBackToExternalImportPicker = actions.onBackToExternalImportPicker,
+                onDismissExternalImport = actions.onDismissExternalImport,
             )
         }
 

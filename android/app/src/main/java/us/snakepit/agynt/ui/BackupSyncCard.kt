@@ -273,6 +273,12 @@ fun BackupSyncCard(
         accessKeyId: String?,
         secretAccessKey: String?,
     ) -> Unit = { _, _, _, _, _, _ -> },
+    externalImportState: ExternalImportUiState = ExternalImportUiState(),
+    onOpenExternalImportWizard: () -> Unit = {},
+    onInspectExternalImportUri: (Uri) -> Unit = {},
+    onCommitExternalImport: (us.snakepit.agynt.backup.ExternalImportSelection) -> Unit = {},
+    onBackToExternalImportPicker: () -> Unit = {},
+    onDismissExternalImport: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
 
@@ -549,6 +555,26 @@ fun BackupSyncCard(
             }
         }
 
+        // 4b. Import from Other Apps (Chatbox, Cherry Studio, ChatGPT, Claude, OpenClaw, Claude Code)
+        OutlinedButton(
+            onClick = onOpenExternalImportWizard,
+            enabled = !state.busy,
+            shape = AgyntShapes.pill,
+            border = BorderStroke(1.dp, colors.hairlineStrong),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = null,
+                tint = colors.signalSky,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Import from Other Apps", color = colors.inkPrimary)
+        }
+
         if (!state.lastSkippedSecurityNotice.isNullOrBlank()) {
             AccessibleStatusBanner(
                 severity = NoticeSeverity.WARNING,
@@ -710,6 +736,20 @@ fun BackupSyncCard(
             onDismiss = { showRollbackDialog = false },
         )
     }
+
+    // ── Unified Import from Other Apps Wizard ───────────────────────────────
+    ImportFromOtherAppsWizardDialog(
+        state = externalImportState,
+        onSelectFileUri = onInspectExternalImportUri,
+        onCommitImport = onCommitExternalImport,
+        onOpenNativeBackupRestore = { uri ->
+            onDismissExternalImport()
+            pendingLocalRestoreUri = uri
+            showLocalRestorePassphraseDialog = true
+        },
+        onBackToPicker = onBackToExternalImportPicker,
+        onDismiss = onDismissExternalImport,
+    )
 
     // ── Backup Security Diff Review Dialog (SEC-02) ─────────────────────────
     state.pendingSecurityReview?.let { review ->
