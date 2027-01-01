@@ -31,6 +31,9 @@ import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.SessionDistillationEngine
+import us.snakepit.agynt.memory.DownloadedGitHubSkillBundle
+import us.snakepit.agynt.memory.GitHubRateLimitException
+import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillGitHubImporter
 import us.snakepit.agynt.runtime.AgyCliContract
@@ -677,6 +680,17 @@ class MindMemoryCoordinator(
         runCatching { workspaceManager.readSkill(slug) }.getOrDefault("")
     }
 
+    suspend fun readSkillBundleFile(slug: String, relativePath: String): SkillBundleFileContent = withContext(ioDispatcher) {
+        runCatching { workspaceManager.readSkillBundleFile(slug, relativePath) }
+            .getOrElse { err ->
+                SkillBundleFileContent.Text(
+                    relativePath = relativePath,
+                    sizeBytes = 0L,
+                    content = "Unable to preview file: ${err.message ?: "unknown error"}",
+                )
+            }
+    }
+
     fun createSkill(name: String, description: String, instructions: String = "") {
         scope.launch(ioDispatcher) {
             runCatching {
@@ -765,11 +779,7 @@ class MindMemoryCoordinator(
                 if (isZip) {
                     val imported = workspaceManager.importSkillZipFile(tempFile)
                     syncSkillsList()
-                    val msg = if (imported.size == 1) {
-                        "Imported skill /${imported.first().slug}"
-                    } else {
-                        "Imported ${imported.size} skills"
-                    }
+                    val msg = formatImportedSkillsNotice(imported, sourceSuffix = "")
                     emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
                 } else {
                     if (total > AssistantWorkspaceManager.MAX_FILE_BYTES) {
@@ -796,32 +806,67 @@ class MindMemoryCoordinator(
         scope.launch(ioDispatcher) {
             _skillImporting.value = true
             var downloadedFile: File? = null
+            var downloadedDir: File? = null
             try {
-                val downloaded = skillGitHubImporter.downloadToTempFile(url)
-                downloadedFile = downloaded.file
-                if (downloaded.isZip) {
-                    val imported = workspaceManager.importSkillZipFile(downloaded.file)
-                    syncSkillsList()
-                    val msg = if (imported.size == 1) {
-                        "Imported skill /${imported.first().slug} from GitHub"
-                    } else {
-                        "Imported ${imported.size} skills from GitHub"
+                when (val downloaded = skillGitHubImporter.downloadBundle(url)) {
+                    is DownloadedGitHubSkillBundle.DirectoryBundle -> {
+                        downloadedDir = downloaded.directory
+                        val imported = workspaceManager.importSkillBundleDirectory(
+                            sourceDir = downloaded.directory,
+                            fallbackName = downloaded.suggestedName,
+                        )
+                        syncSkillsList()
+                        val msg = formatImportedSkillsNotice(listOf(imported), sourceSuffix = " from GitHub")
+                        emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
                     }
-                    emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
-                } else {
-                    val imported = workspaceManager.importSkillMarkdown(
-                        markdown = downloaded.file.readText(Charsets.UTF_8),
-                        fallbackName = downloaded.suggestedName,
-                    )
-                    syncSkillsList()
-                    emitNotice(NoticeScope.MIND, "Imported skill /${imported.slug} from GitHub", NoticeSeverity.SUCCESS)
+                    is DownloadedGitHubSkillBundle.SingleFile -> {
+                        downloadedFile = downloaded.file
+                        if (downloaded.isZip) {
+                            val imported = workspaceManager.importSkillZipFile(downloaded.file)
+                            syncSkillsList()
+                            val msg = formatImportedSkillsNotice(imported, sourceSuffix = " from GitHub")
+                            emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
+                        } else {
+                            val imported = workspaceManager.importSkillMarkdown(
+                                markdown = downloaded.file.readText(Charsets.UTF_8),
+                                fallbackName = downloaded.suggestedName,
+                            )
+                            syncSkillsList()
+                            emitNotice(NoticeScope.MIND, "Imported skill /${imported.slug} from GitHub", NoticeSeverity.SUCCESS)
+                        }
+                    }
                 }
+            } catch (rateLimit: GitHubRateLimitException) {
+                emitNotice(
+                    NoticeScope.MIND,
+                    rateLimit.message ?: "GitHub API rate limit reached. Try again later or import a .zip archive.",
+                    NoticeSeverity.ERROR,
+                )
             } catch (t: Throwable) {
                 emitNotice(NoticeScope.MIND, t.message ?: "GitHub skill import failed.", NoticeSeverity.ERROR)
             } finally {
                 downloadedFile?.delete()
+                downloadedDir?.deleteRecursively()
                 _skillImporting.value = false
             }
+        }
+    }
+
+    private fun formatImportedSkillsNotice(imported: List<SkillEntry>, sourceSuffix: String): String {
+        if (imported.size == 1) {
+            val skill = imported.first()
+            val fileCountPart = if (skill.totalFileCount > 1) {
+                " (${skill.totalFileCount} files)"
+            } else {
+                ""
+            }
+            return "Imported skill /${skill.slug}$fileCountPart$sourceSuffix"
+        }
+        val totalFiles = imported.sumOf { it.totalFileCount }
+        return if (totalFiles > imported.size) {
+            "Imported ${imported.size} skills ($totalFiles files)$sourceSuffix"
+        } else {
+            "Imported ${imported.size} skills$sourceSuffix"
         }
     }
 

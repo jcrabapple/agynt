@@ -1184,6 +1184,7 @@ private fun MindRoute(
         onRollbackSnapshot = vm::rollbackToSnapshot,
         onDismissRestoredSshNotice = vm::dismissRestoredSshNotice,
         onReadSkill = vm::readSkill,
+        onReadSkillBundleFile = vm::readSkillBundleFile,
         onCreateSkill = vm::createSkill,
         onSaveSkill = vm::saveSkill,
         onToggleSkillEnabled = vm::setSkillEnabled,

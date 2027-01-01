@@ -1,15 +1,25 @@
 package us.snakepit.agynt
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.apache.commons.compress.archivers.zip.UnixStat
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.memory.DownloadedGitHubSkillBundle
+import us.snakepit.agynt.memory.GitHubRateLimitException
+import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillFrontmatterParser
 import us.snakepit.agynt.memory.SkillGitHubImporter
@@ -194,10 +204,20 @@ class SkillManagerAndSlashPickerTest {
             val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
             val imported = mgr.importSkillZip(ByteArrayInputStream(zipBytes))
             assertEquals(2, imported.size)
-            val slugs = mgr.listSkills().map { it.slug }.toSet()
+            val listed = mgr.listSkills()
+            val slugs = listed.map { it.slug }.toSet()
             assertTrue("meeting-notes" in slugs)
             assertTrue("daily-briefing" in slugs)
             assertTrue(File(dir, "agynt/skills/meeting-notes/references/template.md").isFile)
+
+            val meetingNotes = listed.first { it.slug == "meeting-notes" }
+            assertEquals(1, meetingNotes.bundledFileCount)
+            assertEquals(2, meetingNotes.totalFileCount)
+            assertEquals(listOf("references/template.md"), meetingNotes.bundledFiles.map { it.relativePath })
+
+            val dailyBriefing = listed.first { it.slug == "daily-briefing" }
+            assertEquals(0, dailyBriefing.bundledFileCount)
+            assertEquals(1, dailyBriefing.totalFileCount)
         } finally {
             dir.deleteRecursively()
         }
@@ -280,21 +300,322 @@ class SkillManagerAndSlashPickerTest {
             blob.fetchUrl,
         )
         assertFalse(blob.isZip)
+        assertFalse(blob.isFolderBundle)
         assertEquals("meeting-notes", blob.suggestedName)
 
         val tree = SkillGitHubImporter.resolveGitHubSkillUrl(
-            "https://github.com/alice/skills/tree/main/daily-briefing",
+            "https://github.com/alice/skills/tree/main/skills/daily-briefing",
         )
         assertEquals(
-            "https://raw.githubusercontent.com/alice/skills/main/daily-briefing/SKILL.md",
+            "https://raw.githubusercontent.com/alice/skills/main/skills/daily-briefing/SKILL.md",
             tree.fetchUrl,
         )
         assertFalse(tree.isZip)
+        assertTrue(tree.isFolderBundle)
+        val descriptor = tree.folderBundle
+        assertNotNull(descriptor)
+        assertEquals("alice", descriptor!!.owner)
+        assertEquals("skills", descriptor.repo)
+        assertEquals("main", descriptor.ref)
+        assertEquals("skills/daily-briefing", descriptor.folderPath)
+        assertEquals("daily-briefing", tree.suggestedName)
+
+        val repoRootTree = SkillGitHubImporter.resolveGitHubSkillUrl(
+            "https://github.com/alice/my-skill-repo/tree/main",
+        )
+        assertTrue(repoRootTree.isFolderBundle)
+        assertEquals("", repoRootTree.folderBundle!!.folderPath)
+        assertEquals("my-skill-repo", repoRootTree.suggestedName)
 
         val raw = SkillGitHubImporter.resolveGitHubSkillUrl(
             "https://raw.githubusercontent.com/alice/skills/main/bundle.zip",
         )
         assertTrue(raw.isZip)
+        assertFalse(raw.isFolderBundle)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsDirectApiGitHubUrlAsUserInput() {
+        SkillGitHubImporter.resolveGitHubSkillUrl(
+            "https://api.github.com/repos/alice/skills/git/trees/main",
+        )
+    }
+
+    @Test
+    fun downloadsAndInstallsFullGitHubFolderBundleWithCompanionFiles() {
+        val dir = Files.createTempDirectory("agynt-gh-bundle-ok").toFile()
+        try {
+            val skillMd = """
+                ---
+                name: pr-review
+                description: Automated PR checklist and diff analysis
+                enabled: true
+                ---
+                # PR Review
+                Run scripts/check_diff.py and inspect references/checklist.md.
+            """.trimIndent()
+            val scriptPy = "print('checking diff')\n"
+            val checklistMd = "# PR Review Checklist\n- [ ] Verify tests\n"
+            val templateMd = "## Summary\n{{summary}}\n"
+            val rubricJson = "{\"min_coverage\": 0.85}\n"
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01)
+
+            val treeJson = """
+                {
+                  "sha": "abc123",
+                  "truncated": false,
+                  "tree": [
+                    {"path": "other/symlink", "mode": "120000", "type": "blob", "size": 10},
+                    {"path": "skills/pr-review/SKILL.md", "mode": "100644", "type": "blob", "size": ${skillMd.length}},
+                    {"path": "skills/pr-review/scripts", "mode": "040000", "type": "tree"},
+                    {"path": "skills/pr-review/scripts/check_diff.py", "mode": "100755", "type": "blob", "size": ${scriptPy.length}},
+                    {"path": "skills/pr-review/references/checklist.md", "mode": "100644", "type": "blob", "size": ${checklistMd.length}},
+                    {"path": "skills/pr-review/templates/review.md", "mode": "100644", "type": "blob", "size": ${templateMd.length}},
+                    {"path": "skills/pr-review/assets/rubric.json", "mode": "100644", "type": "blob", "size": ${rubricJson.length}},
+                    {"path": "skills/pr-review/assets/logo.png", "mode": "100644", "type": "blob", "size": ${pngBytes.size}}
+                  ]
+                }
+            """.trimIndent()
+
+            val rawMap = mapOf(
+                "/alice/skills/main/skills/pr-review/SKILL.md" to skillMd.toByteArray(),
+                "/alice/skills/main/skills/pr-review/scripts/check_diff.py" to scriptPy.toByteArray(),
+                "/alice/skills/main/skills/pr-review/references/checklist.md" to checklistMd.toByteArray(),
+                "/alice/skills/main/skills/pr-review/templates/review.md" to templateMd.toByteArray(),
+                "/alice/skills/main/skills/pr-review/assets/rubric.json" to rubricJson.toByteArray(),
+                "/alice/skills/main/skills/pr-review/assets/logo.png" to pngBytes,
+            )
+
+            val mockClient = mockGitHubClient { url ->
+                when (url.host) {
+                    "api.github.com" -> MockHttpReply(200, treeJson.toByteArray(), "application/json")
+                    "raw.githubusercontent.com" -> {
+                        val payload = rawMap[url.encodedPath]
+                            ?: return@mockGitHubClient MockHttpReply(404, "Not found".toByteArray())
+                        MockHttpReply(200, payload, "application/octet-stream")
+                    }
+                    else -> MockHttpReply(404, "Unexpected host".toByteArray())
+                }
+            }
+
+            val importer = SkillGitHubImporter(mockClient)
+            val downloaded = importer.downloadBundle("https://github.com/alice/skills/tree/main/skills/pr-review")
+            assertTrue(downloaded is DownloadedGitHubSkillBundle.DirectoryBundle)
+            val bundle = downloaded as DownloadedGitHubSkillBundle.DirectoryBundle
+            try {
+                assertEquals(6, bundle.fileCount)
+                val mgr = AssistantWorkspaceManager(File(dir, "agynt"), File(dir, "agents/agynt.md"))
+                val installed = mgr.importSkillBundleDirectory(bundle.directory, bundle.suggestedName)
+                assertEquals("pr-review", installed.slug)
+                assertEquals(5, installed.bundledFileCount)
+                assertEquals(6, installed.totalFileCount)
+                assertEquals(
+                    listOf(
+                        "scripts/check_diff.py",
+                        "references/checklist.md",
+                        "templates/review.md",
+                        "assets/logo.png",
+                        "assets/rubric.json",
+                    ),
+                    installed.bundledFiles.map { it.relativePath },
+                )
+
+                val listed = mgr.listSkills().first { it.slug == "pr-review" }
+                assertEquals(5, listed.bundledFileCount)
+                assertEquals(6, listed.totalFileCount)
+
+                val checklistPreview = mgr.readSkillBundleFile("pr-review", "references/checklist.md")
+                assertTrue(checklistPreview is SkillBundleFileContent.Text)
+                assertTrue((checklistPreview as SkillBundleFileContent.Text).content.contains("Verify tests"))
+
+                val logoPreview = mgr.readSkillBundleFile("pr-review", "assets/logo.png")
+                assertTrue(logoPreview is SkillBundleFileContent.Binary)
+                assertEquals("PNG image", (logoPreview as SkillBundleFileContent.Binary).mimeHint)
+
+                try {
+                    mgr.readSkillBundleFile("pr-review", "../SOUL.md")
+                    fail("Expected SecurityException on path traversal")
+                } catch (_: SecurityException) {
+                    // expected
+                }
+            } finally {
+                bundle.directory.deleteRecursively()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fallsBackToContentsApiWhenGitTreesIsTruncated() {
+        val skillMd = "---\nname: truncated-skill\ndescription: Works via Contents API\n---\nBody\n"
+        val refMd = "# Reference\n"
+
+        val mockClient = mockGitHubClient { url ->
+            when {
+                url.host == "api.github.com" && url.encodedPath == "/repos/alice/skills/git/trees/main" ->
+                    MockHttpReply(200, """{"truncated": true, "tree": []}""".toByteArray(), "application/json")
+                url.host == "api.github.com" && url.encodedPath == "/repos/alice/skills/contents/skills/truncated-skill" ->
+                    MockHttpReply(
+                        200,
+                        """
+                        [
+                          {"type": "file", "path": "skills/truncated-skill/SKILL.md", "size": ${skillMd.length}},
+                          {"type": "dir", "path": "skills/truncated-skill/references"}
+                        ]
+                        """.trimIndent().toByteArray(),
+                        "application/json",
+                    )
+                url.host == "api.github.com" && url.encodedPath == "/repos/alice/skills/contents/skills/truncated-skill/references" ->
+                    MockHttpReply(
+                        200,
+                        """[{"type": "file", "path": "skills/truncated-skill/references/guide.md", "size": ${refMd.length}}]""".toByteArray(),
+                        "application/json",
+                    )
+                url.host == "raw.githubusercontent.com" && url.encodedPath.endsWith("/SKILL.md") ->
+                    MockHttpReply(200, skillMd.toByteArray())
+                url.host == "raw.githubusercontent.com" && url.encodedPath.endsWith("/references/guide.md") ->
+                    MockHttpReply(200, refMd.toByteArray())
+                else -> MockHttpReply(404, "Not found".toByteArray())
+            }
+        }
+
+        val downloaded = SkillGitHubImporter(mockClient)
+            .downloadBundle("https://github.com/alice/skills/tree/main/skills/truncated-skill")
+        assertTrue(downloaded is DownloadedGitHubSkillBundle.DirectoryBundle)
+        val bundle = downloaded as DownloadedGitHubSkillBundle.DirectoryBundle
+        try {
+            assertEquals(2, bundle.fileCount)
+            assertTrue(File(bundle.directory, "SKILL.md").isFile)
+            assertTrue(File(bundle.directory, "references/guide.md").isFile)
+        } finally {
+            bundle.directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsSymlinksSubmodulesTraversalOversizedAndMissingSkillMdInGitHubFolderBundle() {
+        val validSkillMd = "---\nname: safe\ndescription: Valid\n---\nBody\n"
+
+        // 1. Symlink inside skill folder
+        val symlinkClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/SKILL.md","mode":"100644","type":"blob","size":10},{"path":"skills/s/scripts/link.sh","mode":"120000","type":"blob","size":10}]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(symlinkClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected SecurityException for symlink")
+        } catch (_: SecurityException) {
+            // expected
+        }
+
+        // 2. Submodule inside skill folder
+        val submoduleClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/SKILL.md","mode":"100644","type":"blob","size":10},{"path":"skills/s/sub","mode":"160000","type":"commit"}]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(submoduleClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected SecurityException for submodule")
+        } catch (_: SecurityException) {
+            // expected
+        }
+
+        // 3. Path traversal segment in tree entry
+        val traversalClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/SKILL.md","mode":"100644","type":"blob","size":10},{"path":"skills/s/../escape.md","mode":"100644","type":"blob","size":10}]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(traversalClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected SecurityException for path traversal")
+        } catch (_: SecurityException) {
+            // expected
+        }
+
+        // 4. Per-file > 2 MiB
+        val oversizedFileClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/SKILL.md","mode":"100644","type":"blob","size":10},{"path":"skills/s/assets/huge.bin","mode":"100644","type":"blob","size":${AssistantWorkspaceManager.MAX_FILE_BYTES + 1}}]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(oversizedFileClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected IOException for oversized file")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("2 MiB"))
+        }
+
+        // 5. Total bundle > 20 MiB (11 files of 2 MiB each)
+        val manyFilesJson = (1..11).joinToString(",") { idx ->
+            """{"path":"skills/s/assets/f$idx.txt","mode":"100644","type":"blob","size":${AssistantWorkspaceManager.MAX_FILE_BYTES}}"""
+        }
+        val oversizedTotalClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/SKILL.md","mode":"100644","type":"blob","size":${validSkillMd.length}},$manyFilesJson]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(oversizedTotalClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected IOException for oversized total bundle")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("20 MiB"))
+        }
+
+        // 6. Folder missing SKILL.md
+        val missingSkillMdClient = mockGitHubClient {
+            MockHttpReply(
+                200,
+                """{"truncated":false,"tree":[{"path":"skills/s/README.md","mode":"100644","type":"blob","size":10}]}""".toByteArray(),
+            )
+        }
+        try {
+            SkillGitHubImporter(missingSkillMdClient).downloadBundle("https://github.com/alice/skills/tree/main/skills/s")
+            fail("Expected IllegalArgumentException for missing SKILL.md")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message.orEmpty().contains("SKILL.md"))
+        }
+    }
+
+    @Test
+    fun surfacesRateLimitErrorOnHttp403And429InsteadOfSilentlyImportingSkillMd() {
+        val rateLimited403 = mockGitHubClient {
+            MockHttpReply(
+                code = 403,
+                body = """{"message":"API rate limit exceeded"}""".toByteArray(),
+                headers = mapOf("X-RateLimit-Remaining" to "0"),
+            )
+        }
+        try {
+            SkillGitHubImporter(rateLimited403).downloadBundle("https://github.com/alice/skills/tree/main/skills/pr-review")
+            fail("Expected GitHubRateLimitException for HTTP 403")
+        } catch (e: GitHubRateLimitException) {
+            assertTrue(e.message.orEmpty().contains("403"))
+            assertTrue(e.message.orEmpty().contains("rate limit", ignoreCase = true))
+        }
+
+        val rateLimited429 = mockGitHubClient {
+            MockHttpReply(
+                code = 429,
+                body = """{"message":"Too many requests"}""".toByteArray(),
+                headers = mapOf("Retry-After" to "60"),
+            )
+        }
+        try {
+            SkillGitHubImporter(rateLimited429).downloadBundle("https://github.com/alice/skills/tree/main/skills/pr-review")
+            fail("Expected GitHubRateLimitException for HTTP 429")
+        } catch (e: GitHubRateLimitException) {
+            assertTrue(e.message.orEmpty().contains("429"))
+            assertTrue(e.message.orEmpty().contains("60s"))
+        }
     }
 
     @Test(expected = SecurityException::class)
@@ -379,6 +700,31 @@ class SkillManagerAndSlashPickerTest {
         ZipArchiveOutputStream(baos).use { zos -> block(zos) }
         return baos.toByteArray()
     }
+
+    private data class MockHttpReply(
+        val code: Int,
+        val body: ByteArray,
+        val contentType: String = "application/json",
+        val headers: Map<String, String> = emptyMap(),
+    )
+
+    private fun mockGitHubClient(handler: (okhttp3.HttpUrl) -> MockHttpReply): OkHttpClient =
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val reply = handler(req.url)
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(reply.code)
+                    .message(if (reply.code in 200..299) "OK" else "Error")
+                    .apply { reply.headers.forEach { (k, v) -> header(k, v) } }
+                    .body(reply.body.toResponseBody(reply.contentType.toMediaType()))
+                    .build()
+            }
+            .build()
 
     private fun addZipFile(zos: ZipArchiveOutputStream, name: String, data: ByteArray) {
         val entry = ZipArchiveEntry(name)

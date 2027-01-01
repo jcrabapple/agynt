@@ -107,6 +107,7 @@ import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.PromptVariableContext
+import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
 import us.snakepit.agynt.orchestration.RemoteOrchestrationUiBridge
@@ -4891,6 +4892,8 @@ class AgyntViewModel internal constructor(
         mindMemoryCoordinator.applyPersonalization(assistantName, tone, preserveRestoredSoul)
     fun refreshSkills() = mindMemoryCoordinator.refreshSkills()
     suspend fun readSkill(slug: String): String = mindMemoryCoordinator.readSkill(slug)
+    suspend fun readSkillBundleFile(slug: String, relativePath: String): SkillBundleFileContent =
+        mindMemoryCoordinator.readSkillBundleFile(slug, relativePath)
     fun createSkill(name: String, description: String, instructions: String = "") = mindMemoryCoordinator.createSkill(name, description, instructions)
     fun saveSkill(slug: String, markdown: String) = mindMemoryCoordinator.saveSkill(slug, markdown)
     fun setSkillEnabled(slug: String, enabled: Boolean) = mindMemoryCoordinator.setSkillEnabled(slug, enabled)

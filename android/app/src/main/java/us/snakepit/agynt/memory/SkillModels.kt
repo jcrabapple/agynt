@@ -8,6 +8,33 @@ data class SkillFrontmatter(
     val enabled: Boolean = true,
 )
 
+data class SkillBundleFile(
+    val relativePath: String,
+    val sizeBytes: Long,
+    val isTextPreviewable: Boolean = isTextPreviewableSkillFile(relativePath),
+) {
+    val folderGroup: String
+        get() {
+            val slash = relativePath.indexOf('/')
+            return if (slash > 0) "${relativePath.substring(0, slash)}/" else ""
+        }
+}
+
+sealed class SkillBundleFileContent {
+    data class Text(
+        val relativePath: String,
+        val sizeBytes: Long,
+        val content: String,
+        val truncated: Boolean = false,
+    ) : SkillBundleFileContent()
+
+    data class Binary(
+        val relativePath: String,
+        val sizeBytes: Long,
+        val mimeHint: String,
+    ) : SkillBundleFileContent()
+}
+
 data class SkillEntry(
     val slug: String,
     val name: String,
@@ -16,7 +43,74 @@ data class SkillEntry(
     val relativePath: String,
     val sizeBytes: Long,
     val lastModifiedMs: Long,
+    val bundledFiles: List<SkillBundleFile> = emptyList(),
+    val totalFileCount: Int = 1 + bundledFiles.size,
+) {
+    val bundledFileCount: Int get() = bundledFiles.size
+}
+
+private val SKILL_BUNDLE_TEXT_EXTENSIONS = setOf(
+    "md", "markdown", "txt", "json", "yaml", "yml", "toml", "xml", "csv", "tsv",
+    "py", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts", "tsx", "jsx",
+    "kt", "kts", "java", "go", "rs", "rb", "php", "pl", "lua", "r",
+    "c", "h", "cpp", "hpp", "cc", "cs", "swift", "sql", "html", "htm", "css", "scss",
+    "ini", "cfg", "conf", "env", "properties", "gitignore", "dockerfile", "makefile",
 )
+
+private val SKILL_BUNDLE_BINARY_EXTENSIONS = setOf(
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "heic", "avif",
+    "pdf", "zip", "gz", "tar", "tgz", "xz", "bz2", "7z", "rar",
+    "mp3", "wav", "ogg", "m4a", "flac", "mp4", "mov", "webm", "mkv",
+    "ttf", "otf", "woff", "woff2", "eot",
+    "so", "dll", "exe", "dylib", "class", "jar", "apk", "dex", "wasm", "bin", "dat",
+)
+
+private val SKILL_BUNDLE_FOLDER_ORDER = listOf(
+    "scripts/",
+    "references/",
+    "templates/",
+    "assets/",
+)
+
+fun skillBundleFolderSortRank(folderGroup: String): Int {
+    val idx = SKILL_BUNDLE_FOLDER_ORDER.indexOf(folderGroup.lowercase(Locale.US))
+    return when {
+        idx >= 0 -> idx
+        folderGroup.isNotEmpty() -> SKILL_BUNDLE_FOLDER_ORDER.size
+        else -> SKILL_BUNDLE_FOLDER_ORDER.size + 1
+    }
+}
+
+fun isTextPreviewableSkillFile(relativePath: String): Boolean {
+    val fileName = relativePath.substringAfterLast('/')
+    val dot = fileName.lastIndexOf('.')
+    if (dot <= 0 || dot == fileName.length - 1) {
+        val lowerName = fileName.lowercase(Locale.US)
+        return lowerName in setOf("makefile", "dockerfile", "license", "readme", "changelog")
+    }
+    val ext = fileName.substring(dot + 1).lowercase(Locale.US)
+    if (ext in SKILL_BUNDLE_BINARY_EXTENSIONS) return false
+    if (ext in SKILL_BUNDLE_TEXT_EXTENSIONS) return true
+    return true
+}
+
+fun skillBundleMimeHint(relativePath: String): String {
+    val ext = relativePath.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.US)
+    return when (ext) {
+        "png" -> "PNG image"
+        "jpg", "jpeg" -> "JPEG image"
+        "gif" -> "GIF image"
+        "webp" -> "WebP image"
+        "pdf" -> "PDF document"
+        "zip", "gz", "tar", "tgz", "xz", "7z" -> "Compressed archive (.$ext)"
+        "mp3", "wav", "ogg", "m4a", "flac" -> "Audio file (.$ext)"
+        "mp4", "mov", "webm", "mkv" -> "Video file (.$ext)"
+        "ttf", "otf", "woff", "woff2" -> "Font file (.$ext)"
+        "wasm" -> "WebAssembly binary"
+        "" -> "Binary file"
+        else -> "Binary asset (.$ext)"
+    }
+}
 
 /**
  * Pure parser and serializer for portable `SKILL.md` YAML frontmatter

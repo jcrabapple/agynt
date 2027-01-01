@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -37,6 +38,7 @@ import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
@@ -45,13 +47,17 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -64,6 +70,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -167,6 +174,8 @@ import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
+import us.snakepit.agynt.memory.SkillBundleFile
+import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntNotifications
@@ -432,6 +441,13 @@ fun MindScreen(
     onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onDeletePromptSnippet: (String) -> Unit = {},
     onReadSkill: suspend (String) -> String,
+    onReadSkillBundleFile: suspend (String, String) -> SkillBundleFileContent = { _, relPath ->
+        SkillBundleFileContent.Text(
+            relativePath = relPath,
+            sizeBytes = 0L,
+            content = "Preview unavailable.",
+        )
+    },
     onCreateSkill: (String, String, String) -> Unit,
     onSaveSkill: (String, String) -> Unit,
     onToggleSkillEnabled: (String, Boolean) -> Unit,
@@ -1150,6 +1166,21 @@ fun MindScreen(
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
+                                                        if (skill.totalFileCount > 1) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .clip(AgyntShapes.pill)
+                                                                    .background(colors.signalSkyDim)
+                                                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                                            ) {
+                                                                Text(
+                                                                    text = "${skill.totalFileCount} files",
+                                                                    style = AgyntTextStyles.monoMicro,
+                                                                    color = colors.signalSky,
+                                                                    maxLines = 1,
+                                                                )
+                                                            }
+                                                        }
                                                         if (!skill.name.equals(skill.slug, ignoreCase = true)) {
                                                             Text(
                                                                 text = skill.name,
@@ -3148,80 +3179,23 @@ fun MindScreen(
             containerColor = colors.stratumBase,
             shape = AgyntShapes.sheetTop,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "/${skill.slug}",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = colors.inkPrimary,
-                            modifier = Modifier.semantics { heading() },
-                        )
-                        Text(
-                            text = "SKILL.md · ${formatBytes(skill.sizeBytes)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.inkMuted,
-                        )
-                    }
-                    TextButton(
-                        onClick = { pendingDeleteSkillSlug = skill.slug },
-                        enabled = !isSavingSkill,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Delete", color = colors.signalCrimson)
-                    }
-                }
-                OutlinedTextField(
-                    value = skillEditorText,
-                    onValueChange = {
-                        skillEditorText = it
-                        sheetInlineError = null
-                    },
-                    textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
-                    minLines = 12,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
-                    Text(
-                        text = errText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.signalCrimson,
-                    )
-                }
-                Button(
-                    onClick = {
-                        sheetInlineError = null
-                        pendingMindSaveName = PendingMindSave.SKILL_EDIT.name
-                        onSaveSkill(skill.slug, skillEditorText)
-                    },
-                    enabled = !isSavingSkill,
-                    shape = AgyntShapes.pill,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalSky,
-                        contentColor = colors.inkInverse,
-                    ),
-                ) {
-                    Text(stringResource(if (isSavingSkill) R.string.action_saving else R.string.mind_save_skill))
-                }
-                Spacer(Modifier.height(12.dp))
-            }
+            SkillEditorSheetContent(
+                skill = skill,
+                skillEditorText = skillEditorText,
+                onSkillEditorTextChange = {
+                    skillEditorText = it
+                    sheetInlineError = null
+                },
+                sheetInlineError = sheetInlineError,
+                isSavingSkill = isSavingSkill,
+                onDeleteClick = { pendingDeleteSkillSlug = skill.slug },
+                onSaveClick = {
+                    sheetInlineError = null
+                    pendingMindSaveName = PendingMindSave.SKILL_EDIT.name
+                    onSaveSkill(skill.slug, skillEditorText)
+                },
+                onReadBundleFile = { relPath -> onReadSkillBundleFile(skill.slug, relPath) },
+            )
         }
     }
 
@@ -3446,12 +3420,12 @@ fun MindScreen(
                                 sheetInlineError = null
                             },
                             label = { Text("HTTPS GitHub URL") },
-                            placeholder = { Text("https://github.com/owner/repo/blob/main/skills/my-skill/SKILL.md") },
+                            placeholder = { Text("https://github.com/owner/repo/tree/main/skills/my-skill") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Text(
-                            text = "Supports HTTPS github.com file/folder links and raw.githubusercontent.com URLs.",
+                            text = "Supports HTTPS github.com folder/file links, .zip bundles, and raw.githubusercontent.com URLs.",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )
@@ -5127,4 +5101,376 @@ internal fun MindSnackbarRow(
         }
     }
 }
+
+internal enum class SkillEditorTab {
+    SKILL_MD,
+    BUNDLE_FILES,
+}
+
+@Composable
+internal fun SkillEditorSheetContent(
+    skill: SkillEntry,
+    skillEditorText: String,
+    onSkillEditorTextChange: (String) -> Unit,
+    sheetInlineError: String?,
+    isSavingSkill: Boolean,
+    onDeleteClick: () -> Unit,
+    onSaveClick: () -> Unit,
+    onReadBundleFile: suspend (String) -> SkillBundleFileContent,
+    initialTab: SkillEditorTab = SkillEditorTab.SKILL_MD,
+) {
+    val colors = AgyntTheme.colors
+    val hasBundleFiles = skill.bundledFiles.isNotEmpty()
+    var activeTab by remember(skill.slug) {
+        mutableStateOf(if (hasBundleFiles) initialTab else SkillEditorTab.SKILL_MD)
+    }
+    var selectedBundlePath by remember(skill.slug, skill.bundledFiles) {
+        mutableStateOf(skill.bundledFiles.firstOrNull()?.relativePath)
+    }
+    var previewLoading by remember(skill.slug) { mutableStateOf(false) }
+    var previewContent by remember(skill.slug) { mutableStateOf<SkillBundleFileContent?>(null) }
+
+    LaunchedEffect(skill.slug, activeTab, selectedBundlePath) {
+        if (activeTab == SkillEditorTab.BUNDLE_FILES) {
+            val targetPath = selectedBundlePath ?: skill.bundledFiles.firstOrNull()?.relativePath
+            if (targetPath != null) {
+                selectedBundlePath = targetPath
+                previewLoading = true
+                previewContent = onReadBundleFile(targetPath)
+                previewLoading = false
+            } else {
+                previewContent = null
+                previewLoading = false
+            }
+        }
+    }
+
+    val groupedFiles = remember(skill.bundledFiles) {
+        skill.bundledFiles.groupBy { it.folderGroup }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "/${skill.slug}",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+                val subtitle = if (hasBundleFiles) {
+                    val countLabel = if (skill.bundledFileCount == 1) "1 bundled file" else "${skill.bundledFileCount} bundled files"
+                    "SKILL.md · ${formatBytes(skill.sizeBytes)} · $countLabel"
+                } else {
+                    "SKILL.md · ${formatBytes(skill.sizeBytes)}"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TextButton(
+                onClick = onDeleteClick,
+                enabled = !isSavingSkill,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Delete,
+                    contentDescription = null,
+                    tint = colors.signalCrimson,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("Delete", color = colors.signalCrimson)
+            }
+        }
+
+        if (hasBundleFiles) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.pill)
+                    .background(colors.stratumWell)
+                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val tabs = listOf(
+                    SkillEditorTab.SKILL_MD to "SKILL.md",
+                    SkillEditorTab.BUNDLE_FILES to "Bundle Files (${skill.bundledFileCount})",
+                )
+                tabs.forEach { (tab, label) ->
+                    val isSelected = activeTab == tab
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(
+                                if (isSelected) colors.signalSkyDim else androidx.compose.ui.graphics.Color.Transparent,
+                            )
+                            .then(
+                                if (isSelected) {
+                                    Modifier.border(
+                                        1.dp,
+                                        colors.signalSky.copy(alpha = 0.4f),
+                                        AgyntShapes.pill,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clickable(role = Role.Tab) { activeTab = tab }
+                            .semantics { selected = isSelected },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) colors.signalSky else colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (activeTab == SkillEditorTab.SKILL_MD || !hasBundleFiles) {
+            OutlinedTextField(
+                value = skillEditorText,
+                onValueChange = onSkillEditorTextChange,
+                textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
+                minLines = 12,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            val fileTreeShape = RoundedCornerShape(16.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(fileTreeShape)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, fileTreeShape)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                groupedFiles.forEach { (folderGroup, filesInGroup) ->
+                    if (groupedFiles.size > 1 || folderGroup.isNotEmpty()) {
+                        Text(
+                            text = folderGroup.ifEmpty { "root/" },
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                        )
+                    }
+                    filesInGroup.forEach { file ->
+                        val isSelected = file.relativePath == selectedBundlePath
+                        val rowShape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(rowShape)
+                                .background(
+                                    if (isSelected) colors.signalSkyDim else androidx.compose.ui.graphics.Color.Transparent,
+                                )
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(
+                                            1.dp,
+                                            colors.signalSky.copy(alpha = 0.4f),
+                                            rowShape,
+                                        )
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .clickable { selectedBundlePath = file.relativePath }
+                                .semantics { selected = isSelected }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = skillBundleFileIcon(file),
+                                contentDescription = null,
+                                tint = if (isSelected) colors.signalSky else colors.inkSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = file.relativePath,
+                                style = AgyntTextStyles.monoCode,
+                                color = if (isSelected) colors.signalSky else colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = formatBytes(file.sizeBytes),
+                                style = AgyntTextStyles.monoMicro,
+                                color = if (isSelected) colors.signalSky else colors.inkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            selectedBundlePath?.let { activePath ->
+                val previewShape = RoundedCornerShape(16.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(previewShape)
+                        .background(colors.stratumWell)
+                        .border(1.dp, colors.hairline, previewShape),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "$activePath · Read-only",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Read-only",
+                            tint = colors.inkMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    HorizontalDivider(color = colors.hairline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        when (val content = previewContent) {
+                            null -> {
+                                if (previewLoading) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.signalSky,
+                                        )
+                                        Text(
+                                            text = "Loading preview...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkMuted,
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Select a bundled file to preview.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkMuted,
+                                    )
+                                }
+                            }
+                            is SkillBundleFileContent.Text -> {
+                                Text(
+                                    text = content.content.ifEmpty { "(Empty file)" },
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.inkPrimary,
+                                )
+                                if (content.truncated) {
+                                    Text(
+                                        text = "Preview truncated to first 256 KB.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.inkMuted,
+                                    )
+                                }
+                            }
+                            is SkillBundleFileContent.Binary -> {
+                                Text(
+                                    text = content.mimeHint,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.inkPrimary,
+                                )
+                                Text(
+                                    text = "${content.relativePath} · ${formatBytes(content.sizeBytes)}",
+                                    style = AgyntTextStyles.monoMicro,
+                                    color = colors.inkSecondary,
+                                )
+                                Text(
+                                    text = "Binary asset — read-only text preview is not available.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        sheetInlineError?.takeIf { it.isNotBlank() }?.let { errText ->
+            Text(
+                text = errText,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.signalCrimson,
+            )
+        }
+        Button(
+            onClick = onSaveClick,
+            enabled = !isSavingSkill,
+            shape = AgyntShapes.pill,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.signalSky,
+                contentColor = colors.inkInverse,
+            ),
+        ) {
+            Text(stringResource(if (isSavingSkill) R.string.action_saving else R.string.mind_save_skill))
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+private fun skillBundleFileIcon(file: SkillBundleFile) = when {
+    file.folderGroup.equals("scripts/", ignoreCase = true) -> Icons.Rounded.Terminal
+    file.folderGroup.equals("references/", ignoreCase = true) -> Icons.Rounded.Description
+    file.folderGroup.equals("templates/", ignoreCase = true) -> Icons.Rounded.Article
+    !file.isTextPreviewable -> Icons.Rounded.Image
+    file.folderGroup.equals("assets/", ignoreCase = true) ||
+        file.relativePath.endsWith(".json", ignoreCase = true) ||
+        file.relativePath.endsWith(".yaml", ignoreCase = true) ||
+        file.relativePath.endsWith(".yml", ignoreCase = true) -> Icons.Rounded.DataObject
+    else -> Icons.Rounded.InsertDriveFile
+}
+
 
