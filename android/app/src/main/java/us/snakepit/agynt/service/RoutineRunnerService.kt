@@ -639,7 +639,6 @@ class RoutineRunnerService : Service() {
                 handlePostExecutionRepeatState(app, routine)
             }
         }
-        resultRecorded = true
         app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
     }
 
