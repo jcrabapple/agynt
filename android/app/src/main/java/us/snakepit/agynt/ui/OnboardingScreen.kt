@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -736,12 +737,11 @@ fun OnboardingScreen(
                 .background(colors.stratumBase)
                 .border(1.dp, colors.hairline, AgyntShapes.cardRow),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { showDiagnostics = !showDiagnostics }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            AgyntActionRow(
+                onClick = { showDiagnostics = !showDiagnostics },
+                stateDescription = agyntExpandedStateDescription(showDiagnostics),
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -763,10 +763,10 @@ fun OnboardingScreen(
                         .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(
+                    AgyntToggleRow(
+                        checked = disableSeccomp,
+                        onCheckedChange = onToggleDisableSeccomp,
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -780,10 +780,6 @@ fun OnboardingScreen(
                                 color = colors.inkMuted,
                             )
                         }
-                        Switch(
-                            checked = disableSeccomp,
-                            onCheckedChange = onToggleDisableSeccomp,
-                        )
                     }
                     OutlinedButton(
                         onClick = {
@@ -1122,12 +1118,23 @@ private fun MakeItYoursStep(
 
                 PhoneToolGroup.entries.filter { it != PhoneToolGroup.ACCESSIBILITY }.forEach { group ->
                     val checked = group in enabledToolGroups
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    AgyntToggleRow(
+                        checked = checked,
+                        onCheckedChange = { wantEnable ->
+                            if (group == PhoneToolGroup.CALENDAR && wantEnable) {
+                                calendarDeniedNotice = false
+                                calendarPermLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_CALENDAR,
+                                        Manifest.permission.WRITE_CALENDAR,
+                                    ),
+                                )
+                            } else {
+                                if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
+                                onToggleToolGroup(group, wantEnable)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = group.label,
@@ -1136,23 +1143,6 @@ private fun MakeItYoursStep(
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(end = 12.dp),
-                        )
-                        Switch(
-                            checked = checked,
-                            onCheckedChange = { wantEnable ->
-                                if (group == PhoneToolGroup.CALENDAR && wantEnable) {
-                                    calendarDeniedNotice = false
-                                    calendarPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.READ_CALENDAR,
-                                            Manifest.permission.WRITE_CALENDAR,
-                                        ),
-                                    )
-                                } else {
-                                    if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
-                                    onToggleToolGroup(group, wantEnable)
-                                }
-                            },
                         )
                     }
                     if (group == PhoneToolGroup.CALENDAR &&

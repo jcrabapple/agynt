@@ -3,7 +3,6 @@ package us.snakepit.agynt.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,7 +37,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -100,21 +98,20 @@ fun ProjectMemoryContextChipBar(
         }
     }
 
-    Row(
+    AgyntActionRow(
+        onClick = onOpenSheet,
+        onClickLabel = "Manage project memory context",
+        contentPadding = PaddingValues(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
             .clip(AgyntShapes.pill)
             .background(if (enabled) colors.stratumBase else colors.stratumWell)
             .border(
                 width = 1.dp,
                 color = if (enabled) colors.signalSky.copy(alpha = 0.35f) else colors.hairline,
                 shape = AgyntShapes.pill,
-            )
-            .clickable(onClick = onOpenSheet)
-            .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ),
     ) {
         Icon(
             imageVector = Icons.Rounded.AutoAwesome,
@@ -213,10 +210,16 @@ fun ProjectMemoryContextSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // Sheet Header Row
-            Row(
+            AgyntToggleRow(
+                checked = memoryEnabled,
+                onCheckedChange = onSetMemoryEnabled,
+                switchColors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                    uncheckedThumbColor = colors.inkMuted,
+                    uncheckedTrackColor = colors.stratumElevated,
+                ),
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
@@ -239,16 +242,6 @@ fun ProjectMemoryContextSheet(
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = memoryEnabled,
-                    onCheckedChange = onSetMemoryEnabled,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.inkInverse,
-                        checkedTrackColor = colors.signalSky,
-                        uncheckedThumbColor = colors.inkMuted,
-                        uncheckedTrackColor = colors.stratumElevated,
-                    ),
-                )
             }
 
             // Selectable File Rows
@@ -267,14 +260,14 @@ fun ProjectMemoryContextSheet(
                                 if (isPreviewOpen) colors.stratumRaised else colors.stratumBase,
                             ),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .clickable(enabled = memoryEnabled) { onToggleFile(file.relativePath) }
-                                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        AgyntCheckboxRow(
+                            checked = checked,
+                            onCheckedChange = { onToggleFile(file.relativePath) },
+                            enabled = memoryEnabled,
+                            minHeight = 56.dp,
+                            contentPadding = PaddingValues(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
                             val boxBorder = when {
                                 !memoryEnabled -> colors.hairline
@@ -414,13 +407,15 @@ fun ProjectMemoryContextSheet(
             }
 
             // Optional Auto-Distill toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            AgyntToggleRow(
+                checked = autoDistillEnabled,
+                onCheckedChange = onSetAutoDistill,
+                contentPadding = PaddingValues(horizontal = 4.dp),
+                switchColors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                ),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -435,14 +430,6 @@ fun ProjectMemoryContextSheet(
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = autoDistillEnabled,
-                    onCheckedChange = onSetAutoDistill,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.inkInverse,
-                        checkedTrackColor = colors.signalSky,
-                    ),
-                )
             }
         }
     }

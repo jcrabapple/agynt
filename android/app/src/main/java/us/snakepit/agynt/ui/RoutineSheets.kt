@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -487,7 +488,7 @@ fun RoutineEditorSheet(
                         modifier = Modifier.semantics { heading() },
                     )
                     // 4-option segmented pill selector
-                    Row(
+                    AgyntSelectableTabBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(AgyntShapes.pill)
@@ -498,15 +499,15 @@ fun RoutineEditorSheet(
                     ) {
                         ScheduleFrequencyTab.entries.forEach { tab ->
                             val selected = frequency == tab
-                            Box(
+                            AgyntSelectableTab(
+                                selected = selected,
+                                onClick = { frequencyName = tab.name },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.pill)
-                                    .background(if (selected) colors.signalSky else colors.stratumRaised)
-                                    .clickable(role = Role.Tab) { frequencyName = tab.name }
-                                    .padding(horizontal = 4.dp),
-                                contentAlignment = Alignment.Center,
+                                    .background(if (selected) colors.signalSky else colors.stratumRaised),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.Center,
                             ) {
                                 Text(
                                     text = tab.label,
@@ -575,19 +576,14 @@ fun RoutineEditorSheet(
                             }
                         } else {
                             val formattedTime = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute)
-                            Row(
+                            AgyntActionChip(
+                                onClick = { showTimePicker = true },
+                                contentDescription = "Pick run time: $formattedTime",
                                 modifier = Modifier
-                                    .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
                                     .background(colors.stratumRaised)
-                                    .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
-                                    .semantics(mergeDescendants = true) {
-                                        role = Role.Button
-                                        contentDescription = "Pick run time: $formattedTime"
-                                    }
-                                    .clickable { showTimePicker = true }
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .border(1.dp, colors.controlOutline, AgyntShapes.compactRow),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Icon(
@@ -729,17 +725,16 @@ fun RoutineEditorSheet(
                             modifier = Modifier.heightIn(min = 48.dp),
                         )
                     }
-                    Row(
+                    AgyntToggleRow(
+                        checked = silentUnlessNotable,
+                        onCheckedChange = { silentUnlessNotable = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 56.dp)
                             .clip(AgyntShapes.compactRow)
                             .background(colors.stratumRaised)
-                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                            .clickable { silentUnlessNotable = !silentUnlessNotable }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                        minHeight = 56.dp,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Column(
                             modifier = Modifier
@@ -758,22 +753,17 @@ fun RoutineEditorSheet(
                                 color = colors.inkSecondary,
                             )
                         }
-                        Switch(
-                            checked = silentUnlessNotable,
-                            onCheckedChange = { silentUnlessNotable = it },
-                        )
                     }
-                    Row(
+                    AgyntToggleRow(
+                        checked = protectQuota,
+                        onCheckedChange = { protectQuota = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 56.dp)
                             .clip(AgyntShapes.compactRow)
                             .background(colors.stratumRaised)
-                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                            .clickable { protectQuota = !protectQuota }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                        minHeight = 56.dp,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Column(
                             modifier = Modifier
@@ -792,10 +782,6 @@ fun RoutineEditorSheet(
                                 color = colors.inkSecondary,
                             )
                         }
-                        Switch(
-                            checked = protectQuota,
-                            onCheckedChange = { protectQuota = it },
-                        )
                     }
                 }
             }
@@ -1105,76 +1091,81 @@ fun RoutineHistorySheet(
                             "skipped_constraints" -> Triple(colors.signalAmberDim, colors.signalAmber, "skipped_constraints")
                             else -> Triple(colors.signalCrimsonDim, colors.signalCrimson, "error")
                         }
-                        Column(
+                        AgyntActionRow(
+                            onClick = {
+                                expandedRunIds = if (isExpanded) {
+                                    expandedRunIds - run.runId
+                                } else {
+                                    expandedRunIds + run.runId
+                                }
+                            },
+                            stateDescription = agyntExpandedStateDescription(isExpanded),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(AgyntShapes.compactRow)
                                 .background(colors.stratumRaised)
-                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                                .clickable {
-                                    expandedRunIds = if (isExpanded) {
-                                        expandedRunIds - run.runId
-                                    } else {
-                                        expandedRunIds + run.runId
-                                    }
-                                }
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                            contentPadding = PaddingValues(12.dp),
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(AgyntShapes.pill)
-                                            .background(badgeBg)
-                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(AgyntShapes.pill)
+                                                .background(badgeBg)
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text(
+                                                text = statusLabel,
+                                                style = AgyntTextStyles.monoMicro,
+                                                color = badgeFg,
+                                            )
+                                        }
                                         Text(
-                                            text = statusLabel,
+                                            text = formatRunTimestamp(run.runAt),
                                             style = AgyntTextStyles.monoMicro,
-                                            color = badgeFg,
+                                            color = colors.inkMuted,
                                         )
                                     }
-                                    Text(
-                                        text = formatRunTimestamp(run.runAt),
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.inkMuted,
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = colors.inkMuted,
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
-                                Icon(
-                                    imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = if (isExpanded) "Collapse summary" else "Expand summary",
-                                    tint = colors.inkMuted,
-                                    modifier = Modifier.size(18.dp),
+                                Text(
+                                    text = run.summary.ifBlank { "No summary recorded." },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (run.status == "error") colors.signalCrimson else colors.inkSecondary,
+                                    maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                            }
-                            Text(
-                                text = run.summary.ifBlank { "No summary recorded." },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (run.status == "error") colors.signalCrimson else colors.inkSecondary,
-                                maxLines = if (isExpanded) Int.MAX_VALUE else 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (!run.conversationId.isNullOrBlank()) {
-                                TextButton(
-                                    onClick = { onOpenConversation(run.conversationId) },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                        contentDescription = null,
-                                        tint = colors.signalSky,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Open conversation", color = colors.signalSky)
+                                if (!run.conversationId.isNullOrBlank()) {
+                                    TextButton(
+                                        onClick = { onOpenConversation(run.conversationId) },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            tint = colors.signalSky,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Open conversation", color = colors.signalSky)
+                                    }
                                 }
                             }
                         }

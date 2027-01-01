@@ -2,12 +2,12 @@ package us.snakepit.agynt.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,7 +43,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -461,20 +460,21 @@ private fun ExternalMcpServerRow(
         else -> "Not yet tested · Tap to configure"
     }
 
-    Row(
+    AgyntSplitToggleRow(
+        checked = server.enabled,
+        onCheckedChange = onToggleEnabled,
+        switchContentDescription = "Enable ${server.name}",
+        onRowClick = onClick,
+        onClickLabel = "Configure ${server.name}",
+        bodyPadding = PaddingValues(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 10.dp),
+        trailingPadding = PaddingValues(end = 14.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
-            .background(colors.stratumRaised)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .background(colors.stratumRaised),
     ) {
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
@@ -519,10 +519,6 @@ private fun ExternalMcpServerRow(
                 )
             }
         }
-        Switch(
-            checked = server.enabled,
-            onCheckedChange = onToggleEnabled,
-        )
     }
 }
 

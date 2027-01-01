@@ -776,19 +776,18 @@ fun MindScreen(
                                     } else {
                                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                             memorySearchResults.take(15).forEach { hit ->
-                                                Row(
+                                                AgyntActionRow(
+                                                    onClick = {
+                                                        val entry = memoryFiles.firstOrNull { it.relativePath == hit.relativePath }
+                                                        if (entry != null) {
+                                                            openMemoryEntry(entry)
+                                                        }
+                                                    },
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .clip(AgyntShapes.compactRow)
-                                                        .background(colors.stratumRaised)
-                                                        .clickable {
-                                                            val entry = memoryFiles.firstOrNull { it.relativePath == hit.relativePath }
-                                                            if (entry != null) {
-                                                                openMemoryEntry(entry)
-                                                            }
-                                                        }
-                                                        .padding(12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
+                                                        .background(colors.stratumRaised),
+                                                    contentPadding = PaddingValues(12.dp),
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 ) {
                                                     Column(modifier = Modifier.weight(1f)) {
@@ -811,17 +810,16 @@ fun MindScreen(
                                 } else {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         memoryFiles.forEach { entry ->
-                                            Row(
+                                            AgyntActionRow(
+                                                onClick = {
+                                                    openMemoryEntry(entry)
+                                                },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .heightIn(min = 52.dp)
                                                     .clip(AgyntShapes.compactRow)
-                                                    .background(colors.stratumRaised)
-                                                    .clickable {
-                                                        openMemoryEntry(entry)
-                                                    }
-                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
+                                                    .background(colors.stratumRaised),
+                                                minHeight = 52.dp,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             ) {
                                                 Icon(
@@ -1003,23 +1001,26 @@ fun MindScreen(
                                 } else {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         filteredSkills.forEach { skill ->
-                                            Row(
+                                            AgyntSplitToggleRow(
+                                                checked = skill.enabled,
+                                                onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
+                                                switchContentDescription = "Enable skill /${skill.slug}",
+                                                onRowClick = {
+                                                    openSkillJob?.cancel()
+                                                    openSkillJob = scope.launch {
+                                                        skillEditorText = onReadSkill(skill.slug)
+                                                        sheetInlineError = null
+                                                        editingSkillSlug = skill.slug
+                                                    }
+                                                },
+                                                onClickLabel = "Edit skill /${skill.slug}",
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .heightIn(min = 56.dp)
                                                     .clip(AgyntShapes.compactRow)
-                                                    .background(colors.stratumRaised)
-                                                    .clickable {
-                                                        openSkillJob?.cancel()
-                                                        openSkillJob = scope.launch {
-                                                            skillEditorText = onReadSkill(skill.slug)
-                                                            sheetInlineError = null
-                                                            editingSkillSlug = skill.slug
-                                                        }
-                                                    }
-                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    .background(colors.stratumRaised),
+                                                minHeight = 56.dp,
+                                                bodyPadding = PaddingValues(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 10.dp),
+                                                trailingPadding = PaddingValues(end = 12.dp),
                                             ) {
                                                 Column(
                                                     modifier = Modifier.weight(1f),
@@ -1054,10 +1055,6 @@ fun MindScreen(
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
-                                                Switch(
-                                                    checked = skill.enabled,
-                                                    onCheckedChange = { onToggleSkillEnabled(skill.slug, it) },
-                                                )
                                             }
                                         }
                                     }
@@ -1111,7 +1108,15 @@ fun MindScreen(
                                         val visual = personaVisualStyle(persona.iconKey, colors)
                                         val isActive = persona.slug == activePersonaSlug
                                         var menuExpanded by remember(persona.personaId) { mutableStateOf(false) }
-                                        Row(
+                                        AgyntActionRow(
+                                            onClick = {
+                                                openPersonaJob?.cancel()
+                                                openPersonaJob = scope.launch {
+                                                    editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
+                                                    sheetInlineError = null
+                                                    editingPersonaId = persona.personaId
+                                                }
+                                            },
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(AgyntShapes.compactRow)
@@ -1120,17 +1125,8 @@ fun MindScreen(
                                                     width = if (isActive) 1.dp else 0.dp,
                                                     color = if (isActive) colors.signalSky.copy(alpha = 0.6f) else colors.hairline.copy(alpha = 0f),
                                                     shape = AgyntShapes.compactRow,
-                                                )
-                                                .clickable {
-                                                    openPersonaJob?.cancel()
-                                                    openPersonaJob = scope.launch {
-                                                        editingPersonaInstructions = onReadPersonaInstructions(persona.slug)
-                                                        sheetInlineError = null
-                                                        editingPersonaId = persona.personaId
-                                                    }
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                                ),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             Box(
@@ -1351,7 +1347,8 @@ fun MindScreen(
                                         val timestampLabel = remember(item.createdAt) {
                                             formatInboxTimestamp(item.createdAt)
                                         }
-                                        Column(
+                                        AgyntActionRow(
+                                            onClick = { onOpenInboxItem(item) },
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(AgyntShapes.compactRow)
@@ -1360,91 +1357,94 @@ fun MindScreen(
                                                     width = if (item.isRead) 0.dp else 1.dp,
                                                     color = if (item.isRead) colors.hairline.copy(alpha = 0f) else colors.signalAmber.copy(alpha = 0.28f),
                                                     shape = AgyntShapes.compactRow,
-                                                )
-                                                .clickable { onOpenInboxItem(item) }
-                                                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                ),
+                                            contentPadding = PaddingValues(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 8.dp),
                                         ) {
-                                            Row(
+                                            Column(
                                                 modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
                                                 Row(
-                                                    modifier = Modifier.weight(1f),
+                                                    modifier = Modifier.fillMaxWidth(),
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
                                                 ) {
-                                                    if (!item.isRead) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(8.dp)
-                                                                .clip(CircleShape)
-                                                                .background(colors.signalAmber),
+                                                    Row(
+                                                        modifier = Modifier.weight(1f),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        if (!item.isRead) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(8.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(colors.signalAmber),
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = item.title,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
                                                         )
                                                     }
-                                                    Text(
-                                                        text = item.title,
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                        color = if (item.isRead) colors.inkPrimary else colors.signalAmber,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                }
-                                                if (timestampLabel.isNotBlank()) {
-                                                    Text(
-                                                        text = timestampLabel,
-                                                        style = AgyntTextStyles.monoMicro,
-                                                        color = colors.inkMuted,
-                                                        modifier = Modifier.padding(start = 8.dp, end = 6.dp),
-                                                    )
-                                                }
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            ) {
-                                                val summaryPreview = remember(item.summaryMarkdown, 180) {
-                                                    AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180)
-                                                }
-                                                Text(
-                                                    text = summaryPreview,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.inkSecondary,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                IconButton(
-                                                    onClick = { onPlayBriefingItem(item) },
-                                                    modifier = Modifier.size(48.dp),
-                                                ) {
-                                                    Icon(
-                                                        Icons.Rounded.PlayArrow,
-                                                        contentDescription = "Play briefing",
-                                                        tint = colors.signalSky,
-                                                        modifier = Modifier.size(20.dp),
-                                                    )
-                                                }
-                                                if (!item.isRead) {
-                                                    TextButton(
-                                                        onClick = { onMarkInboxRead(item.itemId) },
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                    ) {
-                                                        Text("Read", color = colors.signalSky)
+                                                    if (timestampLabel.isNotBlank()) {
+                                                        Text(
+                                                            text = timestampLabel,
+                                                            style = AgyntTextStyles.monoMicro,
+                                                            color = colors.inkMuted,
+                                                            modifier = Modifier.padding(start = 8.dp, end = 6.dp),
+                                                        )
                                                     }
                                                 }
-                                                IconButton(
-                                                    onClick = { pendingDeleteInboxItemId = item.itemId },
-                                                    modifier = Modifier.size(48.dp),
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 ) {
-                                                    Icon(
-                                                        Icons.Rounded.Delete,
-                                                        contentDescription = "Delete alert",
-                                                        tint = colors.inkMuted,
-                                                        modifier = Modifier.size(18.dp),
+                                                    val summaryPreview = remember(item.summaryMarkdown, 180) {
+                                                        AgyntMarkdownParser.toPlainPreview(item.summaryMarkdown, 180)
+                                                    }
+                                                    Text(
+                                                        text = summaryPreview,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.inkSecondary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
                                                     )
+                                                    IconButton(
+                                                        onClick = { onPlayBriefingItem(item) },
+                                                        modifier = Modifier.size(48.dp),
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Rounded.PlayArrow,
+                                                            contentDescription = "Play briefing",
+                                                            tint = colors.signalSky,
+                                                            modifier = Modifier.size(20.dp),
+                                                        )
+                                                    }
+                                                    if (!item.isRead) {
+                                                        TextButton(
+                                                            onClick = { onMarkInboxRead(item.itemId) },
+                                                            modifier = Modifier.heightIn(min = 48.dp),
+                                                        ) {
+                                                            Text("Read", color = colors.signalSky)
+                                                        }
+                                                    }
+                                                    IconButton(
+                                                        onClick = { pendingDeleteInboxItemId = item.itemId },
+                                                        modifier = Modifier.size(48.dp),
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Rounded.Delete,
+                                                            contentDescription = "Delete alert",
+                                                            tint = colors.inkMuted,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -1516,10 +1516,10 @@ fun MindScreen(
                                                 .padding(12.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            Row(
+                                            AgyntToggleRow(
+                                                checked = rt.enabled,
+                                                onCheckedChange = { onToggleRoutineEnabled(rt.routineId, it) },
                                                 modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
@@ -1534,10 +1534,6 @@ fun MindScreen(
                                                         color = colors.signalEmerald,
                                                     )
                                                 }
-                                                Switch(
-                                                    checked = rt.enabled,
-                                                    onCheckedChange = { onToggleRoutineEnabled(rt.routineId, it) },
-                                                )
                                             }
                                             if (isRunning) {
                                                 Text(
@@ -1669,83 +1665,108 @@ fun MindScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { ntfyExpanded = !ntfyExpanded },
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Remote Push Alerts (ntfy.sh)",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = colors.inkPrimary,
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(ntfyDotColor),
-                                            )
-                                            Text(
-                                                text = ntfyStatusDisplay.text,
-                                                style = AgyntTextStyles.monoMicro,
-                                                color = if (ntfyStatusDisplay.tone == NtfyStatusTone.NEUTRAL) colors.inkSecondary else ntfyDotColor,
-                                            )
+                                    if (activeUpEndpoint != null) {
+                                        AgyntActionRow(
+                                            onClick = { ntfyExpanded = !ntfyExpanded },
+                                            stateDescription = agyntExpandedStateDescription(ntfyExpanded),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Remote Push Alerts (ntfy.sh)",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier.semantics { heading() },
+                                                )
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(ntfyDotColor),
+                                                    )
+                                                    Text(
+                                                        text = ntfyStatusDisplay.text,
+                                                        style = AgyntTextStyles.monoMicro,
+                                                        color = if (ntfyStatusDisplay.tone == NtfyStatusTone.NEUTRAL) colors.inkSecondary else ntfyDotColor,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = onDisconnectUnifiedPush,
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text("Disconnect", color = colors.signalCrimson)
+                                        }
+                                    } else {
+                                        AgyntSplitToggleRow(
+                                            checked = ntfyEnabled,
+                                            onCheckedChange = { wantEnable ->
+                                                if (!wantEnable) {
+                                                    onSaveNtfyConfig(false, ntfyServerDraft, ntfyTopicDraft, null)
+                                                } else if (ntfyServerDraft.isNotBlank() && ntfyTopicDraft.isNotBlank()) {
+                                                    requestNotificationsIfNeeded()
+                                                    onSaveNtfyConfig(
+                                                        true,
+                                                        ntfyServerDraft,
+                                                        ntfyTopicDraft,
+                                                        ntfyToken.takeIf { it.isNotBlank() },
+                                                    )
+                                                    ntfyTokenState.clearText()
+                                                } else {
+                                                    ntfyExpanded = true
+                                                    scope.launch {
+                                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                                        snackbarHostState.showSnackbar(
+                                                            message = "Enter server URL and topic, then tap Save.",
+                                                            actionLabel = "OK",
+                                                            duration = SnackbarDuration.Short,
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            switchContentDescription = "Enable remote push alerts",
+                                            onRowClick = { ntfyExpanded = !ntfyExpanded },
+                                            stateDescription = agyntExpandedStateDescription(ntfyExpanded),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Remote Push Alerts (ntfy.sh)",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier.semantics { heading() },
+                                                )
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(ntfyDotColor),
+                                                    )
+                                                    Text(
+                                                        text = ntfyStatusDisplay.text,
+                                                        style = AgyntTextStyles.monoMicro,
+                                                        color = if (ntfyStatusDisplay.tone == NtfyStatusTone.NEUTRAL) colors.inkSecondary else ntfyDotColor,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    IconButton(
+                                        onClick = { ntfyExpanded = !ntfyExpanded },
+                                        modifier = Modifier.size(48.dp),
                                     ) {
-                                        if (activeUpEndpoint != null) {
-                                            TextButton(
-                                                onClick = onDisconnectUnifiedPush,
-                                                modifier = Modifier.heightIn(min = 48.dp),
-                                            ) {
-                                                Text("Disconnect", color = colors.signalCrimson)
-                                            }
-                                        } else {
-                                            Switch(
-                                                checked = ntfyEnabled,
-                                                onCheckedChange = { wantEnable ->
-                                                    if (!wantEnable) {
-                                                        onSaveNtfyConfig(false, ntfyServerDraft, ntfyTopicDraft, null)
-                                                    } else if (ntfyServerDraft.isNotBlank() && ntfyTopicDraft.isNotBlank()) {
-                                                        requestNotificationsIfNeeded()
-                                                        onSaveNtfyConfig(
-                                                            true,
-                                                            ntfyServerDraft,
-                                                            ntfyTopicDraft,
-                                                            ntfyToken.takeIf { it.isNotBlank() },
-                                                        )
-                                                        ntfyTokenState.clearText()
-                                                    } else {
-                                                        ntfyExpanded = true
-                                                        scope.launch {
-                                                            snackbarHostState.currentSnackbarData?.dismiss()
-                                                            snackbarHostState.showSnackbar(
-                                                                message = "Enter server URL and topic, then tap Save.",
-                                                                actionLabel = "OK",
-                                                                duration = SnackbarDuration.Short,
-                                                            )
-                                                        }
-                                                    }
-                                                },
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { ntfyExpanded = !ntfyExpanded },
-                                            modifier = Modifier.size(48.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = if (ntfyExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                                contentDescription = if (ntfyExpanded) "Collapse Remote Push Alerts" else "Expand Remote Push Alerts",
-                                                tint = colors.inkSecondary,
-                                            )
-                                        }
+                                        Icon(
+                                            imageVector = if (ntfyExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = if (ntfyExpanded) "Collapse Remote Push Alerts" else "Expand Remote Push Alerts",
+                                            tint = colors.inkSecondary,
+                                        )
                                     }
                                 }
 
@@ -1971,10 +1992,29 @@ fun MindScreen(
 
                                 PhoneToolGroup.entries.forEach { group ->
                                     val checked = group in enabledToolGroups
-                                    Row(
+                                    AgyntToggleRow(
+                                        checked = checked,
+                                        onCheckedChange = { wantEnable ->
+                                            when {
+                                                group == PhoneToolGroup.CALENDAR && wantEnable -> {
+                                                    calendarDeniedNotice = false
+                                                    calendarPermLauncher.launch(
+                                                        arrayOf(
+                                                            Manifest.permission.READ_CALENDAR,
+                                                            Manifest.permission.WRITE_CALENDAR,
+                                                        ),
+                                                    )
+                                                }
+                                                group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
+                                                    showAccessibilityExplainer = true
+                                                }
+                                                else -> {
+                                                    if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
+                                                    onToggleToolGroup(group, wantEnable)
+                                                }
+                                            }
+                                        },
                                         modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                             Text(
@@ -1988,29 +2028,6 @@ fun MindScreen(
                                                 color = colors.inkMuted,
                                             )
                                         }
-                                        Switch(
-                                            checked = checked,
-                                            onCheckedChange = { wantEnable ->
-                                                when {
-                                                    group == PhoneToolGroup.CALENDAR && wantEnable -> {
-                                                        calendarDeniedNotice = false
-                                                        calendarPermLauncher.launch(
-                                                            arrayOf(
-                                                                Manifest.permission.READ_CALENDAR,
-                                                                Manifest.permission.WRITE_CALENDAR,
-                                                            ),
-                                                        )
-                                                    }
-                                                    group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
-                                                        showAccessibilityExplainer = true
-                                                    }
-                                                    else -> {
-                                                        if (group == PhoneToolGroup.CALENDAR) calendarDeniedNotice = false
-                                                        onToggleToolGroup(group, wantEnable)
-                                                    }
-                                                }
-                                            },
-                                        )
                                     }
                                     if (group == PhoneToolGroup.CALENDAR &&
                                         ((checked && calendarLevel != CalendarPermissionLevel.FULL) || calendarDeniedNotice)
@@ -2230,10 +2247,10 @@ fun MindScreen(
                                 }
                                 HorizontalDivider(color = colors.hairline)
                                 val nowMs = System.currentTimeMillis()
-                                Row(
+                                AgyntToggleRow(
+                                    checked = quotaAutoSyncEnabled,
+                                    onCheckedChange = onToggleQuotaAutoSync,
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Column(
                                         modifier = Modifier.weight(1f).padding(end = 12.dp),
@@ -2260,10 +2277,6 @@ fun MindScreen(
                                             color = if (quotaAutoSyncEnabled) colors.signalEmerald else colors.inkMuted,
                                         )
                                     }
-                                    Switch(
-                                        checked = quotaAutoSyncEnabled,
-                                        onCheckedChange = onToggleQuotaAutoSync,
-                                    )
                                 }
                                 val deferredRoutines = remember(routines) {
                                     routines.filter { it.deferredUntilIso != null || it.lastStatus == "deferred_quota" }
@@ -2398,10 +2411,10 @@ fun MindScreen(
                                     }
                                 }
 
-                                Row(
+                                AgyntToggleRow(
+                                    checked = keepaliveEnabled,
+                                    onCheckedChange = onToggleKeepalive,
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -2415,10 +2428,6 @@ fun MindScreen(
                                             color = colors.inkMuted,
                                         )
                                     }
-                                    Switch(
-                                        checked = keepaliveEnabled,
-                                        onCheckedChange = onToggleKeepalive,
-                                    )
                                 }
 
                                 if (!notificationsGranted) {
@@ -2708,15 +2717,14 @@ fun MindScreen(
                                 }
 
                                 // Expandable redacted logs
-                                Row(
+                                AgyntActionRow(
+                                    onClick = { showDiagnostics = !showDiagnostics },
+                                    stateDescription = agyntExpandedStateDescription(showDiagnostics),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
                                         .clip(AgyntShapes.compactRow)
-                                        .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                                        .clickable { showDiagnostics = !showDiagnostics }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
@@ -4125,7 +4133,7 @@ private fun MindSegmentedPillBar(
     onSelectSection: (MindSection) -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    AgyntSelectableTabBar(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.pill)
@@ -4137,21 +4145,19 @@ private fun MindSegmentedPillBar(
     ) {
         MindSection.entries.forEach { section ->
             val isSelected = section == selectedSection
-            Row(
+            AgyntSelectableTab(
+                selected = isSelected,
+                onClick = { onSelectSection(section) },
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 48.dp)
                     .clip(AgyntShapes.pill)
                     .background(if (isSelected) colors.signalSkyDim else colors.stratumBase)
                     .border(
                         width = if (isSelected) 1.dp else 0.dp,
                         color = if (isSelected) colors.signalSky.copy(alpha = 0.35f) else colors.hairline.copy(alpha = 0f),
                         shape = AgyntShapes.pill,
-                    )
-                    .semantics { selected = isSelected }
-                    .clickable(role = Role.Tab) { onSelectSection(section) }
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    ),
+                contentPadding = PaddingValues(horizontal = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             ) {
                 Text(

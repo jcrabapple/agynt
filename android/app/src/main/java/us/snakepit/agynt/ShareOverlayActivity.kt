@@ -10,20 +10,14 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +34,7 @@ import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AgyntOverlayScrim
 import us.snakepit.agynt.ui.ShareDestination
 import us.snakepit.agynt.ui.ShareIntakeSheetContent
 import java.io.File
@@ -90,32 +85,20 @@ class ShareOverlayActivity : ComponentActivity() {
 
             AgyntTheme(preset = currentPreset) {
                 val colors = AgyntTheme.colors
-                val scrimInteraction = remember { MutableInteractionSource() }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.chassisVoid.copy(alpha = 0.62f))
-                        .clickable(
-                            interactionSource = scrimInteraction,
-                            indication = null,
-                        ) { finishOverlay() },
-                    contentAlignment = Alignment.BottomCenter,
+                AgyntOverlayScrim(
+                    onDismiss = { finishOverlay() },
+                    dismissLabel = stringResource(R.string.action_dismiss),
+                    scrimColor = colors.chassisVoid.copy(alpha = 0.62f),
                 ) {
                     val payload = pendingPayload
                     val wsDir = workspaceDir
                     if (payload != null && wsDir != null) {
-                        val sheetInteraction = remember { MutableInteractionSource() }
                         Surface(
                             shape = AgyntShapes.sheetTop,
                             color = colors.stratumBase.copy(alpha = 0.94f),
                             border = BorderStroke(1.dp, colors.hairline),
                             shadowElevation = 16.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(
-                                    interactionSource = sheetInteraction,
-                                    indication = null,
-                                ) { /* Consume taps inside sheet */ },
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
                             ShareIntakeSheetContent(
                                 payload = payload,

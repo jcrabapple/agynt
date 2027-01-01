@@ -7,7 +7,6 @@ import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -134,21 +133,20 @@ fun RedactedLogBox(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .clip(AgyntShapes.iconBox)
-                        .clickable(enabled = redactedLines.isNotEmpty()) {
-                            copyDiagnosticsText(context, title, plainLogText)
-                            copied = true
-                        }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                AgyntActionChip(
+                    onClick = {
+                        copyDiagnosticsText(context, title, plainLogText)
+                        copied = true
+                    },
+                    enabled = redactedLines.isNotEmpty(),
+                    onClickLabel = "Copy logs",
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.clip(AgyntShapes.iconBox),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "Copy logs",
+                        contentDescription = null,
                         tint = if (copied) colors.signalEmerald else colors.inkSecondary,
                         modifier = Modifier.size(14.dp),
                     )
@@ -160,25 +158,24 @@ fun RedactedLogBox(
                 }
 
                 if (shareBundleProvider != null) {
-                    Row(
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(AgyntShapes.iconBox)
-                            .background(colors.signalSkyDim)
-                            .clickable {
-                                shareRedactedDiagnostics(
-                                    context = context,
-                                    subject = "Agynt Redacted Diagnostics",
-                                    text = shareBundleProvider(),
-                                )
-                            }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    AgyntActionChip(
+                        onClick = {
+                            shareRedactedDiagnostics(
+                                context = context,
+                                subject = "Agynt Redacted Diagnostics",
+                                text = shareBundleProvider(),
+                            )
+                        },
+                        onClickLabel = "Share redacted diagnostics",
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(AgyntShapes.iconBox)
+                            .background(colors.signalSkyDim),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Share,
-                            contentDescription = "Share redacted diagnostics",
+                            contentDescription = null,
                             tint = colors.signalSky,
                             modifier = Modifier.size(14.dp),
                         )

@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -247,29 +249,30 @@ fun SwitchPersonaBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 360.dp)
+                    .selectableGroup()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 personas.forEach { persona ->
                     val isSelected = persona.slug == activePersonaSlug
                     val visual = personaVisualStyle(persona.iconKey, colors)
-                    Row(
+                    AgyntRadioRow(
+                        selected = isSelected,
+                        onClick = {
+                            onDismiss()
+                            onSelectPersona(persona)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 68.dp)
                             .clip(AgyntShapes.compactRow)
                             .background(colors.stratumRaised)
                             .border(
                                 width = if (isSelected) 1.5.dp else 1.dp,
                                 color = if (isSelected) colors.signalSky else colors.hairline,
                                 shape = AgyntShapes.compactRow,
-                            )
-                            .clickable {
-                                onDismiss()
-                                onSelectPersona(persona)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            ),
+                        minHeight = 68.dp,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Box(
@@ -308,7 +311,7 @@ fun SwitchPersonaBottomSheet(
                         if (isSelected) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected",
+                                contentDescription = null,
                                 tint = colors.signalSky,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -479,6 +482,7 @@ fun PersonaEditorDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .selectableGroup()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -486,7 +490,10 @@ fun PersonaEditorDialog(
                             val visual = personaVisualStyle(key, colors)
                             val selected = key == iconKey
                             val iconLabel = key.replace('_', ' ').replaceFirstChar { it.titlecase(Locale.US) }
-                            Box(
+                            AgyntRadioRow(
+                                selected = selected,
+                                onClick = { iconKey = key },
+                                contentDescription = iconLabel,
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
@@ -495,13 +502,12 @@ fun PersonaEditorDialog(
                                         width = if (selected) 2.dp else 1.dp,
                                         color = if (selected) colors.signalSky else colors.hairline,
                                         shape = CircleShape,
-                                    )
-                                    .clickable { iconKey = key },
-                                contentAlignment = Alignment.Center,
+                                    ),
+                                horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
                                     imageVector = visual.icon,
-                                    contentDescription = iconLabel,
+                                    contentDescription = null,
                                     tint = visual.iconTint,
                                     modifier = Modifier.size(20.dp),
                                 )
@@ -560,21 +566,20 @@ fun PersonaEditorDialog(
                     PhoneToolGroup.entries.forEach { group ->
                         val checked = group in enabledGroups
                         val globallyEnabled = group in globalEnabledGroups
-                        Row(
+                        AgyntCheckboxRow(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                enabledGroups = if (isChecked) enabledGroups + group else enabledGroups - group
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .clickable {
-                                    enabledGroups = if (checked) enabledGroups - group else enabledGroups + group
-                                }
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .clip(AgyntShapes.compactRow),
+                            contentPadding = PaddingValues(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.Start,
                         ) {
                             Checkbox(
                                 checked = checked,
-                                onCheckedChange = { isChecked ->
-                                    enabledGroups = if (isChecked) enabledGroups + group else enabledGroups - group
-                                },
+                                onCheckedChange = null,
                             )
                             Spacer(Modifier.width(4.dp))
                             Column(modifier = Modifier.weight(1f)) {

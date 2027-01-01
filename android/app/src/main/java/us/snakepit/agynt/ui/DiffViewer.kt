@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1221,7 +1220,7 @@ internal fun DiffViewerContent(
             }
 
             if (!workspace.isEmpty || (parsed.isEmpty && parsed.rows.isEmpty())) {
-                Row(
+                AgyntSelectableTabBar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(AgyntShapes.pill)
@@ -1233,14 +1232,14 @@ internal fun DiffViewerContent(
                     DiffSection.entries.forEach { section ->
                         val count = workspace.blocksFor(section).size
                         val isSelected = selectedTab == section
-                        Box(
+                        AgyntSelectableTab(
+                            selected = isSelected,
+                            onClick = { selectedTab = section },
+                            contentPadding = PaddingValues(vertical = 8.dp, horizontal = 6.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(AgyntShapes.pill)
-                                .background(if (isSelected) colors.signalSkyDim else colors.stratumWell)
-                                .clickable { selectedTab = section }
-                                .padding(vertical = 8.dp, horizontal = 6.dp),
-                            contentAlignment = Alignment.Center,
+                                .background(if (isSelected) colors.signalSkyDim else colors.stratumWell),
                         ) {
                             Text(
                                 text = "${section.label} ($count)",
@@ -1668,17 +1667,17 @@ private fun DiffRowItem(
                     )
                 }
 
-                Row(
+                AgyntActionRow(
+                    onClick = {
+                        expandedFiles[cardKey] = true
+                        onSelectCommentTarget(resolveTargetForFileHeader(row))
+                    },
+                    onClickLabel = "Comment on ${row.filePath}",
+                    contentPadding = PaddingValues(vertical = 4.dp, horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .clip(AgyntShapes.iconBox)
-                        .clickable {
-                            expandedFiles[cardKey] = true
-                            onSelectCommentTarget(resolveTargetForFileHeader(row))
-                        }
-                        .padding(vertical = 4.dp, horizontal = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .clip(AgyntShapes.iconBox),
                 ) {
                     Text(
                         text = row.filePath,
@@ -1793,10 +1792,13 @@ private fun DiffRowItem(
                     )
                     .horizontalScroll(scrollState),
             ) {
-                Row(
+                AgyntActionRow(
+                    onClick = { onSelectCommentTarget(resolveTargetForLine(row)) },
+                    onClickLabel = "Comment on diff line",
+                    minHeight = androidx.compose.ui.unit.Dp.Unspecified,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (row.type == DiffLineType.HUNK) 6.dp else 1.5.dp),
                     modifier = Modifier
                         .background(bg)
-                        .clickable { onSelectCommentTarget(resolveTargetForLine(row)) }
                         .layout { measurable, constraints ->
                             val placeable = measurable.measure(constraints)
                             if (placeable.width > maxContentWidthPx.intValue) {
@@ -1810,9 +1812,7 @@ private fun DiffRowItem(
                             layout(targetWidth, placeable.height) {
                                 placeable.placeRelative(0, 0)
                             }
-                        }
-                        .padding(horizontal = 8.dp, vertical = if (row.type == DiffLineType.HUNK) 6.dp else 1.5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        },
                 ) {
                     if (row.type != DiffLineType.HUNK) {
                         Text(

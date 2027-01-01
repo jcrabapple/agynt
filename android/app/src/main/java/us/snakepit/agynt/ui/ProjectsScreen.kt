@@ -405,15 +405,18 @@ fun ProjectsScreen(
                         )
                     }
                 }
-                Row(
+                AgyntToggleRow(
+                    checked = cloudShareMemoryByDefault,
+                    onCheckedChange = onSetCloudShareMemoryDefault,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 48.dp)
                         .clip(AgyntShapes.compactRow)
-                        .background(colors.stratumRaised)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .background(colors.stratumRaised),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    switchColors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.inkInverse,
+                        checkedTrackColor = colors.signalViolet,
+                    ),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -428,14 +431,6 @@ fun ProjectsScreen(
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    Switch(
-                        checked = cloudShareMemoryByDefault,
-                        onCheckedChange = onSetCloudShareMemoryDefault,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.inkInverse,
-                            checkedTrackColor = colors.signalViolet,
-                        ),
-                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -484,14 +479,13 @@ fun ProjectsScreen(
                         color = colors.inkPrimary,
                     )
                     pinnedProjects.forEach { proj ->
-                        Row(
+                        AgyntActionRow(
+                            onClick = { onOpenPinnedProject(proj) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .clickable { onOpenPinnedProject(proj) }
-                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .background(colors.stratumRaised),
+                            contentPadding = PaddingValues(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
@@ -974,15 +968,18 @@ private fun RemoteHostCard(
                 }
             }
         }
-        Row(
+        AgyntToggleRow(
+            checked = host.shareMemoryByDefault,
+            onCheckedChange = onToggleShareMemory,
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
                 .clip(AgyntShapes.compactRow)
-                .background(colors.stratumBase)
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .background(colors.stratumBase),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            switchColors = SwitchDefaults.colors(
+                checkedThumbColor = colors.inkInverse,
+                checkedTrackColor = colors.signalSky,
+            ),
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -996,14 +993,6 @@ private fun RemoteHostCard(
                     color = colors.inkMuted,
                 )
             }
-            Switch(
-                checked = host.shareMemoryByDefault,
-                onCheckedChange = onToggleShareMemory,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = colors.inkInverse,
-                    checkedTrackColor = colors.signalSky,
-                ),
-            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
@@ -1378,14 +1367,13 @@ internal fun AddRemoteHostSheet(
                         Text(lastProbeResult.errorMessage, style = MaterialTheme.typography.labelSmall, color = colors.signalCrimson)
                     }
                     if (!lastProbeResult?.technicalDetails.isNullOrBlank()) {
-                        Row(
+                        AgyntActionRow(
+                            onClick = { showProbeDetails = !showProbeDetails },
+                            stateDescription = agyntExpandedStateDescription(showProbeDetails),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clip(AgyntShapes.compactRow)
-                                .clickable { showProbeDetails = !showProbeDetails }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .clip(AgyntShapes.compactRow),
+                            contentPadding = PaddingValues(vertical = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
@@ -1427,15 +1415,18 @@ internal fun AddRemoteHostSheet(
                 )
             }
 
-            Row(
+            AgyntToggleRow(
+                checked = shareMemoryByDefault,
+                onCheckedChange = { shareMemoryByDefault = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
                     .clip(AgyntShapes.compactRow)
-                    .background(colors.stratumRaised)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .background(colors.stratumRaised),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                switchColors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                ),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1450,14 +1441,6 @@ internal fun AddRemoteHostSheet(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = shareMemoryByDefault,
-                    onCheckedChange = { shareMemoryByDefault = it },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.inkInverse,
-                        checkedTrackColor = colors.signalSky,
-                    ),
-                )
             }
 
             Button(
@@ -1672,29 +1655,53 @@ private fun RemoteFolderPickerSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     entries.forEach { entry ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clip(AgyntShapes.compactRow)
-                                .clickable(enabled = entry.isDirectory) { onNavigate(entry.fullPath) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                contentDescription = null,
-                                tint = if (entry.isDirectory) colors.signalSky else colors.inkMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = entry.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (entry.isDirectory) colors.inkPrimary else colors.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        if (entry.isDirectory) {
+                            AgyntActionRow(
+                                onClick = { onNavigate(entry.fullPath) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }

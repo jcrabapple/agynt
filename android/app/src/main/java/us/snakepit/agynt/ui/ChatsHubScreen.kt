@@ -294,7 +294,7 @@ fun ChatsHubScreen(
         }
 
         // Mode filter chips (All / Assistant / Projects)
-        Row(
+        AgyntSelectableTabBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
@@ -304,14 +304,10 @@ fun ChatsHubScreen(
         ) {
             ChatModeFilter.entries.forEach { filter ->
                 val selected = modeFilter == filter
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .clickable(
-                            role = Role.Tab,
-                            onClick = { onSelectModeFilter(filter) },
-                        ),
-                    contentAlignment = Alignment.Center,
+                AgyntSelectableTab(
+                    selected = selected,
+                    onClick = { onSelectModeFilter(filter) },
+                    horizontalArrangement = Arrangement.Center,
                 ) {
                     Box(
                         modifier = Modifier
@@ -373,14 +369,14 @@ fun ChatsHubScreen(
         }
 
         if (unreadInboxCount > 0 && !isSearching) {
-            Row(
+            AgyntActionRow(
+                onClick = onOpenInbox,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
                     .clip(AgyntShapes.compactRow)
-                    .background(colors.signalAmberDim)
-                    .clickable(onClick = onOpenInbox)
-                    .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    .background(colors.signalAmberDim),
+                contentPadding = PaddingValues(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -615,14 +611,14 @@ private fun ConversationRowCard(
         formatProjectModeTag(conversation)
     }
 
-    Row(
+    AgyntActionRow(
+        onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.cardRow)
             .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, AgyntShapes.cardRow)
-            .clickable(onClick = onClick)
-            .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            .border(1.dp, colors.hairline, AgyntShapes.cardRow),
+        contentPadding = PaddingValues(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
