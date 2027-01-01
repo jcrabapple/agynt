@@ -164,6 +164,11 @@ class RoutineAndPushCoordinator(
                     requireWifi = draft.requireWifi,
                     requireCharging = draft.requireCharging,
                     silentUnlessNotable = draft.silentUnlessNotable,
+                    skillSlugs = draft.skillSlugs
+                        .map { it.trim().removePrefix("/") }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                        .take(RoutineStore.MAX_ROUTINE_SKILLS),
                     quotaPolicy = if (draft.protectQuota) {
                         RoutineRecord.QUOTA_POLICY_DEFER_CRITICAL
                     } else {

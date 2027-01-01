@@ -93,6 +93,7 @@ import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.CompiledMemoryBrief
+import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.MemoryBriefFileSummary
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -3111,8 +3112,7 @@ class AgyntViewModel internal constructor(
         }
         val trimmed = text.trim()
         val attachments = _activeAttachments.value
-        val isLocalMode = _activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL
-        val selectedSkills = if (isLocalMode) stackedSkills.value else emptyList()
+        val selectedSkills = stackedSkills.value
         if (trimmed.isEmpty() && attachments.isEmpty() && selectedSkills.isEmpty()) return
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
@@ -3153,11 +3153,11 @@ class AgyntViewModel internal constructor(
         _chatRecoveryState.value = null
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-            sendRemotePrompt(activeId, trimmed, attachments)
+            sendRemotePrompt(activeId, trimmed, attachments, selectedSkills)
             return
         }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
-            sendCloudPrompt(activeId, trimmed)
+            sendCloudPrompt(activeId, trimmed, selectedSkills)
             return
         }
 
@@ -3735,12 +3735,13 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         prompt: String,
         attachments: List<ComposerAttachment> = emptyList(),
+        selectedSkills: List<SkillEntry> = emptyList(),
     ) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
         viewModelScope.launch {
             val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) } ?: run {
-                preserveDraftOnFailure(conversationId, prompt, attachments)
+                preserveDraftOnFailure(conversationId, prompt, attachments, selectedSkills)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "Remote host no longer exists.",
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -3753,7 +3754,7 @@ class AgyntViewModel internal constructor(
                 return@launch
             }
             val auth = hostProjectsCoordinator.loadAuthForHost(host) ?: run {
-                preserveDraftOnFailure(conversationId, prompt, attachments)
+                preserveDraftOnFailure(conversationId, prompt, attachments, selectedSkills)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     rawMessage = "SSH key not found in vault.",
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -3778,8 +3779,26 @@ class AgyntViewModel internal constructor(
             } else {
                 null
             }
+            val compiledSkills = if (selectedSkills.isNotEmpty()) {
+                withContext(ioDispatcher) {
+                    InlineSkillCompiler.compileFromWorkspace(
+                        workspaceManager = workspaceManager,
+                        slugs = selectedSkills.map { it.slug },
+                    )
+                }
+            } else {
+                null
+            }
+            compiledSkills?.warningMessage?.let { warning ->
+                _composerNotice.value = warning
+            }
+            val promptWithSkills = SlashPromptBuilder.assembleInlinePrompt(prompt, compiledSkills)
+            if (promptWithSkills.isBlank() && attachments.isEmpty()) {
+                return@launch
+            }
+            val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(prompt, selectedSkills)
             val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                rawPrompt = prompt,
+                rawPrompt = promptWithSkills,
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
@@ -3791,14 +3810,16 @@ class AgyntViewModel internal constructor(
             }
 
             if (_activeAttachMode.value == RemoteAttachMode.SERVER_DETACHED) {
+                clearDraftAfterDispatch(conversationId, prompt, attachments, selectedSkills)
                 detachedTurnCoordinator.runInteractiveDetachedTurn(
                     conversationId = conversationId,
                     host = host,
                     auth = auth,
                     workspace = workspace,
                     existingSid = record?.acpSessionId,
-                    prompt = prompt,
+                    prompt = displayPrompt,
                     wirePrompt = wirePrompt,
+                    clearDraft = false,
                 )
                 return@launch
             }
@@ -3838,17 +3859,17 @@ class AgyntViewModel internal constructor(
                     savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
                 }
                 ctrl.sendPrompt(
-                    text = prompt,
+                    text = displayPrompt,
                     wirePromptText = wirePrompt,
                     attachments = attachments,
-                    onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments) },
+                    onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments, selectedSkills) },
                 )
                 if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
                     distillActiveSessionToDailyLog(silent = true)
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                preserveDraftOnFailure(conversationId, prompt, attachments)
+                preserveDraftOnFailure(conversationId, prompt, attachments, selectedSkills)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     throwable = t,
                     mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -4707,7 +4728,11 @@ class AgyntViewModel internal constructor(
 
     fun markNotificationsPrompted() = preferences.markNotificationsPrompted()
 
-    private fun sendCloudPrompt(conversationId: String, prompt: String) {
+    private fun sendCloudPrompt(
+        conversationId: String,
+        prompt: String,
+        selectedSkills: List<SkillEntry> = emptyList(),
+    ) {
         val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
         viewModelScope.launch {
             val record = withContext(ioDispatcher) { conversationStore.getConversation(conversationId) }
@@ -4723,8 +4748,26 @@ class AgyntViewModel internal constructor(
             } else {
                 null
             }
+            val compiledSkills = if (selectedSkills.isNotEmpty()) {
+                withContext(ioDispatcher) {
+                    InlineSkillCompiler.compileFromWorkspace(
+                        workspaceManager = workspaceManager,
+                        slugs = selectedSkills.map { it.slug },
+                    )
+                }
+            } else {
+                null
+            }
+            compiledSkills?.warningMessage?.let { warning ->
+                _composerNotice.value = warning
+            }
+            val promptWithSkills = SlashPromptBuilder.assembleInlinePrompt(prompt, compiledSkills)
+            if (promptWithSkills.isBlank()) {
+                return@launch
+            }
+            val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(prompt, selectedSkills)
             val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                rawPrompt = prompt,
+                rawPrompt = promptWithSkills,
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
@@ -4756,8 +4799,8 @@ class AgyntViewModel internal constructor(
                     }
                 }
                 try {
-                    ctrl.sendPrompt(prompt, wirePrompt) {
-                        clearDraftAfterDispatch(conversationId, prompt)
+                    ctrl.sendPrompt(displayPrompt, wirePrompt) {
+                        clearDraftAfterDispatch(conversationId, prompt, sentSkills = selectedSkills)
                     }
                 } finally {
                     val updatedSid = ctrl.state.value.sessionId
@@ -4778,7 +4821,7 @@ class AgyntViewModel internal constructor(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                preserveDraftOnFailure(conversationId, prompt)
+                preserveDraftOnFailure(conversationId, prompt, skills = selectedSkills)
                 _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
                     throwable = t,
                     mode = ConversationRecord.MODE_PROJECT_CLOUD,

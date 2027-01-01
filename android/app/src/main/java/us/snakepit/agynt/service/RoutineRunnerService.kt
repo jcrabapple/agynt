@@ -29,6 +29,8 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.memory.CompiledInlineSkills
+import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
@@ -56,11 +58,28 @@ object RoutineCommandBuilder {
     fun buildEffectivePrompt(
         prompt: String,
         silentUnlessNotable: Boolean,
+        compiledSkills: CompiledInlineSkills? = null,
     ): String {
         val trimmed = prompt.trim()
-        if (!silentUnlessNotable) return trimmed
-        if (trimmed.contains("[SILENT]", ignoreCase = true)) return trimmed
-        return "$trimmed\n\n$SILENT_NEWS_INSTRUCTION"
+        val withSilent = if (!silentUnlessNotable || trimmed.contains("[SILENT]", ignoreCase = true)) {
+            trimmed
+        } else {
+            "$trimmed\n\n$SILENT_NEWS_INSTRUCTION"
+        }
+        return InlineSkillCompiler.prependCompiledSkills(withSilent, compiledSkills)
+    }
+
+    fun appendSkillWarningToSummary(
+        summary: String,
+        compiledSkills: CompiledInlineSkills?,
+    ): String {
+        val warning = compiledSkills?.warningMessage?.takeIf { it.isNotBlank() } ?: return summary
+        val cleanSummary = summary.trim()
+        return if (cleanSummary.isEmpty()) {
+            "Warning: $warning"
+        } else {
+            "$cleanSummary · Warning: $warning"
+        }
     }
 
     fun buildCommand(
@@ -332,9 +351,29 @@ class RoutineRunnerService : Service() {
         app: AgyntApp,
         routine: RoutineRecord,
     ) {
+        val compiledSkills = if (routine.skillSlugs.isNotEmpty()) {
+            runCatching {
+                InlineSkillCompiler.compileFromWorkspace(
+                    workspaceManager = app.workspaceManager,
+                    slugs = routine.skillSlugs,
+                )
+            }.getOrElse {
+                CompiledInlineSkills(
+                    block = "",
+                    includedSlugs = emptyList(),
+                    skippedSlugs = routine.skillSlugs,
+                    charCount = 0,
+                    maxChars = InlineSkillCompiler.DEFAULT_MAX_CHARS,
+                    wasTruncated = false,
+                )
+            }
+        } else {
+            null
+        }
         val effectivePrompt = RoutineCommandBuilder.buildEffectivePrompt(
             prompt = routine.prompt,
             silentUnlessNotable = routine.silentUnlessNotable,
+            compiledSkills = compiledSkills,
         )
         val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
         val execOutput = executeRoutineOverride?.invoke(app, routine, effectivePrompt)
@@ -347,7 +386,10 @@ class RoutineRunnerService : Service() {
         when {
             execOutput.timedOut -> {
                 terminalStatus = "error"
-                terminalSummary = "Routine timed out before finishing."
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(
+                    "Routine timed out before finishing.",
+                    compiledSkills,
+                )
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
@@ -355,23 +397,30 @@ class RoutineRunnerService : Service() {
                 !parsed.cliStatus.equals("SUCCESS", ignoreCase = true) &&
                 parsed.text.isBlank() -> {
                 terminalStatus = "error"
-                terminalSummary = "Routine stopped (${parsed.cliStatus})."
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(
+                    "Routine stopped (${parsed.cliStatus}).",
+                    compiledSkills,
+                )
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
             execOutput.exitCode != 0 && parsed.text.isBlank() -> {
                 terminalStatus = "error"
-                terminalSummary = SecretRedactor.redact(
+                val baseError = SecretRedactor.redact(
                     execOutput.stderr.trim()
                         .ifBlank { execOutput.stdout.trim() }
                         .ifBlank { "Routine exited with code ${execOutput.exitCode}" },
                 ).take(300)
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(baseError, compiledSkills)
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
             parsed.isSilent -> {
                 terminalStatus = "silent"
-                terminalSummary = "No alert needed ([SILENT])."
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(
+                    "No alert needed ([SILENT]).",
+                    compiledSkills,
+                )
                 app.routineStore.recordRunResult(
                     routineId = routine.routineId,
                     runAtIso = doneIso,
@@ -382,15 +431,19 @@ class RoutineRunnerService : Service() {
             }
             parsed.isEmpty || parsed.text.isBlank() -> {
                 terminalStatus = "error"
-                terminalSummary = SecretRedactor.redact(
+                val baseError = SecretRedactor.redact(
                     execOutput.stderr.trim().ifBlank { "Routine finished with an empty response." },
                 ).take(300)
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(baseError, compiledSkills)
                 app.routineStore.recordRunResult(routine.routineId, doneIso, terminalStatus, terminalSummary, null)
                 notifyRoutineFailure(app, routine.routineId, routine.title, terminalSummary)
             }
             else -> {
                 terminalStatus = "ok"
-                terminalSummary = AgyntMarkdownParser.toPlainPreview(parsed.text, 180)
+                terminalSummary = RoutineCommandBuilder.appendSkillWarningToSummary(
+                    AgyntMarkdownParser.toPlainPreview(parsed.text, 180),
+                    compiledSkills,
+                )
                 val existingItems = app.conversationStore.loadMessages(convId)
                 val handoffCards = existingItems.filterIsInstance<TimelineItem.HandoffCard>()
                 val synthesisMsgs = existingItems.filter {

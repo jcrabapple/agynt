@@ -1,6 +1,8 @@
 package us.snakepit.agynt.ui
 
 import us.snakepit.agynt.acp.AvailableCommand
+import us.snakepit.agynt.memory.CompiledInlineSkills
+import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SkillEntry
 
 sealed interface SlashPickerItem {
@@ -156,4 +158,13 @@ object SlashPromptBuilder {
             "$header\n\n$cleanPrompt"
         }
     }
+
+    /**
+     * Assembles an outgoing remote (SSH / Cloud) prompt by prepending compiled,
+     * secret-redacted inline `<active_skills>` instructions instead of local container paths.
+     */
+    fun assembleInlinePrompt(
+        userPrompt: String,
+        compiledSkills: CompiledInlineSkills?,
+    ): String = InlineSkillCompiler.prependCompiledSkills(userPrompt, compiledSkills)
 }

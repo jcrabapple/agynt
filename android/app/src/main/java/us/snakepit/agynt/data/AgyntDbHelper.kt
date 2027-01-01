@@ -174,6 +174,7 @@ class AgyntDbHelper(
                 require_wifi         INTEGER NOT NULL DEFAULT 0,
                 require_charging     INTEGER NOT NULL DEFAULT 0,
                 silent_unless_notable INTEGER NOT NULL DEFAULT 0,
+                skill_slugs          TEXT NOT NULL DEFAULT '',
                 last_run_at          TEXT,
                 last_status          TEXT,
                 last_summary         TEXT,
@@ -810,6 +811,12 @@ class AgyntDbHelper(
                 ON ui_recipes(updated_at DESC)
             """.trimIndent(),
         )
+        // PR #41: routine skill bindings
+        if (tableExists(db, "routines") && !hasColumn(db, "routines", "skill_slugs")) {
+            db.execSQL(
+                "ALTER TABLE routines ADD COLUMN skill_slugs TEXT NOT NULL DEFAULT ''",
+            )
+        }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

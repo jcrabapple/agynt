@@ -208,8 +208,49 @@ class RoutineStoreTest {
             val runs = store.listRoutineRuns("rt_v2_daily")
             assertEquals(1, runs.size)
             assertEquals("silent", runs.first().status)
+            assertTrue(daily.skillSlugs.isEmpty())
         } finally {
             helper.close()
+        }
+    }
+
+    @Test
+    fun persistsAndUpdatesRoutineSkillSlugsAcrossReopen() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbFile = context.getDatabasePath(AgyntDbHelper.DB_NAME)
+        if (dbFile.exists()) dbFile.delete()
+
+        val helper1 = AgyntDbHelper(context)
+        try {
+            val store1 = RoutineStore(helper1)
+            store1.upsertRoutine(
+                RoutineRecord(
+                    routineId = "rt_skills",
+                    title = "Morning Audit",
+                    prompt = "Audit open PRs.",
+                    targetMode = ConversationRecord.MODE_PROJECT_SSH,
+                    projectId = "proj_api",
+                    cronOrSchedule = "daily@08:00",
+                    skillSlugs = listOf("code-review", "release-check", "code-review", "/triage"),
+                    createdAt = "2026-12-30T00:00:00Z",
+                ),
+            )
+        } finally {
+            helper1.close()
+        }
+
+        // Reopen database to verify persistence across app restarts
+        val helper2 = AgyntDbHelper(context)
+        try {
+            val store2 = RoutineStore(helper2)
+            val loaded = store2.getRoutine("rt_skills")!!
+            assertEquals(listOf("code-review", "release-check", "triage"), loaded.skillSlugs)
+
+            // Update skills and confirm update persists
+            store2.upsertRoutine(loaded.copy(skillSlugs = listOf("release-check")))
+            assertEquals(listOf("release-check"), store2.getRoutine("rt_skills")!!.skillSlugs)
+        } finally {
+            helper2.close()
         }
     }
 }

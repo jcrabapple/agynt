@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.service.RoutineOutputParser
 import us.snakepit.agynt.service.RoutineSchedule
@@ -197,6 +198,46 @@ class RoutineScheduleTest {
         assertTrue(remoteCmd.contains("'--agent=reviewer'"))
         assertTrue(remoteCmd.contains("--output-format json"))
         assertTrue(remoteCmd.contains("'-p=Check PRs & report '\"'\"'blockers'\"'\"''"))
+    }
+
+    @Test
+    fun prependsRedactedCompiledSkillsToRoutineEffectivePromptAndFormatsUnavailableWarning() {
+        val secretToken = "ghp_1234567890abcdefghijklmnopqrstuvwx"
+        val compiled = InlineSkillCompiler.compileFromContents(
+            requestedSlugs = listOf("repo-audit", "deleted-skill"),
+            loadSkill = { slug ->
+                if (slug == "repo-audit") {
+                    "---\nname: repo-audit\ndescription: Audit repo\nenabled: true\n---\nCheck CI and never leak $secretToken."
+                } else {
+                    null
+                }
+            },
+        )
+
+        val effective = RoutineCommandBuilder.buildEffectivePrompt(
+            prompt = "Check open PRs",
+            silentUnlessNotable = true,
+            compiledSkills = compiled,
+        )
+        assertTrue(effective.startsWith("<active_skills>"))
+        assertTrue(effective.contains("### /repo-audit"))
+        assertTrue(effective.contains("Check open PRs"))
+        assertTrue(effective.contains("[SILENT]"))
+        assertFalse(effective.contains(secretToken))
+        assertFalse(effective.contains("/root/agynt/skills/"))
+
+        val remoteCmd = RoutineCommandBuilder.buildRemoteShellCommand(
+            agyBinPath = "~/.local/bin/agy",
+            workspacePath = "~/src/agynt-api",
+            prompt = effective,
+        )
+        assertTrue(remoteCmd.contains("<active_skills>"))
+        assertFalse(remoteCmd.contains(secretToken))
+        assertFalse(remoteCmd.contains("/root/agynt/skills/"))
+
+        val summary = RoutineCommandBuilder.appendSkillWarningToSummary("All checks green", compiled)
+        assertTrue(summary.contains("All checks green"))
+        assertTrue(summary.contains("Warning: Skipped unavailable skill(s): /deleted-skill"))
     }
 
     @Test
