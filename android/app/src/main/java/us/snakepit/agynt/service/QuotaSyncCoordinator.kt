@@ -66,6 +66,7 @@ object QuotaSyncCoordinator {
             val parsed = if (res.exitCode == 0) AgyQuotaParser.parse(res.stdout, nowIso) else null
             if (parsed != null) {
                 app.preferences.saveQuotaSnapshot(res.stdout, nowIso)
+                app.preferences.resetQuotaRefreshBackoffAttempts()
                 QuotaResetScheduler.syncResetAlarm(app, parsed, nowMs)
                 runCatching { AgyntWidgets.refreshAll(app) }
                 QuotaRefreshOutcome(snapshot = parsed)

@@ -100,6 +100,41 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
+    /**
+     * Lists all prompts that should remain visible in the Mind screen queue:
+     * running first, then failed, then pending.
+     */
+    fun listVisible(queueReason: String? = null): List<QueuedPromptRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val out = mutableListOf<QueuedPromptRecord>()
+        val statusOrderSql = "CASE status WHEN '${QueuedPromptRecord.STATUS_RUNNING}' THEN 0 " +
+            "WHEN '${QueuedPromptRecord.STATUS_FAILED}' THEN 1 ELSE 2 END"
+        val cursor = if (queueReason == null) {
+            db.rawQuery(
+                "SELECT * FROM queued_prompts WHERE status IN (?, ?, ?) ORDER BY $statusOrderSql ASC, scheduled_for_ms ASC, created_at ASC, rowid ASC",
+                arrayOf(
+                    QueuedPromptRecord.STATUS_RUNNING,
+                    QueuedPromptRecord.STATUS_FAILED,
+                    QueuedPromptRecord.STATUS_PENDING,
+                ),
+            )
+        } else {
+            db.rawQuery(
+                "SELECT * FROM queued_prompts WHERE queue_reason = ? AND status IN (?, ?, ?) ORDER BY $statusOrderSql ASC, scheduled_for_ms ASC, created_at ASC, rowid ASC",
+                arrayOf(
+                    queueReason,
+                    QueuedPromptRecord.STATUS_RUNNING,
+                    QueuedPromptRecord.STATUS_FAILED,
+                    QueuedPromptRecord.STATUS_PENDING,
+                ),
+            )
+        }
+        cursor.use { c ->
+            while (c.moveToNext()) out.add(c.toRecord())
+        }
+        out
+    }
+
     fun listPendingForConversation(
         conversationId: String,
         queueReason: String = QueuedPromptRecord.REASON_OFFLINE,
@@ -161,6 +196,57 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
             values,
             "prompt_id = ? AND status = ?",
             arrayOf(promptId, QueuedPromptRecord.STATUS_RUNNING),
+        ) > 0
+    }
+
+    /**
+     * Recovers stale STATUS_RUNNING rows back to STATUS_PENDING (for example after process death,
+     * app restart, or before a quota reset drain), skipping any prompt IDs known to be actively running.
+     */
+    fun resetAllRunningToPending(
+        queueReason: String? = QueuedPromptRecord.REASON_QUOTA_RESET,
+        excludePromptIds: Set<String> = emptySet(),
+        updatedAt: String = ConversationStore.nowIso(),
+    ): Int = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("status", QueuedPromptRecord.STATUS_PENDING)
+            put("updated_at", updatedAt)
+        }
+        val whereClauses = mutableListOf("status = ?")
+        val whereArgs = mutableListOf(QueuedPromptRecord.STATUS_RUNNING)
+        if (queueReason != null) {
+            whereClauses.add("queue_reason = ?")
+            whereArgs.add(queueReason)
+        }
+        if (excludePromptIds.isNotEmpty()) {
+            val placeholders = excludePromptIds.joinToString(",") { "?" }
+            whereClauses.add("prompt_id NOT IN ($placeholders)")
+            whereArgs.addAll(excludePromptIds)
+        }
+        db.update(
+            "queued_prompts",
+            values,
+            whereClauses.joinToString(" AND "),
+            whereArgs.toTypedArray(),
+        )
+    }
+
+    fun requeueFailedToPending(
+        promptId: String,
+        updatedAt: String = ConversationStore.nowIso(),
+    ): Boolean = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("status", QueuedPromptRecord.STATUS_PENDING)
+            put("last_error", null as String?)
+            put("updated_at", updatedAt)
+        }
+        db.update(
+            "queued_prompts",
+            values,
+            "prompt_id = ? AND status = ?",
+            arrayOf(promptId, QueuedPromptRecord.STATUS_FAILED),
         ) > 0
     }
 

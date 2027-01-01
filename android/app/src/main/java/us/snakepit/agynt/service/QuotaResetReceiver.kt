@@ -18,7 +18,10 @@ class QuotaResetReceiver : BroadcastReceiver() {
         if (startError != null) {
             // Fall back to a lightweight async quota refresh + widget update if FGS is blocked.
             goAsyncOn(app.appScope) {
-                QuotaSyncCoordinator.refreshIfEligible(app, force = true)
+                val outcome = QuotaSyncCoordinator.refreshIfEligible(app, force = true)
+                if (outcome.snapshot == null) {
+                    QuotaResetScheduler.scheduleRetryBackoffAlarm(app, QuotaSyncCoordinator.clockMs())
+                }
             }
         }
     }

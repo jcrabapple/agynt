@@ -343,6 +343,18 @@ class AgyntPreferences internal constructor(
         _nextQuotaResetWakeupMs.value = clean
     }
 
+    val quotaRefreshBackoffAttempts: Int
+        get() = prefs.getInt(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun setQuotaRefreshBackoffAttempts(attempts: Int) {
+        val clamped = attempts.coerceAtLeast(0)
+        prefs.edit().putInt(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS, clamped).apply()
+    }
+
+    fun resetQuotaRefreshBackoffAttempts() {
+        prefs.edit().remove(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS).apply()
+    }
+
     override fun setVoiceSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.75f, 2.0f)
         prefs.edit().putFloat(KEY_VOICE_SPEED, clamped).apply()
@@ -543,6 +555,7 @@ class AgyntPreferences internal constructor(
         private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
         private const val KEY_QUOTA_AUTO_SYNC = "quota_auto_sync_enabled"
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
+        private const val KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS = "quota_refresh_backoff_attempts"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"

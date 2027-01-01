@@ -21,6 +21,38 @@ import us.snakepit.agynt.runtime.QuotaPolicyEngine
 object QuotaResetScheduler {
     private const val TAG = "QuotaResetScheduler"
     private const val REQUEST_CODE = 1_910_001
+    internal val BACKOFF_DELAYS_MS: LongArray = longArrayOf(
+        2L * 60_000L,
+        5L * 60_000L,
+        15L * 60_000L,
+        30L * 60_000L,
+    )
+
+    internal fun backoffDelayMsForAttempt(attemptIndex: Int): Long {
+        val idx = attemptIndex.coerceIn(0, BACKOFF_DELAYS_MS.lastIndex)
+        return BACKOFF_DELAYS_MS[idx]
+    }
+
+    /**
+     * Schedules a retry wakeup alarm using exponential backoff (2m -> 5m -> 15m -> 30m cap)
+     * when a quota reset wakeup fails to refresh quota.
+     */
+    fun scheduleRetryBackoffAlarm(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? {
+        val app = context.applicationContext as? AgyntApp
+        val currentAttempts = app?.preferences?.quotaRefreshBackoffAttempts ?: 0
+        val delayMs = backoffDelayMsForAttempt(currentAttempts)
+        val triggerAtMs = nowMs + delayMs
+        val scheduled = scheduleAlarmAt(context, triggerAtMs)
+        if (scheduled) {
+            app?.preferences?.setQuotaRefreshBackoffAttempts(currentAttempts + 1)
+            app?.preferences?.setNextQuotaResetWakeupMs(triggerAtMs)
+            return triggerAtMs
+        }
+        return null
+    }
 
     fun syncFromStoredState(
         app: AgyntApp,

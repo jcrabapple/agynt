@@ -62,6 +62,7 @@ object CloudCommandBuilder {
         projectName: String?,
         conversationId: String?,
         agyBin: String = AgyCliContract.GUEST_AGY_BIN,
+        modelId: String? = null,
     ): List<String> = buildList {
         add(agyBin)
         add("--remote-agent")
@@ -72,6 +73,10 @@ object CloudCommandBuilder {
         if (!conversationId.isNullOrBlank()) {
             add("--conversation")
             add(conversationId)
+        }
+        if (!modelId.isNullOrBlank()) {
+            add("--model")
+            add(modelId.trim())
         }
         add("--output-format")
         add("stream-json")
