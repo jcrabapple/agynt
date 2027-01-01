@@ -1,6 +1,7 @@
 package us.snakepit.agynt
 
 import android.app.Application
+import android.provider.Settings
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,6 +14,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
@@ -20,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -64,6 +68,7 @@ import us.snakepit.agynt.ui.ROUTINE_WEEKDAY_MIN_TARGET_DP
 import us.snakepit.agynt.ui.RoutineWeekdaySelectorRow
 import us.snakepit.agynt.ui.VoiceModeCallPanel
 import us.snakepit.agynt.ui.classifyChatStatusSeverity
+import us.snakepit.agynt.ui.onVoiceEqualizerBarHeightsForTest
 import us.snakepit.agynt.ui.computeChatDockLayoutPlan
 import us.snakepit.agynt.ui.computeChatDockMaxHeightDp
 import us.snakepit.agynt.ui.computeComposerInputWidthDp
@@ -76,10 +81,13 @@ import us.snakepit.agynt.ui.resolveComposerLayoutMode
 import us.snakepit.agynt.ui.resolveVoiceStatusLabel
 import us.snakepit.agynt.ui.shouldAutoScrollOnTimelineUpdate
 import us.snakepit.agynt.ui.shouldShowJumpToLatestPill
+import us.snakepit.agynt.voice.VoiceBriefingItem
+import us.snakepit.agynt.voice.VoiceBriefingQueueState
 import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import java.time.DayOfWeek
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(AgyntRobolectricTestRunner::class)
@@ -984,5 +992,384 @@ class Wave4BComposeA11yTest {
         // Clicking Previous version invokes onSwitchAssistantVersion("a2", 1).
         prevNode.config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action?.invoke()
         assertEquals(listOf("a2" to 1), switchedCalls)
+    }
+
+    @Test
+    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h900dp")
+    fun voiceModePanelRespectsReducedMotionAndPauseAnimationToggle() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val originalScale = Settings.Global.getFloat(
+            ctx.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        )
+        try {
+            // Part A: System reduced motion (ANIMATOR_DURATION_SCALE == 0f) freezes equalizer bars and hides pause toggle.
+            Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+            val reducedBarSnapshots = mutableListOf<List<Float>>()
+            onVoiceEqualizerBarHeightsForTest = { reducedBarSnapshots.add(it) }
+
+            val reducedController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                reducedController.get().setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        VoiceModeCallPanel(
+                            voiceState = VoiceModeUiState(
+                                isActive = true,
+                                minimized = false,
+                                phase = VoiceModePhase.SPEAKING,
+                                lastSpokenReply = "Reading status update.",
+                            ),
+                            onToggleMicMuted = {},
+                            onToggleAgentMuted = {},
+                            onCycleSpeed = {},
+                            onOpenVoicePicker = {},
+                            onToggleMinimized = {},
+                            onInterruptSpeaking = {},
+                            onEndCall = {},
+                        )
+                    }
+                }
+                repeat(5) { ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS) }
+
+                assertTrue("Expected static equalizer bars under reduced motion", reducedBarSnapshots.isNotEmpty())
+                assertEquals(
+                    "Equalizer bars must remain static under ANIMATOR_DURATION_SCALE = 0f",
+                    1,
+                    reducedBarSnapshots.distinct().size,
+                )
+                val maxReducedBar = reducedBarSnapshots.last().maxOrNull() ?: 0f
+                assertEquals(6f + 22f * 0.5f, maxReducedBar, 0.05f)
+
+                val reducedLabels = collectSemanticsNodes(reducedController.get(), mergingEnabled = true)
+                    .flatMap { it.allTextAndContentDescriptions() }
+                assertFalse(
+                    "Pause animation button should be hidden when system reduced motion is active",
+                    reducedLabels.contains("Pause animation"),
+                )
+                assertFalse(
+                    "Resume animation button should be hidden when system reduced motion is active",
+                    reducedLabels.contains("Resume animation"),
+                )
+            } finally {
+                reducedController.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+
+            // Part B: Normal motion exposes 48dp Pause/Resume animation toggle that freezes and resumes equalizer bars.
+            Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+            val rmsFlow = MutableStateFlow(0f)
+            val barSnapshots = mutableListOf<List<Float>>()
+            onVoiceEqualizerBarHeightsForTest = { barSnapshots.add(it) }
+
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = controller.get()
+                val density = activity.resources.displayMetrics.density
+                val minTargetPx = 48f * density - 0.5f
+
+                activity.setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        VoiceModeCallPanel(
+                            voiceState = VoiceModeUiState(
+                                isActive = true,
+                                minimized = false,
+                                micMuted = false,
+                                phase = VoiceModePhase.LISTENING,
+                            ),
+                            voiceRmsLevelFlow = rmsFlow,
+                            onToggleMicMuted = {},
+                            onToggleAgentMuted = {},
+                            onCycleSpeed = {},
+                            onOpenVoicePicker = {},
+                            onToggleMinimized = {},
+                            onInterruptSpeaking = {},
+                            onEndCall = {},
+                        )
+                    }
+                }
+                repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+
+                val pauseNode = collectSemanticsNodes(activity, mergingEnabled = true).firstOrNull { node ->
+                    node.allTextAndContentDescriptions().contains("Pause animation")
+                } ?: error("Expected 'Pause animation' VoiceControlCircle button")
+                assertEquals(Role.Button, pauseNode.config.getOrNullCompat(SemanticsProperties.Role))
+                assertTrue(pauseNode.config.contains(SemanticsActions.OnClick))
+                assertTrue(
+                    "Pause animation target must be >= 48dp (was ${pauseNode.boundsInRoot.width / density}x${pauseNode.boundsInRoot.height / density}dp)",
+                    pauseNode.boundsInRoot.width >= minTargetPx && pauseNode.boundsInRoot.height >= minTargetPx,
+                )
+
+                // Pause animation and raise RMS -> bars must stay calm and static.
+                pauseNode.config[SemanticsActions.OnClick].action?.invoke()
+                repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+                barSnapshots.clear()
+                rmsFlow.value = 1.0f
+                repeat(10) { ShadowLooper.idleMainLooper(30, TimeUnit.MILLISECONDS) }
+
+                val resumeNode = collectSemanticsNodes(activity, mergingEnabled = true).firstOrNull { node ->
+                    node.allTextAndContentDescriptions().contains("Resume animation")
+                } ?: error("Expected 'Resume animation' button after pausing")
+                assertEquals(Role.Button, resumeNode.config.getOrNullCompat(SemanticsProperties.Role))
+                assertTrue(
+                    "Resume animation target must be >= 48dp",
+                    resumeNode.boundsInRoot.width >= minTargetPx && resumeNode.boundsInRoot.height >= minTargetPx,
+                )
+                assertTrue(
+                    "Equalizer bars must not animate on RMS changes while paused (snapshots=$barSnapshots)",
+                    barSnapshots.isEmpty(),
+                )
+
+                // Resume animation -> bars respond to RMS level again.
+                resumeNode.config[SemanticsActions.OnClick].action?.invoke()
+                repeat(15) { ShadowLooper.idleMainLooper(30, TimeUnit.MILLISECONDS) }
+                val resumedMaxBar = barSnapshots.lastOrNull()?.maxOrNull() ?: 0f
+                assertTrue(
+                    "Expected equalizer bars to resume animating with RMS=1.0 (resumedMaxBar=$resumedMaxBar)",
+                    resumedMaxBar > 20f,
+                )
+            } finally {
+                controller.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+        } finally {
+            onVoiceEqualizerBarHeightsForTest = null
+            Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, originalScale)
+        }
+    }
+
+    @Test
+    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h900dp")
+    fun voiceModePanelSpeakerHeaderClickableOnlyDuringSpeaking() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val originalScale = Settings.Global.getFloat(
+            ctx.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        )
+        Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        try {
+            // Non-speaking phases (LISTENING and PROCESSING) must NOT expose click/button/disabled semantics on speaker header.
+            listOf(
+                VoiceModePhase.LISTENING to "Listening · 00:05",
+                VoiceModePhase.PROCESSING to "Thinking · 00:05",
+            ).forEach { (phase, expectedHeaderText) ->
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                try {
+                    controller.get().setContent {
+                        AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                            VoiceModeCallPanel(
+                                voiceState = VoiceModeUiState(
+                                    isActive = true,
+                                    minimized = false,
+                                    phase = phase,
+                                    elapsedSeconds = 5L,
+                                ),
+                                onToggleMicMuted = {},
+                                onToggleAgentMuted = {},
+                                onCycleSpeed = {},
+                                onOpenVoicePicker = {},
+                                onToggleMinimized = {},
+                                onInterruptSpeaking = {},
+                                onEndCall = {},
+                            )
+                        }
+                    }
+                    repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+
+                    val headerNode = collectSemanticsNodes(controller.get(), mergingEnabled = true).firstOrNull { node ->
+                        node.allTextAndContentDescriptions().any { it.contains(expectedHeaderText) }
+                    } ?: error("Expected speaker header node containing '$expectedHeaderText'")
+
+                    assertFalse(
+                        "Speaker header in $phase must not expose OnClick action",
+                        headerNode.config.contains(SemanticsActions.OnClick),
+                    )
+                    assertEquals(
+                        "Speaker header in $phase must not expose Role.Button",
+                        null,
+                        headerNode.config.getOrNullCompat(SemanticsProperties.Role),
+                    )
+                    assertFalse(
+                        "Speaker header in $phase must not expose Disabled semantics",
+                        headerNode.config.contains(SemanticsProperties.Disabled),
+                    )
+                } finally {
+                    controller.pause().stop().destroy()
+                    ShadowLooper.idleMainLooper()
+                }
+            }
+
+            // SPEAKING phase exposes active Role.Button + OnClick("Tap to interrupt") >= 48dp.
+            var interruptCount = 0
+            val speakingController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = speakingController.get()
+                val density = activity.resources.displayMetrics.density
+                val minTargetPx = 48f * density - 0.5f
+
+                activity.setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        VoiceModeCallPanel(
+                            voiceState = VoiceModeUiState(
+                                isActive = true,
+                                minimized = false,
+                                phase = VoiceModePhase.SPEAKING,
+                                elapsedSeconds = 5L,
+                                lastSpokenReply = "Speaking reply.",
+                            ),
+                            onToggleMicMuted = {},
+                            onToggleAgentMuted = {},
+                            onCycleSpeed = {},
+                            onOpenVoicePicker = {},
+                            onToggleMinimized = {},
+                            onInterruptSpeaking = { interruptCount++ },
+                            onEndCall = {},
+                        )
+                    }
+                }
+                repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+
+                val headerNode = collectSemanticsNodes(activity, mergingEnabled = true).firstOrNull { node ->
+                    node.allTextAndContentDescriptions().any { it.contains("Speaking · 00:05") }
+                } ?: error("Expected speaker header node containing 'Speaking · 00:05'")
+
+                assertEquals(Role.Button, headerNode.config.getOrNullCompat(SemanticsProperties.Role))
+                assertFalse(headerNode.config.contains(SemanticsProperties.Disabled))
+                val clickAction = headerNode.config.getOrNullCompat(SemanticsActions.OnClick)
+                    ?: error("Expected OnClick action on speaker header during SPEAKING")
+                assertEquals("Tap to interrupt", clickAction.label)
+                assertTrue(
+                    "Speaker header touch height must be >= 48dp (was ${headerNode.boundsInRoot.height / density}dp)",
+                    headerNode.boundsInRoot.height >= minTargetPx,
+                )
+
+                clickAction.action?.invoke()
+                assertEquals(1, interruptCount)
+            } finally {
+                speakingController.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+        } finally {
+            Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, originalScale)
+        }
+    }
+
+    @Test
+    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h900dp")
+    fun voiceModePanelBriefingQueueUses48dpInterruptButtonAndNonClickableSummary() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val originalScale = Settings.Global.getFloat(
+            ctx.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        )
+        Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        val briefing = VoiceBriefingQueueState(
+            items = listOf(
+                VoiceBriefingItem(
+                    itemId = "b1",
+                    title = "Morning Brief",
+                    summaryMarkdown = "CI is green and 2 PRs are ready.",
+                    spokenSummary = "CI is green and 2 PRs are ready.",
+                ),
+            ),
+        )
+        try {
+            var interruptCount = 0
+            val speakingController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                val activity = speakingController.get()
+                val density = activity.resources.displayMetrics.density
+                val minTargetPx = 48f * density - 0.5f
+
+                activity.setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        VoiceModeCallPanel(
+                            voiceState = VoiceModeUiState(
+                                isActive = true,
+                                minimized = false,
+                                phase = VoiceModePhase.SPEAKING,
+                                briefingQueue = briefing,
+                            ),
+                            onToggleMicMuted = {},
+                            onToggleAgentMuted = {},
+                            onCycleSpeed = {},
+                            onOpenVoicePicker = {},
+                            onToggleMinimized = {},
+                            onInterruptSpeaking = { interruptCount++ },
+                            onEndCall = {},
+                        )
+                    }
+                }
+                repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+
+                val nodes = collectSemanticsNodes(activity, mergingEnabled = true)
+                val summaryNode = nodes.firstOrNull { node ->
+                    node.allTextAndContentDescriptions().any { it.contains("CI is green and 2 PRs are ready.") }
+                } ?: error("Expected briefing summary text node")
+                assertFalse(
+                    "Briefing summary row must not be clickable",
+                    summaryNode.config.contains(SemanticsActions.OnClick),
+                )
+                assertEquals(
+                    "Briefing summary row must not expose Role.Button",
+                    null,
+                    summaryNode.config.getOrNullCompat(SemanticsProperties.Role),
+                )
+
+                val interruptBtn = nodes.firstOrNull { node ->
+                    node.allTextAndContentDescriptions().contains("Tap to interrupt") &&
+                        node.config.contains(SemanticsActions.OnClick)
+                } ?: error("Expected VoiceInterruptButton in briefing queue SPEAKING state")
+                assertEquals(Role.Button, interruptBtn.config.getOrNullCompat(SemanticsProperties.Role))
+                assertTrue(
+                    "Briefing VoiceInterruptButton must meet 48dp touch target (was ${interruptBtn.boundsInRoot.width / density}x${interruptBtn.boundsInRoot.height / density}dp)",
+                    interruptBtn.boundsInRoot.width >= minTargetPx && interruptBtn.boundsInRoot.height >= minTargetPx,
+                )
+
+                interruptBtn.config[SemanticsActions.OnClick].action?.invoke()
+                assertEquals(1, interruptCount)
+            } finally {
+                speakingController.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+
+            // Outside SPEAKING (LISTENING), briefing summary stays non-clickable and VoiceInterruptButton is absent.
+            val listeningController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            try {
+                listeningController.get().setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        VoiceModeCallPanel(
+                            voiceState = VoiceModeUiState(
+                                isActive = true,
+                                minimized = false,
+                                phase = VoiceModePhase.LISTENING,
+                                briefingQueue = briefing,
+                            ),
+                            onToggleMicMuted = {},
+                            onToggleAgentMuted = {},
+                            onCycleSpeed = {},
+                            onOpenVoicePicker = {},
+                            onToggleMinimized = {},
+                            onInterruptSpeaking = {},
+                            onEndCall = {},
+                        )
+                    }
+                }
+                repeat(3) { ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS) }
+
+                val listeningNodes = collectSemanticsNodes(listeningController.get(), mergingEnabled = true)
+                val interruptBtns = listeningNodes.filter { node ->
+                    node.allTextAndContentDescriptions().contains("Tap to interrupt")
+                }
+                assertTrue("VoiceInterruptButton must not render in briefing LISTENING state", interruptBtns.isEmpty())
+            } finally {
+                listeningController.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+        } finally {
+            Settings.Global.putFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, originalScale)
+        }
     }
 }

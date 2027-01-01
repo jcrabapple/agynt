@@ -101,6 +101,8 @@
     <string name="voice_end_call">End voice mode</string>
     <string name="voice_end_short">End</string>
     <string name="voice_tap_to_interrupt">Tap to interrupt</string>
+    <string name="voice_pause_animation">Pause animation</string>
+    <string name="voice_resume_animation">Resume animation</string>
     <string name="voice_choose_voice">Choose voice</string>
     <string name="voice_sheet_title">Choose Agynt\'s voice</string>
     <string name="voice_screen_off_cockpit_title">Screen-off cockpit</string>

@@ -1,5 +1,6 @@
 package us.snakepit.agynt.ui
 
+import android.provider.Settings
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,7 +44,9 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,6 +73,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -249,7 +253,21 @@ fun VoiceModeCallPanel(
         else -> colors.signalViolet
     }
 
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            )
+        }.getOrDefault(1f) <= 0f
+    }
+    var motionPaused by remember { mutableStateOf(false) }
+    val motionDisabled = reduceMotion || motionPaused
+
     val shouldPulse = !voiceState.minimized &&
+        !motionDisabled &&
         (voiceState.phase == VoiceModePhase.SPEAKING || voiceState.phase == VoiceModePhase.PROCESSING)
     val idleWave = if (shouldPulse) {
         val pulseTransition = rememberInfiniteTransition(label = "voice_pulse")
@@ -279,12 +297,26 @@ fun VoiceModeCallPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            AgyntActionRow(
-                onClick = onInterruptSpeaking,
-                enabled = voiceState.phase == VoiceModePhase.SPEAKING,
-                onClickLabel = "Interrupt speaking",
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            val interruptLabel = stringResource(R.string.voice_tap_to_interrupt)
+            val isSpeaking = voiceState.phase == VoiceModePhase.SPEAKING
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {}
+                    .then(
+                        if (isSpeaking) {
+                            Modifier.clickable(
+                                role = Role.Button,
+                                onClickLabel = interruptLabel,
+                                onClick = onInterruptSpeaking,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(modifier = Modifier.size(36.dp)) {
@@ -471,11 +503,9 @@ fun VoiceModeCallPanel(
                         )
                     }
 
-                    AgyntActionRow(
-                        onClick = onInterruptSpeaking,
-                        enabled = voiceState.phase == VoiceModePhase.SPEAKING,
-                        onClickLabel = "Interrupt speaking",
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         VoiceEqualizerBars(
@@ -484,6 +514,7 @@ fun VoiceModeCallPanel(
                             idleWave = idleWave,
                             rmsLevelFlow = voiceRmsLevelFlow,
                             accent = if (voiceState.phase == VoiceModePhase.SPEAKING) colors.signalSky else speakerAccent,
+                            motionDisabled = motionDisabled,
                         )
                         val briefingSummaryText = activeBriefing.spokenSummary.ifBlank {
                             voiceState.lastSpokenReply.ifBlank { voiceState.statusHint }
@@ -548,7 +579,9 @@ fun VoiceModeCallPanel(
                         )
                     }
 
-                    if (voiceState.isRetryPaused) {
+                    if (voiceState.phase == VoiceModePhase.SPEAKING) {
+                        VoiceInterruptButton(onClick = onInterruptSpeaking)
+                    } else if (voiceState.isRetryPaused) {
                         VoiceInlineRetryButton(onClick = onRetryListening)
                     }
                 } else {
@@ -584,6 +617,7 @@ fun VoiceModeCallPanel(
                                 idleWave = idleWave,
                                 rmsLevelFlow = voiceRmsLevelFlow,
                                 accent = speakerAccent,
+                                motionDisabled = motionDisabled,
                             )
 
                             Column(
@@ -744,6 +778,18 @@ fun VoiceModeCallPanel(
                         containerColor = colors.stratumRaised,
                         onClick = onOpenVoicePicker,
                     )
+
+                    if (!reduceMotion) {
+                        VoiceControlCircle(
+                            icon = if (motionPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = stringResource(
+                                if (motionPaused) R.string.voice_resume_animation else R.string.voice_pause_animation,
+                            ),
+                            tint = if (motionPaused) colors.signalSky else colors.inkSecondary,
+                            containerColor = if (motionPaused) colors.signalSkyDim else colors.stratumRaised,
+                            onClick = { motionPaused = !motionPaused },
+                        )
+                    }
                 }
 
                 Text(
@@ -1136,25 +1182,35 @@ private fun VoiceEqualizerBars(
     idleWave: Float,
     rmsLevelFlow: StateFlow<Float>,
     accent: Color,
+    motionDisabled: Boolean = false,
 ) {
-    val rmsLevel by rmsLevelFlow.collectAsState()
-    val smoothRms by animateFloatAsState(
-        targetValue = rmsLevel.coerceIn(0f, 1f),
-        animationSpec = tween(110),
-        label = "voice_rms",
-    )
+    val energy = if (motionDisabled) {
+        when (phase) {
+            VoiceModePhase.SPEAKING -> 0.5f
+            VoiceModePhase.LISTENING -> if (micMuted) 0.15f else 0.4f
+            VoiceModePhase.PROCESSING -> 0.35f
+            else -> 0.2f
+        }
+    } else {
+        val rmsLevel by rmsLevelFlow.collectAsState()
+        val smoothRms by animateFloatAsState(
+            targetValue = rmsLevel.coerceIn(0f, 1f),
+            animationSpec = tween(110),
+            label = "voice_rms",
+        )
+        when (phase) {
+            VoiceModePhase.SPEAKING -> idleWave
+            VoiceModePhase.LISTENING -> if (micMuted) 0.15f else maxOf(0.25f, smoothRms)
+            VoiceModePhase.PROCESSING -> idleWave * 0.6f
+            else -> 0.2f
+        }
+    }
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.height(30.dp),
     ) {
         val multipliers = listOf(0.55f, 0.9f, 1.0f, 0.8f, 0.5f)
-        val energy = when (phase) {
-            VoiceModePhase.SPEAKING -> idleWave
-            VoiceModePhase.LISTENING -> if (micMuted) 0.15f else maxOf(0.25f, smoothRms)
-            VoiceModePhase.PROCESSING -> idleWave * 0.6f
-            else -> 0.2f
-        }
         val barHeightsDp = multipliers.map { mult -> 6f + 22f * energy * mult }
         onVoiceEqualizerBarHeightsForTest?.invoke(barHeightsDp)
         barHeightsDp.forEach { barHeight ->
