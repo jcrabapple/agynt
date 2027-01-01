@@ -171,6 +171,10 @@ class ProotRuntimeManager(private val context: Context) {
     internal var prootRunner: ((command: List<String>, guestCwd: String, timeoutMs: Long) -> ProcessResult)? = null
 
     @Volatile
+    internal var lastOneShotBindMounts: List<Pair<File, String>> = emptyList()
+        private set
+
+    @Volatile
     internal var processStarterOverride: ((command: List<String>, guestCwd: String) -> Process)? = null
 
     @Volatile
@@ -784,8 +788,10 @@ class ProotRuntimeManager(private val context: Context) {
         command: List<String>,
         guestCwd: String = AgyCliContract.GUEST_WORKSPACE,
         timeoutMs: Long = 30_000L,
+        extraBindMounts: List<Pair<File, String>> = emptyList(),
     ): ProcessResult {
         syncResolvConf()
+        lastOneShotBindMounts = extraBindMounts
         prootRunner?.let { runner ->
             return runner(command, guestCwd, timeoutMs)
         }
@@ -796,6 +802,7 @@ class ProotRuntimeManager(private val context: Context) {
                     guestCommand = command,
                     guestCwd = guestCwd,
                     disableSeccomp = disableSeccomp,
+                    extraBindMounts = extraBindMounts,
                 ),
             )
             pb.start()

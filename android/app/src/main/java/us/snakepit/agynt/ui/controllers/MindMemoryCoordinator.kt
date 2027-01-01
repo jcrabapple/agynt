@@ -62,6 +62,7 @@ class MindMemoryCoordinator(
     private val initialPersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     private val onActivePersonaToolGroupsChanged: (Set<PhoneToolGroup>?) -> Unit,
     private val onActivePersonaSlugChanged: (String) -> Unit,
+    private val onPersonaMcpAllowlistChanged: () -> Unit = {},
     private val onSyncPersonasToWorkspace: () -> Unit,
     private val onSwitchPersonaRequested: (String) -> Unit,
     private val onEnsureLocalPersonaController: (String) -> Unit,
@@ -855,6 +856,7 @@ class MindMemoryCoordinator(
         enabledToolGroups: Set<PhoneToolGroup>,
         instructions: String,
         switchAfterCreate: Boolean = false,
+        allowedMcpServerIds: Set<String> = emptySet(),
     ) {
         scope.launch(ioDispatcher) {
             runCatching {
@@ -884,6 +886,7 @@ class MindMemoryCoordinator(
                     defaultModelId = defaultModelId?.trim()?.takeIf { it.isNotEmpty() },
                     defaultThoughtLevel = defaultThoughtLevel?.trim()?.takeIf { it.isNotEmpty() },
                     enabledToolGroups = enabledToolGroups,
+                    allowedMcpServerIds = allowedMcpServerIds,
                     promptFilePath = "personas/$resolvedSlug.md",
                     isBuiltin = existing?.isBuiltin ?: false,
                     updatedAt = now,
@@ -895,6 +898,7 @@ class MindMemoryCoordinator(
                 if (saved.slug == _activePersonaSlug.value) {
                     onActivePersonaToolGroupsChanged(saved.enabledToolGroups)
                 }
+                onPersonaMcpAllowlistChanged()
                 _memoryFiles.value = workspaceManager.listFiles()
                 val msg = if (existing == null) {
                     "Created persona \"${saved.displayName}\"."

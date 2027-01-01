@@ -841,6 +841,8 @@ internal class RemoteOrchestrationCoordinator(
         cancelHandoffJob: Boolean = true,
         cachedTitle: String? = null,
         cachedItems: List<TimelineItem>? = null,
+        personaInstructions: String? = null,
+        thoughtLevel: String? = null,
     ): AcpSessionController {
         val existingHandle = pool.get(conversationId)
         if (existingHandle?.controller != null && existingHandle.mode == ConversationRecord.MODE_PROJECT_SSH) {
@@ -852,6 +854,8 @@ internal class RemoteOrchestrationCoordinator(
             host = host,
             auth = auth,
             workspacePath = workspace,
+            personaInstructions = personaInstructions,
+            thoughtLevel = thoughtLevel,
         )
         val attachMode = uiBridge?.activeAttachMode ?: RemoteAttachMode.ACP_DIRECT
         val ctrl = AcpSessionController(
@@ -924,6 +928,9 @@ internal class RemoteOrchestrationCoordinator(
         isDetached: Boolean = false,
         cachedTitle: String? = null,
         cachedItems: List<TimelineItem>? = null,
+        onBeforeRun: (() -> Unit)? = null,
+        personaInstructionsProvider: (() -> String?)? = null,
+        thoughtLevelProvider: (() -> String?)? = null,
     ): AcpSessionController {
         val existingHandle = pool.get(conversationId)
         if (existingHandle?.controller != null && existingHandle.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
@@ -935,7 +942,9 @@ internal class RemoteOrchestrationCoordinator(
             runtimeManager = runtimeManagerProvider(),
             projectName = projectName,
             agyVersion = agyVersion,
-            onBeforeRun = onSyncMcpConfig,
+            onBeforeRun = onBeforeRun ?: onSyncMcpConfig,
+            personaInstructionsProvider = personaInstructionsProvider ?: { null },
+            thoughtLevelProvider = thoughtLevelProvider ?: { null },
         )
         val ctrl = AcpSessionController(
             transport = transport,

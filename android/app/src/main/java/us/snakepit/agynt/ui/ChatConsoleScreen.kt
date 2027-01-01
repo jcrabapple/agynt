@@ -695,6 +695,7 @@ internal fun ChatConsoleScreenContent(
     personas: List<PersonaRecord> = emptyList(),
     activePersonaSlug: String = "agynt",
     enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
+    externalMcpServers: List<us.snakepit.agynt.data.McpServerRecord> = emptyList(),
     pendingActionGuard: PendingActionGuard?,
     remoteDiffState: DiffUiState,
     remoteDiffActionBusyPath: String? = null,
@@ -777,7 +778,7 @@ internal fun ChatConsoleScreenContent(
     onSignOut: () -> Unit,
     onOpenMind: () -> Unit,
     onSwitchPersona: (String) -> Unit = {},
-    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onSavePersona: (String?, String, String, String, String, String?, String?, Set<PhoneToolGroup>, String, Boolean, Set<String>) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     projectMemoryEnabled: Boolean = true,
     projectMemoryAvailableFiles: List<MemoryBriefFileSummary> = emptyList(),
     projectMemorySelectedFiles: Set<String> = emptySet(),
@@ -1214,6 +1215,41 @@ internal fun ChatConsoleScreenContent(
                             color = if (isErrorState) colors.signalCrimson else colors.inkSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val remotePersonaName = activePersona?.displayName ?: "Agynt"
+                    val remotePillAlpha = if (isStreaming) 0.55f else 1f
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 32.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(colors.signalSkyDim.copy(alpha = 0.65f))
+                            .border(
+                                width = 1.dp,
+                                color = colors.signalSky.copy(alpha = if (isStreaming) 0.2f else 0.4f),
+                                shape = AgyntShapes.pill,
+                            )
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Button
+                                contentDescription = "$remotePersonaName. Switch persona"
+                            }
+                            .clickable(enabled = !isStreaming) { showPersonaSheet = true }
+                            .padding(horizontal = 10.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = remotePersonaName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.signalSky.copy(alpha = remotePillAlpha),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = colors.signalSky.copy(alpha = remotePillAlpha),
+                            modifier = Modifier.size(14.dp),
                         )
                     }
                     if (!parentConversationId.isNullOrBlank()) {
@@ -2858,7 +2894,7 @@ internal fun ChatConsoleScreenContent(
         )
     }
 
-    if (showPersonaSheet && !isProjectMode && !isCloudMode) {
+    if (showPersonaSheet) {
         SwitchPersonaBottomSheet(
             personas = personas,
             activePersonaSlug = activePersonaSlug,
@@ -2871,6 +2907,7 @@ internal fun ChatConsoleScreenContent(
             },
             onManageInMind = onOpenMind,
             onCreateCustomPersona = { showCreatePersonaDialog = true },
+            isRemoteMode = isProjectMode || isCloudMode,
         )
     }
 
@@ -2879,8 +2916,9 @@ internal fun ChatConsoleScreenContent(
             editingPersona = null,
             initialInstructions = "",
             globalEnabledGroups = enabledToolGroups,
+            externalMcpServers = externalMcpServers,
             onDismiss = { showCreatePersonaDialog = false },
-            onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions ->
+            onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions, allowedMcpIds ->
                 onSavePersona(
                     null,
                     displayName,
@@ -2892,6 +2930,7 @@ internal fun ChatConsoleScreenContent(
                     groups,
                     instructions,
                     true,
+                    allowedMcpIds,
                 )
                 showCreatePersonaDialog = false
             },

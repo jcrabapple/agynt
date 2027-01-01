@@ -21,8 +21,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import us.snakepit.agynt.AgyntApp
+import us.snakepit.agynt.acp.CloudCommandBuilder
+import us.snakepit.agynt.acp.CloudStreamJsonParser
 import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
@@ -40,6 +45,7 @@ import us.snakepit.agynt.runtime.RoutineQuotaDecision
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshClientManager
+import us.snakepit.agynt.ssh.SshExecAcpTransport
 import us.snakepit.agynt.ssh.SshShellEscaper
 import us.snakepit.agynt.ui.AgyntMarkdownParser
 import us.snakepit.agynt.widget.AgyntWidgets
@@ -103,6 +109,7 @@ object RoutineCommandBuilder {
         workspacePath: String,
         prompt: String,
         agentName: String? = null,
+        thoughtLevel: String? = null,
     ): String {
         val cleanBin = agyBinPath.trim().ifEmpty { "agy" }
         val agyCmd = if (cleanBin.startsWith("~/")) {
@@ -114,8 +121,12 @@ object RoutineCommandBuilder {
         val agentFlag = agentName?.trim()?.takeIf { it.isNotEmpty() }?.let {
             "${SshShellEscaper.quote("--agent=$it")} "
         }.orEmpty()
+        val effortPrefix = thoughtLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { level ->
+            "export AGYNT_THOUGHT_LEVEL=${SshShellEscaper.quote(level)}; "
+        }.orEmpty()
         return buildString {
             append(SshClientManager.REMOTE_PATH_EXPORT)
+            append(effortPrefix)
             append("cd -- ")
             append(cwdQuoted)
             append(" && ")
@@ -552,10 +563,14 @@ class RoutineRunnerService : Service() {
     }
 
     private fun resolveRoutineModelId(app: AgyntApp, routine: RoutineRecord): String? {
-        if (routine.targetMode == ConversationRecord.MODE_PROJECT_SSH && !routine.projectId.isNullOrBlank()) {
-            return runCatching { app.remoteHostStore.getProject(routine.projectId)?.defaultModel }.getOrNull()
+        if ((routine.targetMode == ConversationRecord.MODE_PROJECT_SSH ||
+                routine.targetMode == ConversationRecord.MODE_PROJECT_CLOUD) &&
+            !routine.projectId.isNullOrBlank()
+        ) {
+            val projectModel = runCatching { app.remoteHostStore.getProject(routine.projectId)?.defaultModel }.getOrNull()
+            if (!projectModel.isNullOrBlank()) return projectModel
         }
-        return null
+        return runCatching { app.personaStore.getPersonaBySlug(routine.personaSlug)?.defaultModelId }.getOrNull()
     }
 
     internal suspend fun drainQuotaResetQueueForTesting(app: AgyntApp, nowMs: Long = System.currentTimeMillis()) {
@@ -816,16 +831,25 @@ class RoutineRunnerService : Service() {
             )
         }
 
-        app.syncMcpConfig()
         val agentName = prompt.agentId?.takeIf { it.isNotBlank() } ?: AgyCliContract.GUEST_AGENT_NAME
-        val res = app.runtimeManager.runProotOneShot(
-            command = RoutineCommandBuilder.buildCommand(
-                prompt = prompt.promptText,
-                agentName = agentName,
-            ),
-            guestCwd = AgyCliContract.GUEST_WORKSPACE,
-            timeoutMs = 180_000L,
+        val isolatedMcpConfig = app.createIsolatedMcpConfigFile(
+            personaSlug = agentName,
+            loopbackServer = app.mcpServer,
+            prefix = "queued_mcp",
         )
+        val res = try {
+            app.runtimeManager.runProotOneShot(
+                command = RoutineCommandBuilder.buildCommand(
+                    prompt = prompt.promptText,
+                    agentName = agentName,
+                ),
+                guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                timeoutMs = 180_000L,
+                extraBindMounts = listOf(isolatedMcpConfig to AgyCliContract.GUEST_MCP_CONFIG_FILE),
+            )
+        } finally {
+            runCatching { isolatedMcpConfig.delete() }
+        }
         return RoutineExecOutput(
             exitCode = res.exitCode,
             stdout = res.stdout,
@@ -958,6 +982,55 @@ class RoutineRunnerService : Service() {
         effectivePrompt: String,
         routineConversationId: String,
     ): RoutineExecOutput {
+        val boundSlug = routine.personaSlug.trim().ifEmpty { BuiltinPersonas.SLUG_AGYNT }
+        val persona = runCatching { app.personaStore.getPersonaBySlug(boundSlug) }.getOrNull()
+            ?: runCatching { app.personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT) }.getOrNull()
+        val routineAgentSlug = persona?.slug ?: BuiltinPersonas.SLUG_AGYNT
+        val personaInstructions = runCatching {
+            app.workspaceManager.readPersonaInstructions(routineAgentSlug)
+        }.getOrDefault("").trim().takeIf { it.isNotEmpty() }
+
+        if (routine.targetMode == ConversationRecord.MODE_PROJECT_CLOUD) {
+            val projectId = routine.projectId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IllegalStateException("Cloud Agent routine has no pinned project configured.")
+            val project = app.remoteHostStore.getProject(projectId)
+                ?: throw IllegalStateException("Pinned Cloud Agent project was deleted or not found.")
+            val projectName = project.workspacePath.trim()
+                .takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+            val isolatedMcpConfig = app.createIsolatedMcpConfigFile(
+                personaSlug = routineAgentSlug,
+                loopbackServer = null,
+                prefix = "cloud_routine_mcp",
+            )
+            val res = try {
+                app.runtimeManager.runProotOneShot(
+                    command = CloudCommandBuilder.buildCommand(
+                        promptText = effectivePrompt,
+                        projectName = projectName,
+                        conversationId = null,
+                        personaInstructions = personaInstructions,
+                        thoughtLevel = persona?.defaultThoughtLevel,
+                    ),
+                    guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                    timeoutMs = 180_000L,
+                    extraBindMounts = listOf(isolatedMcpConfig to AgyCliContract.GUEST_MCP_CONFIG_FILE),
+                )
+            } finally {
+                runCatching { isolatedMcpConfig.delete() }
+            }
+            return RoutineExecOutput(
+                exitCode = res.exitCode,
+                stdout = normalizeCloudRoutineStdout(res.stdout),
+                stderr = res.stderr,
+                timedOut = res.timedOut,
+                conversationMode = ConversationRecord.MODE_PROJECT_CLOUD,
+                hostId = null,
+                projectId = project.projectId,
+                workspacePath = project.workspacePath,
+                agentId = routineAgentSlug,
+            )
+        }
+
         if (routine.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
             val projectId = routine.projectId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw IllegalStateException("Remote SSH routine has no pinned project configured.")
@@ -970,11 +1043,17 @@ class RoutineRunnerService : Service() {
             val auth = loadAuthForHost(app, host)
                 ?: throw IllegalStateException("SSH key not found in vault for host \"${host.label}\".")
 
+            val promptWithPersona = if (personaInstructions != null) {
+                SshExecAcpTransport.prependPersonaInstructions(effectivePrompt, personaInstructions)
+            } else {
+                effectivePrompt
+            }
             val remoteCmd = RoutineCommandBuilder.buildRemoteShellCommand(
                 agyBinPath = host.agyBinPath,
                 workspacePath = project.workspacePath,
-                prompt = effectivePrompt,
+                prompt = promptWithPersona,
                 agentName = project.defaultAgent,
+                thoughtLevel = persona?.defaultThoughtLevel,
             )
             val (session, _) = app.sshClientManager.openSession(
                 host = host,
@@ -995,11 +1074,10 @@ class RoutineRunnerService : Service() {
                 hostId = host.hostId,
                 projectId = project.projectId,
                 workspacePath = project.workspacePath,
-                agentId = project.defaultAgent,
+                agentId = routineAgentSlug,
             )
         }
 
-        val routineAgentSlug = AgyCliContract.GUEST_AGENT_NAME
         app.mcpInitJob.join()
         val startIso = ConversationStore.nowIso()
         app.conversationStore.upsertConversation(
@@ -1021,18 +1099,23 @@ class RoutineRunnerService : Service() {
             allowInteractiveUi = false,
         )
         routineMcpServer.start()
+        val isolatedMcpConfig = app.createIsolatedMcpConfigFile(
+            personaSlug = routineAgentSlug,
+            loopbackServer = routineMcpServer,
+            prefix = "routine_mcp",
+        )
         val res = try {
-            app.syncMcpConfig(loopbackServerOverride = routineMcpServer)
             app.runtimeManager.runProotOneShot(
                 command = RoutineCommandBuilder.buildCommand(effectivePrompt, agentName = routineAgentSlug),
                 guestCwd = AgyCliContract.GUEST_WORKSPACE,
                 timeoutMs = 180_000L,
+                extraBindMounts = listOf(isolatedMcpConfig to AgyCliContract.GUEST_MCP_CONFIG_FILE),
             )
         } finally {
             withContext(NonCancellable) {
                 runCatching { app.remoteOrchestrationCoordinator.endHeadlessParentTurn(routineConversationId) }
                 runCatching { routineMcpServer.stop() }
-                runCatching { app.syncMcpConfig() }
+                runCatching { isolatedMcpConfig.delete() }
             }
         }
         return RoutineExecOutput(
@@ -1046,6 +1129,31 @@ class RoutineRunnerService : Service() {
             workspacePath = AgyCliContract.GUEST_WORKSPACE,
             agentId = routineAgentSlug,
         )
+    }
+
+    private fun normalizeCloudRoutineStdout(rawStdout: String): String {
+        val trimmed = rawStdout.trim()
+        if (trimmed.isEmpty()) return rawStdout
+        var conversationId: String? = null
+        val deltas = StringBuilder()
+        var finalResponse: String? = null
+        var parsedAnyEvent = false
+        for (line in trimmed.lineSequence()) {
+            val ev = CloudStreamJsonParser.parseLine(line) ?: continue
+            parsedAnyEvent = true
+            ev.conversationId?.let { conversationId = it }
+            ev.textDelta?.let { deltas.append(it) }
+            ev.finalResponse?.let { finalResponse = it }
+        }
+        val responseText = finalResponse?.takeIf { it.isNotBlank() } ?: deltas.toString().takeIf { it.isNotBlank() }
+        if (!parsedAnyEvent || responseText == null) {
+            return rawStdout
+        }
+        return buildJsonObject {
+            conversationId?.let { put("conversation_id", it) }
+            put("response", responseText)
+            put("status", "SUCCESS")
+        }.toString()
     }
 
     private fun loadAuthForHost(app: AgyntApp, host: RemoteHostRecord): SshAuthConfig? {

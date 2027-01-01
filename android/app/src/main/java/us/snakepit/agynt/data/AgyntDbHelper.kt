@@ -267,6 +267,7 @@ class AgyntDbHelper(
                 default_model_id         TEXT,
                 default_thought_level    TEXT,
                 enabled_tool_groups_json TEXT NOT NULL DEFAULT '[]',
+                allowed_mcp_server_ids_json TEXT NOT NULL DEFAULT '[]',
                 prompt_file_path         TEXT NOT NULL,
                 is_builtin               INTEGER NOT NULL DEFAULT 0,
                 updated_at               TEXT NOT NULL DEFAULT '',
@@ -815,6 +816,17 @@ class AgyntDbHelper(
         if (tableExists(db, "routines") && !hasColumn(db, "routines", "skill_slugs")) {
             db.execSQL(
                 "ALTER TABLE routines ADD COLUMN skill_slugs TEXT NOT NULL DEFAULT ''",
+            )
+        }
+        // PR #51: persona MCP bindings & routine persona bindings
+        if (tableExists(db, "personas") && !hasColumn(db, "personas", "allowed_mcp_server_ids_json")) {
+            db.execSQL(
+                "ALTER TABLE personas ADD COLUMN allowed_mcp_server_ids_json TEXT NOT NULL DEFAULT '[]'",
+            )
+        }
+        if (tableExists(db, "routines") && !hasColumn(db, "routines", "persona_slug")) {
+            db.execSQL(
+                "ALTER TABLE routines ADD COLUMN persona_slug TEXT NOT NULL DEFAULT 'agynt'",
             )
         }
     }

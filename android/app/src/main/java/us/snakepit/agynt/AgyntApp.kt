@@ -28,6 +28,7 @@ import us.snakepit.agynt.data.WorkspaceManagerRollbackAdapter
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.OrchestrationBatchStore
 import us.snakepit.agynt.data.PermissionRuleStore
@@ -63,6 +64,7 @@ import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ssh.SshClientManager
 import java.io.File
+import java.util.UUID
 
 class AgyntApp : Application() {
     val runtimeManager: ProotRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -285,6 +287,16 @@ class AgyntApp : Application() {
         )
     }
 
+    fun effectiveMcpServersForPersona(personaSlug: String): List<McpServerRecord> {
+        val persona = runCatching { personaStore.getPersonaBySlug(personaSlug) }.getOrNull()
+            ?: BuiltinPersonas.defaults().firstOrNull { it.slug == personaSlug }
+        val allowedIds = persona?.allowedMcpServerIds ?: emptySet()
+        return PersonaToolScope.effectiveMcpServers(
+            globalServers = mcpServerStore.listServers(),
+            allowedServerIds = allowedIds,
+        )
+    }
+
     fun createPersonaScopedMcpServer(
         personaSlug: String,
         allowInteractiveUi: Boolean = false,
@@ -446,6 +458,9 @@ class AgyntApp : Application() {
     @Volatile
     var activePersonaToolGroups: Set<PhoneToolGroup>? = null
 
+    @Volatile
+    var activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT
+
     override fun onCreate() {
         super.onCreate()
         if (BuildConfig.DEBUG) {
@@ -598,23 +613,53 @@ class AgyntApp : Application() {
         }
     }
 
+    fun createIsolatedMcpConfigFile(
+        personaSlug: String,
+        loopbackServer: AgyntAndroidMcpServer?,
+        prefix: String = "mcp_config",
+    ): File {
+        runtimeManager.paths.tmpDir.mkdirs()
+        val isolatedFile = File(
+            runtimeManager.paths.tmpDir,
+            "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(12)}.json",
+        )
+        syncMcpConfig(
+            loopbackServerOverride = loopbackServer,
+            personaSlug = personaSlug,
+            targetConfigFile = isolatedFile,
+            includeLoopback = loopbackServer != null,
+        )
+        return isolatedFile
+    }
+
     fun syncMcpConfig(
         removedNames: Set<String> = emptySet(),
         loopbackServerOverride: AgyntAndroidMcpServer? = null,
+        personaSlug: String? = null,
+        targetConfigFile: File? = null,
+        includeLoopback: Boolean = true,
     ) {
         synchronized(mcpConfigLock) {
             onMcpConfigSync?.invoke(Thread.currentThread())
-            val activeLoopback = loopbackServerOverride ?: run {
-                if (!mcpServer.isRunning) {
-                    runCatching { mcpServer.start() }
+            val activeLoopback = if (!includeLoopback) {
+                null
+            } else {
+                loopbackServerOverride ?: run {
+                    if (!mcpServer.isRunning) {
+                        runCatching { mcpServer.start() }
+                    }
+                    mcpServer
                 }
-                mcpServer
             }
-            val cfgFile = File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
+            val cfgFile = targetConfigFile
+                ?: File(runtimeManager.paths.homeDir, ".gemini/config/mcp_config.json")
+            val effectiveSlug = personaSlug?.trim()?.takeIf { it.isNotEmpty() } ?: activePersonaSlug
             runCatching {
                 val allServers = mcpServerStore.listServers()
+                val effectiveIds = effectiveMcpServersForPersona(effectiveSlug).map { it.serverId }.toSet()
                 val managedConfigs = allServers.map { record ->
-                    val secret = if (record.enabled && !record.vaultKeyRef.isNullOrBlank()) {
+                    val isEffective = record.enabled && record.serverId in effectiveIds
+                    val secret = if (isEffective && !record.vaultKeyRef.isNullOrBlank()) {
                         runCatching { mcpSecretVault.loadSecret(record.vaultKeyRef) }.getOrNull()
                     } else {
                         null
@@ -622,7 +667,7 @@ class AgyntApp : Application() {
                     ManagedMcpServerConfig(
                         name = record.name,
                         transport = record.transport,
-                        enabled = record.enabled,
+                        enabled = isEffective,
                         endpointUrl = record.endpointUrl,
                         command = record.command,
                         args = record.args,
@@ -634,8 +679,8 @@ class AgyntApp : Application() {
                 val knownNames = allServers.map { it.name }.toSet() + removedNames
                 McpConfigRegistrar.syncManagedServers(
                     configFile = cfgFile,
-                    loopbackServerUrl = if (activeLoopback.isRunning) activeLoopback.serverUrl else null,
-                    loopbackBearerToken = if (activeLoopback.isRunning) activeLoopback.bearerToken else null,
+                    loopbackServerUrl = activeLoopback?.takeIf { it.isRunning }?.serverUrl,
+                    loopbackBearerToken = activeLoopback?.takeIf { it.isRunning }?.bearerToken,
                     managedServers = managedConfigs,
                     knownManagedNames = knownNames,
                 )

@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.data.BuiltinPersonas
+import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaSlugValidator
 import us.snakepit.agynt.data.PersonaToolScope
@@ -193,6 +194,7 @@ fun SwitchPersonaBottomSheet(
     onSelectPersona: (PersonaRecord) -> Unit,
     onManageInMind: () -> Unit,
     onCreateCustomPersona: () -> Unit,
+    isRemoteMode: Boolean = false,
 ) {
     val colors = AgyntTheme.colors
     ModalBottomSheet(
@@ -339,7 +341,11 @@ fun SwitchPersonaBottomSheet(
             Spacer(Modifier.height(10.dp))
 
             Text(
-                text = "Switching starts a fresh session with the selected persona.",
+                text = if (isRemoteMode) {
+                    "Remote chats apply persona instructions and effort without phone tools."
+                } else {
+                    "Switching starts a fresh session with the selected persona."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.inkSecondary,
                 textAlign = TextAlign.Center,
@@ -364,7 +370,9 @@ fun PersonaEditorDialog(
         defaultThoughtLevel: String?,
         enabledToolGroups: Set<PhoneToolGroup>,
         instructions: String,
+        allowedMcpServerIds: Set<String>,
     ) -> Unit,
+    externalMcpServers: List<McpServerRecord> = emptyList(),
 ) {
     val colors = AgyntTheme.colors
     val isEditing = editingPersona != null
@@ -379,6 +387,9 @@ fun PersonaEditorDialog(
         mutableStateOf(
             editingPersona?.enabledToolGroups ?: setOf(PhoneToolGroup.DEVICE_AND_NOTES),
         )
+    }
+    var allowedMcpServerIds by remember(editingPersona) {
+        mutableStateOf(editingPersona?.allowedMcpServerIds ?: emptySet())
     }
     var instructions by remember(editingPersona, initialInstructions) {
         mutableStateOf(
@@ -595,6 +606,72 @@ fun PersonaEditorDialog(
                     }
                 }
 
+                // External MCP server scoping
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Allowed external MCP servers",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
+                    Text(
+                        text = "Scoped to the intersection with globally enabled MCP servers.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted,
+                    )
+                    if (externalMcpServers.isEmpty()) {
+                        Text(
+                            text = "No external MCP servers configured yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted,
+                            modifier = Modifier.padding(vertical = 4.dp),
+                        )
+                    } else {
+                        externalMcpServers.forEach { server ->
+                            val checked = server.serverId in allowedMcpServerIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .clickable {
+                                        allowedMcpServerIds = if (checked) {
+                                            allowedMcpServerIds - server.serverId
+                                        } else {
+                                            allowedMcpServerIds + server.serverId
+                                        }
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        allowedMcpServerIds = if (isChecked) {
+                                            allowedMcpServerIds + server.serverId
+                                        } else {
+                                            allowedMcpServerIds - server.serverId
+                                        }
+                                    },
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = server.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkPrimary,
+                                    )
+                                    if (!server.enabled) {
+                                        Text(
+                                            text = "Disabled globally in MCP settings",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.signalAmber,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Markdown instructions
                 OutlinedTextField(
                     value = instructions,
@@ -618,6 +695,7 @@ fun PersonaEditorDialog(
                         defaultThoughtLevel.trim().takeIf { it.isNotEmpty() },
                         enabledGroups,
                         instructions,
+                        allowedMcpServerIds,
                     )
                 },
                 enabled = displayName.isNotBlank() && slugValid,

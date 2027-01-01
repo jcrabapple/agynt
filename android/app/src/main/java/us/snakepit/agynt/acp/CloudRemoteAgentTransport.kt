@@ -57,11 +57,25 @@ data class CloudStreamEvent(
  * Pure JVM command builder for `agy --remote-agent --output-format stream-json -p=<prompt>`.
  */
 object CloudCommandBuilder {
+    private const val PERSONA_HEADER = "[Persona Instructions]"
+
+    fun formatPromptWithPersona(
+        promptText: String,
+        personaInstructions: String?,
+    ): String {
+        val cleanInstructions = personaInstructions?.trim().orEmpty()
+        if (cleanInstructions.isEmpty()) return promptText
+        if (promptText.contains(PERSONA_HEADER)) return promptText
+        return "$PERSONA_HEADER\n$cleanInstructions\n\n[User Request]\n$promptText"
+    }
+
     fun buildCommand(
         promptText: String,
         projectName: String?,
         conversationId: String?,
         agyBin: String = AgyCliContract.GUEST_AGY_BIN,
+        personaInstructions: String? = null,
+        thoughtLevel: String? = null,
     ): List<String> = buildList {
         add(agyBin)
         add("--remote-agent")
@@ -73,9 +87,15 @@ object CloudCommandBuilder {
             add("--conversation")
             add(conversationId)
         }
+        val cleanEffort = thoughtLevel?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanEffort != null) {
+            add("--thought-level")
+            add(cleanEffort)
+        }
         add("--output-format")
         add("stream-json")
-        add("-p=$promptText")
+        val effectivePrompt = formatPromptWithPersona(promptText, personaInstructions)
+        add("-p=$effectivePrompt")
     }
 }
 
@@ -222,6 +242,8 @@ class CloudRemoteAgentTransport(
     private val projectName: String?,
     private val agyVersion: String,
     private val onBeforeRun: () -> Unit = {},
+    private val personaInstructionsProvider: () -> String? = { null },
+    private val thoughtLevelProvider: () -> String? = { null },
     private val processStarter: ((List<String>) -> Process)? = null,
 ) : AcpTransport {
     private val scopeLock = Any()
@@ -384,17 +406,28 @@ class CloudRemoteAgentTransport(
         }
     }
 
+    @Volatile
+    private var lastAppliedPersonaInstructions: String? = null
+
     private suspend fun runCloudPrompt(
         rpcId: kotlinx.serialization.json.JsonElement,
         sessionId: String,
         promptText: String,
     ) = withContext(Dispatchers.IO) {
         onBeforeRun()
+        val currentInstructions = personaInstructionsProvider()?.trim()?.takeIf { it.isNotEmpty() }
+        val shouldInjectInstructions = currentInstructions != null &&
+            (remoteConversationId == null || currentInstructions != lastAppliedPersonaInstructions)
         val args = CloudCommandBuilder.buildCommand(
             promptText = promptText,
             projectName = projectName,
             conversationId = remoteConversationId,
+            personaInstructions = if (shouldInjectInstructions) currentInstructions else null,
+            thoughtLevel = thoughtLevelProvider(),
         )
+        if (shouldInjectInstructions) {
+            lastAppliedPersonaInstructions = currentInstructions
+        }
         var streamedAnyDelta = false
         var finalFallback: String? = null
         val stderrLines = ArrayDeque<String>(MAX_STDERR_LINES)

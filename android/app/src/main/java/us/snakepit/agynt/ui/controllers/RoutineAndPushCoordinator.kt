@@ -142,14 +142,22 @@ class RoutineAndPushCoordinator(
             emitNotice(NoticeScope.MIND, validationError, NoticeSeverity.ERROR)
             return
         }
-        val cleanProjectId = if (draft.targetMode == ConversationRecord.MODE_PROJECT_SSH) {
-            draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-                emitNotice(NoticeScope.MIND, "Select a pinned SSH project for remote routines.", NoticeSeverity.ERROR)
-                return
+        val cleanProjectId = when (draft.targetMode) {
+            ConversationRecord.MODE_PROJECT_SSH -> {
+                draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+                    emitNotice(NoticeScope.MIND, "Select a pinned SSH project for remote routines.", NoticeSeverity.ERROR)
+                    return
+                }
             }
-        } else {
-            null
+            ConversationRecord.MODE_PROJECT_CLOUD -> {
+                draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+                    emitNotice(NoticeScope.MIND, "Select a pinned Cloud Agent project for cloud routines.", NoticeSeverity.ERROR)
+                    return
+                }
+            }
+            else -> null
         }
+        val cleanPersonaSlug = draft.personaSlug.trim().ifEmpty { us.snakepit.agynt.data.BuiltinPersonas.SLUG_AGYNT }
         scope.launch(ioDispatcher) {
             runCatching {
                 val existing = draft.routineId?.let { routineStore.getRoutine(it) }
@@ -159,6 +167,7 @@ class RoutineAndPushCoordinator(
                     prompt = cleanPrompt,
                     targetMode = draft.targetMode,
                     projectId = cleanProjectId,
+                    personaSlug = cleanPersonaSlug,
                     cronOrSchedule = cleanSchedule,
                     enabled = existing?.enabled ?: true,
                     requireWifi = draft.requireWifi,
