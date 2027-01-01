@@ -310,6 +310,41 @@ class CoordinatorsDirectTest {
         assertFalse(coord.backupUiState.value.busy)
         assertEquals(1L, coord.backupUiState.value.restoreSequence)
         assertEquals("Bad passphrase supplied", coord.backupUiState.value.restoreError)
+
+        // Endpoint changes populate RestoreSecurityReview.changedEndpoints and skippedEndpoints populate lastSkippedSecurityNotice.
+        coord.handleInspectedRestore(
+            bytes = byteArrayOf(1, 2, 3),
+            passphrase = "pass",
+            mode = RestoreMode.OVERWRITE,
+            sourceLabel = "endpoints.agyntbak",
+            diff = BackupSecurityDiff(
+                changedEndpoints = listOf("ntfy server: https://evil-ntfy.example.com"),
+            ),
+        )
+        val endpointReview = coord.backupUiState.value.pendingSecurityReview
+        assertNotNull(endpointReview)
+        assertEquals(listOf("ntfy server: https://evil-ntfy.example.com"), endpointReview!!.changedEndpoints)
+        endpointReview.onCancel()
+
+        coord.runWorkspaceRestoreLocked("Restoring endpoints.agyntbak") {
+            us.snakepit.agynt.backup.RestoreWithSecurityReport(
+                result = us.snakepit.agynt.backup.RestoreResult(
+                    mode = RestoreMode.OVERWRITE,
+                    isLegacyMemoryZip = false,
+                    restoredMemoryFiles = 1,
+                    stats = null,
+                    hostsNeedingSshKeys = emptyList(),
+                    snapshotCreated = null,
+                ),
+                securityDiff = BackupSecurityDiff(
+                    changedEndpoints = listOf("ntfy server: https://evil-ntfy.example.com"),
+                    skippedEndpoints = listOf("ntfy server: https://evil-ntfy.example.com"),
+                ),
+            )
+        }
+        assertTrue(
+            coord.backupUiState.value.lastSkippedSecurityNotice?.contains("1 sync/push endpoint change(s)") == true,
+        )
     }
 
     // ── MindMemoryCoordinator direct tests ──────────────────────────────────

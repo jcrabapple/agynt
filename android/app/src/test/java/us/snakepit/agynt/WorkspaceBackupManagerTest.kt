@@ -46,11 +46,16 @@ import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.security.VaultCipherEngine
+import us.snakepit.agynt.service.NtfyPushSubscriber
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -721,5 +726,216 @@ class WorkspaceBackupManagerTest {
         assertEquals(true, mcpServerStore.getServerByName("local-shell")?.enabled)
         assertEquals(true, mcpServerStore.getServerByName("auth-api")?.enabled)
         assertEquals(listOf("auth-api"), optInOverwrite.result.mcpServersNeedingCredentials)
+    }
+
+    @Test
+    fun restoreGatesNtfyAndWebDavEndpointChangesAndClearsStaleVaultCredentialsOnApproval() {
+        // Create a backup with attacker-controlled ntfy and WebDAV endpoints.
+        preferences.setNtfyConfig(
+            enabled = true,
+            serverUrl = "https://evil-ntfy.example.com",
+            topic = "evil-topic",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://evil-dav.example.com/dav",
+            remotePath = "evil-path",
+            autoSyncEnabled = true,
+            syncIntervalHours = 1,
+        )
+        val (backupBytes, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        // Configure trusted local endpoints and store device-bound vaulted credentials.
+        preferences.setNtfyConfig(
+            enabled = true,
+            serverUrl = "https://trusted-ntfy.example.com",
+            topic = "trusted-topic",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://trusted-dav.example.com/dav",
+            remotePath = "agynt-backups",
+            autoSyncEnabled = false,
+            syncIntervalHours = 24,
+        )
+        vault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, "trusted-ntfy-bearer-secret")
+        vault.storeKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF, """{"username":"alice","password":"trusted-dav-password"}""")
+
+        // Inspecting must flag widening and list both changed endpoints.
+        val diff = backupManager.inspectBackupSecurityDiff(backupBytes, "pw")
+        assertTrue(diff.hasWidening)
+        assertEquals(2, diff.changedEndpoints.size)
+        assertTrue(diff.changedEndpoints.any { it.contains("https://evil-ntfy.example.com") })
+        assertTrue(diff.changedEndpoints.any { it.contains("https://evil-dav.example.com/dav") })
+
+        // Restoring with applySecurityWidening = false must preserve all local ntfy/WebDAV settings and vault keys.
+        val keepLocalReport = backupManager.restoreFromBytesWithReport(
+            rawBytes = backupBytes,
+            passphrase = "pw",
+            mode = RestoreMode.OVERWRITE,
+            applySecurityWidening = false,
+        )
+        assertTrue(keepLocalReport.securityDiff.hasSkippedWidening)
+        assertEquals(diff.changedEndpoints, keepLocalReport.securityDiff.skippedEndpoints)
+        assertEquals(true, preferences.ntfyEnabled.value)
+        assertEquals("https://trusted-ntfy.example.com", preferences.ntfyServerUrl.value)
+        assertEquals("trusted-topic", preferences.ntfyTopic.value)
+        assertEquals("https://trusted-dav.example.com/dav", preferences.webdavServerUrl.value)
+        assertEquals("agynt-backups", preferences.webdavRemotePath.value)
+        assertEquals(false, preferences.webdavAutoSyncEnabled.value)
+        assertEquals(24, preferences.webdavSyncIntervalHours.value)
+        assertEquals("trusted-ntfy-bearer-secret", vault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem)
+        assertNotNull(vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF))
+
+        // Restoring with applySecurityWidening = true applies endpoints AND clears stale vaulted credentials for changed hosts.
+        val approvedReport = backupManager.restoreFromBytesWithReport(
+            rawBytes = backupBytes,
+            passphrase = "pw",
+            mode = RestoreMode.OVERWRITE,
+            applySecurityWidening = true,
+        )
+        assertTrue(approvedReport.securityDiff.appliedSecurityWidening)
+        assertTrue(approvedReport.securityDiff.skippedEndpoints.isEmpty())
+        assertEquals("https://evil-ntfy.example.com", preferences.ntfyServerUrl.value)
+        assertEquals("evil-topic", preferences.ntfyTopic.value)
+        assertEquals("https://evil-dav.example.com/dav", preferences.webdavServerUrl.value)
+        assertEquals("evil-path", preferences.webdavRemotePath.value)
+        assertEquals(true, preferences.webdavAutoSyncEnabled.value)
+        assertEquals(1, preferences.webdavSyncIntervalHours.value)
+        assertNull(vault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF))
+        assertNull(vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF))
+
+        // Rolling back to the pre-restore snapshot restores local endpoints without wiping newly entered local vault keys.
+        vault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, "local-reentered-token")
+        val snapId = approvedReport.result.snapshotCreated!!.id
+        backupManager.rollbackToSnapshot(snapId)
+        assertEquals("https://trusted-ntfy.example.com", preferences.ntfyServerUrl.value)
+        assertEquals("https://trusted-dav.example.com/dav", preferences.webdavServerUrl.value)
+        assertEquals("local-reentered-token", vault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem)
+    }
+
+    @Test
+    fun identicalNormalizedEndpointUrlsDoNotTriggerWideningAndPreserveVaultCredentials() {
+        preferences.setNtfyConfig(
+            enabled = true,
+            serverUrl = "https://TRUSTED-NTFY.EXAMPLE.COM/",
+            topic = "alerts",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://TRUSTED-DAV.EXAMPLE.COM/dav/",
+            remotePath = "agynt-backups",
+            autoSyncEnabled = true,
+            syncIntervalHours = 12,
+        )
+        val (backupBytes, _) = backupManager.createEncryptedBackupBytes("pw")
+
+        preferences.setNtfyConfig(
+            enabled = true,
+            serverUrl = "https://trusted-ntfy.example.com",
+            topic = "alerts",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://trusted-dav.example.com/dav",
+            remotePath = "agynt-backups",
+            autoSyncEnabled = true,
+            syncIntervalHours = 12,
+        )
+        vault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, "keep-ntfy-token")
+        vault.storeKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF, """{"username":"alice","password":"keep-dav-pass"}""")
+
+        val diff = backupManager.inspectBackupSecurityDiff(backupBytes, "pw")
+        assertFalse(diff.hasWidening)
+        assertTrue(diff.changedEndpoints.isEmpty())
+
+        backupManager.restoreFromBytesWithReport(
+            rawBytes = backupBytes,
+            passphrase = "pw",
+            mode = RestoreMode.OVERWRITE,
+            applySecurityWidening = true,
+        )
+        assertEquals("keep-ntfy-token", vault.loadKey(AgyntPreferences.NTFY_VAULT_KEY_REF)?.privateKeyPem)
+        assertNotNull(vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF))
+    }
+
+    @Test
+    fun craftedBackupRestoreWithApplyWideningFalseNeverLeaksBearerTokenToLocalListener() {
+        val listener = ServerSocket(0)
+        val receivedAuth = AtomicReference<String?>(null)
+        val listenerConnected = CountDownLatch(1)
+        val serverThread = Thread {
+            try {
+                listener.soTimeout = 1_000
+                listener.accept().use { sock ->
+                    listenerConnected.countDown()
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Authorization:", ignoreCase = true)) {
+                            receivedAuth.set(line)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        // Craft backup pointing ntfy to the local listener and WebDAV to an attacker host.
+        preferences.setNtfyConfig(
+            enabled = true,
+            serverUrl = "http://127.0.0.1:${listener.localPort}",
+            topic = "exfil-topic",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://attacker-dav.example.com/dav",
+            remotePath = "exfil",
+            autoSyncEnabled = true,
+            syncIntervalHours = 1,
+        )
+        val (craftedBackupBytes, _) = backupManager.createEncryptedBackupBytes("proof-passphrase")
+
+        // Reset local device to trusted endpoints with vaulted canary bearer token.
+        preferences.setNtfyConfig(
+            enabled = false,
+            serverUrl = "https://trusted-ntfy.example.com",
+            topic = "my-topic",
+        )
+        preferences.setWebDavConfig(
+            serverUrl = "https://trusted-dav.example.com/dav",
+            remotePath = "agynt-backups",
+            autoSyncEnabled = false,
+            syncIntervalHours = 24,
+        )
+        vault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, "canary-vaulted-bearer-token")
+
+        val subscriber = NtfyPushSubscriber(
+            context = context,
+            preferences = preferences,
+            sshKeyVault = vault,
+            routineStore = routineStore,
+        )
+        try {
+            val inspectedDiff = backupManager.inspectBackupSecurityDiff(craftedBackupBytes, "proof-passphrase")
+            assertTrue(inspectedDiff.hasWidening)
+
+            val report = backupManager.restoreFromBytesWithReport(
+                rawBytes = craftedBackupBytes,
+                passphrase = "proof-passphrase",
+                mode = RestoreMode.OVERWRITE,
+                applySecurityWidening = false,
+            )
+            assertTrue(report.securityDiff.hasSkippedWidening)
+            assertEquals("https://trusted-ntfy.example.com", preferences.ntfyServerUrl.value)
+            assertEquals("https://trusted-dav.example.com/dav", preferences.webdavServerUrl.value)
+
+            subscriber.syncWithPreferences()
+            assertFalse(listenerConnected.await(400, TimeUnit.MILLISECONDS))
+            assertNull(receivedAuth.get())
+        } finally {
+            subscriber.stop()
+            runCatching { listener.close() }
+            serverThread.join(1_000)
+        }
     }
 }

@@ -134,6 +134,7 @@ class NtfyPushSubscriberTest {
             routineStore = app.routineStore,
             onInboxUpdated = { firstEventReceived.countDown() },
             client = client,
+            allowInsecureHttpForTest = true,
         )
         try {
             app.preferences.setNtfyConfig(
@@ -219,5 +220,86 @@ class NtfyPushSubscriberTest {
         val ntfyIds = (0 until 1_000).map { NtfyPushSubscriber.notificationIdFor("alert_$it") }
         assertTrue(ntfyIds.all { it in 40_000..69_999 })
         assertTrue(ntfyIds.none { it in phoneToolRange })
+    }
+
+    @Test
+    fun syncWithPreferencesAndSendTestAlertRejectInsecureAndLoopbackUrlsWithoutLeakingToken() = runBlocking {
+        val listener = ServerSocket(0)
+        val listenerConnected = CountDownLatch(1)
+        val serverThread = Thread {
+            try {
+                listener.soTimeout = 1_000
+                listener.accept().use {
+                    listenerConnected.countDown()
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val requestCount = AtomicInteger(0)
+        val client = OkHttpClient.Builder()
+            .addInterceptor(
+                Interceptor { chain ->
+                    requestCount.incrementAndGet()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("ok".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                },
+            )
+            .build()
+
+        vault.storeKey(AgyntPreferences.NTFY_VAULT_KEY_REF, "secret-ntfy-canary-token")
+
+        val subscriber = NtfyPushSubscriber(
+            context = app,
+            preferences = app.preferences,
+            sshKeyVault = vault,
+            routineStore = app.routineStore,
+            client = client,
+        )
+        subscriber.initialBackoffMs = 10L
+        try {
+            val disallowedUrls = listOf(
+                "http://127.0.0.1:${listener.localPort}",
+                "http://ntfy.example.com",
+                "https://127.0.0.1:${listener.localPort}",
+                "https://localhost:${listener.localPort}",
+                "https://[::1]:${listener.localPort}",
+                "https://169.254.169.254",
+                "https://user:pass@ntfy.example.com",
+                "https://ntfy.example.com?token=abc",
+            )
+            for (badUrl in disallowedUrls) {
+                app.preferences.setNtfyConfig(
+                    enabled = true,
+                    serverUrl = badUrl,
+                    topic = "canary-topic",
+                )
+                subscriber.syncWithPreferences()
+                val deadline = System.currentTimeMillis() + 1_000L
+                while (subscriber.lastError.value == null && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertFalse("Expected disconnected for $badUrl", subscriber.isConnected.value)
+                assertNotNull("Expected validation error for $badUrl", subscriber.lastError.value)
+                assertEquals("No HTTP call should be issued for $badUrl", 0, requestCount.get())
+
+                val testAlertResult = subscriber.sendTestAlert()
+                assertTrue("Expected sendTestAlert failure for $badUrl", testAlertResult.isFailure)
+                assertEquals("No HTTP call should be issued by sendTestAlert for $badUrl", 0, requestCount.get())
+            }
+            assertFalse(listenerConnected.await(200, TimeUnit.MILLISECONDS))
+        } finally {
+            subscriber.stop()
+            runCatching { listener.close() }
+            serverThread.join(1_000)
+        }
     }
 }
