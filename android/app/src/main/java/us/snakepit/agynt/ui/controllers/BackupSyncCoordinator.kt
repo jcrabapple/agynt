@@ -14,6 +14,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.backup.BackupSecurityDiff
+import us.snakepit.agynt.backup.ExternalAppImporter
+import us.snakepit.agynt.backup.ExternalImportSelection
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.backup.RestoreWithSecurityReport
@@ -26,12 +28,15 @@ import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.BackupPreferences
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
+import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.runtime.SecretRedactor
+import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.ui.BackupUiState
+import us.snakepit.agynt.ui.ExternalImportUiState
 import us.snakepit.agynt.ui.RestoreSecurityReview
 import us.snakepit.agynt.ui.WebDavConnectionStatus
 import java.text.SimpleDateFormat
@@ -66,6 +71,8 @@ class BackupSyncCoordinator(
     private val backupManagerProvider: () -> WorkspaceBackupManager = {
         requireNotNull(backupManager) { "backupManager or backupManagerProvider must be provided" }
     },
+    private val mcpServerStore: McpServerStore? = null,
+    private val mcpSecretVaultProvider: () -> McpSecretVault? = { null },
 ) {
     private val sshKeyVault: SshKeyVault
         get() = sshKeyVaultProvider()
@@ -80,6 +87,9 @@ class BackupSyncCoordinator(
 
     private val _backupUiState = MutableStateFlow(BackupUiState())
     val backupUiState: StateFlow<BackupUiState> = _backupUiState.asStateFlow()
+
+    private val _externalImportState = MutableStateFlow(ExternalImportUiState())
+    val externalImportState: StateFlow<ExternalImportUiState> = _externalImportState.asStateFlow()
 
     private val _backupSoulRestoreCount = MutableStateFlow(0)
     val backupSoulRestoreCount: StateFlow<Int> = _backupSoulRestoreCount.asStateFlow()
@@ -588,6 +598,114 @@ class BackupSyncCoordinator(
     fun dismissRestoredSshNotice() {
         _backupUiState.value = _backupUiState.value.copy(hostsNeedingSshKeys = emptyList())
     }
+
+    // ── Unified Import from Other Apps Wizard ───────────────────────────────
+
+    fun openExternalImportWizard() {
+        if (_externalImportState.value.analyzing || _externalImportState.value.importing) return
+        _externalImportState.value = ExternalImportUiState(visible = true)
+    }
+
+    fun resetExternalImportToPicker() {
+        if (_externalImportState.value.analyzing || _externalImportState.value.importing) return
+        _externalImportState.value = ExternalImportUiState(visible = true)
+    }
+
+    fun dismissExternalImport() {
+        if (_externalImportState.value.analyzing || _externalImportState.value.importing) return
+        _externalImportState.value = ExternalImportUiState(visible = false)
+    }
+
+    fun inspectExternalImportUri(uri: Uri) {
+        if (_externalImportState.value.analyzing || _externalImportState.value.importing) return
+        _externalImportState.value = ExternalImportUiState(
+            visible = true,
+            analyzing = true,
+            selectedUri = uri,
+        )
+        scope.launch {
+            try {
+                val fileName = queryUriDisplayName(uri) ?: "selected-export"
+                val plan = withContext(ioDispatcher) {
+                    val importer = createExternalAppImporter()
+                    val rawBytes = app.contentResolver.openInputStream(uri)?.use { input ->
+                        importer.readBoundedImportBytes(input)
+                    } ?: throw IllegalStateException("Could not open selected file.")
+                    importer.inspect(rawBytes, fileName)
+                }
+                _externalImportState.value = ExternalImportUiState(
+                    visible = true,
+                    analyzing = false,
+                    selectedUri = uri,
+                    plan = plan,
+                )
+            } catch (t: Throwable) {
+                val msg = t.message ?: ExternalAppImporter.UNSUPPORTED_FORMAT_MESSAGE
+                _externalImportState.value = ExternalImportUiState(
+                    visible = true,
+                    analyzing = false,
+                    selectedUri = uri,
+                    error = msg,
+                )
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun commitExternalImport(selection: ExternalImportSelection) {
+        val current = _externalImportState.value
+        val plan = current.plan ?: return
+        if (current.importing || current.analyzing) return
+        _externalImportState.value = current.copy(importing = true, error = null)
+        scope.launch {
+            try {
+                val result = withContext(ioDispatcher) {
+                    val importer = createExternalAppImporter()
+                    val commitResult = importer.commit(plan, selection)
+                    if (commitResult.importedSoul) {
+                        _backupSoulRestoreCount.value += 1
+                    }
+                    onWorkspaceRestored()
+                    refreshBackupState()
+                    commitResult
+                }
+                _externalImportState.value = ExternalImportUiState(
+                    visible = true,
+                    importing = false,
+                    selectedUri = current.selectedUri,
+                    plan = plan,
+                    result = result,
+                )
+                val summaryMsg = buildString {
+                    append("Imported from ${result.detectedSourceLabel}: ")
+                    val parts = mutableListOf<String>()
+                    if (result.importedConversations > 0) parts.add("${result.importedConversations} chats")
+                    if (result.importedWorkspaceFiles > 0) parts.add("${result.importedWorkspaceFiles} memory files")
+                    if (result.importedSkills > 0) parts.add("${result.importedSkills} skills")
+                    if (result.importedMcpServers > 0) parts.add("${result.importedMcpServers} MCP servers")
+                    append(if (parts.isEmpty()) "0 new items" else parts.joinToString(", "))
+                    append(".")
+                }
+                emitNotice(NoticeScope.BACKUP, summaryMsg, NoticeSeverity.SUCCESS)
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Import failed."
+                _externalImportState.value = current.copy(
+                    importing = false,
+                    error = msg,
+                )
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    private fun createExternalAppImporter(): ExternalAppImporter = ExternalAppImporter(
+        conversationStore = conversationStore,
+        workspaceManager = workspaceManager,
+        personaStore = personaStore,
+        mcpServerStore = mcpServerStore,
+        mcpSecretVault = runCatching { mcpSecretVaultProvider() }.getOrNull(),
+        backupManager = runCatching { backupManager }.getOrNull(),
+    )
 
     suspend fun runWorkspaceRestoreLocked(
         busyLabel: String,

@@ -216,6 +216,12 @@ fun OnboardingScreen(
     onBuildRedactedBundle: () -> String = { "" },
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
+    externalImportState: ExternalImportUiState = ExternalImportUiState(),
+    onOpenExternalImportWizard: () -> Unit = {},
+    onInspectExternalImportUri: (Uri) -> Unit = {},
+    onCommitExternalImport: (us.snakepit.agynt.backup.ExternalImportSelection) -> Unit = {},
+    onBackToExternalImportPicker: () -> Unit = {},
+    onDismissExternalImport: () -> Unit = {},
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
     onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
@@ -239,6 +245,12 @@ fun OnboardingScreen(
             generatedHostKeypair = generatedHostKeypair,
             onToggleToolGroup = onToggleToolGroup,
             onImportMemoryZip = onImportMemoryZip,
+            externalImportState = externalImportState,
+            onOpenExternalImportWizard = onOpenExternalImportWizard,
+            onInspectExternalImportUri = onInspectExternalImportUri,
+            onCommitExternalImport = onCommitExternalImport,
+            onBackToExternalImportPicker = onBackToExternalImportPicker,
+            onDismissExternalImport = onDismissExternalImport,
             onGenerateEd25519Key = onGenerateEd25519Key,
             onVerifyAndSaveHost = onVerifyAndSaveHost,
             onConfirmTofuAndSave = onConfirmTofuAndSave,
@@ -850,6 +862,12 @@ private fun MakeItYoursStep(
     generatedHostKeypair: GeneratedSshKeypair? = null,
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
+    externalImportState: ExternalImportUiState = ExternalImportUiState(),
+    onOpenExternalImportWizard: () -> Unit = {},
+    onInspectExternalImportUri: (Uri) -> Unit = {},
+    onCommitExternalImport: (us.snakepit.agynt.backup.ExternalImportSelection) -> Unit = {},
+    onBackToExternalImportPicker: () -> Unit = {},
+    onDismissExternalImport: () -> Unit = {},
     onGenerateEd25519Key: () -> GeneratedSshKeypair,
     onVerifyAndSaveHost: (HostDraftRequest) -> Unit,
     onConfirmTofuAndSave: (HostDraftRequest, String) -> Unit,
@@ -1259,6 +1277,14 @@ private fun MakeItYoursStep(
 
                 SetupActionRow(
                     icon = Icons.Rounded.FolderZip,
+                    title = "Import from Other Apps",
+                    subtitle = "Chatbox, Cherry Studio, ChatGPT, Claude, OpenClaw, Claude Code",
+                    highlightSubtitle = false,
+                    onClick = onOpenExternalImportWizard,
+                )
+
+                SetupActionRow(
+                    icon = Icons.Rounded.FolderZip,
                     title = "Restore backup ZIP",
                     subtitle = if (preserveRestoredSoul) {
                         "Backup restored · SOUL.md preserved"
@@ -1314,6 +1340,14 @@ private fun MakeItYoursStep(
             }
         }
     }
+
+    ImportFromOtherAppsWizardDialog(
+        state = externalImportState,
+        onSelectFileUri = onInspectExternalImportUri,
+        onCommitImport = onCommitExternalImport,
+        onBackToPicker = onBackToExternalImportPicker,
+        onDismiss = onDismissExternalImport,
+    )
 
     if (showAddHostSheet) {
         AddRemoteHostSheet(

@@ -1014,11 +1014,20 @@ class AssistantWorkspaceManager(
         return ZipImportResult(fileCount = extracted, importedPaths = importedPaths)
     }
 
-    fun hasModifiedSoul(): Boolean {
-        val soul = File(workspaceDir, "SOUL.md")
-        if (!soul.isFile) return false
-        val current = runCatching { soul.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return false
-        return current.isNotEmpty() && current != DEFAULT_SOUL.trim()
+    fun hasModifiedSoul(): Boolean = hasModifiedCoreFile("SOUL.md")
+
+    fun hasModifiedCoreFile(relativePath: String): Boolean {
+        val file = File(workspaceDir, relativePath)
+        if (!file.isFile) return false
+        val current = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return false
+        if (current.isEmpty()) return false
+        val defaultContent = when (relativePath) {
+            "SOUL.md" -> DEFAULT_SOUL.trim()
+            "USER.md" -> DEFAULT_USER.trim()
+            "MEMORY.md" -> DEFAULT_MEMORY.trim()
+            else -> return true
+        }
+        return current != defaultContent
     }
 
     // ── Portable SKILL.md Manager ────────────────────────────────────────────

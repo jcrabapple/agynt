@@ -398,6 +398,7 @@ fun MindScreen(
     upRegistrationError: String?,
     detectedPushDistributor: UnifiedPushDistributor?,
     backupUiState: BackupUiState,
+    externalImportState: ExternalImportUiState = ExternalImportUiState(),
     onSearchMemory: (String) -> Unit,
     onReadMemoryFile: suspend (String) -> String = { "" },
     onOpenMemoryEditor: (MemoryFileEntry) -> Unit = {},
@@ -448,6 +449,11 @@ fun MindScreen(
     onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit,
     onRollbackSnapshot: (String) -> Unit,
     onDismissRestoredSshNotice: () -> Unit,
+    onOpenExternalImportWizard: () -> Unit = {},
+    onInspectExternalImportUri: (Uri) -> Unit = {},
+    onCommitExternalImport: (us.snakepit.agynt.backup.ExternalImportSelection) -> Unit = {},
+    onBackToExternalImportPicker: () -> Unit = {},
+    onDismissExternalImport: () -> Unit = {},
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
@@ -1403,6 +1409,12 @@ fun MindScreen(
                                 onRestoreFromLocalUri = onRestoreFromLocalUri,
                                 onRollbackSnapshot = onRollbackSnapshot,
                                 onDismissSshNotice = onDismissRestoredSshNotice,
+                                externalImportState = externalImportState,
+                                onOpenExternalImportWizard = onOpenExternalImportWizard,
+                                onInspectExternalImportUri = onInspectExternalImportUri,
+                                onCommitExternalImport = onCommitExternalImport,
+                                onBackToExternalImportPicker = onBackToExternalImportPicker,
+                                onDismissExternalImport = onDismissExternalImport,
                             )
                         }
                     }

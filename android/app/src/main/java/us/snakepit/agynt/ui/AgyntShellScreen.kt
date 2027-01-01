@@ -148,6 +148,7 @@ fun OnboardingRoute(
         val pendingTofuFingerprint by vm.pendingTofuFingerprint.collectAsState()
         val pendingHostDraft by vm.pendingHostDraft.collectAsState()
         val generatedHostKeypair by vm.generatedHostKeypair.collectAsState()
+        val externalImportState by vm.externalImportState.collectAsState()
 
         OnboardingScreen(
             bootstrapState = bootstrapState,
@@ -176,6 +177,12 @@ fun OnboardingRoute(
             onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onToggleToolGroup = vm::setToolGroupEnabled,
             onImportMemoryZip = vm::importMemoryZip,
+            externalImportState = externalImportState,
+            onOpenExternalImportWizard = vm::openExternalImportWizard,
+            onInspectExternalImportUri = vm::inspectExternalImportUri,
+            onCommitExternalImport = vm::commitExternalImport,
+            onBackToExternalImportPicker = vm::resetExternalImportToPicker,
+            onDismissExternalImport = vm::dismissExternalImport,
             onGenerateEd25519Key = vm::generateEd25519Keypair,
             onVerifyAndSaveHost = vm::verifyAndSaveHost,
             onConfirmTofuAndSave = vm::confirmTofuAndSave,
@@ -1078,6 +1085,7 @@ private fun MindRoute(
     val upRegistrationError by vm.upRegistrationError.collectAsState()
     val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
     val backupUiState by vm.backupUiState.collectAsState()
+    val externalImportState by vm.externalImportState.collectAsState()
     val uiRecipes by vm.uiRecipes.collectAsState()
     val isRecordingUiRecipe by vm.isRecordingUiRecipe.collectAsState()
     val recordedUiRecipeStepCount by vm.recordedUiRecipeStepCount.collectAsState()
@@ -1157,6 +1165,7 @@ private fun MindRoute(
         upRegistrationError = upRegistrationError,
         detectedPushDistributor = detectedPushDistributor,
         backupUiState = backupUiState,
+        externalImportState = externalImportState,
         onSearchMemory = vm::searchMemory,
         onReadMemoryFile = vm::readMemoryFile,
         onOpenMemoryEditor = vm::openMemoryEditor,
@@ -1183,6 +1192,11 @@ private fun MindRoute(
         onRestoreFromLocalUri = vm::restoreFromLocalUri,
         onRollbackSnapshot = vm::rollbackToSnapshot,
         onDismissRestoredSshNotice = vm::dismissRestoredSshNotice,
+        onOpenExternalImportWizard = vm::openExternalImportWizard,
+        onInspectExternalImportUri = vm::inspectExternalImportUri,
+        onCommitExternalImport = vm::commitExternalImport,
+        onBackToExternalImportPicker = vm::resetExternalImportToPicker,
+        onDismissExternalImport = vm::dismissExternalImport,
         onReadSkill = vm::readSkill,
         onCreateSkill = vm::createSkill,
         onSaveSkill = vm::saveSkill,
