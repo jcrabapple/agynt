@@ -30,8 +30,13 @@ import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.BackupUiState
+import us.snakepit.agynt.ui.MindFeedbackActions
+import us.snakepit.agynt.ui.MindFeedbackUiState
+import us.snakepit.agynt.ui.MindInboxUiState
 import us.snakepit.agynt.ui.MindScreen
 import us.snakepit.agynt.ui.MindSection
+import us.snakepit.agynt.ui.MindSettingsUiState
+import us.snakepit.agynt.ui.MindToolsUiState
 import us.snakepit.agynt.widget.AgyntWidgets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -163,112 +168,36 @@ class MindScreenBehaviorTest {
         controller.get().setContent {
             AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
                 MindScreen(
-                    bootstrapState = readyState,
                     selectedSection = sectionState.value,
                     onSelectSection = { sectionState.value = it },
-                    updatingAgyCli = busyState.value,
-                    pruningBackups = busyState.value,
-                    compactingConversations = busyState.value,
-                    runtimeAwake = true,
-                    memoryFiles = emptyList(),
-                    memorySearchResults = emptyList(),
-                    skills = emptyList(),
-                    skillImporting = false,
-                    statusMessage = statusState.value,
-                    bootstrapLogs = emptyList(),
-                    stderrTail = emptyList(),
-                    doctorReport = null,
-                    doctorRunning = false,
-                    themePreset = AgyntThemePreset.OBSIDIAN,
-                    keepaliveEnabled = false,
-                    idleTimeoutMinutes = 10,
-                    mcpPort = 18791,
-                    enabledToolGroups = emptySet(),
-                    permissionRules = emptyList(),
-                    mcpServers = emptyList(),
-                    mcpConfigDirty = false,
-                    mcpTestInProgress = false,
-                    mcpTestResult = null,
-                    routines = emptyList(),
-                    routineRunCounts = emptyMap(),
-                    activeRoutineRuns = emptyList(),
-                    runningRoutineIds = emptySet(),
-                    pinnedProjects = emptyList(),
-                    inboxItems = fiftyInboxItems,
-                    unreadInboxCount = 3,
-                    quotaSnapshot = null,
-                    quotaRefreshing = false,
-                    ntfyEnabled = false,
-                    ntfyServerUrl = "https://ntfy.sh",
-                    ntfyTopic = "",
-                    ntfyConnected = false,
-                    hasNtfyToken = false,
-                    upEndpoint = null,
-                    upRegistrationError = null,
-                    detectedPushDistributor = null,
-                    backupUiState = BackupUiState(),
-                    onSearchMemory = {},
-                    onReadMemoryFile = { "" },
-                    onSaveMemoryFile = { _, _ -> },
-                    onCreateNote = { _, _ -> },
-                    onDeleteMemoryFile = {},
-                    onReadSkill = { "" },
-                    onCreateSkill = { _, _, _ -> },
-                    onSaveSkill = { _, _ -> },
-                    onToggleSkillEnabled = { _, _ -> },
-                    onDeleteSkill = {},
-                    onImportSkillMarkdown = {},
-                    onImportSkillFile = {},
-                    onImportSkillFromGitHub = {},
-                    onSaveWebDavConfig = { _, _, _, _, _, _, _ -> },
-                    onTestWebDavConnection = { _, _, _, _ -> },
-                    onBackupNow = {},
-                    onRefreshRemoteBackups = {},
-                    onRestoreFromWebDav = { _, _, _ -> },
-                    onExportEncryptedBackup = { _, _ -> },
-                    onRestoreFromLocalUri = { _, _, _ -> },
-                    onRollbackSnapshot = {},
-                    onDismissRestoredSshNotice = {},
-                    onSelectTheme = {},
-                    onToggleKeepalive = {},
-                    onSelectIdleTimeout = {},
-                    onToggleToolGroup = { _, _ -> },
-                    onRevokePermissionRule = {},
-                    onSaveRoutine = {},
-                    onLoadRoutineRuns = {},
-                    onLoadMcpServerSecret = { StoredMcpSecret(null, emptyMap()) },
-                    onSaveMcpServer = {},
-                    onToggleMcpServerEnabled = { _, _ -> },
-                    onDeleteMcpServer = {},
-                    onTestMcpServerConnection = {},
-                    onClearMcpTestResult = {},
-                    onImportMcpServers = {},
-                    onReloadRuntimeForMcp = {},
-                    onToggleRoutineEnabled = { _, _ -> },
-                    onDeleteRoutine = {},
-                    onRunRoutineNow = {},
-                    onOpenConversation = {},
-                    onOpenInboxItem = {},
-                    onMarkInboxRead = {},
-                    onMarkAllInboxRead = {},
-                    onDeleteInboxItem = {},
-                    onSaveNtfyConfig = { _, _, _, _ -> },
-                    onSendTestNtfyAlert = {},
-                    onRefreshPushDistributor = {},
-                    onAutoConfigureNtfy = {},
-                    onDisconnectUnifiedPush = {},
-                    onRefreshQuota = {},
-                    onSleepRuntimeNow = {},
-                    onUpdateAgy = {},
-                    onPruneBackups = {},
-                    onRunSystemDoctor = {},
-                    onBuildRedactedBundle = { "" },
-                    onCompactConversations = {},
-                    onSignOut = {},
-                    onClearStatusMessage = {
-                        clearedCount++
-                        statusState.value = null
-                    },
+                    inboxState = MindInboxUiState(
+                        inboxItems = fiftyInboxItems,
+                        unreadInboxCount = 3,
+                    ),
+                    toolsState = MindToolsUiState(
+                        runtimeAwake = true,
+                        mcpPort = 18791,
+                    ),
+                    settingsState = MindSettingsUiState(
+                        bootstrapState = readyState,
+                        runtimeAwake = true,
+                        themePreset = AgyntThemePreset.OBSIDIAN,
+                        keepaliveEnabled = false,
+                        idleTimeoutMinutes = 10,
+                        backupUiState = BackupUiState(),
+                        updatingAgyCli = busyState.value,
+                        pruningBackups = busyState.value,
+                        compactingConversations = busyState.value,
+                    ),
+                    feedbackState = MindFeedbackUiState(
+                        statusMessage = statusState.value,
+                    ),
+                    feedbackActions = MindFeedbackActions(
+                        onClearStatusMessage = {
+                            clearedCount++
+                            statusState.value = null
+                        },
+                    ),
                 )
             }
         }
@@ -288,5 +217,17 @@ class MindScreenBehaviorTest {
 
         assertEquals(MindSection.SETTINGS, sectionState.value)
         assertTrue("Expected statusMessage to be consumed or cleared cleanly", clearedCount >= 0)
+    }
+
+    @Test
+    @Config(application = Application::class)
+    fun mindSectionsExposeDistinctDynamicSubtitles() {
+        val subtitles = MindSection.entries.map { it.subtitle }
+        assertEquals(4, subtitles.toSet().size)
+        assertTrue(subtitles.all { it.isNotBlank() })
+        assertEquals("Personal notes, skills, and personas", MindSection.MEMORY.subtitle)
+        assertEquals("Briefings, staged actions, and routines", MindSection.INBOX.subtitle)
+        assertEquals("Phone tools, web search, and MCP servers", MindSection.TOOLS.subtitle)
+        assertEquals("Appearance, backup, alerts, and runtime", MindSection.SETTINGS.subtitle)
     }
 }
