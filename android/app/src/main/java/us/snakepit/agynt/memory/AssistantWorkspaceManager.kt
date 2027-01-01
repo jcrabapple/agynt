@@ -1221,6 +1221,7 @@ class AssistantWorkspaceManager(
                 if (skillFile.length() > MAX_FILE_BYTES) return@mapNotNull null
                 val raw = runCatching { skillFile.readText(Charsets.UTF_8) }.getOrNull() ?: return@mapNotNull null
                 val meta = SkillFrontmatterParser.parseLenient(raw, dir.name)
+                val bundled = scanSkillBundledFiles(dir)
                 SkillEntry(
                     slug = dir.name,
                     name = meta.name,
@@ -1229,6 +1230,8 @@ class AssistantWorkspaceManager(
                     relativePath = "$SKILLS_DIR/${dir.name}/$SKILL_FILENAME",
                     sizeBytes = skillFile.length(),
                     lastModifiedMs = skillFile.lastModified(),
+                    bundledFiles = bundled,
+                    totalFileCount = 1 + bundled.size,
                 )
             }
             .sortedWith(compareByDescending<SkillEntry> { it.enabled }.thenBy { it.slug.lowercase(Locale.US) })
@@ -1237,6 +1240,68 @@ class AssistantWorkspaceManager(
     fun readSkill(slug: String): String {
         val safeSlug = validateSkillSlug(slug)
         return readFile("$SKILLS_DIR/$safeSlug/$SKILL_FILENAME")
+    }
+
+    fun readSkillBundleFile(slug: String, bundleRelativePath: String): SkillBundleFileContent {
+        seedIfMissing()
+        val safeSlug = validateSkillSlug(slug)
+        val normalizedRel = normalizeRelativePath(bundleRelativePath)
+        val file = resolveSafeFile("$SKILLS_DIR/$safeSlug/$normalizedRel")
+        if (!file.isFile) {
+            throw IOException("Bundled file not found: $normalizedRel")
+        }
+        val sizeBytes = file.length()
+        if (sizeBytes > MAX_FILE_BYTES) {
+            throw IOException("Bundled file exceeds 2 MiB size limit: $normalizedRel")
+        }
+
+        val hintText = isTextPreviewableSkillFile(normalizedRel)
+        if (!hintText) {
+            return SkillBundleFileContent.Binary(
+                relativePath = normalizedRel,
+                sizeBytes = sizeBytes,
+                mimeHint = skillBundleMimeHint(normalizedRel),
+            )
+        }
+
+        val probeLen = minOf(sizeBytes, 8192L).toInt()
+        val probe = ByteArray(probeLen)
+        if (probeLen > 0) {
+            file.inputStream().use { input ->
+                var offset = 0
+                while (offset < probeLen) {
+                    val n = input.read(probe, offset, probeLen - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+            }
+            if (looksLikeBinaryBytes(probe)) {
+                return SkillBundleFileContent.Binary(
+                    relativePath = normalizedRel,
+                    sizeBytes = sizeBytes,
+                    mimeHint = skillBundleMimeHint(normalizedRel),
+                )
+            }
+        }
+
+        val maxPreviewBytes = MAX_SKILL_BUNDLE_PREVIEW_BYTES
+        val truncated = sizeBytes > maxPreviewBytes
+        val bytesToRead = minOf(sizeBytes, maxPreviewBytes.toLong()).toInt()
+        val buf = ByteArray(bytesToRead)
+        file.inputStream().use { input ->
+            var offset = 0
+            while (offset < bytesToRead) {
+                val n = input.read(buf, offset, bytesToRead - offset)
+                if (n <= 0) break
+                offset += n
+            }
+        }
+        return SkillBundleFileContent.Text(
+            relativePath = normalizedRel,
+            sizeBytes = sizeBytes,
+            content = String(buf, Charsets.UTF_8),
+            truncated = truncated,
+        )
     }
 
     fun createSkill(name: String, description: String, instructions: String = ""): SkillEntry {
@@ -1268,6 +1333,7 @@ class AssistantWorkspaceManager(
         writeFile(relPath, markdown)
         val file = resolveSafeFile(relPath)
         val meta = SkillFrontmatterParser.parseLenient(markdown, safeSlug)
+        val bundled = scanSkillBundledFiles(resolveSafeFile("$SKILLS_DIR/$safeSlug"))
         return SkillEntry(
             slug = safeSlug,
             name = meta.name,
@@ -1276,6 +1342,8 @@ class AssistantWorkspaceManager(
             relativePath = relPath,
             sizeBytes = file.length(),
             lastModifiedMs = file.lastModified(),
+            bundledFiles = bundled,
+            totalFileCount = 1 + bundled.size,
         )
     }
 
@@ -1480,6 +1548,7 @@ class AssistantWorkspaceManager(
                     }
                 }
                 val installedSkillFile = resolveSafeFile("$SKILLS_DIR/${bundle.slug}/$SKILL_FILENAME")
+                val bundled = scanSkillBundledFiles(targetDir)
                 imported.add(
                     SkillEntry(
                         slug = bundle.slug,
@@ -1489,6 +1558,8 @@ class AssistantWorkspaceManager(
                         relativePath = "$SKILLS_DIR/${bundle.slug}/$SKILL_FILENAME",
                         sizeBytes = installedSkillFile.length(),
                         lastModifiedMs = installedSkillFile.lastModified(),
+                        bundledFiles = bundled,
+                        totalFileCount = 1 + bundled.size,
                     ),
                 )
             }
@@ -1496,6 +1567,164 @@ class AssistantWorkspaceManager(
         } finally {
             stagingRoot.deleteRecursively()
         }
+    }
+
+    /**
+     * Validates a staged skill bundle directory (frontmatter, normalized paths, symlink checks,
+     * per-file/total size caps, and entry count limit) and atomically installs it into `skills/<slug>/`.
+     */
+    fun importSkillBundleDirectory(sourceDir: File, fallbackName: String? = null): SkillEntry {
+        seedIfMissing()
+        if (!sourceDir.isDirectory || Files.isSymbolicLink(sourceDir.toPath())) {
+            throw SecurityException("Invalid skill bundle staging directory.")
+        }
+
+        val sourceCanonical = sourceDir.canonicalFile.toPath().normalize()
+        var entryCount = 0
+        var totalBytes = 0L
+        val regularFiles = mutableListOf<Pair<String, File>>()
+
+        sourceDir.walkTopDown().forEach { node ->
+            if (node == sourceDir) return@forEach
+            if (Files.isSymbolicLink(node.toPath())) {
+                throw SecurityException("Symlink rejected in skill bundle: ${node.name}")
+            }
+            val nodeCanonical = node.canonicalFile.toPath().normalize()
+            if (!nodeCanonical.startsWith(sourceCanonical)) {
+                throw SecurityException("Path traversal rejected in skill bundle: ${node.name}")
+            }
+            val rel = sourceCanonical.relativize(nodeCanonical).toString().replace('\\', '/')
+            if (rel.isEmpty() || isIgnoredZipMetadata(rel)) return@forEach
+            val normalizedRel = normalizeRelativePath(rel)
+            if (++entryCount > MAX_ZIP_ENTRIES) {
+                throw IOException("Skill bundle exceeds entry limit ($MAX_ZIP_ENTRIES entries).")
+            }
+            if (node.isFile) {
+                val len = node.length()
+                if (len > MAX_FILE_BYTES) {
+                    throw IOException("Skill bundle file '$normalizedRel' exceeds 2 MiB size limit.")
+                }
+                totalBytes += len
+                if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+                    throw IOException("Skill bundle exceeds 20 MiB total size limit.")
+                }
+                regularFiles.add(normalizedRel to node)
+            }
+        }
+
+        val skillMdFile = regularFiles.firstOrNull { it.first == SKILL_FILENAME }?.second
+            ?: throw IllegalArgumentException("Skill bundle does not contain a $SKILL_FILENAME file.")
+        val markdown = skillMdFile.readText(Charsets.UTF_8)
+        val meta = SkillFrontmatterParser.parseStrict(markdown)
+        val slug = validateSkillSlug(
+            SkillFrontmatterParser.toSlug(meta.name.ifBlank { fallbackName ?: sourceDir.name }),
+        )
+
+        val skillsRoot = File(workspaceDir.canonicalFile, SKILLS_DIR)
+        skillsRoot.mkdirs()
+        val stagingTarget = Files.createTempDirectory(skillsRoot.toPath(), ".staging-$slug-").toFile()
+        var backupDir: File? = null
+        try {
+            val stagingTargetCanonical = stagingTarget.canonicalFile.toPath().normalize()
+            for ((normalizedRel, srcFile) in regularFiles) {
+                val destPath = stagingTargetCanonical.resolve(normalizedRel).normalize()
+                if (!destPath.startsWith(stagingTargetCanonical)) {
+                    throw SecurityException("Path traversal rejected in skill bundle: $normalizedRel")
+                }
+                val destFile = destPath.toFile()
+                destFile.parentFile?.mkdirs()
+                srcFile.copyTo(destFile, overwrite = true)
+            }
+
+            val finalTarget = resolveSafeFile("$SKILLS_DIR/$slug")
+            if (finalTarget.exists()) {
+                val candidateBackup = File(skillsRoot, ".backup-$slug-${System.nanoTime()}")
+                if (finalTarget.renameTo(candidateBackup)) {
+                    backupDir = candidateBackup
+                } else {
+                    deleteSkill(slug)
+                }
+            }
+            if (!stagingTarget.renameTo(finalTarget)) {
+                finalTarget.mkdirs()
+                stagingTarget.copyRecursively(finalTarget, overwrite = true)
+                stagingTarget.deleteRecursively()
+            }
+            backupDir?.deleteRecursively()
+            backupDir = null
+
+            val installedSkillFile = resolveSafeFile("$SKILLS_DIR/$slug/$SKILL_FILENAME")
+            val bundled = scanSkillBundledFiles(finalTarget)
+            return SkillEntry(
+                slug = slug,
+                name = meta.name,
+                description = meta.description,
+                enabled = meta.enabled,
+                relativePath = "$SKILLS_DIR/$slug/$SKILL_FILENAME",
+                sizeBytes = installedSkillFile.length(),
+                lastModifiedMs = installedSkillFile.lastModified(),
+                bundledFiles = bundled,
+                totalFileCount = 1 + bundled.size,
+            )
+        } catch (t: Throwable) {
+            stagingTarget.deleteRecursively()
+            val backup = backupDir
+            if (backup != null && backup.exists()) {
+                val finalTarget = File(skillsRoot, slug)
+                if (!finalTarget.exists()) {
+                    backup.renameTo(finalTarget)
+                }
+            }
+            throw t
+        }
+    }
+
+    private fun scanSkillBundledFiles(skillDir: File): List<SkillBundleFile> {
+        if (!skillDir.isDirectory || Files.isSymbolicLink(skillDir.toPath())) return emptyList()
+        val rootCanonical = runCatching { skillDir.canonicalFile.toPath().normalize() }.getOrNull()
+            ?: return emptyList()
+        val files = mutableListOf<SkillBundleFile>()
+        skillDir.walkTopDown()
+            .onEnter { dir ->
+                if (dir == skillDir) return@onEnter true
+                if (Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                runCatching { dir.canonicalFile.toPath().normalize().startsWith(rootCanonical) }
+                    .getOrDefault(false)
+            }
+            .forEach { file ->
+                if (files.size >= MAX_ZIP_ENTRIES) return@forEach
+                if (!file.isFile || Files.isSymbolicLink(file.toPath())) return@forEach
+                val canonical = runCatching { file.canonicalFile.toPath().normalize() }.getOrNull()
+                    ?: return@forEach
+                if (!canonical.startsWith(rootCanonical)) return@forEach
+                val rel = rootCanonical.relativize(canonical).toString().replace('\\', '/')
+                if (rel.isEmpty() || rel == SKILL_FILENAME || isIgnoredZipMetadata(rel)) return@forEach
+                files.add(
+                    SkillBundleFile(
+                        relativePath = rel,
+                        sizeBytes = file.length(),
+                        isTextPreviewable = isTextPreviewableSkillFile(rel),
+                    ),
+                )
+            }
+        return files.sortedWith(
+            compareBy<SkillBundleFile> { skillBundleFolderSortRank(it.folderGroup) }
+                .thenBy { it.folderGroup.lowercase(Locale.US) }
+                .thenBy { it.relativePath.lowercase(Locale.US) },
+        )
+    }
+
+    private fun looksLikeBinaryBytes(sample: ByteArray): Boolean {
+        if (sample.isEmpty()) return false
+        var controlCount = 0
+        for (b in sample) {
+            val unsigned = b.toInt() and 0xFF
+            if (unsigned == 0) return true
+            if (unsigned < 0x09 || (unsigned in 0x0E..0x1F)) {
+                controlCount++
+            }
+        }
+        return controlCount * 10 > sample.size
     }
 
     private fun isIgnoredZipMetadata(rawName: String): Boolean {
@@ -1582,6 +1811,7 @@ class AssistantWorkspaceManager(
         const val SKILL_FILENAME = "SKILL.md"
         const val STARTER_SKILL_SLUG = "skill-creator"
         const val MAX_FILE_BYTES = 2 * 1024 * 1024
+        const val MAX_SKILL_BUNDLE_PREVIEW_BYTES = 256 * 1024
         const val MAX_ZIP_TOTAL_BYTES = 20L * 1024 * 1024
         const val MAX_ZIP_ENTRIES = 500
         private const val MAX_SEARCH_HITS = 80

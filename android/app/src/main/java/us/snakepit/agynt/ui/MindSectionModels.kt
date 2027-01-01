@@ -27,6 +27,7 @@ import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.microapp.MicroAppRecord
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -89,6 +90,13 @@ data class MindMemoryActions(
     val onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
     val onDeletePromptSnippet: (String) -> Unit = {},
     val onReadSkill: suspend (String) -> String = { "" },
+    val onReadSkillBundleFile: suspend (String, String) -> SkillBundleFileContent = { _, relPath ->
+        SkillBundleFileContent.Text(
+            relativePath = relPath,
+            sizeBytes = 0L,
+            content = "Preview unavailable.",
+        )
+    },
     val onCreateSkill: (String, String, String) -> Unit = { _, _, _ -> },
     val onSaveSkill: (String, String) -> Unit = { _, _ -> },
     val onToggleSkillEnabled: (String, Boolean) -> Unit = { _, _ -> },

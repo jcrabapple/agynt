@@ -1370,6 +1370,7 @@ private fun MindRoute(
             onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
             onDeletePromptSnippet = vm::deletePromptSnippet,
             onReadSkill = vm::readSkill,
+            onReadSkillBundleFile = vm::readSkillBundleFile,
             onCreateSkill = vm::createSkill,
             onSaveSkill = vm::saveSkill,
             onToggleSkillEnabled = vm::setSkillEnabled,
