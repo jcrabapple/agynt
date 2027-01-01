@@ -1,20 +1,31 @@
 package us.snakepit.agynt.mcp
 
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.accessibility.ActiveWindowPackageGuard
 import us.snakepit.agynt.accessibility.AndroidPackageNameValidator
+import us.snakepit.agynt.accessibility.RelativeBounds
 import us.snakepit.agynt.accessibility.ScreenBounds
 import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.SemanticNodeLocator
 import us.snakepit.agynt.accessibility.SensitiveUiActionDetector
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.accessibility.UiRecipe
+import us.snakepit.agynt.accessibility.UiRecipeActionType
+import us.snakepit.agynt.accessibility.UiRecipeParameterResolver
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.runtime.SecretRedactor
 import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
@@ -81,6 +92,15 @@ interface PhoneToolBackend {
     fun screenType(nodeId: String, text: String): String
     fun screenScroll(direction: ScrollDirection): String
     fun appLaunch(packageName: String): String
+    fun listUiRecipes(): List<UiRecipe> = emptyList()
+    fun getUiRecipe(idOrName: String): UiRecipe? = null
+    fun getActiveWindowPackage(): String? = null
+    fun selfPackageName(): String = ""
+    fun screenDescribeSemanticNode(locator: SemanticNodeLocator, requireEditable: Boolean = false): UiNodeSummary? = null
+    fun screenTapSemanticNode(locator: SemanticNodeLocator): String =
+        throw UnsupportedOperationException("screenTapSemanticNode not implemented")
+    fun screenTypeSemanticNode(locator: SemanticNodeLocator, text: String): String =
+        throw UnsupportedOperationException("screenTypeSemanticNode not implemented")
     fun webSearch(query: String, maxResults: Int = WebResearchEngine.DEFAULT_MAX_RESULTS): String =
         throw UnsupportedOperationException("webSearch not implemented")
     fun webFetch(url: String, maxChars: Int = WebResearchEngine.MAX_FETCH_CHARS): String =
@@ -92,6 +112,7 @@ class PhoneToolRegistry(
     private val enabledGroupsProvider: () -> Set<PhoneToolGroup>,
     private val actionGuardBroker: ActionGuardBroker,
     private val zoneIdProvider: () -> ZoneId = { ZoneId.systemDefault() },
+    private val batchStepDelayMs: Long = 200L,
 ) {
     val definitions: List<PhoneToolDefinition> = listOf(
         // Tier 1: Device, Notes & Reminders
@@ -367,6 +388,41 @@ class PhoneToolRegistry(
             inputSchema = objectSchema(
                 "package_name" to stringProp("Android package name, e.g. com.android.calculator2"),
                 required = listOf("package_name"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "ui_recipe_list",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = false,
+            description = "List saved teach-by-demonstration UI recipes, their target apps, parameter slots, and step counts.",
+            inputSchema = emptyObjectSchema(),
+        ),
+        PhoneToolDefinition(
+            name = "ui_recipe_run",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Run a saved UI recipe by recipe_id or name with optional parameter values using a single upfront batch approval card; automatically pauses for one-time confirmation on sensitive controls or package drift.",
+            inputSchema = objectSchema(
+                "recipe_id" to stringProp("Saved recipe ID or exact recipe name from ui_recipe_list"),
+                "parameters" to buildJsonObject {
+                    put("type", "object")
+                    put("description", "Optional key-value map of parameter values for {{param}} slots")
+                },
+                required = listOf("recipe_id"),
+            ),
+        ),
+        PhoneToolDefinition(
+            name = "screen_execute_batch",
+            group = PhoneToolGroup.ACCESSIBILITY,
+            isTier2 = true,
+            description = "Execute an ordered multi-step UI automation plan in a single tool call with one upfront batch approval card for benign steps and automatic pause-and-confirm checkpoints on sensitive controls or package drift.",
+            inputSchema = objectSchema(
+                "target_package" to stringProp("Optional expected Android package name for the workflow"),
+                "steps" to buildJsonObject {
+                    put("type", "array")
+                    put("description", "Ordered list of step objects: {action: app_launch|screen_tap|screen_type|screen_scroll, package_name?, node_id?, locator?, text?, direction?, label?}")
+                },
+                required = listOf("steps"),
             ),
         ),
     )
@@ -697,12 +753,580 @@ class PhoneToolRegistry(
                     }
                     PhoneToolResult(backend.appLaunch(pkg))
                 }
+                "ui_recipe_list" -> {
+                    val recipes = backend.listUiRecipes()
+                    if (recipes.isEmpty()) {
+                        PhoneToolResult("No saved UI recipes yet. Record one in Mind → Tools → UI Recipes.")
+                    } else {
+                        val formatted = recipes.joinToString("\n\n") { recipe ->
+                            buildString {
+                                appendLine("recipe_id: ${recipe.recipeId}")
+                                appendLine("name: ${recipe.name}")
+                                if (recipe.targetPackage.isNotBlank()) {
+                                    val appLabel = recipe.targetAppLabel.ifBlank { formatAppLabel(recipe.targetPackage) }
+                                    appendLine("target_app: $appLabel (${recipe.targetPackage})")
+                                }
+                                appendLine("steps: ${recipe.steps.size}")
+                                if (recipe.parameters.isNotEmpty()) {
+                                    val paramNames = recipe.parameters.joinToString(", ") { "{{${it.name}}}" }
+                                    appendLine("parameters: $paramNames")
+                                }
+                            }.trimEnd()
+                        }
+                        PhoneToolResult(formatted)
+                    }
+                }
+                "ui_recipe_run" -> {
+                    val recipeKey = args.reqString("recipe_id").trim()
+                    val recipe = backend.getUiRecipe(recipeKey)
+                        ?: return PhoneToolResult("Unknown UI recipe: '$recipeKey'. Call ui_recipe_list first.", isError = true)
+                    if (recipe.steps.isEmpty()) {
+                        return PhoneToolResult("UI recipe '${recipe.name}' has no steps.", isError = true)
+                    }
+                    val providedParams = parseStringMap(args["parameters"] as? JsonObject)
+                    val defaults = recipe.parameters.associate { it.name to it.defaultValue }
+                    val plannedSteps = recipe.steps.map { step ->
+                        val resolvedText = if (step.action == UiRecipeActionType.TYPE) {
+                            UiRecipeParameterResolver.resolveText(step, providedParams, defaults)
+                        } else {
+                            ""
+                        }
+                        BatchPlanStep(
+                            action = step.action,
+                            label = step.label,
+                            targetPackage = step.targetPackage.ifBlank { recipe.targetPackage },
+                            nodeId = null,
+                            locator = step.locator,
+                            text = resolvedText,
+                            direction = step.scrollDirection,
+                            redactedSecret = step.redactedSecret,
+                        )
+                    }
+                    val appLabel = recipe.targetAppLabel.ifBlank {
+                        recipe.targetPackage.takeIf { it.isNotBlank() }?.let { formatAppLabel(it) }.orEmpty()
+                    }
+                    val paramLines = if (providedParams.isNotEmpty()) {
+                        providedParams.entries.joinToString(", ") { (k, v) ->
+                            val safeVal = if (SecretRedactor.redact(v) != v) "[REDACTED]" else "\"${v.take(40)}\""
+                            "$k=$safeVal"
+                        }
+                    } else {
+                        ""
+                    }
+                    val summary = buildString {
+                        append("Run recipe \"${recipe.name}\"")
+                        if (appLabel.isNotBlank()) append(" in $appLabel")
+                        append(" (${plannedSteps.size} ${if (plannedSteps.size == 1) "step" else "steps"})")
+                        if (paramLines.isNotBlank()) append("\nParameters: $paramLines")
+                    }
+                    val safeRawArgs = buildJsonObject {
+                        put("recipe_id", recipe.recipeId)
+                        put("name", recipe.name)
+                        if (providedParams.isNotEmpty()) {
+                            put(
+                                "parameters",
+                                buildJsonObject {
+                                    providedParams.forEach { (k, v) ->
+                                        put(k, if (SecretRedactor.redact(v) != v) "[REDACTED]" else v)
+                                    }
+                                },
+                            )
+                        }
+                    }.toString()
+                    executeBatchPlan(
+                        toolName = "ui_recipe_run",
+                        headline = "Run recipe: ${recipe.name}",
+                        summary = summary,
+                        rawArgsJson = safeRawArgs,
+                        initialExpectedPackage = recipe.targetPackage.ifBlank { null },
+                        steps = plannedSteps,
+                    )
+                }
+                "screen_execute_batch" -> {
+                    val targetPkg = args.optString("target_package").trim().ifBlank { null }
+                    if (targetPkg != null && !AndroidPackageNameValidator.isValid(targetPkg)) {
+                        return PhoneToolResult("Invalid target_package: $targetPkg", isError = true)
+                    }
+                    val rawSteps = args["steps"]?.jsonArray
+                        ?: return PhoneToolResult("Missing required array argument: steps", isError = true)
+                    if (rawSteps.isEmpty()) {
+                        return PhoneToolResult("steps array must contain at least one step.", isError = true)
+                    }
+                    if (rawSteps.size > MAX_BATCH_STEPS) {
+                        return PhoneToolResult("Batch exceeds maximum of $MAX_BATCH_STEPS steps.", isError = true)
+                    }
+                    val plannedSteps = rawSteps.mapIndexed { idx, elem ->
+                        parseBatchStep(elem.jsonObject, idx + 1, targetPkg)
+                    }
+                    val inferredPkg = targetPkg
+                        ?: plannedSteps.firstOrNull { it.targetPackage.isNotBlank() }?.targetPackage
+                    val appLabel = inferredPkg?.let { formatAppLabel(it) }.orEmpty()
+                    val summary = buildString {
+                        append("Run ${plannedSteps.size} UI ${if (plannedSteps.size == 1) "step" else "steps"}")
+                        if (appLabel.isNotBlank()) append(" in $appLabel")
+                    }
+                    val safeRawArgs = SecretRedactor.redact(args.toString())
+                    executeBatchPlan(
+                        toolName = "screen_execute_batch",
+                        headline = if (appLabel.isNotBlank()) "Run batch in $appLabel" else "Run UI batch",
+                        summary = summary,
+                        rawArgsJson = safeRawArgs,
+                        initialExpectedPackage = inferredPkg,
+                        steps = plannedSteps,
+                    )
+                }
                 else -> PhoneToolResult("Unhandled tool: $name", isError = true)
             }
         } catch (t: Throwable) {
             PhoneToolResult(t.message ?: t::class.java.simpleName, isError = true)
         }
     }
+
+    private data class BatchPlanStep(
+        val action: UiRecipeActionType,
+        val label: String,
+        val targetPackage: String,
+        val nodeId: String?,
+        val locator: SemanticNodeLocator?,
+        val text: String,
+        val direction: ScrollDirection?,
+        val redactedSecret: Boolean = false,
+    )
+
+    private fun parseStringMap(obj: JsonObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        obj.forEach { (k, v) ->
+            val str = v.jsonPrimitive.contentOrNull
+            if (str != null) {
+                out[k] = str
+            }
+        }
+        return out
+    }
+
+    private fun parseBatchStep(
+        obj: JsonObject,
+        stepIndex: Int,
+        defaultTargetPackage: String?,
+    ): BatchPlanStep {
+        val rawAction = obj["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
+            ?: throw IllegalArgumentException("Step $stepIndex is missing required 'action'.")
+        val action = when (rawAction) {
+            "app_launch", "launch" -> UiRecipeActionType.APP_LAUNCH
+            "screen_tap", "tap" -> UiRecipeActionType.TAP
+            "screen_type", "type" -> UiRecipeActionType.TYPE
+            "screen_scroll", "scroll" -> UiRecipeActionType.SCROLL
+            else -> throw IllegalArgumentException("Step $stepIndex has unsupported action '$rawAction'.")
+        }
+        val pkg = obj["package_name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: defaultTargetPackage.orEmpty()
+        val nodeId = obj["node_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val locator = (obj["locator"] as? JsonObject)?.let { parseSemanticLocator(it, pkg) }
+        val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val direction = obj["direction"]?.jsonPrimitive?.contentOrNull?.let { raw ->
+            ScrollDirection.fromString(raw)
+                ?: throw IllegalArgumentException("Step $stepIndex has invalid scroll direction '$raw'.")
+        }
+        val explicitLabel = obj["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        when (action) {
+            UiRecipeActionType.APP_LAUNCH -> {
+                if (pkg.isBlank() || !AndroidPackageNameValidator.isValid(pkg)) {
+                    throw IllegalArgumentException("Step $stepIndex requires a valid package_name.")
+                }
+            }
+            UiRecipeActionType.TAP -> {
+                if (nodeId == null && locator == null) {
+                    throw IllegalArgumentException("Step $stepIndex (tap) requires either node_id or locator.")
+                }
+            }
+            UiRecipeActionType.TYPE -> {
+                if (nodeId == null && locator == null) {
+                    throw IllegalArgumentException("Step $stepIndex (type) requires either node_id or locator.")
+                }
+            }
+            UiRecipeActionType.SCROLL -> {
+                if (direction == null) {
+                    throw IllegalArgumentException("Step $stepIndex (scroll) requires direction.")
+                }
+            }
+        }
+
+        val label = explicitLabel.ifBlank {
+            when (action) {
+                UiRecipeActionType.APP_LAUNCH -> "\"${formatAppLabel(pkg)}\""
+                UiRecipeActionType.TAP -> locator?.text?.takeIf { it.isNotBlank() }?.let { "\"$it\"" }
+                    ?: locator?.contentDescription?.takeIf { it.isNotBlank() }?.let { "\"$it\"" }
+                    ?: nodeId
+                    ?: "on-screen control"
+                UiRecipeActionType.TYPE -> locator?.contentDescription?.takeIf { it.isNotBlank() }?.let { "field \"$it\"" }
+                    ?: nodeId
+                    ?: "text field"
+                UiRecipeActionType.SCROLL -> direction?.name?.lowercase().orEmpty()
+            }
+        }
+
+        return BatchPlanStep(
+            action = action,
+            label = label,
+            targetPackage = pkg,
+            nodeId = nodeId,
+            locator = locator,
+            text = text,
+            direction = direction,
+        )
+    }
+
+    private fun parseSemanticLocator(obj: JsonObject, defaultPkg: String): SemanticNodeLocator {
+        val pkg = obj["package_name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: defaultPkg
+        val relObj = obj["relative_bounds"] as? JsonObject
+        val relBounds = if (relObj != null) {
+            val l = relObj["left"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+            val t = relObj["top"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+            val r = relObj["right"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+            val b = relObj["bottom"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+            if (l != null && t != null && r != null && b != null) {
+                RelativeBounds(l, t, r, b)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        return SemanticNodeLocator(
+            packageName = pkg,
+            viewIdResourceName = obj["view_id_resource_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            contentDescription = obj["content_description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            className = obj["class_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            relativeBounds = relBounds,
+            clickable = obj["clickable"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+            editable = obj["editable"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+            scrollable = obj["scrollable"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+            password = obj["password"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+        )
+    }
+
+    private fun inspectPlannedStepSensitivity(step: BatchPlanStep): us.snakepit.agynt.accessibility.SensitiveActionCheck {
+        if (step.redactedSecret || step.locator?.password == true) {
+            return us.snakepit.agynt.accessibility.SensitiveActionCheck(true, "Password or secret input field")
+        }
+        val plannedNode = step.locator?.toSummary()
+            ?: step.nodeId?.let { backend.screenDescribeNode(it) }
+            ?: UiNodeSummary(
+                nodeId = "planned",
+                className = "",
+                text = step.label,
+                contentDescription = "",
+                packageName = step.targetPackage,
+                clickable = step.action == UiRecipeActionType.TAP,
+                editable = step.action == UiRecipeActionType.TYPE,
+                scrollable = step.action == UiRecipeActionType.SCROLL,
+                password = false,
+                bounds = "",
+            )
+        val typed = if (step.action == UiRecipeActionType.TYPE) step.text.ifBlank { null } else null
+        return SensitiveUiActionDetector.inspect(
+            action = step.action.toolName(),
+            node = plannedNode,
+            typedText = typed,
+            targetPackage = step.targetPackage.ifBlank { null },
+        )
+    }
+
+    private fun formatBatchStepDescription(step: BatchPlanStep): String = when (step.action) {
+        UiRecipeActionType.APP_LAUNCH -> "Launch app — ${step.label}"
+        UiRecipeActionType.TAP -> "Tap — ${step.label}"
+        UiRecipeActionType.TYPE -> {
+            val previewVal = when {
+                step.locator?.password == true || step.redactedSecret -> "[PASSWORD]"
+                SecretRedactor.redact(step.text) != step.text -> "[REDACTED]"
+                else -> "\"${step.text.take(40)}\""
+            }
+            "Type $previewVal into ${step.label}"
+        }
+        UiRecipeActionType.SCROLL -> "Scroll ${step.direction?.name?.lowercase() ?: step.label}"
+    }
+
+    private suspend fun executeBatchPlan(
+        toolName: String,
+        headline: String,
+        summary: String,
+        rawArgsJson: String,
+        initialExpectedPackage: String?,
+        steps: List<BatchPlanStep>,
+    ): PhoneToolResult {
+        val previews = steps.mapIndexed { idx, step ->
+            val plannedCheck = inspectPlannedStepSensitivity(step)
+            ActionGuardBatchStepPreview(
+                stepNumber = idx + 1,
+                description = formatBatchStepDescription(step),
+                isSensitive = plannedCheck.isSensitive,
+                sensitivityReason = plannedCheck.reason,
+            )
+        }
+
+        // Single upfront batch approval card (never allows saved "Always" rules)
+        val batchDecision = actionGuardBroker.requestApproval(
+            toolName = toolName,
+            headline = headline,
+            summary = summary,
+            rawArgsJson = rawArgsJson,
+            allowSavedRule = false,
+            targetPackageName = initialExpectedPackage,
+            isBatchApproval = true,
+            batchSteps = previews,
+            isSensitiveOverride = false,
+        )
+        if (batchDecision == ActionGuardDecision.DENY) {
+            return denied()
+        }
+
+        val completedResults = mutableListOf<String>()
+        var expectedPackage = initialExpectedPackage?.takeIf { it.isNotBlank() }
+        val selfPackage = backend.selfPackageName()
+
+        for ((index, step) in steps.withIndex()) {
+            val stepNum = index + 1
+            if (index > 0 && batchStepDelayMs > 0L) {
+                delay(batchStepDelayMs)
+            }
+
+            if (step.action == UiRecipeActionType.APP_LAUNCH) {
+                val pkg = step.targetPackage
+                val launchCheck = SensitiveUiActionDetector.inspect("app_launch", null, targetPackage = pkg)
+                if (launchCheck.isSensitive) {
+                    val approved = requestBatchCheckpointApproval(
+                        toolName = "app_launch",
+                        headline = "Sensitive step $stepNum/${steps.size}: Open app",
+                        summary = "Open ${formatAppLabel(pkg)} ($pkg)\nWarning: ${launchCheck.reason ?: "Sensitive app"}",
+                        rawArgsJson = buildJsonObject { put("package_name", pkg) }.toString(),
+                        targetBounds = null,
+                        targetPackageName = pkg,
+                    )
+                    if (!approved) {
+                        return batchPausedResult(completedResults, stepNum, steps.size, "User denied sensitive app launch ($pkg).")
+                    }
+                }
+                val res = backend.appLaunch(pkg)
+                expectedPackage = pkg
+                completedResults.add("$stepNum. $res")
+                continue
+            }
+
+            // Verify foreground package against ActiveWindowPackageGuard before interacting
+            val activePkg = backend.getActiveWindowPackage()
+            val stepExpectedPkg = step.targetPackage.ifBlank { expectedPackage.orEmpty() }.ifBlank { null }
+            if (activePkg != null) {
+                val guardError = ActiveWindowPackageGuard.validateTargetPackage(
+                    activePackage = activePkg,
+                    expectedPackage = stepExpectedPkg,
+                    selfPackage = selfPackage,
+                )
+                if (guardError != null) {
+                    if (selfPackage.isNotBlank() && activePkg == selfPackage) {
+                        return batchPausedResult(completedResults, stepNum, steps.size, guardError)
+                    }
+                    // Unexpected third-party foreground package drift -> mandatory one-time confirmation
+                    val driftApproved = requestBatchCheckpointApproval(
+                        toolName = step.action.toolName(),
+                        headline = "Package changed at step $stepNum/${steps.size}",
+                        summary = "$guardError\n\nPlanned step: ${formatBatchStepDescription(step)}",
+                        rawArgsJson = buildJsonObject {
+                            put("expected_package", stepExpectedPkg.orEmpty())
+                            put("active_package", activePkg)
+                            put("step", stepNum)
+                        }.toString(),
+                        targetBounds = null,
+                        targetPackageName = activePkg,
+                    )
+                    if (!driftApproved) {
+                        return batchPausedResult(
+                            completedResults,
+                            stepNum,
+                            steps.size,
+                            "Paused due to unexpected foreground app '$activePkg' (expected '${stepExpectedPkg.orEmpty()}').",
+                        )
+                    }
+                    expectedPackage = activePkg
+                }
+            }
+
+            when (step.action) {
+                UiRecipeActionType.TAP -> {
+                    val liveNode = resolveLiveNodeForStep(step, requireEditable = false)
+                    val plannedCheck = inspectPlannedStepSensitivity(step)
+                    val liveCheck = SensitiveUiActionDetector.inspect(
+                        action = "screen_tap",
+                        node = liveNode,
+                        targetPackage = activePkg ?: stepExpectedPkg,
+                    )
+                    val effectiveSensitive = liveCheck.isSensitive || plannedCheck.isSensitive
+                    if (effectiveSensitive) {
+                        val reason = liveCheck.reason ?: plannedCheck.reason ?: "Sensitive control"
+                        val approved = requestBatchCheckpointApproval(
+                            toolName = "screen_tap",
+                            headline = "Sensitive step $stepNum/${steps.size}: Tap on screen",
+                            summary = "${formatBatchStepDescription(step)}\nWarning: $reason",
+                            rawArgsJson = buildJsonObject {
+                                put("step", stepNum)
+                                put("action", "screen_tap")
+                                put("label", step.label)
+                            }.toString(),
+                            targetBounds = ScreenBounds.parse(liveNode?.bounds),
+                            targetPackageName = liveNode?.packageName?.ifBlank { null } ?: activePkg ?: stepExpectedPkg,
+                        )
+                        if (!approved) {
+                            return batchPausedResult(completedResults, stepNum, steps.size, "User denied sensitive tap (${step.label}).")
+                        }
+                        val rechecked = resolveLiveNodeForStep(step, requireEditable = false)
+                        if (liveNode != null && rechecked == null) {
+                            return batchPausedResult(
+                                completedResults,
+                                stepNum,
+                                steps.size,
+                                "Target control for step $stepNum is no longer on screen.",
+                            )
+                        }
+                    }
+                    val res = if (step.nodeId != null) {
+                        backend.screenTap(step.nodeId)
+                    } else {
+                        backend.screenTapSemanticNode(requireNotNull(step.locator))
+                    }
+                    completedResults.add("$stepNum. $res")
+                }
+
+                UiRecipeActionType.TYPE -> {
+                    val liveNode = resolveLiveNodeForStep(step, requireEditable = true)
+                    val plannedCheck = inspectPlannedStepSensitivity(step)
+                    val liveCheck = SensitiveUiActionDetector.inspect(
+                        action = "screen_type",
+                        node = liveNode,
+                        typedText = step.text,
+                        targetPackage = activePkg ?: stepExpectedPkg,
+                    )
+                    val effectiveSensitive = liveCheck.isSensitive || plannedCheck.isSensitive
+                    if (effectiveSensitive) {
+                        val reason = liveCheck.reason ?: plannedCheck.reason ?: "Sensitive input"
+                        val approved = requestBatchCheckpointApproval(
+                            toolName = "screen_type",
+                            headline = "Sensitive step $stepNum/${steps.size}: Type text",
+                            summary = "${formatBatchStepDescription(step)}\nWarning: $reason",
+                            rawArgsJson = buildJsonObject {
+                                put("step", stepNum)
+                                put("action", "screen_type")
+                                put("label", step.label)
+                                put("text", if (liveNode?.password == true || step.redactedSecret) "[PASSWORD]" else SecretRedactor.redact(step.text))
+                            }.toString(),
+                            targetBounds = ScreenBounds.parse(liveNode?.bounds),
+                            targetPackageName = liveNode?.packageName?.ifBlank { null } ?: activePkg ?: stepExpectedPkg,
+                        )
+                        if (!approved) {
+                            return batchPausedResult(completedResults, stepNum, steps.size, "User denied sensitive text entry (${step.label}).")
+                        }
+                        val rechecked = resolveLiveNodeForStep(step, requireEditable = true)
+                        if (liveNode != null && rechecked == null) {
+                            return batchPausedResult(
+                                completedResults,
+                                stepNum,
+                                steps.size,
+                                "Editable field for step $stepNum is no longer on screen.",
+                            )
+                        }
+                    }
+                    val res = if (step.nodeId != null) {
+                        backend.screenType(step.nodeId, step.text)
+                    } else {
+                        backend.screenTypeSemanticNode(requireNotNull(step.locator), step.text)
+                    }
+                    completedResults.add("$stepNum. $res")
+                }
+
+                UiRecipeActionType.SCROLL -> {
+                    val dir = step.direction ?: ScrollDirection.DOWN
+                    val scrollCheck = SensitiveUiActionDetector.inspect(
+                        action = "screen_scroll",
+                        node = null,
+                        targetPackage = activePkg ?: stepExpectedPkg,
+                    )
+                    if (scrollCheck.isSensitive) {
+                        val approved = requestBatchCheckpointApproval(
+                            toolName = "screen_scroll",
+                            headline = "Sensitive step $stepNum/${steps.size}: Scroll screen",
+                            summary = "Scroll ${dir.name.lowercase()}\nWarning: ${scrollCheck.reason ?: "Sensitive app"}",
+                            rawArgsJson = buildJsonObject { put("direction", dir.name.lowercase()) }.toString(),
+                            targetBounds = null,
+                            targetPackageName = activePkg ?: stepExpectedPkg,
+                        )
+                        if (!approved) {
+                            return batchPausedResult(completedResults, stepNum, steps.size, "User denied scroll in sensitive app.")
+                        }
+                    }
+                    val res = backend.screenScroll(dir)
+                    completedResults.add("$stepNum. $res")
+                }
+
+                UiRecipeActionType.APP_LAUNCH -> Unit
+            }
+        }
+
+        return PhoneToolResult(
+            buildString {
+                appendLine("Completed ${completedResults.size}/${steps.size} steps:")
+                completedResults.forEach { appendLine(it) }
+            }.trimEnd(),
+        )
+    }
+
+    private fun resolveLiveNodeForStep(step: BatchPlanStep, requireEditable: Boolean): UiNodeSummary? =
+        when {
+            step.nodeId != null -> backend.screenDescribeNode(step.nodeId)
+            step.locator != null -> backend.screenDescribeSemanticNode(step.locator, requireEditable = requireEditable)
+            else -> null
+        }
+
+    private suspend fun requestBatchCheckpointApproval(
+        toolName: String,
+        headline: String,
+        summary: String,
+        rawArgsJson: String,
+        targetBounds: ScreenBounds?,
+        targetPackageName: String?,
+    ): Boolean {
+        val decision = actionGuardBroker.requestApproval(
+            toolName = toolName,
+            headline = headline,
+            summary = summary,
+            rawArgsJson = rawArgsJson,
+            allowSavedRule = false,
+            targetBounds = targetBounds,
+            targetPackageName = targetPackageName,
+            isBatchApproval = false,
+            isSensitiveOverride = true,
+        )
+        return decision != ActionGuardDecision.DENY
+    }
+
+    private fun batchPausedResult(
+        completedResults: List<String>,
+        stoppedAtStep: Int,
+        totalSteps: Int,
+        reason: String,
+    ): PhoneToolResult = PhoneToolResult(
+        buildString {
+            appendLine("Batch paused at step $stoppedAtStep/$totalSteps: $reason")
+            if (completedResults.isNotEmpty()) {
+                appendLine("Completed before pause:")
+                completedResults.forEach { appendLine(it) }
+            }
+        }.trimEnd(),
+        isError = true,
+    )
 
     private suspend fun approve(
         toolName: String,
@@ -789,6 +1413,8 @@ class PhoneToolRegistry(
     }
 
     companion object {
+        private const val MAX_BATCH_STEPS = 30
+
         internal fun normalizeWorkspaceRelativePath(rawPath: String): String {
             val cleaned = rawPath.trim()
             if (cleaned.isEmpty() || cleaned.contains('\u0000') || cleaned.startsWith("/") || cleaned.contains('\\')) {
@@ -836,6 +1462,9 @@ class PhoneToolRegistry(
             "screen_type" -> "Type into screen field"
             "screen_scroll" -> "Scroll screen"
             "app_launch" -> "Open app"
+            "ui_recipe_list" -> "List UI recipes"
+            "ui_recipe_run" -> "Run UI recipe"
+            "screen_execute_batch" -> "Run UI batch"
             else -> toolName.split('_', '-').filter { it.isNotBlank() }
                 .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
                 .ifBlank { toolName }

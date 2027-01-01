@@ -31,6 +31,7 @@ import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.data.UiRecipeStore
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
 import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
@@ -83,6 +84,8 @@ class AgyntApp : Application() {
     lateinit var shareInboxStore: ShareInboxStore
         private set
     lateinit var mcpServerStore: McpServerStore
+        private set
+    lateinit var uiRecipeStore: UiRecipeStore
         private set
     val sshKeyVault: SshKeyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
@@ -165,6 +168,7 @@ class AgyntApp : Application() {
             handler(conversationId, prompt, background)
         },
         webResearchEngine = webResearchEngine,
+        uiRecipeStore = uiRecipeStore,
     )
 
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -333,6 +337,7 @@ class AgyntApp : Application() {
         queuedPromptStore = QueuedPromptStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         mcpServerStore = McpServerStore(dbHelper)
+        uiRecipeStore = UiRecipeStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
         networkMonitor = NetworkConnectivityMonitor(this, networkMonitorScope)

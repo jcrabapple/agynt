@@ -1,9 +1,11 @@
 package us.snakepit.agynt.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -21,9 +23,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import us.snakepit.agynt.AgyntApp
+import us.snakepit.agynt.MainActivity
+import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.mcp.PendingActionGuard
+import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -52,14 +58,25 @@ class AgyntAccessibilityService : AccessibilityService() {
     private var cachedSnapshotPackage: String? = null
 
     internal var rootInActiveWindowProvider: () -> AccessibilityNodeInfo? = { rootInActiveWindow }
+    internal var serviceInfoApplier: (AccessibilityServiceInfo) -> Unit = { info -> setServiceInfo(info) }
 
     private var overlayScope: CoroutineScope? = null
     private var overlayController: ActionGuardOverlayController? = null
+    private var recorderOverlayController: RecipeRecorderOverlayController? = null
+
+    private val recordingLock = Any()
+    private val recordedSteps = mutableListOf<UiRecipeStep>()
+    private var recordedTargetPackage: String = ""
+    private var recordedLastAppPackage: String = ""
+    private var lastScrollRecordedAtMs: Long = 0L
+    private var lastScrollDirection: ScrollDirection? = null
+    private var baselineEventTypes: Int = DEFAULT_EVENT_TYPES
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+        baselineEventTypes = serviceInfo?.eventTypes?.takeIf { it != 0 } ?: DEFAULT_EVENT_TYPES
         startOverlayObserver()
     }
 
@@ -73,11 +90,17 @@ class AgyntAccessibilityService : AccessibilityService() {
             cachedNodes.clear()
             cachedSnapshotPackage = null
         }
+        if (_isRecording.value) {
+            captureRecordingEvent(event)
+        }
     }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        if (_isRecording.value) {
+            stopRecording(openEditorInApp = false)
+        }
         stopOverlayObserver()
         cachedNodes.clear()
         cachedSnapshotPackage = null
@@ -86,6 +109,348 @@ class AgyntAccessibilityService : AccessibilityService() {
         }
         _isConnected.value = false
         super.onDestroy()
+    }
+
+    fun startRecording(): Boolean {
+        synchronized(recordingLock) {
+            recordedSteps.clear()
+            recordedTargetPackage = ""
+            recordedLastAppPackage = ""
+            lastScrollRecordedAtMs = 0L
+            lastScrollDirection = null
+            _recordedStepCount.value = 0
+            _completedRecordingDraft.value = null
+            _isRecording.value = true
+        }
+        applyEventTypes(baselineEventTypes or RECORDING_EXTRA_EVENT_TYPES)
+        updateRecorderPill(stepCount = 0)
+        return true
+    }
+
+    fun stopRecording(openEditorInApp: Boolean = true): UiRecipe? {
+        val draft: UiRecipe?
+        synchronized(recordingLock) {
+            val wasRecording = _isRecording.value
+            _isRecording.value = false
+            val stepsCopy = recordedSteps.toList()
+            val targetPkg = recordedTargetPackage.ifBlank {
+                stepsCopy.firstOrNull { it.targetPackage.isNotBlank() }?.targetPackage.orEmpty()
+            }
+            val appLabel = if (targetPkg.isNotBlank()) {
+                resolveAppLabel(targetPkg)
+            } else {
+                ""
+            }
+            draft = if (wasRecording) {
+                val now = ConversationStore.nowIso()
+                val rawRecipe = UiRecipe(
+                    recipeId = "rcp_${UUID.randomUUID().toString().take(8)}",
+                    name = if (appLabel.isNotBlank()) "$appLabel workflow" else "Recorded workflow",
+                    targetPackage = targetPkg,
+                    targetAppLabel = appLabel,
+                    steps = stepsCopy,
+                    parameters = emptyList(),
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                UiRecipeSanitizer.sanitize(rawRecipe)
+            } else {
+                null
+            }
+            recordedSteps.clear()
+            recordedTargetPackage = ""
+            recordedLastAppPackage = ""
+            _recordedStepCount.value = 0
+        }
+        applyEventTypes(baselineEventTypes)
+        recorderOverlayController?.dismiss()
+        if (draft != null) {
+            _completedRecordingDraft.value = draft
+            if (openEditorInApp) {
+                runCatching {
+                    val intent = Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    startActivity(intent)
+                }
+            }
+        }
+        return draft
+    }
+
+    private fun applyEventTypes(eventTypes: Int) {
+        val info = serviceInfo?.let { existing ->
+            AccessibilityServiceInfo().apply {
+                this.eventTypes = eventTypes
+                feedbackType = existing.feedbackType.takeIf { it != 0 }
+                    ?: AccessibilityServiceInfo.FEEDBACK_GENERIC
+                flags = existing.flags
+                notificationTimeout = existing.notificationTimeout
+                packageNames = existing.packageNames
+            }
+        } ?: AccessibilityServiceInfo().apply {
+            this.eventTypes = eventTypes
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            notificationTimeout = 150L
+        }
+        runCatching { serviceInfoApplier(info) }
+    }
+
+    private fun updateRecorderPill(stepCount: Int) {
+        val app = applicationContext as? AgyntApp
+        val preset = app?.preferences?.themePreset?.value ?: AgyntThemePreset.OBSIDIAN
+        val controller = recorderOverlayController ?: RecipeRecorderOverlayController(
+            context = this,
+            onStopClicked = { stopRecording(openEditorInApp = true) },
+        ).also { recorderOverlayController = it }
+        runCatching { controller.showOrUpdate(stepCount = stepCount, themePreset = preset) }
+    }
+
+    private fun captureRecordingEvent(event: AccessibilityEvent) {
+        val eventPkg = event.packageName?.toString()?.trim().orEmpty()
+        if (eventPkg.isEmpty() || eventPkg == packageName || eventPkg == "com.android.systemui") {
+            return
+        }
+
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (!AndroidPackageNameValidator.isValid(eventPkg)) return
+                synchronized(recordingLock) {
+                    if (recordedLastAppPackage == eventPkg) return
+                    recordedLastAppPackage = eventPkg
+                    if (recordedTargetPackage.isBlank()) {
+                        recordedTargetPackage = eventPkg
+                    }
+                    val appLabel = resolveAppLabel(eventPkg)
+                    val step = UiRecipeStep(
+                        action = UiRecipeActionType.APP_LAUNCH,
+                        label = "\"$appLabel\"",
+                        targetPackage = eventPkg,
+                        matchHint = "benign",
+                    )
+                    recordedSteps.add(UiRecipeSanitizer.sanitizeStep(step))
+                    _recordedStepCount.value = recordedSteps.size
+                }
+                updateRecorderPill(_recordedStepCount.value)
+            }
+
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val source = event.source
+                val summary = if (source != null) {
+                    try {
+                        buildNodeSummary(source, "rec", eventPkg)
+                    } finally {
+                        safeRecycle(source)
+                    }
+                } else {
+                    val fallbackText = event.text?.joinToString(" ") { it?.toString().orEmpty() }.orEmpty().trim()
+                    val fallbackDesc = event.contentDescription?.toString().orEmpty().trim()
+                    UiNodeSummary(
+                        nodeId = "rec",
+                        className = event.className?.toString().orEmpty(),
+                        text = if (event.isPassword) "" else fallbackText,
+                        contentDescription = fallbackDesc,
+                        packageName = eventPkg,
+                        clickable = true,
+                        editable = false,
+                        scrollable = false,
+                        password = event.isPassword,
+                        bounds = "",
+                    )
+                }
+                val locator = SemanticNodeLocator.fromNodeSummary(summary, screenW, screenH)
+                val controlType = PhoneToolRegistry.formatControlType(summary.className)
+                val shownLabel = when {
+                    summary.password -> "password field"
+                    summary.text.isNotBlank() -> "\"${UiRecipeSanitizer.redactLabel(summary.text).take(60)}\" $controlType"
+                    summary.contentDescription.isNotBlank() -> "\"${UiRecipeSanitizer.redactLabel(summary.contentDescription).take(60)}\" $controlType"
+                    else -> controlType
+                }
+                synchronized(recordingLock) {
+                    if (recordedTargetPackage.isBlank()) recordedTargetPackage = eventPkg
+                    val step = UiRecipeStep(
+                        action = UiRecipeActionType.TAP,
+                        label = shownLabel,
+                        targetPackage = eventPkg,
+                        locator = locator,
+                        matchHint = locator.primaryMatchHint(),
+                    )
+                    recordedSteps.add(UiRecipeSanitizer.sanitizeStep(step))
+                    _recordedStepCount.value = recordedSteps.size
+                }
+                updateRecorderPill(_recordedStepCount.value)
+            }
+
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val source = event.source
+                val summary = if (source != null) {
+                    try {
+                        buildNodeSummary(source, "rec", eventPkg)
+                    } finally {
+                        safeRecycle(source)
+                    }
+                } else {
+                    UiNodeSummary(
+                        nodeId = "rec",
+                        className = event.className?.toString().orEmpty(),
+                        text = "",
+                        contentDescription = event.contentDescription?.toString().orEmpty(),
+                        packageName = eventPkg,
+                        clickable = true,
+                        editable = true,
+                        scrollable = false,
+                        password = event.isPassword,
+                        bounds = "",
+                    )
+                }
+                val isPassword = summary.password || event.isPassword
+                val rawTyped = if (isPassword) {
+                    ""
+                } else {
+                    val eventText = event.text?.joinToString("") { it?.toString().orEmpty() }.orEmpty()
+                    eventText.ifBlank { summary.text }
+                }
+                val locator = SemanticNodeLocator.fromNodeSummary(
+                    summary.copy(text = "", editable = true, password = isPassword),
+                    screenW,
+                    screenH,
+                )
+                val fieldHint = summary.contentDescription.ifBlank {
+                    summary.viewIdResourceName.substringAfterLast('/').replace('_', ' ')
+                }.trim()
+                val label = when {
+                    isPassword && fieldHint.isNotBlank() -> "password field \"${UiRecipeSanitizer.redactLabel(fieldHint).take(50)}\""
+                    isPassword -> "password field"
+                    fieldHint.isNotBlank() -> "field \"${UiRecipeSanitizer.redactLabel(fieldHint).take(50)}\""
+                    else -> "text field"
+                }
+                val isSecret = UiRecipeSanitizer.isSecretOrSensitiveText(rawTyped, isPasswordField = isPassword)
+                val step = UiRecipeSanitizer.sanitizeStep(
+                    UiRecipeStep(
+                        action = UiRecipeActionType.TYPE,
+                        label = label,
+                        targetPackage = eventPkg,
+                        locator = locator,
+                        textValue = if (isSecret) "" else rawTyped,
+                        parameterName = if (isSecret) "secret_input" else null,
+                        matchHint = locator.primaryMatchHint(),
+                        redactedSecret = isSecret,
+                    ),
+                )
+                synchronized(recordingLock) {
+                    if (recordedTargetPackage.isBlank()) recordedTargetPackage = eventPkg
+                    val last = recordedSteps.lastOrNull()
+                    if (last != null &&
+                        last.action == UiRecipeActionType.TYPE &&
+                        last.targetPackage == eventPkg &&
+                        isSameTargetLocator(last.locator, step.locator)
+                    ) {
+                        recordedSteps[recordedSteps.lastIndex] = step.copy(
+                            stepId = last.stepId,
+                            parameterName = last.parameterName ?: step.parameterName,
+                            redactedSecret = last.redactedSecret || step.redactedSecret,
+                        )
+                    } else {
+                        recordedSteps.add(step)
+                    }
+                    _recordedStepCount.value = recordedSteps.size
+                }
+                updateRecorderPill(_recordedStepCount.value)
+            }
+
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val direction = inferScrollDirection(event)
+                val nowMs = System.currentTimeMillis()
+                synchronized(recordingLock) {
+                    if (recordedTargetPackage.isBlank()) recordedTargetPackage = eventPkg
+                    if (lastScrollDirection == direction && (nowMs - lastScrollRecordedAtMs) < 900L &&
+                        recordedSteps.lastOrNull()?.action == UiRecipeActionType.SCROLL
+                    ) {
+                        lastScrollRecordedAtMs = nowMs
+                        return
+                    }
+                    lastScrollDirection = direction
+                    lastScrollRecordedAtMs = nowMs
+                    val step = UiRecipeStep(
+                        action = UiRecipeActionType.SCROLL,
+                        label = direction.name.lowercase(),
+                        targetPackage = eventPkg,
+                        scrollDirection = direction,
+                        matchHint = "benign",
+                    )
+                    recordedSteps.add(step)
+                    _recordedStepCount.value = recordedSteps.size
+                }
+                updateRecorderPill(_recordedStepCount.value)
+            }
+        }
+    }
+
+    private fun isSameTargetLocator(a: SemanticNodeLocator?, b: SemanticNodeLocator?): Boolean {
+        if (a == null || b == null) return false
+        if (a.packageName != b.packageName) return false
+        if (a.viewIdResourceName.isNotBlank() && b.viewIdResourceName.isNotBlank()) {
+            return a.viewIdResourceName == b.viewIdResourceName
+        }
+        if (a.contentDescription.isNotBlank() && b.contentDescription.isNotBlank()) {
+            return a.contentDescription == b.contentDescription && a.className == b.className
+        }
+        return a.className == b.className && a.relativeBounds == b.relativeBounds
+    }
+
+    private fun inferScrollDirection(event: AccessibilityEvent): ScrollDirection {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val dx = event.scrollDeltaX
+            val dy = event.scrollDeltaY
+            if (dx != 0 || dy != 0) {
+                return if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+                    if (dy >= 0) ScrollDirection.DOWN else ScrollDirection.UP
+                } else {
+                    if (dx >= 0) ScrollDirection.RIGHT else ScrollDirection.LEFT
+                }
+            }
+        }
+        return ScrollDirection.DOWN
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        val fromPm = runCatching {
+            val appInfo = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(appInfo)?.toString()?.trim()
+        }.getOrNull()
+        return fromPm?.takeIf { it.isNotBlank() } ?: PhoneToolRegistry.formatAppLabel(pkg)
+    }
+
+    private fun buildNodeSummary(
+        node: AccessibilityNodeInfo,
+        nodeId: String,
+        fallbackPackage: String,
+    ): UiNodeSummary {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val isPassword = node.isPassword
+        val rawText = if (isPassword) "" else node.text?.toString().orEmpty()
+        val rawDesc = node.contentDescription?.toString().orEmpty()
+        val boundsStr = if (rect.isEmpty) "" else "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
+        return UiNodeSummary(
+            nodeId = nodeId,
+            className = node.className?.toString().orEmpty(),
+            text = rawText,
+            contentDescription = rawDesc,
+            packageName = node.packageName?.toString().orEmpty().ifBlank { fallbackPackage },
+            clickable = node.isClickable,
+            editable = node.isEditable,
+            scrollable = node.isScrollable,
+            password = isPassword,
+            bounds = boundsStr,
+            viewIdResourceName = node.viewIdResourceName.orEmpty(),
+        )
     }
 
     private fun startOverlayObserver() {
@@ -134,6 +499,8 @@ class AgyntAccessibilityService : AccessibilityService() {
         overlayScope = null
         overlayController?.dismiss()
         overlayController = null
+        recorderOverlayController?.dismiss()
+        recorderOverlayController = null
         _isOverlayShowing.value = false
     }
 
@@ -177,6 +544,7 @@ class AgyntAccessibilityService : AccessibilityService() {
                     scrollable = node.isScrollable,
                     password = isPassword,
                     bounds = boundsStr,
+                    viewIdResourceName = node.viewIdResourceName.orEmpty(),
                 )
                 summaries.add(summary)
                 nextCache[id] = CachedNodeLocator(
@@ -352,6 +720,152 @@ class AgyntAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun getActiveWindowPackage(): String? {
+        val root = rootInActiveWindowProvider() ?: return null
+        return try {
+            root.packageName?.toString()?.trim()?.ifBlank { null }
+        } finally {
+            safeRecycle(root)
+        }
+    }
+
+    fun describeNodeByLocator(
+        locator: SemanticNodeLocator,
+        requireEditable: Boolean = false,
+    ): UiNodeSummary? {
+        val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = requireEditable)
+            ?: return null
+        return try {
+            match.liveSummary
+        } finally {
+            safeRecycle(match.node)
+        }
+    }
+
+    fun tapNodeByLocator(locator: SemanticNodeLocator): String {
+        verifyActiveWindowPackage(locator.packageName)
+        val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = false)
+            ?: throw IllegalStateException("Could not find target control (${locator.primaryMatchHint()}) on screen.")
+        val matched = match.node
+        try {
+            var target: AccessibilityNodeInfo? = matched
+            var clicked = false
+            var depth = 0
+            while (target != null && depth < 4) {
+                if (target.isClickable) {
+                    clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    break
+                }
+                val parent = target.parent
+                if (target !== matched) safeRecycle(target)
+                target = parent
+                depth++
+            }
+            if (target != null && target !== matched) safeRecycle(target)
+            if (clicked) {
+                return "Tapped ${match.liveSummary.text.ifBlank { match.liveSummary.contentDescription.ifBlank { match.liveSummary.className.substringAfterLast('.') } }}."
+            }
+            val parsed = ScreenBounds.parse(match.liveSummary.bounds)
+                ?: throw IllegalStateException("Failed to tap matched control (empty bounds).")
+            val cx = (parsed.left + parsed.right) * 0.5f
+            val cy = (parsed.top + parsed.bottom) * 0.5f
+            val ok = dispatchTapGesture(cx, cy)
+            return if (ok) {
+                "Tapped control at (${cx.toInt()}, ${cy.toInt()})."
+            } else {
+                throw IllegalStateException("Failed to tap matched control.")
+            }
+        } finally {
+            safeRecycle(matched)
+        }
+    }
+
+    fun typeIntoNodeByLocator(locator: SemanticNodeLocator, text: String): String {
+        verifyActiveWindowPackage(locator.packageName)
+        val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = true)
+            ?: throw IllegalStateException("Could not find editable target field (${locator.primaryMatchHint()}) on screen.")
+        val matched = match.node
+        try {
+            matched.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            val ok = matched.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!ok) {
+                throw IllegalStateException("Failed to set text on matched field.")
+            }
+            val label = if (match.liveSummary.password) "[PASSWORD]" else "${text.length} character(s)"
+            return "Entered $label into field."
+        } finally {
+            safeRecycle(matched)
+        }
+    }
+
+    private fun findMatchingLiveNodeBySemanticLocator(
+        locator: SemanticNodeLocator,
+        requireEditable: Boolean,
+    ): LiveNodeMatch? {
+        val root = rootInActiveWindowProvider() ?: return null
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (locator.packageName.isNotBlank() && rootPkg != locator.packageName) {
+            safeRecycle(root)
+            return null
+        }
+
+        val collectedNodes = mutableListOf<AccessibilityNodeInfo>()
+        val collectedSummaries = mutableListOf<UiNodeSummary>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < 400) {
+            val node = queue.removeFirst()
+            visited++
+            val summary = buildNodeSummary(node, "sem_${collectedSummaries.size + 1}", rootPkg)
+            collectedNodes.add(node)
+            collectedSummaries.add(summary)
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                node.getChild(i)?.let { child ->
+                    if (queue.size < 400) queue.add(child) else safeRecycle(child)
+                }
+            }
+        }
+        while (queue.isNotEmpty()) {
+            safeRecycle(queue.removeFirst())
+        }
+
+        val dm = resources.displayMetrics
+        val best = SemanticNodeMatcher.findBestMatch(
+            locator = locator,
+            candidates = collectedSummaries,
+            screenWidth = dm.widthPixels,
+            screenHeight = dm.heightPixels,
+            requireEditable = requireEditable,
+        )
+
+        val matchedIndex = best?.index ?: -1
+        var matchedNode: AccessibilityNodeInfo? = null
+        collectedNodes.forEachIndexed { idx, node ->
+            if (idx == matchedIndex) {
+                matchedNode = node
+            } else {
+                safeRecycle(node)
+            }
+        }
+
+        return if (best != null && matchedNode != null) {
+            LiveNodeMatch(
+                node = matchedNode!!,
+                liveSummary = best.summary,
+                rootPackageName = rootPkg,
+            )
+        } else {
+            null
+        }
+    }
+
     private fun findMatchingLiveNode(
         locator: CachedNodeLocator,
         requireEditable: Boolean,
@@ -377,6 +891,9 @@ class AgyntAccessibilityService : AccessibilityService() {
             val nodePkg = node.packageName?.toString().orEmpty().ifBlank { rootPkg }
             val packageMatches = nodePkg == locator.summary.packageName
             val classMatches = node.className?.toString().orEmpty() == locator.summary.className
+            val liveViewId = node.viewIdResourceName.orEmpty()
+            val viewIdMatches = locator.summary.viewIdResourceName.isNotBlank() &&
+                liveViewId == locator.summary.viewIdResourceName
             val boundsMatch = rect == locator.bounds
             val editableOk = !requireEditable || node.isEditable
             val passwordMatches = node.isPassword == locator.summary.password
@@ -385,7 +902,7 @@ class AgyntAccessibilityService : AccessibilityService() {
             val liveText = if (node.isPassword) "" else node.text?.toString().orEmpty()
             val textMatches = liveText == locator.summary.text
 
-            if (packageMatches && classMatches && boundsMatch && editableOk && passwordMatches && descMatches && textMatches) {
+            if (packageMatches && classMatches && (boundsMatch || viewIdMatches) && editableOk && passwordMatches && descMatches && textMatches) {
                 val liveSummary = UiNodeSummary(
                     nodeId = locator.summary.nodeId,
                     className = node.className?.toString().orEmpty(),
@@ -397,6 +914,7 @@ class AgyntAccessibilityService : AccessibilityService() {
                     scrollable = node.isScrollable,
                     password = node.isPassword,
                     bounds = "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]",
+                    viewIdResourceName = liveViewId,
                 )
                 found = LiveNodeMatch(
                     node = node,
@@ -497,11 +1015,35 @@ class AgyntAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        const val DEFAULT_EVENT_TYPES =
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+
+        const val RECORDING_EXTRA_EVENT_TYPES =
+            AccessibilityEvent.TYPE_VIEW_CLICKED or
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_SCROLLED
+
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
         private val _isOverlayShowing = MutableStateFlow(false)
         val isOverlayShowing: StateFlow<Boolean> = _isOverlayShowing.asStateFlow()
+
+        private val _isRecording = MutableStateFlow(false)
+        val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+        private val _recordedStepCount = MutableStateFlow(0)
+        val recordedStepCount: StateFlow<Int> = _recordedStepCount.asStateFlow()
+
+        private val _completedRecordingDraft = MutableStateFlow<UiRecipe?>(null)
+        val completedRecordingDraft: StateFlow<UiRecipe?> = _completedRecordingDraft.asStateFlow()
+
+        fun consumeCompletedRecordingDraft(): UiRecipe? {
+            val draft = _completedRecordingDraft.value
+            _completedRecordingDraft.value = null
+            return draft
+        }
 
         @Volatile
         var instance: AgyntAccessibilityService? = null

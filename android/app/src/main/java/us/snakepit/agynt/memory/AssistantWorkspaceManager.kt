@@ -1286,7 +1286,7 @@ class AssistantWorkspaceManager(
             $SKILLS_PROFILE_PARAGRAPH
             You have access to the `agynt-android` MCP tools (scoped to the groups enabled for this persona and Mind settings) for phone status, notes, reminders, share inbox, clipboard, calendar, opening links, drafting email/SMS, and posting notifications.
             You can also inspect configured remote workstations via `remote_hosts_list` and hand off coding tasks to Project Mode via `dispatch_remote_task` (requires user approval).
-            If Screen Automation (Tier 3) is enabled globally and for this persona, you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, and `app_launch`; sensitive controls always require explicit one-time approval.
+            If Screen Automation (Tier 3) is enabled globally and for this persona, you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, `app_launch`, `ui_recipe_list`, `ui_recipe_run`, and `screen_execute_batch`; benign batches require one upfront approval and sensitive controls always pause for explicit one-time approval.
             Actions that write to external apps, hand off tasks, or notify the user require explicit approval through Agynt's Action Guard card.
             Keep replies concise, clear, and well-suited to a mobile screen.
         """.trimIndent()
@@ -1302,7 +1302,7 @@ class AssistantWorkspaceManager(
             Portable personal skills live in `/root/agynt/skills/<slug>/SKILL.md`. Use progressive disclosure: inspect skill frontmatter (`name`, `description`, `enabled`) first, and load a full `SKILL.md` body only when the user explicitly invokes it or it is directly required for the task. Ignore skills with `enabled: false` unless explicitly requested.
             You also have access to the `agynt-android` MCP tools (when enabled by the user) for phone status, notes, reminders, share inbox, clipboard, calendar, opening links, drafting email/SMS, and posting notifications.
             You can also inspect configured remote workstations via `remote_hosts_list` and hand off coding tasks to Project Mode via `dispatch_remote_task` (requires user approval).
-            If the user explicitly opts into Screen Automation (Tier 3), you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, and `app_launch`; sensitive controls always require explicit one-time approval.
+            If the user explicitly opts into Screen Automation (Tier 3), you can use `screen_read_tree`, `screen_tap`, `screen_type`, `screen_scroll`, `app_launch`, `ui_recipe_list`, `ui_recipe_run`, and `screen_execute_batch`; benign batches require one upfront approval and sensitive controls always pause for explicit one-time approval.
             Actions that write to external apps, hand off tasks, or notify the user require explicit approval through Agynt's Action Guard card.
             Keep replies concise, warm, and well-suited to a mobile screen.
         """.trimIndent() + "\n"

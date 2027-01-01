@@ -28,6 +28,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.accessibility.UiRecipe
+import us.snakepit.agynt.accessibility.UiRecipeSanitizer
 import us.snakepit.agynt.network.NetworkStatus
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
@@ -192,6 +195,7 @@ class AgyntViewModel internal constructor(
     private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val mcpServerStore = app.mcpServerStore
+    private val uiRecipeStore = app.uiRecipeStore
     private val sshKeyVault = sshKeyVaultOverride ?: app.sshKeyVault
     private val mcpSecretVault = app.mcpSecretVault
     private val mcpConnectionTester = McpConnectionTester(
@@ -496,6 +500,15 @@ class AgyntViewModel internal constructor(
 
     private val _chatRecoveryState = MutableStateFlow<ChatRecoveryState?>(null)
     val chatRecoveryState: StateFlow<ChatRecoveryState?> = _chatRecoveryState.asStateFlow()
+
+    private val _uiRecipes = MutableStateFlow<List<UiRecipe>>(emptyList())
+    val uiRecipes: StateFlow<List<UiRecipe>> = _uiRecipes.asStateFlow()
+
+    val isRecordingUiRecipe: StateFlow<Boolean> = AgyntAccessibilityService.isRecording
+    val recordedUiRecipeStepCount: StateFlow<Int> = AgyntAccessibilityService.recordedStepCount
+
+    private val _editingUiRecipe = MutableStateFlow<UiRecipe?>(null)
+    val editingUiRecipe: StateFlow<UiRecipe?> = _editingUiRecipe.asStateFlow()
 
     private var lastFailedPrompt: String? = null
 
@@ -983,6 +996,19 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch {
             refreshAllData()
             hydrateRestoredProcessDeathState()
+        }
+        viewModelScope.launch(ioDispatcher) {
+            _uiRecipes.value = runCatching { uiRecipeStore.listRecipes() }.getOrDefault(emptyList())
+        }
+        viewModelScope.launch {
+            AgyntAccessibilityService.completedRecordingDraft.collect { draft ->
+                if (draft != null) {
+                    val consumed = AgyntAccessibilityService.consumeCompletedRecordingDraft() ?: draft
+                    _editingUiRecipe.value = consumed
+                    selectTab(AgyntTab.MIND)
+                    selectMindSection(MindSection.TOOLS)
+                }
+            }
         }
         viewModelScope.launch {
             var previousWasReady = bootstrapState.value is BootstrapState.Ready
@@ -4617,6 +4643,104 @@ class AgyntViewModel internal constructor(
     }
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
+
+    fun refreshUiRecipes() {
+        viewModelScope.launch(ioDispatcher) {
+            _uiRecipes.value = runCatching { uiRecipeStore.listRecipes() }.getOrDefault(emptyList())
+        }
+    }
+
+    fun startUiRecipeRecording() {
+        if (PhoneToolGroup.ACCESSIBILITY !in enabledToolGroups.value) {
+            noticeChannel.emit(
+                NoticeScope.MIND,
+                "Enable Screen Automation in Phone Tools before recording a UI recipe.",
+                NoticeSeverity.ERROR,
+            )
+            return
+        }
+        val service = AgyntAccessibilityService.instance
+        if (service == null) {
+            noticeChannel.emit(
+                NoticeScope.MIND,
+                "Agynt Accessibility Service is not connected. Enable it in Android Accessibility Settings.",
+                NoticeSeverity.ERROR,
+            )
+            return
+        }
+        service.startRecording()
+        noticeChannel.emit(
+            NoticeScope.MIND,
+            "Recording UI workflow. Switch to the target app and tap Stop on the floating pill when done.",
+            NoticeSeverity.INFO,
+        )
+    }
+
+    fun stopUiRecipeRecording() {
+        val service = AgyntAccessibilityService.instance
+        if (service == null) {
+            noticeChannel.emit(NoticeScope.MIND, "No active recording session.", NoticeSeverity.INFO)
+            return
+        }
+        val draft = service.stopRecording(openEditorInApp = false)
+        AgyntAccessibilityService.consumeCompletedRecordingDraft()
+        if (draft != null) {
+            _editingUiRecipe.value = draft
+            selectTab(AgyntTab.MIND)
+            selectMindSection(MindSection.TOOLS)
+        }
+    }
+
+    fun openUiRecipeEditor(recipe: UiRecipe) {
+        _editingUiRecipe.value = recipe
+    }
+
+    fun dismissUiRecipeEditor() {
+        _editingUiRecipe.value = null
+    }
+
+    fun saveUiRecipe(recipe: UiRecipe) {
+        val sanitized = UiRecipeSanitizer.sanitize(recipe)
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                uiRecipeStore.upsertRecipe(sanitized)
+                _uiRecipes.value = uiRecipeStore.listRecipes()
+            }.onSuccess {
+                _editingUiRecipe.value = null
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Saved UI recipe \"${sanitized.name}\".",
+                    NoticeSeverity.SUCCESS,
+                )
+            }.onFailure { err ->
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Failed to save UI recipe: ${err.message ?: "unknown error"}",
+                    NoticeSeverity.ERROR,
+                )
+            }
+        }
+    }
+
+    fun deleteUiRecipe(recipeId: String) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                uiRecipeStore.deleteRecipe(recipeId)
+                _uiRecipes.value = uiRecipeStore.listRecipes()
+            }.onSuccess {
+                if (_editingUiRecipe.value?.recipeId == recipeId) {
+                    _editingUiRecipe.value = null
+                }
+                noticeChannel.emit(NoticeScope.MIND, "Deleted UI recipe.", NoticeSeverity.INFO)
+            }.onFailure { err ->
+                noticeChannel.emit(
+                    NoticeScope.MIND,
+                    "Failed to delete UI recipe: ${err.message ?: "unknown error"}",
+                    NoticeSeverity.ERROR,
+                )
+            }
+        }
+    }
 
     fun refreshWebSearchSavedKeys() {
         viewModelScope.launch(ioDispatcher) {

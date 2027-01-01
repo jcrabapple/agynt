@@ -181,10 +181,10 @@ internal class ActionGuardOverlayController(
 
         val labelView = TextView(context).apply {
             tag = TAG_LABEL
-            text = if (guard.isSensitive) {
-                "Sensitive action · one-time approval only"
-            } else {
-                "Phone action approval"
+            text = when {
+                guard.isSensitive -> "Sensitive action · one-time approval only"
+                guard.isBatchApproval -> "Batch approval · one-time only"
+                else -> "Phone action approval"
             }
             setTextColor(accentArgb)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -216,7 +216,107 @@ internal class ActionGuardOverlayController(
             setLineSpacing(0f, 1.3f)
         }
 
-        val summaryScroll = MaxHeightScrollView(context, maxHeightPx = dp(160)).apply {
+        val batchListView: LinearLayout? = if (guard.isBatchApproval && guard.batchSteps.isNotEmpty()) {
+            LinearLayout(context).apply {
+                tag = TAG_BATCH_STEP_LIST
+                orientation = LinearLayout.VERTICAL
+                visibility = if (showRawDetails) View.GONE else View.VISIBLE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = dp(8)
+                }
+                guard.batchSteps.forEach { step ->
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(6), dp(8), dp(6))
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dpFloat(10)
+                            setColor(
+                                if (step.isSensitive) {
+                                    colors.signalCrimsonDim.toArgb()
+                                } else {
+                                    colors.stratumBase.toArgb()
+                                },
+                            )
+                            setStroke(
+                                dp(1),
+                                if (step.isSensitive) {
+                                    colors.signalCrimson.toArgb()
+                                } else {
+                                    colors.hairline.toArgb()
+                                },
+                            )
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            topMargin = dp(4)
+                        }
+                    }
+                    val numView = TextView(context).apply {
+                        text = step.stepNumber.toString().padStart(2, '0')
+                        typeface = Typeface.MONOSPACE
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTextColor(
+                            if (step.isSensitive) colors.signalCrimson.toArgb() else colors.inkMuted.toArgb(),
+                        )
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    val descCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val descView = TextView(context).apply {
+                        text = step.description
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setTextColor(colors.inkPrimary.toArgb())
+                    }
+                    descCol.addView(descView)
+                    if (step.isSensitive) {
+                        val pauseView = TextView(context).apply {
+                            text = "Auto-pause: ${step.sensitivityReason ?: "sensitive control"}"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setTextColor(colors.signalCrimson.toArgb())
+                        }
+                        descCol.addView(pauseView)
+                    }
+                    row.addView(numView)
+                    row.addView(descCol)
+                    addView(row)
+                }
+            }
+        } else {
+            null
+        }
+
+        val summaryInner = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                bodyTextView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            if (batchListView != null) {
+                addView(batchListView)
+            }
+        }
+
+        val summaryScroll = MaxHeightScrollView(
+            context,
+            maxHeightPx = dp(if (guard.isBatchApproval) 240 else 160),
+        ).apply {
             isVerticalScrollBarEnabled = true
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = GradientDrawable().apply {
@@ -232,7 +332,7 @@ internal class ActionGuardOverlayController(
                 topMargin = dp(12)
             }
             addView(
-                bodyTextView,
+                summaryInner,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -272,6 +372,7 @@ internal class ActionGuardOverlayController(
                     TypedValue.COMPLEX_UNIT_SP,
                     if (showRawDetails) 12f else 14f,
                 )
+                batchListView?.visibility = if (showRawDetails) View.GONE else View.VISIBLE
                 text = if (showRawDetails) "Hide details" else "Details"
                 contentDescription = text
             }
@@ -319,7 +420,7 @@ internal class ActionGuardOverlayController(
         ) {
             dispatchDecision(ActionGuardDecision.ALLOW_ALWAYS)
         }.apply {
-            visibility = if (guard.isSensitive) View.GONE else View.VISIBLE
+            visibility = if (guard.allowAlways && !guard.isSensitive) View.VISIBLE else View.GONE
         }
         buttonRow.addView(
             alwaysButton,
@@ -333,7 +434,7 @@ internal class ActionGuardOverlayController(
 
         val allowOnceButton = createActionButton(
             tag = TAG_ALLOW_ONCE_BTN,
-            label = "Allow once",
+            label = if (guard.isBatchApproval) "Approve batch" else "Allow once",
             textColor = colors.inkInverse.toArgb(),
             fillColor = accentArgb,
             strokeColor = null,
@@ -478,6 +579,7 @@ internal class ActionGuardOverlayController(
         const val TAG_ALWAYS_BTN = "agynt_action_guard_always"
         const val TAG_ALLOW_ONCE_BTN = "agynt_action_guard_allow_once"
         const val TAG_HIGHLIGHT_VIEW = "agynt_action_guard_highlight"
+        const val TAG_BATCH_STEP_LIST = "agynt_action_guard_batch_steps"
     }
 }
 

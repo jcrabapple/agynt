@@ -16,12 +16,15 @@ import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.SemanticNodeLocator
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.accessibility.UiRecipe
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxRecord
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.data.UiRecipeStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ReminderScheduler
@@ -43,6 +46,7 @@ class AndroidPhoneToolBackend(
         throw IllegalStateException("Agynt UI is not ready to send remote follow-ups.")
     },
     private val webResearchEngine: WebResearchEngine = WebResearchEngine(),
+    private val uiRecipeStore: UiRecipeStore? = null,
 ) : PhoneToolBackend {
     constructor(
         context: Context,
@@ -376,6 +380,25 @@ class AndroidPhoneToolBackend(
         context.startActivity(launchIntent)
         return "Launched $packageName."
     }
+
+    override fun listUiRecipes(): List<UiRecipe> = uiRecipeStore?.listRecipes().orEmpty()
+
+    override fun getUiRecipe(idOrName: String): UiRecipe? = uiRecipeStore?.findRecipeByIdOrName(idOrName)
+
+    override fun getActiveWindowPackage(): String? = AgyntAccessibilityService.instance?.getActiveWindowPackage()
+
+    override fun selfPackageName(): String = context.packageName
+
+    override fun screenDescribeSemanticNode(
+        locator: SemanticNodeLocator,
+        requireEditable: Boolean,
+    ): UiNodeSummary? = AgyntAccessibilityService.instance?.describeNodeByLocator(locator, requireEditable)
+
+    override fun screenTapSemanticNode(locator: SemanticNodeLocator): String =
+        requireAccessibilityService().tapNodeByLocator(locator)
+
+    override fun screenTypeSemanticNode(locator: SemanticNodeLocator, text: String): String =
+        requireAccessibilityService().typeIntoNodeByLocator(locator, text)
 
     private fun requireAccessibilityService(): AgyntAccessibilityService =
         AgyntAccessibilityService.instance

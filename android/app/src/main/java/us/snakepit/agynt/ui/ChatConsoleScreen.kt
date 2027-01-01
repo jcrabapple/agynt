@@ -4639,9 +4639,11 @@ private fun ActionGuardGateCard(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = stringResource(
-                if (guard.isSensitive) R.string.permission_sensitive_header else R.string.permission_phone_action_header,
-            ),
+            text = when {
+                guard.isSensitive -> stringResource(R.string.permission_sensitive_header)
+                guard.isBatchApproval -> "Batch approval · one-time only"
+                else -> stringResource(R.string.permission_phone_action_header)
+            },
             style = MaterialTheme.typography.labelLarge,
             color = accent,
         )
@@ -4654,17 +4656,65 @@ private fun ActionGuardGateCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 120.dp)
+                .heightIn(max = if (guard.isBatchApproval) 200.dp else 120.dp)
                 .verticalScroll(rememberScrollState())
                 .clip(AgyntShapes.compactRow)
                 .background(colors.stratumWell)
                 .padding(10.dp),
         ) {
-            Text(
-                text = if (showRaw) guard.rawArgsJson else guard.summary,
-                style = if (showRaw) AgyntTextStyles.monoCode else MaterialTheme.typography.bodyMedium,
-                color = colors.inkSecondary,
-            )
+            if (showRaw) {
+                Text(
+                    text = guard.rawArgsJson,
+                    style = AgyntTextStyles.monoCode,
+                    color = colors.inkSecondary,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = guard.summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    if (guard.isBatchApproval && guard.batchSteps.isNotEmpty()) {
+                        guard.batchSteps.forEach { step ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(if (step.isSensitive) colors.signalCrimsonDim else colors.stratumBase)
+                                    .border(
+                                        1.dp,
+                                        if (step.isSensitive) colors.signalCrimson else colors.hairline,
+                                        AgyntShapes.compactRow,
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = step.stepNumber.toString().padStart(2, '0'),
+                                    style = AgyntTextStyles.monoCode,
+                                    color = if (step.isSensitive) colors.signalCrimson else colors.inkMuted,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = step.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkPrimary,
+                                    )
+                                    if (step.isSensitive) {
+                                        Text(
+                                            text = "Auto-pause: ${step.sensitivityReason ?: "sensitive control"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.signalCrimson,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         TextButton(
             onClick = { showRaw = !showRaw },
@@ -4684,7 +4734,7 @@ private fun ActionGuardGateCard(
             ) {
                 Text(stringResource(R.string.permission_deny), color = colors.signalCrimson)
             }
-            if (!guard.isSensitive) {
+            if (guard.allowAlways && !guard.isSensitive) {
                 OutlinedButton(
                     onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
                     modifier = Modifier.heightIn(min = 48.dp),
@@ -4702,7 +4752,13 @@ private fun ActionGuardGateCard(
                     contentColor = colors.inkInverse,
                 ),
             ) {
-                Text(stringResource(R.string.permission_allow_once))
+                Text(
+                    if (guard.isBatchApproval) {
+                        "Approve batch"
+                    } else {
+                        stringResource(R.string.permission_allow_once)
+                    },
+                )
             }
         }
     }

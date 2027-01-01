@@ -14,6 +14,7 @@ data class UiNodeSummary(
     val scrollable: Boolean,
     val password: Boolean,
     val bounds: String,
+    val viewIdResourceName: String = "",
 )
 
 enum class ScrollDirection {
