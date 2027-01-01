@@ -436,4 +436,105 @@ class WebResearchEngineTest {
         assertEquals("Web Fetch", WebCitationExtractor.formatWebToolTitle("web_fetch"))
         assertEquals("Read file", WebCitationExtractor.formatWebToolTitle("Read file"))
     }
+
+    @Test
+    fun extractReadableHtmlHandles120CharThresholdAndFallbackBoundary() {
+        // 1. Preferred content >= 120 chars (exact 120-char boundary) returns preferred and excludes chrome blocks
+        val mainBody120 = "A".repeat(120)
+        val exact120Html = """
+            <html>
+            <body>
+              <header>${"Header chrome ".repeat(40)}</header>
+              <nav>Nav links here</nav>
+              <main><p>$mainBody120</p></main>
+              <footer>Footer chrome</footer>
+            </body>
+            </html>
+        """.trimIndent()
+        val (_, exact120Text) = WebResearchEngine.extractReadableHtml(exact120Html)
+        assertEquals(mainBody120, exact120Text)
+        assertFalse(exact120Text.contains("Header chrome"))
+
+        // 1b. Title whitespace normalization and entity decoding
+        val titledHtml = """
+            <html>
+            <head><title>  Threshold   &amp;  Test  </title></head>
+            <body><main><p>$mainBody120</p></main></body>
+            </html>
+        """.trimIndent()
+        val (aboveTitle, aboveText) = WebResearchEngine.extractReadableHtml(titledHtml)
+        assertEquals("Threshold & Test", aboveTitle)
+        assertTrue(aboveText.contains(mainBody120))
+
+        // 2. Content living inside chrome (<header>, <nav>, <footer>, <aside>, <form>) triggers fallback
+        val chromeOnlyHtml = """
+            <html>
+            <body>
+              <header>Primary Header Announcement</header>
+              <nav>Navigation Menu Content</nav>
+              <aside>Sidebar Details</aside>
+              <form>Form Instructions</form>
+              <footer>Footer Legal Notice</footer>
+            </body>
+            </html>
+        """.trimIndent()
+        val (_, chromeOnlyText) = WebResearchEngine.extractReadableHtml(chromeOnlyHtml)
+        assertTrue(chromeOnlyText.contains("Primary Header Announcement"))
+        assertTrue(chromeOnlyText.contains("Navigation Menu Content"))
+        assertTrue(chromeOnlyText.contains("Sidebar Details"))
+        assertTrue(chromeOnlyText.contains("Form Instructions"))
+        assertTrue(chromeOnlyText.contains("Footer Legal Notice"))
+
+        // 3. Below 120 chars, cleanedPreferred.length * 4 >= cleanedFallback.length keeps preferred
+        // preferred = 20 chars ("P".repeat(20)), fallback = 20 + 1 (\n) + 59 = 80 chars -> 20 * 4 == 80 -> preferred wins
+        val preferredExact = "P".repeat(20)
+        val chromeExact = "C".repeat(59)
+        val boundaryKeepPreferredHtml = """
+            <html><body><header>$chromeExact</header><main>$preferredExact</main></body></html>
+        """.trimIndent()
+        val (_, boundaryPreferredText) = WebResearchEngine.extractReadableHtml(boundaryKeepPreferredHtml)
+        assertEquals(preferredExact, boundaryPreferredText)
+
+        // 4. Below 120 chars, cleanedPreferred.length * 4 < cleanedFallback.length uses fallback
+        // preferred = 20 chars, fallback = 20 + 1 (\n) + 60 = 81 chars -> 20 * 4 (80) < 81 -> fallback wins
+        val chromeExceed = "C".repeat(60)
+        val boundaryUseFallbackHtml = """
+            <html><body><header>$chromeExceed</header><main>$preferredExact</main></body></html>
+        """.trimIndent()
+        val (_, boundaryFallbackText) = WebResearchEngine.extractReadableHtml(boundaryUseFallbackHtml)
+        assertTrue(boundaryFallbackText.contains(chromeExceed))
+        assertTrue(boundaryFallbackText.contains(preferredExact))
+    }
+
+    @Test
+    fun normalizeWhitespaceCollapsesHorizontalSpaceAndExcessNewlines() {
+        val raw = "  hello\t\t\u00A0world  \r\n\r\n\r\n  second   line\rthird\tline  \n\n\n\nfourth  "
+        val expected = "hello world\n\nsecond line\nthird line\n\nfourth"
+        assertEquals(expected, WebResearchEngine.normalizeWhitespace(raw))
+        assertEquals("", WebResearchEngine.normalizeWhitespace("   \t\u00A0\r\n  "))
+    }
+
+    @Test
+    fun decodeHtmlEntitiesHandlesNamedNumericInvalidAndSinglePassCases() {
+        // Fast path without '&'
+        assertEquals("plain text without entities", WebResearchEngine.decodeHtmlEntities("plain text without entities"))
+
+        // All 14 named / common entities
+        val namedInput =
+            "a&nbsp;b &amp; &lt;tag&gt; &quot;hi&quot; &#39;s&apos; &mdash; &ndash; &hellip; &lsquo;a&rsquo; &ldquo;b&rdquo;"
+        val namedExpected =
+            "a b & <tag> \"hi\" 's' — – … ‘a’ “b”"
+        assertEquals(namedExpected, WebResearchEngine.decodeHtmlEntities(namedInput))
+
+        // Decimal, hex (lowercase and uppercase X), leading zeros, and supplementary code point
+        assertEquals("A B C 😀", WebResearchEngine.decodeHtmlEntities("&#65; &#x42; &#X0043; &#x1F600;"))
+
+        // Double-encoded entities decode once (single-pass standard HTML behavior)
+        assertEquals("&lt;script&gt;", WebResearchEngine.decodeHtmlEntities("&amp;lt;script&amp;gt;"))
+
+        // Unknown entities, invalid numeric code points, overflow, empty, and stray ampersands remain verbatim
+        val edgeInput = "&unknown; &#; &#x; &#12a; &#x12g; &#x110000; &#99999999999999999999; a & b &&amp; &unterminated"
+        val edgeExpected = "&unknown; &#; &#x; &#12a; &#x12g; &#x110000; &#99999999999999999999; a & b && &unterminated"
+        assertEquals(edgeExpected, WebResearchEngine.decodeHtmlEntities(edgeInput))
+    }
 }

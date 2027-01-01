@@ -462,7 +462,10 @@ class WebResearchEngine(
             "(?i)</?(p|div|section|article|main|h[1-6]|li|ul|ol|tr|table|blockquote|pre|hr|br)\\b[^>]*>",
         )
         private val TAG_REGEX = Regex("(?s)<[^>]+>")
-        private val NUMERIC_ENTITY_REGEX = Regex("&#(x[0-9a-fA-F]+|\\d+);")
+        private val HORIZONTAL_WHITESPACE_REGEX = Regex("[ \\t\\u00A0]+")
+        private val EXCESS_NEWLINES_REGEX = Regex("\n{3,}")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private const val MAX_ENTITY_SCAN_LEN = 32
 
         private val DDG_LINK_REGEX = Regex(
             """(?is)<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""",
@@ -608,7 +611,7 @@ class WebResearchEngine(
         fun extractReadableHtml(html: String): Pair<String, String> {
             val title = TITLE_REGEX.find(html)?.groupValues?.get(1)
                 ?.let { stripTagsAndDecode(it) }
-                ?.replace(Regex("\\s+"), " ")
+                ?.replace(WHITESPACE_REGEX, " ")
                 ?.trim()
                 .orEmpty()
 
@@ -616,8 +619,11 @@ class WebResearchEngine(
             val withoutChrome = CHROME_BLOCK_REGEX.replace(noCommentsOrScripts, "\n")
 
             val cleanedPreferred = htmlFragmentToText(withoutChrome)
+            if (cleanedPreferred.length >= 120) {
+                return title to cleanedPreferred
+            }
             val cleanedFallback = htmlFragmentToText(noCommentsOrScripts)
-            val bestText = if (cleanedPreferred.length >= 120 || cleanedPreferred.length * 4 >= cleanedFallback.length) {
+            val bestText = if (cleanedPreferred.length * 4 >= cleanedFallback.length) {
                 cleanedPreferred
             } else {
                 cleanedFallback
@@ -639,44 +645,115 @@ class WebResearchEngine(
             text.replace("\r\n", "\n")
                 .replace('\r', '\n')
                 .lines()
-                .map { it.replace(Regex("[ \\t\\u00A0]+"), " ").trim() }
+                .map { it.replace(HORIZONTAL_WHITESPACE_REGEX, " ").trim() }
                 .joinToString("\n")
-                .replace(Regex("\n{3,}"), "\n\n")
+                .replace(EXCESS_NEWLINES_REGEX, "\n\n")
                 .trim()
 
         fun decodeHtmlEntities(input: String): String {
             if (!input.contains('&')) return input
-            var out = input
-                .replace("&nbsp;", " ")
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&apos;", "'")
-                .replace("&mdash;", "—")
-                .replace("&ndash;", "–")
-                .replace("&hellip;", "…")
-                .replace("&lsquo;", "‘")
-                .replace("&rsquo;", "’")
-                .replace("&ldquo;", "“")
-                .replace("&rdquo;", "”")
-            out = NUMERIC_ENTITY_REGEX.replace(out) { m ->
-                val raw = m.groupValues[1]
-                val codePoint = runCatching {
-                    if (raw.startsWith("x", ignoreCase = true)) {
-                        raw.substring(1).toInt(16)
-                    } else {
-                        raw.toInt(10)
-                    }
-                }.getOrNull()
-                if (codePoint != null && Character.isValidCodePoint(codePoint)) {
-                    String(Character.toChars(codePoint))
-                } else {
-                    m.value
+            val len = input.length
+            val out = StringBuilder(len)
+            var i = 0
+            while (i < len) {
+                val amp = input.indexOf('&', i)
+                if (amp < 0) {
+                    out.append(input, i, len)
+                    break
                 }
+                if (amp > i) {
+                    out.append(input, i, amp)
+                }
+                val start = amp + 1
+                val semi = findEntityEnd(input, start, len)
+                if (semi > start) {
+                    val named = decodeNamedEntity(input, start, semi)
+                    if (named != null) {
+                        out.append(named)
+                        i = semi + 1
+                        continue
+                    }
+                    val codePoint = decodeNumericEntity(input, start, semi)
+                    if (codePoint >= 0) {
+                        out.appendCodePoint(codePoint)
+                        i = semi + 1
+                        continue
+                    }
+                }
+                out.append('&')
+                i = start
             }
-            return out
+            return out.toString()
+        }
+
+        private fun findEntityEnd(input: String, start: Int, len: Int): Int {
+            val limit = minOf(len, start + MAX_ENTITY_SCAN_LEN)
+            var j = start
+            while (j < limit) {
+                val c = input[j]
+                if (c == ';') return j
+                val validChar = (c in '0'..'9') ||
+                    (c in 'a'..'z') ||
+                    (c in 'A'..'Z') ||
+                    (c == '#' && j == start)
+                if (!validChar) return -1
+                j++
+            }
+            return -1
+        }
+
+        private fun decodeNamedEntity(input: String, start: Int, end: Int): String? {
+            return when (end - start) {
+                2 -> when {
+                    input.regionMatches(start, "lt", 0, 2) -> "<"
+                    input.regionMatches(start, "gt", 0, 2) -> ">"
+                    else -> null
+                }
+                3 -> if (input.regionMatches(start, "amp", 0, 3)) "&" else null
+                4 -> when {
+                    input.regionMatches(start, "nbsp", 0, 4) -> " "
+                    input.regionMatches(start, "quot", 0, 4) -> "\""
+                    input.regionMatches(start, "apos", 0, 4) -> "'"
+                    else -> null
+                }
+                5 -> when {
+                    input.regionMatches(start, "mdash", 0, 5) -> "—"
+                    input.regionMatches(start, "ndash", 0, 5) -> "–"
+                    input.regionMatches(start, "lsquo", 0, 5) -> "‘"
+                    input.regionMatches(start, "rsquo", 0, 5) -> "’"
+                    input.regionMatches(start, "ldquo", 0, 5) -> "“"
+                    input.regionMatches(start, "rdquo", 0, 5) -> "”"
+                    else -> null
+                }
+                6 -> if (input.regionMatches(start, "hellip", 0, 6)) "…" else null
+                else -> null
+            }
+        }
+
+        private fun decodeNumericEntity(input: String, start: Int, end: Int): Int {
+            if (start >= end || input[start] != '#') return -1
+            var pos = start + 1
+            if (pos >= end) return -1
+            val isHex = input[pos] == 'x' || input[pos] == 'X'
+            if (isHex) {
+                pos++
+                if (pos >= end) return -1
+            }
+            val radix = if (isHex) 16 else 10
+            var codePoint = 0
+            while (pos < end) {
+                val c = input[pos]
+                val digit = when {
+                    c in '0'..'9' -> c - '0'
+                    isHex && c in 'a'..'f' -> c - 'a' + 10
+                    isHex && c in 'A'..'F' -> c - 'A' + 10
+                    else -> return -1
+                }
+                codePoint = codePoint * radix + digit
+                if (codePoint > Character.MAX_CODE_POINT) return -1
+                pos++
+            }
+            return if (Character.isValidCodePoint(codePoint)) codePoint else -1
         }
 
         internal fun parseDuckDuckGoHtml(html: String, maxResults: Int): List<WebSearchResultItem> {
