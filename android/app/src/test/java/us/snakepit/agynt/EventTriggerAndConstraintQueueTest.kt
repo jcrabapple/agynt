@@ -382,7 +382,8 @@ class EventTriggerAndConstraintQueueTest {
         assertEquals(reminder.reminderId, event?.reminderId)
         assertTrue(app.reminderStore.getReminder(reminder.reminderId)!!.fired)
 
-        // Verify AgyntNotifications.buildReminderNotification attaches reminder extras & conversationId
+        // Verify AgyntNotifications.buildReminderNotification routes through the non-exported trampoline
+        // with only reminderId / conversationId and no raw prompt text extras.
         val fallbackNotif = AgyntNotifications.buildReminderNotification(
             context = app,
             title = "Pay Invoice",
@@ -391,9 +392,10 @@ class EventTriggerAndConstraintQueueTest {
             conversationId = null,
         )
         val fallbackIntent = Shadows.shadowOf(fallbackNotif.contentIntent).savedIntent
+        assertEquals(ReminderNotificationTrampolineActivity::class.java.name, fallbackIntent.component?.className)
         assertEquals("rem_invoice", fallbackIntent.getStringExtra(MainActivity.EXTRA_REMINDER_ID))
-        assertEquals("Pay Invoice", fallbackIntent.getStringExtra(MainActivity.EXTRA_REMINDER_TITLE))
-        assertEquals("Check Q4 invoice PDF", fallbackIntent.getStringExtra(MainActivity.EXTRA_REMINDER_NOTES))
+        assertNull(fallbackIntent.getStringExtra(MainActivity.EXTRA_REMINDER_TITLE))
+        assertNull(fallbackIntent.getStringExtra(MainActivity.EXTRA_REMINDER_NOTES))
         assertNull(fallbackIntent.getStringExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID))
 
         val linkedNotif = AgyntNotifications.buildReminderNotification(
@@ -404,8 +406,11 @@ class EventTriggerAndConstraintQueueTest {
             conversationId = "rconv_123",
         )
         val linkedIntent = Shadows.shadowOf(linkedNotif.contentIntent).savedIntent
+        assertEquals(ReminderNotificationTrampolineActivity::class.java.name, linkedIntent.component?.className)
         assertEquals("rconv_123", linkedIntent.getStringExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID))
         assertEquals(reminder.reminderId, linkedIntent.getStringExtra(MainActivity.EXTRA_REMINDER_ID))
+        assertNull(linkedIntent.getStringExtra(MainActivity.EXTRA_REMINDER_TITLE))
+        assertNull(linkedIntent.getStringExtra(MainActivity.EXTRA_REMINDER_NOTES))
     }
 
     @Test

@@ -400,12 +400,32 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        // Always strip spoofed/legacy raw reminder extras from external callers.
+        intent.removeExtra(EXTRA_REMINDER_ID)
+        intent.removeExtra(EXTRA_REMINDER_TITLE)
+        intent.removeExtra(EXTRA_REMINDER_NOTES)
         if (intent.hasExtra(EXTRA_SHARE_ROUTE_TOKEN)) {
             val routedToken = intent.getStringExtra(EXTRA_SHARE_ROUTE_TOKEN)
             intent.removeExtra(EXTRA_SHARE_ROUTE_TOKEN)
             val routed = RoutedShareHandoffStore.consume(routedToken)
             if (routed != null && routed.prompt.isNotBlank()) {
                 pendingRoutedShare = routed
+            }
+            return
+        }
+        if (intent.hasExtra(EXTRA_REMINDER_HANDOFF_TOKEN)) {
+            val reminderToken = intent.getStringExtra(EXTRA_REMINDER_HANDOFF_TOKEN)
+            intent.removeExtra(EXTRA_REMINDER_HANDOFF_TOKEN)
+            val handoff = ReminderHandoffStore.consume(reminderToken)
+            if (handoff != null) {
+                if (!handoff.conversationId.isNullOrBlank()) {
+                    pendingOpenConversationId = handoff.conversationId
+                    pendingReminderTitle = null
+                    pendingReminderNotes = null
+                } else if (!handoff.title.isNullOrBlank()) {
+                    pendingReminderTitle = handoff.title
+                    pendingReminderNotes = handoff.notes.orEmpty()
+                }
             }
             return
         }
@@ -417,13 +437,6 @@ class MainActivity : ComponentActivity() {
         intent.getStringExtra(EXTRA_OPEN_CONVERSATION_ID)?.takeIf { it.isNotBlank() }?.let {
             pendingOpenConversationId = it
             intent.removeExtra(EXTRA_OPEN_CONVERSATION_ID)
-        }
-        intent.getStringExtra(EXTRA_REMINDER_TITLE)?.takeIf { it.isNotBlank() }?.let {
-            pendingReminderTitle = it
-            pendingReminderNotes = intent.getStringExtra(EXTRA_REMINDER_NOTES).orEmpty()
-            intent.removeExtra(EXTRA_REMINDER_ID)
-            intent.removeExtra(EXTRA_REMINDER_TITLE)
-            intent.removeExtra(EXTRA_REMINDER_NOTES)
         }
         if (intent.hasExtra(EXTRA_ISOLATE_VOICE_SESSION)) {
             pendingVoiceIsolated = intent.getBooleanExtra(EXTRA_ISOLATE_VOICE_SESSION, false)
@@ -440,6 +453,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_ISOLATE_VOICE_SESSION = "us.snakepit.agynt.extra.ISOLATE_VOICE_SESSION"
         const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
         internal const val EXTRA_SHARE_ROUTE_TOKEN = "us.snakepit.agynt.extra.SHARE_ROUTE_TOKEN"
+        internal const val EXTRA_REMINDER_HANDOFF_TOKEN = "us.snakepit.agynt.extra.REMINDER_HANDOFF_TOKEN"
         const val EXTRA_REMINDER_ID = "us.snakepit.agynt.extra.REMINDER_ID"
         const val EXTRA_REMINDER_TITLE = "us.snakepit.agynt.extra.REMINDER_TITLE"
         const val EXTRA_REMINDER_NOTES = "us.snakepit.agynt.extra.REMINDER_NOTES"
@@ -492,6 +506,17 @@ class MainActivity : ComponentActivity() {
                 putExtra(EXTRA_SHARE_ROUTE_TOKEN, token)
             }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+
+        internal fun createReminderHandoffIntent(
+            context: android.content.Context,
+            handoff: PendingReminderHandoff?,
+        ): Intent = Intent(context, MainActivity::class.java).apply {
+            if (handoff != null && (!handoff.conversationId.isNullOrBlank() || !handoff.title.isNullOrBlank())) {
+                val token = ReminderHandoffStore.register(handoff)
+                putExtra(EXTRA_REMINDER_HANDOFF_TOKEN, token)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
     }
 }

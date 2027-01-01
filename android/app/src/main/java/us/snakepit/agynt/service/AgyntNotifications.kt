@@ -14,6 +14,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.R
+import us.snakepit.agynt.ReminderNotificationTrampolineActivity
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.runtime.SecretRedactor
@@ -152,19 +153,13 @@ object AgyntNotifications {
         notificationId: Int? = null,
     ): Notification {
         ensureChannels(context)
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        val launchIntent = Intent(context, ReminderNotificationTrampolineActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (!conversationId.isNullOrBlank()) {
                 putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
             }
             if (!reminderId.isNullOrBlank()) {
                 putExtra(MainActivity.EXTRA_REMINDER_ID, reminderId)
-            }
-            if (title.isNotBlank()) {
-                putExtra(MainActivity.EXTRA_REMINDER_TITLE, title)
-            }
-            if (notes.isNotBlank()) {
-                putExtra(MainActivity.EXTRA_REMINDER_NOTES, notes)
             }
         }
         val reqCode = when {

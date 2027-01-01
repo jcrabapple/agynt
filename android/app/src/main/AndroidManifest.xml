@@ -55,6 +55,13 @@
         </activity>
 
         <activity
+            android:name=".ReminderNotificationTrampolineActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@style/Theme.Agynt.Translucent" />
+
+        <activity
             android:name=".ShareOverlayActivity"
             android:excludeFromRecents="true"
             android:exported="true"
