@@ -101,6 +101,7 @@ import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
@@ -173,6 +174,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -875,6 +877,22 @@ internal fun ChatConsoleScreenContent(
     var programmaticScrollActive by remember { mutableStateOf(false) }
     var pinnedErrorBanner by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     var transientInfoBanner by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var transientInfoBannerPaused by rememberSaveable(conversationId) { mutableStateOf(false) }
+    var transientInfoBannerToken by rememberSaveable(conversationId) { mutableIntStateOf(0) }
+    val transientInfoBaseTimeoutMs = rememberAccessibleTimeoutMillis(
+        baseDurationMillis = CHAT_INFO_BANNER_BASE_TIMEOUT_MS,
+        containsIcons = true,
+        containsText = true,
+        containsControls = true,
+        isPaused = false,
+    )
+    val transientInfoEffectiveTimeoutMs = rememberAccessibleTimeoutMillis(
+        baseDurationMillis = CHAT_INFO_BANNER_BASE_TIMEOUT_MS,
+        containsIcons = true,
+        containsText = true,
+        containsControls = true,
+        isPaused = transientInfoBannerPaused,
+    )
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -1057,15 +1075,20 @@ internal fun ChatConsoleScreenContent(
             }
             ChatStatusSeverity.TRANSIENT_INFO -> {
                 transientInfoBanner = msg
+                transientInfoBannerPaused = false
+                transientInfoBannerToken++
                 onClearStatusMessage()
             }
         }
     }
 
-    LaunchedEffect(transientInfoBanner) {
+    val infoBannerAutoDismissDelay = LocalAccessibleAutoDismissDelay.current
+    LaunchedEffect(transientInfoBanner, transientInfoBannerToken, transientInfoEffectiveTimeoutMs) {
         if (!transientInfoBanner.isNullOrBlank()) {
-            delay(3_500L)
-            transientInfoBanner = null
+            awaitAccessibleAutoDismiss(transientInfoEffectiveTimeoutMs, delayFn = infoBannerAutoDismissDelay) {
+                transientInfoBanner = null
+                transientInfoBannerPaused = false
+            }
         }
     }
     val copyToClipboard: (String) -> Unit = { text ->
@@ -2060,7 +2083,16 @@ internal fun ChatConsoleScreenContent(
                                 ChatStatusBanner(
                                     message = infoMsg,
                                     isError = false,
-                                    onDismiss = { transientInfoBanner = null },
+                                    isAutoDismissPaused = transientInfoBannerPaused,
+                                    onToggleAutoDismissPaused = if (transientInfoBaseTimeoutMs != null || transientInfoBannerPaused) {
+                                        { transientInfoBannerPaused = !transientInfoBannerPaused }
+                                    } else {
+                                        null
+                                    },
+                                    onDismiss = {
+                                        transientInfoBanner = null
+                                        transientInfoBannerPaused = false
+                                    },
                                 )
                             }
                             ChatDockPanel.SUGGESTED_MEMORY -> SuggestedMemoryReviewCard(
@@ -5562,9 +5594,11 @@ private fun ChatRecoveryCard(
 }
 
 @Composable
-private fun ChatStatusBanner(
+internal fun ChatStatusBanner(
     message: String,
     isError: Boolean = false,
+    isAutoDismissPaused: Boolean = false,
+    onToggleAutoDismissPaused: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
@@ -5572,6 +5606,7 @@ private fun ChatStatusBanner(
     val borderColor = if (isError) colors.signalCrimson.copy(alpha = 0.5f) else colors.signalSky.copy(alpha = 0.35f)
     val accentColor = if (isError) colors.signalCrimson else colors.signalSky
     val errorPrefix = stringResource(R.string.error_banner_prefix)
+    val pausedStateDesc = stringResource(R.string.action_auto_dismiss_paused)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -5579,20 +5614,20 @@ private fun ChatStatusBanner(
             .background(containerColor)
             .border(1.dp, borderColor, AgyntShapes.compactRow)
             .semantics {
-                if (isError) {
-                    liveRegion = LiveRegionMode.Polite
-                }
+                liveRegion = LiveRegionMode.Polite
             }
             .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (isError) {
             Icon(
                 imageVector = Icons.Rounded.ErrorOutline,
                 contentDescription = null,
                 tint = accentColor,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .size(18.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {
@@ -5608,6 +5643,39 @@ private fun ChatStatusBanner(
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkPrimary,
             )
+        }
+        if (onToggleAutoDismissPaused != null) {
+            IconButton(
+                onClick = onToggleAutoDismissPaused,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics {
+                        if (isAutoDismissPaused) {
+                            stateDescription = pausedStateDesc
+                        }
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isAutoDismissPaused) accentColor.copy(alpha = 0.18f) else Color.Transparent,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isAutoDismissPaused) Icons.Rounded.PushPin else Icons.Rounded.Pause,
+                        contentDescription = if (isAutoDismissPaused) {
+                            stringResource(R.string.action_resume_auto_dismiss)
+                        } else {
+                            stringResource(R.string.action_keep_open)
+                        },
+                        tint = if (isAutoDismissPaused) accentColor else colors.inkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
         IconButton(
             onClick = onDismiss,
