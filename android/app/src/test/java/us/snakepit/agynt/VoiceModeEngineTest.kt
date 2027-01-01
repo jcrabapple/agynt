@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.os.Bundle
 import android.os.Looper
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -29,6 +30,7 @@ import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.voice.AndroidVoiceEngine
 import us.snakepit.agynt.voice.VoiceAudioFocusController
 import us.snakepit.agynt.voice.VoiceAudioFocusMode
+import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
@@ -560,5 +562,150 @@ class VoiceModeEngineTest {
             runBlocking { agyntApp.mcpInitJob.join() }
             agyntApp.mcpServer.stop()
         }
+    }
+
+    @Test
+    fun ttsInitFailureWithPendingSpeechSurfacesErrorAndRecoversFromProcessing() {
+        val fakeFocus = FakeAudioFocusController()
+        val voiceErrors = mutableListOf<String>()
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+            onVoiceError = { voiceErrors += it },
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { false }
+
+        engine.startVoiceMode(allowPlaybackOnly = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        engine.setWorkingHint("Thinking...")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(VoiceModePhase.PROCESSING, engine.state.value.phase)
+
+        // Queue speech while TTS is not yet ready
+        engine.speak("Morning briefing summary.")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val ttsField = AndroidVoiceEngine::class.java.getDeclaredField("tts")
+        ttsField.isAccessible = true
+        val createdTts = ttsField.get(engine) as TextToSpeech?
+
+        engine.handleTtsInitResult(createdTts, TextToSpeech.ERROR)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(VoiceErrorMapper.TTS_INIT_FAILED_MESSAGE, engine.state.value.errorMessage)
+        assertEquals(listOf(VoiceErrorMapper.TTS_INIT_FAILED_MESSAGE), voiceErrors)
+        assertEquals(VoiceModePhase.LISTENING, engine.state.value.phase)
+        assertFalse(fakeFocus.isHeld)
+
+        engine.release()
+    }
+
+    @Test
+    fun speakAndSpeakStandaloneSurfaceErrorsOnNonSuccessTtsResult() {
+        val fakeFocus = FakeAudioFocusController()
+        val voiceErrors = mutableListOf<String>()
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+            onVoiceError = { voiceErrors += it },
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { false }
+        engine.ttsSpeakDelegate = { _, _ -> TextToSpeech.ERROR }
+
+        // Playback-only speak() failure surfaces error and abandons focus
+        engine.startVoiceMode(allowPlaybackOnly = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        engine.speak("Briefing 1 of 1: Build succeeded.")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE, engine.state.value.errorMessage)
+        assertEquals(listOf(VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE), voiceErrors)
+        assertEquals(VoiceModePhase.LISTENING, engine.state.value.phase)
+        assertFalse(fakeFocus.isHeld)
+
+        // Standalone speakStandalone() failure surfaces error, clears speakingMessageId, and abandons focus
+        voiceErrors.clear()
+        engine.speakStandalone("msg_42", "Standalone message text.")
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE, engine.state.value.errorMessage)
+        assertEquals(listOf(VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE), voiceErrors)
+        assertNull(engine.state.value.speakingMessageId)
+        assertFalse(fakeFocus.isHeld)
+
+        engine.release()
+    }
+
+    @Test
+    fun onResultsSkipsSttRestartDuringProcessingAndAfterPostUtteranceMute() {
+        val fakeFocus = FakeAudioFocusController()
+        var createdRecognizers = 0
+        var lastRecognizer: SpeechRecognizer? = null
+        var utteranceAction: (AndroidVoiceEngine, String) -> Unit = { _, _ -> }
+        lateinit var engine: AndroidVoiceEngine
+        engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = { text -> utteranceAction(engine, text) },
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { true }
+        engine.speechRecognizerFactory = { ctx ->
+            createdRecognizers += 1
+            SpeechRecognizer.createSpeechRecognizer(ctx).also { lastRecognizer = it }
+        }
+
+        engine.startVoiceMode()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, createdRecognizers)
+
+        // 1. Utterance keeps phase in PROCESSING -> must NOT schedule STT restart
+        utteranceAction = { _, _ -> /* normal prompt: stays in PROCESSING waiting for agent/TTS */ }
+        val results1 = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("check my builds"))
+        }
+        shadowOf(lastRecognizer!!).triggerOnResults(results1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+
+        assertEquals(VoiceModePhase.PROCESSING, engine.state.value.phase)
+        assertEquals(1, createdRecognizers)
+
+        // 2. Resume listening and verify post-utterance mute blocks restart even if phase leaves PROCESSING
+        engine.resumeListening()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, createdRecognizers)
+
+        utteranceAction = { eng, _ ->
+            eng.toggleMicMuted()
+            eng.resumeListening()
+        }
+        val results2 = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("mute now"))
+        }
+        shadowOf(lastRecognizer).triggerOnResults(results2)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+
+        assertTrue(engine.state.value.micMuted)
+        assertEquals(2, createdRecognizers)
+
+        // 3. Unmute and verify synchronous local command calling resumeListening() restarts STT once cleanly
+        engine.toggleMicMuted()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(3, createdRecognizers)
+
+        utteranceAction = { eng, _ ->
+            eng.resumeListening()
+        }
+        val results3 = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("local command"))
+        }
+        shadowOf(lastRecognizer).triggerOnResults(results3)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+
+        assertEquals(VoiceModePhase.LISTENING, engine.state.value.phase)
+        assertEquals(4, createdRecognizers)
+
+        engine.release()
     }
 }
