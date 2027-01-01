@@ -18,6 +18,7 @@ import us.snakepit.agynt.ReminderNotificationTrampolineActivity
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.runtime.SecretRedactor
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class InlineActionGuardPrompt(
     val requestId: String,
@@ -33,6 +34,7 @@ data class InlineAcpPermissionPrompt(
     val toolTitle: String,
     val commandPreview: String,
     val isRemoteHandoff: Boolean = false,
+    val isRedacted: Boolean = false,
 )
 
 object AgyntNotifications {
@@ -100,12 +102,28 @@ object AgyntNotifications {
         .setContentText(contentText)
         .build()
 
+    private val channelsRegistered = AtomicBoolean(false)
+
+    @Volatile
+    internal var onCreateChannelForTesting: ((String) -> Unit)? = null
+
+    @Volatile
+    internal var onCancelForTesting: ((Int) -> Unit)? = null
+
+    internal fun resetChannelsForTesting() {
+        channelsRegistered.set(false)
+    }
+
     private fun formatAcpApprovalExpandedText(
         toolTitle: String,
         commandPreview: String,
+        isRedacted: Boolean = false,
     ): Pair<String, String> {
-        val safeTitle = SecretRedactor.redact(toolTitle).trim().ifBlank { "Tool permission requested" }
-        val safePreview = SecretRedactor.redact(commandPreview).trim()
+        val safeTitle = (if (isRedacted) toolTitle else SecretRedactor.redact(toolTitle))
+            .trim()
+            .ifBlank { "Tool permission requested" }
+        val safePreview = (if (isRedacted) commandPreview else SecretRedactor.redact(commandPreview))
+            .trim()
         val expanded = if (safePreview.isNotBlank() && safePreview != safeTitle) {
             "$safeTitle\n$safePreview"
         } else {
@@ -116,7 +134,9 @@ object AgyntNotifications {
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (channelsRegistered.get()) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (!channelsRegistered.compareAndSet(false, true)) return
         val activeChannel = NotificationChannel(
             CHANNEL_ACTIVE,
             "Active Assistant Session",
@@ -139,9 +159,17 @@ object AgyntNotifications {
         ).apply {
             description = "Reminders and notifications posted by Agynt."
         }
-        nm.createNotificationChannel(activeChannel)
-        nm.createNotificationChannel(attentionChannel)
-        nm.createNotificationChannel(remindersChannel)
+        try {
+            nm.createNotificationChannel(activeChannel)
+            onCreateChannelForTesting?.invoke(activeChannel.id)
+            nm.createNotificationChannel(attentionChannel)
+            onCreateChannelForTesting?.invoke(attentionChannel.id)
+            nm.createNotificationChannel(remindersChannel)
+            onCreateChannelForTesting?.invoke(remindersChannel.id)
+        } catch (t: Throwable) {
+            channelsRegistered.set(false)
+            throw t
+        }
     }
 
     fun buildReminderNotification(
@@ -376,6 +404,7 @@ object AgyntNotifications {
         val (safeToolTitle, expandedText) = formatAcpApprovalExpandedText(
             toolTitle = prompt.toolTitle,
             commandPreview = prompt.commandPreview,
+            isRedacted = prompt.isRedacted,
         )
         return NotificationCompat.Builder(context, CHANNEL_ATTENTION)
             .setSmallIcon(R.drawable.ic_splash)
@@ -468,6 +497,7 @@ object AgyntNotifications {
             formatAcpApprovalExpandedText(
                 toolTitle = inlineAcpPermission.toolTitle,
                 commandPreview = inlineAcpPermission.commandPreview,
+                isRedacted = inlineAcpPermission.isRedacted,
             )
         } else {
             null
@@ -617,6 +647,9 @@ object AgyntNotifications {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
         return try {
             nm.notify(id, notification)
+            if (id == NOTIF_ID_ONGOING) {
+                AgyntSessionService.markOngoingNotificationActive(true)
+            }
             true
         } catch (_: SecurityException) {
             // Permission revoked concurrently.
@@ -627,5 +660,9 @@ object AgyntNotifications {
     fun cancel(context: Context, id: Int) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         nm.cancel(id)
+        if (id == NOTIF_ID_ONGOING) {
+            AgyntSessionService.markOngoingNotificationActive(false)
+        }
+        onCancelForTesting?.invoke(id)
     }
 }

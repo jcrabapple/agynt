@@ -90,7 +90,11 @@ object SecretRedactor {
         Regex("""([A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET)=)[^\s]+""") to "$1[REDACTED]",
     )
 
+    @Volatile
+    internal var onRedactForTesting: ((String) -> Unit)? = null
+
     fun redact(text: String): String {
+        onRedactForTesting?.invoke(text)
         var result = text
         for ((regex, replacement) in patterns) {
             result = regex.replace(result, replacement)
