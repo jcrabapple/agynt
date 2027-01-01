@@ -208,7 +208,6 @@ private data class SessionAndUiNotificationInputs(
     val session: SessionNotificationSnapshot,
     val guard: PendingActionGuard?,
     val inForeground: Boolean,
-    val overlayShowing: Boolean,
     val runningCloudConversationId: String?,
 )
 
@@ -218,7 +217,6 @@ private data class OngoingNotificationKey(
     val pendingPermission: PendingPermission?,
     val guard: PendingActionGuard?,
     val inForeground: Boolean,
-    val overlayShowing: Boolean,
     val runningCloudConversationId: String?,
     val activeConversationId: String?,
     val cloudSessionTitle: String?,
@@ -1418,7 +1416,7 @@ class AgyntViewModel internal constructor(
                 guardState to voiceSt
             }
                 .collect { (guardState, voiceSt) ->
-                    val (st, guard, inForeground, overlayShowing, runningCloudId) = guardState
+                    val (st, guard, inForeground, _, runningCloudId) = guardState
                     val activeId = _activeConversationId.value
                     val queueItems = syncVoiceSupervisionQueue(
                         activeId = activeId,
@@ -1430,7 +1428,7 @@ class AgyntViewModel internal constructor(
                     val foregroundBusy = guard != null || st.status == "awaiting_approval" || st.status == "streaming" || st.status == "connecting"
                     val cloudBackgroundBusy = runningCloudId != null
                     val busy = foregroundBusy || cloudBackgroundBusy
-                    val hasInlineFallback = (guard != null && !inForeground && !overlayShowing) ||
+                    val hasInlineFallback = (guard != null && !inForeground) ||
                         (guard == null && st.pendingPermission != null && !inForeground)
 
                     if (voiceSt.isActive) {
@@ -1536,14 +1534,12 @@ class AgyntViewModel internal constructor(
                 sessionNotificationFlow,
                 pendingActionGuard,
                 foregroundTracker.isInForeground,
-                us.snakepit.agynt.accessibility.AgyntAccessibilityService.isOverlayShowing,
                 _runningCloudConversationId,
-            ) { session, guard, inForeground, overlayShowing, runningCloudId ->
+            ) { session, guard, inForeground, runningCloudId ->
                 SessionAndUiNotificationInputs(
                     session = session,
                     guard = guard,
                     inForeground = inForeground,
-                    overlayShowing = overlayShowing,
                     runningCloudConversationId = runningCloudId,
                 )
             }
@@ -1563,7 +1559,6 @@ class AgyntViewModel internal constructor(
                     pendingPermission = inputs.session.pendingPermission,
                     guard = inputs.guard,
                     inForeground = inputs.inForeground,
-                    overlayShowing = inputs.overlayShowing,
                     runningCloudConversationId = inputs.runningCloudConversationId,
                     activeConversationId = activeId,
                     cloudSessionTitle = cloudSessionTitle,
@@ -1587,7 +1582,7 @@ class AgyntViewModel internal constructor(
                         key.sessionStatus == "connecting"
                     val cloudBackgroundBusy = key.runningCloudConversationId != null
                     val busy = foregroundBusy || cloudBackgroundBusy
-                    val inlineFallback = if (key.guard != null && !key.inForeground && !key.overlayShowing) {
+                    val inlineFallback = if (key.guard != null && !key.inForeground) {
                         us.snakepit.agynt.service.InlineActionGuardPrompt(
                             requestId = key.guard.requestId,
                             headline = key.guard.headline,

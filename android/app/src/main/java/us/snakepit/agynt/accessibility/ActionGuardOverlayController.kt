@@ -9,18 +9,24 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.view.AccessibilityDelegateCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.theme.AgyntColors
@@ -30,7 +36,11 @@ import kotlin.math.min
 
 /**
  * Renders the floating Action Guard approval card and optional target-node highlight ring
- * inside non-focus-stealing [WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY] windows.
+ * inside [WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY] windows.
+ *
+ * The card window is focusable with [WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL] so hardware
+ * keyboards, Switch Access, and TalkBack can operate the approval controls while outside touches
+ * pass through; the highlight ring remains non-focusable and non-touchable.
  *
  * Requires no SYSTEM_ALERT_WINDOW permission because [AgyntAccessibilityService] holds the
  * accessibility overlay privilege once enabled by the user.
@@ -89,6 +99,7 @@ internal class ActionGuardOverlayController(
             cardRootView = cardView
             activeRequestId = guard.requestId
             activeThemePreset = themePreset
+            requestInitialFocus(cardView)
         }
         return attached
     }
@@ -160,7 +171,28 @@ internal class ActionGuardOverlayController(
             onResolve(guard.requestId, decision)
         }
 
-        val outerContainer = FrameLayout(context).apply {
+        val focusStrokeArgb = colors.inkPrimary.toArgb()
+        val labelText = when {
+            guard.isSensitive -> "Sensitive action · one-time approval only"
+            guard.isBatchApproval -> "Batch approval · one-time only"
+            else -> "Phone action approval"
+        }
+
+        val outerContainer = object : FrameLayout(context) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        return true
+                    }
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                        dispatchDecision(ActionGuardDecision.DENY)
+                        return true
+                    }
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
             tag = TAG_OVERLAY_ROOT
             setPadding(dp(16), dp(8), dp(16), dp(24))
             clipToPadding = false
@@ -177,15 +209,13 @@ internal class ActionGuardOverlayController(
                 setColor(colors.stratumBase.toArgb())
                 setStroke(dp(1.5f), accentArgb)
             }
+            ViewCompat.setAccessibilityPaneTitle(this, "$labelText: ${guard.headline}")
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         }
 
         val labelView = TextView(context).apply {
             tag = TAG_LABEL
-            text = when {
-                guard.isSensitive -> "Sensitive action · one-time approval only"
-                guard.isBatchApproval -> "Batch approval · one-time only"
-                else -> "Phone action approval"
-            }
+            text = labelText
             setTextColor(accentArgb)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -352,10 +382,13 @@ internal class ActionGuardOverlayController(
             minHeight = dp(48)
             setPadding(dp(4), dp(8), dp(12), dp(8))
             isClickable = true
-            isFocusable = false
+            isFocusable = true
+            isFocusableInTouchMode = false
+            applyButtonAccessibilityRole(this)
             background = createPillRipple(
                 fillColor = android.graphics.Color.TRANSPARENT,
                 strokeColor = null,
+                focusStrokeColor = focusStrokeArgb,
                 rippleColor = colors.stratumRaised.toArgb(),
             )
             layoutParams = LinearLayout.LayoutParams(
@@ -396,6 +429,7 @@ internal class ActionGuardOverlayController(
             textColor = crimsonArgb,
             fillColor = colors.stratumWell.toArgb(),
             strokeColor = crimsonArgb,
+            focusStrokeColor = focusStrokeArgb,
             rippleColor = colors.signalCrimsonDim.toArgb(),
             horizontalPaddingDp = 20,
         ) {
@@ -415,6 +449,7 @@ internal class ActionGuardOverlayController(
             textColor = colors.inkPrimary.toArgb(),
             fillColor = colors.stratumWell.toArgb(),
             strokeColor = colors.hairlineStrong.toArgb(),
+            focusStrokeColor = focusStrokeArgb,
             rippleColor = colors.stratumRaised.toArgb(),
             horizontalPaddingDp = 16,
         ) {
@@ -438,6 +473,7 @@ internal class ActionGuardOverlayController(
             textColor = colors.inkInverse.toArgb(),
             fillColor = accentArgb,
             strokeColor = null,
+            focusStrokeColor = focusStrokeArgb,
             rippleColor = Color.White.copy(alpha = 0.22f).toArgb(),
             horizontalPaddingDp = 20,
         ) {
@@ -472,6 +508,7 @@ internal class ActionGuardOverlayController(
         textColor: Int,
         fillColor: Int,
         strokeColor: Int?,
+        focusStrokeColor: Int,
         rippleColor: Int,
         horizontalPaddingDp: Int,
         onClick: () -> Unit,
@@ -486,27 +523,68 @@ internal class ActionGuardOverlayController(
         minHeight = dp(52)
         setPadding(dp(horizontalPaddingDp), dp(12), dp(horizontalPaddingDp), dp(12))
         isClickable = true
-        isFocusable = false
+        isFocusable = true
+        isFocusableInTouchMode = false
+        applyButtonAccessibilityRole(this)
         background = createPillRipple(
             fillColor = fillColor,
             strokeColor = strokeColor,
+            focusStrokeColor = focusStrokeColor,
             rippleColor = rippleColor,
         )
         setOnClickListener { onClick() }
     }
 
+    private fun applyButtonAccessibilityRole(view: View) {
+        ViewCompat.setAccessibilityDelegate(
+            view,
+            object : AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfoCompat,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
+                }
+            },
+        )
+    }
+
+    private fun requestInitialFocus(cardRoot: View) {
+        val target = listOf(TAG_DENY_BTN, TAG_ALWAYS_BTN, TAG_ALLOW_ONCE_BTN)
+            .firstNotNullOfOrNull { tag ->
+                cardRoot.findViewWithTag<View>(tag)?.takeIf {
+                    it.visibility == View.VISIBLE && it.isFocusable
+                }
+            } ?: return
+        if (!target.requestFocus()) {
+            cardRoot.post { target.requestFocus() }
+        }
+    }
+
     private fun createPillRipple(
         fillColor: Int,
         strokeColor: Int?,
+        focusStrokeColor: Int,
         rippleColor: Int,
     ): RippleDrawable {
-        val content = GradientDrawable().apply {
+        val focusedDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpFloat(999)
+            setColor(fillColor)
+            setStroke(dp(2.5f), focusStrokeColor)
+        }
+        val normalDrawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dpFloat(999)
             setColor(fillColor)
             if (strokeColor != null) {
                 setStroke(dp(1.5f), strokeColor)
             }
+        }
+        val content = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focusedDrawable)
+            addState(intArrayOf(), normalDrawable)
         }
         val mask = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -521,7 +599,7 @@ internal class ActionGuardOverlayController(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
