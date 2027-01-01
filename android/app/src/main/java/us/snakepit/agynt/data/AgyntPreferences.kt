@@ -94,8 +94,10 @@ interface BackupPreferences {
 interface VoicePreferences {
     val voiceSpeed: StateFlow<Float>
     val voiceId: StateFlow<String?>
+    val voiceScreenOffCockpitEnabled: StateFlow<Boolean>
     fun setVoiceSpeed(speed: Float)
     fun setVoiceId(id: String?)
+    fun setVoiceScreenOffCockpitEnabled(enabled: Boolean)
 }
 
 interface WebSearchPreferences {
@@ -171,6 +173,11 @@ class AgyntPreferences internal constructor(
 
     private val _voiceId = MutableStateFlow(prefs.getString(KEY_VOICE_ID, null))
     override val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
+
+    private val _voiceScreenOffCockpitEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, true),
+    )
+    override val voiceScreenOffCockpitEnabled: StateFlow<Boolean> = _voiceScreenOffCockpitEnabled.asStateFlow()
 
     private val _hasCompletedPersonalization = MutableStateFlow(
         prefs.getBoolean(KEY_PERSONALIZATION_COMPLETED, false),
@@ -352,6 +359,11 @@ class AgyntPreferences internal constructor(
     override fun setVoiceId(id: String?) {
         prefs.edit().putString(KEY_VOICE_ID, id).apply()
         _voiceId.value = id
+    }
+
+    override fun setVoiceScreenOffCockpitEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, enabled).apply()
+        _voiceScreenOffCockpitEnabled.value = enabled
     }
 
     override var hasPromptedNotifications: Boolean
@@ -545,6 +557,7 @@ class AgyntPreferences internal constructor(
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
+        private const val KEY_VOICE_SCREEN_OFF_COCKPIT = "voice_screen_off_cockpit"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"
         private const val KEY_WEBDAV_REMOTE_PATH = "webdav_remote_path"
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"

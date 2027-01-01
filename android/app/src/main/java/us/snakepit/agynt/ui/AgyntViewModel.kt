@@ -1,8 +1,11 @@
 package us.snakepit.agynt.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -131,17 +134,24 @@ import us.snakepit.agynt.ui.controllers.RoutineAndPushCoordinator
 import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 import us.snakepit.agynt.ui.controllers.ScopedUiNotice
 import us.snakepit.agynt.voice.AndroidVoiceEngine
+import us.snakepit.agynt.voice.VoiceActiveSessionItem
+import us.snakepit.agynt.voice.VoiceApprovalQueueItem
+import us.snakepit.agynt.voice.VoiceApprovalSource
 import us.snakepit.agynt.voice.VoiceBriefingItem
 import us.snakepit.agynt.voice.VoiceBriefingQueue
+import us.snakepit.agynt.voice.VoiceCockpitMediaAction
+import us.snakepit.agynt.voice.VoiceCockpitResolvedMediaAction
 import us.snakepit.agynt.voice.VoiceCommandParser
 import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
+import us.snakepit.agynt.voice.VoiceMediaButtonMapper
 import us.snakepit.agynt.voice.VoiceModePhase
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 import us.snakepit.agynt.voice.VoiceRecoveryMode
 import us.snakepit.agynt.voice.VoiceSessionScope
 import us.snakepit.agynt.voice.VoiceSpeechFormatter
+import us.snakepit.agynt.voice.VoiceSupervisionQueue
 import us.snakepit.agynt.voice.VoiceTurnAction
 import us.snakepit.agynt.voice.VoiceTurnCoordinator
 import us.snakepit.agynt.widget.AgyntWidgets
@@ -271,7 +281,10 @@ class AgyntViewModel internal constructor(
     private var localStateObserverJob: Job? = null
 
     private val remoteSessionPool = RemoteSessionPool(maxHandles = RemoteSessionPool.DEFAULT_MAX_HANDLES)
+    private val voiceSupervisionQueue = VoiceSupervisionQueue()
+    private val _voiceSupervisionRevision = MutableStateFlow(0L)
     private var lastSpokenMessageId: String? = null
+    private var lastSpokenApprovalKey: String? = null
     private var wasStreamingForVoice: Boolean = false
     private var wasTurnActiveForQuota: Boolean = false
     private var dictationBaseDraft: String = ""
@@ -335,6 +348,7 @@ class AgyntViewModel internal constructor(
         context = app,
         initialSpeed = preferences.voiceSpeed.value,
         initialVoiceId = preferences.voiceId.value,
+        initialScreenOffCockpitEnabled = preferences.voiceScreenOffCockpitEnabled.value,
         onDictationPartial = { partial -> handleDictationPartial(partial) },
         onDictationFinal = { finalText -> handleDictationFinal(finalText) },
         onVoiceModeUtterance = { utterance -> handleVoiceUtterance(utterance) },
@@ -345,6 +359,10 @@ class AgyntViewModel internal constructor(
         },
         onSpeedChanged = { speed -> preferences.setVoiceSpeed(speed) },
         onVoiceSelected = { id -> preferences.setVoiceId(id) },
+        onScreenOffCockpitChanged = { enabled ->
+            preferences.setVoiceScreenOffCockpitEnabled(enabled)
+            _voiceSupervisionRevision.update { it + 1L }
+        },
     )
     val voiceState: StateFlow<VoiceModeUiState> = voiceEngine.state
 
@@ -855,6 +873,15 @@ class AgyntViewModel internal constructor(
         }
         app.onStopActiveSession = {
             cancelTurn()
+            if (voiceEngine.state.value.isActive) {
+                stopVoiceMode()
+            }
+        }
+        app.onVoiceCockpitMediaAction = { action ->
+            handleVoiceCockpitMediaAction(action)
+        }
+        app.onVoiceCockpitTimeout = {
+            stopVoiceMode()
         }
         app.onResolveAcpPermission = { conversationId, requestId, decision, isRemoteHandoff ->
             resolveAcpPermissionFromNotification(
@@ -996,7 +1023,7 @@ class AgyntViewModel internal constructor(
         }
         observeLocalController(localController)
         viewModelScope.launch {
-            combine(
+            val baseFlow = combine(
                 _sessionState,
                 pendingActionGuard,
                 foregroundTracker.isInForeground,
@@ -1011,10 +1038,24 @@ class AgyntViewModel internal constructor(
                     runningCloudConversationId = runningCloudId,
                 )
             }
-                .collect { (st, guard, inForeground, overlayShowing, runningCloudId) ->
+            combine(
+                baseFlow,
+                _voiceSupervisionRevision,
+                voiceEngine.state,
+            ) { guardState, _, voiceSt ->
+                guardState to voiceSt
+            }
+                .collect { (guardState, voiceSt) ->
+                    val (st, guard, inForeground, overlayShowing, runningCloudId) = guardState
                     val activeId = _activeConversationId.value
-                    val needsApproval = guard != null || st.status == "awaiting_approval"
-                    val foregroundBusy = needsApproval || st.status == "streaming" || st.status == "connecting"
+                    val queueItems = syncVoiceSupervisionQueue(
+                        activeId = activeId,
+                        sessionState = st,
+                        guard = guard,
+                    )
+                    val activeQueuedApproval = queueItems.firstOrNull()
+                    val needsApproval = guard != null || st.status == "awaiting_approval" || activeQueuedApproval != null
+                    val foregroundBusy = guard != null || st.status == "awaiting_approval" || st.status == "streaming" || st.status == "connecting"
                     val cloudBackgroundBusy = runningCloudId != null
                     val busy = foregroundBusy || cloudBackgroundBusy
                     val inlineFallback = if (guard != null && !inForeground && !overlayShowing) {
@@ -1041,9 +1082,11 @@ class AgyntViewModel internal constructor(
                         null
                     }
 
-                    val voiceSt = voiceEngine.state.value
                     if (voiceSt.isActive) {
                         val lastAssistant = st.items.lastOrNull { it is TimelineItem.AssistantMessage } as? TimelineItem.AssistantMessage
+                        val activeApprovalPrompt = activeQueuedApproval?.let {
+                            VoiceSupervisionQueue.formatSpokenApprovalPrompt(it)
+                        }
                         when (
                             val action = VoiceTurnCoordinator.resolve(
                                 status = st.status,
@@ -1053,8 +1096,19 @@ class AgyntViewModel internal constructor(
                                 lastAssistantId = lastAssistant?.id,
                                 lastAssistantText = lastAssistant?.text,
                                 lastSpokenMessageId = lastSpokenMessageId,
+                                activeApprovalKey = activeQueuedApproval?.key,
+                                activeApprovalPrompt = activeApprovalPrompt,
+                                lastSpokenApprovalKey = lastSpokenApprovalKey,
                             )
                         ) {
+                            is VoiceTurnAction.SpeakApproval -> {
+                                lastSpokenApprovalKey = action.approvalKey
+                                voiceEngine.setWorkingHint(action.hint)
+                                voiceEngine.speak(action.spokenPrompt)
+                                if (activeQueuedApproval != null && activeQueuedApproval.requiresOnScreenConfirmation) {
+                                    postOnScreenConfirmationNotification(activeQueuedApproval)
+                                }
+                            }
                             is VoiceTurnAction.KeepWorking -> {
                                 wasStreamingForVoice = true
                                 voiceEngine.setWorkingHint(action.hint)
@@ -1072,19 +1126,26 @@ class AgyntViewModel internal constructor(
                         }
                     } else {
                         wasStreamingForVoice = false
+                        lastSpokenApprovalKey = null
                     }
 
-                    app.isSessionActive = busy
-                    if (busy && preferences.keepaliveEnabled.value) {
+                    val voiceCockpitActive = voiceSt.isActive && voiceSt.screenOffCockpitEnabled
+                    app.isSessionActive = busy || voiceCockpitActive
+                    if (voiceCockpitActive || (busy && preferences.keepaliveEnabled.value)) {
                         idleReaper.markBusy()
-                        val notifTitle = if (!foregroundBusy && cloudBackgroundBusy) {
-                            remoteSessionPool.get(runningCloudId)?.controller?.state?.value?.title
-                                ?.takeIf { it.isNotBlank() } ?: "Cloud Agent"
-                        } else {
-                            st.title.ifBlank { "Agynt" }
+                        val notifTitle = when {
+                            voiceCockpitActive -> voiceSt.sessionScopeLabel.ifBlank { "Agynt Voice Cockpit" }
+                            !foregroundBusy && cloudBackgroundBusy -> {
+                                remoteSessionPool.get(runningCloudId)?.controller?.state?.value?.title
+                                    ?.takeIf { it.isNotBlank() } ?: "Cloud Agent"
+                            }
+                            else -> st.title.ifBlank { "Agynt" }
                         }
                         val notifSubtitle = when {
+                            activeQueuedApproval != null -> "Waiting for approval · ${activeQueuedApproval.sessionLabel}"
                             needsApproval -> "Waiting for your approval"
+                            voiceCockpitActive && voiceSt.micMuted -> "Voice Cockpit · Microphone muted"
+                            voiceCockpitActive -> "Voice Cockpit · Listening (${voiceSt.audioRouteLabel})"
                             !foregroundBusy && cloudBackgroundBusy -> "Working in Cloud..."
                             else -> "Working..."
                         }
@@ -1097,6 +1158,9 @@ class AgyntViewModel internal constructor(
                             inlineGuard = inlineFallback,
                             inlineAcpPermission = inlineAcpFallback,
                             conversationId = notifConvId,
+                            voiceCockpitActive = voiceCockpitActive,
+                            voiceMicMuted = voiceSt.micMuted,
+                            voiceScopeLabel = voiceSt.sessionScopeLabel,
                         )
                     } else if (inlineFallback != null || inlineAcpFallback != null) {
                         idleReaper.markBusy()
@@ -2451,6 +2515,7 @@ class AgyntViewModel internal constructor(
                 ?: _activeConversationId.value
             updateParentHandoffCard(parentId, targetConversationId, cardTransform)
         }
+        _voiceSupervisionRevision.update { it + 1L }
     }
 
     private fun resolveAcpPermissionFromNotification(
@@ -2672,6 +2737,7 @@ class AgyntViewModel internal constructor(
         status: String,
         state: SessionUiState,
     ) {
+        _voiceSupervisionRevision.update { it + 1L }
         viewModelScope.launch(ioDispatcher) {
             val childRecord = conversationStore.getConversation(childConversationId)
             val parentConvId = childRecord?.parentConversationId ?: return@launch
@@ -5259,7 +5325,9 @@ class AgyntViewModel internal constructor(
 
     fun stopVoiceMode() {
         wasStreamingForVoice = false
+        lastSpokenApprovalKey = null
         voiceEngine.stopVoiceMode()
+        _voiceSupervisionRevision.update { it + 1L }
     }
 
     fun startDictation() {
@@ -5275,10 +5343,20 @@ class AgyntViewModel internal constructor(
         keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, _activeAttachments.value)
     }
 
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     fun onAppBackgrounded() {
-        wasStreamingForVoice = false
-        val wasDictating = voiceEngine.state.value.isDictating
-        voiceEngine.onAppBackgrounded()
+        val voiceSt = voiceEngine.state.value
+        val wasDictating = voiceSt.isDictating
+        val preserveVoiceCockpit = voiceSt.isActive &&
+            voiceSt.screenOffCockpitEnabled &&
+            hasRecordAudioPermission() &&
+            AgyntSessionService.isVoiceCockpitRunning
+        if (!preserveVoiceCockpit) {
+            wasStreamingForVoice = false
+        }
+        voiceEngine.onAppBackgrounded(preserveVoiceCockpit = preserveVoiceCockpit)
         if (wasDictating) {
             val activeId = _activeConversationId.value ?: return
             keystrokeCoordinator.saveDraftNow(activeId, _activeDraft.value, _activeAttachments.value)
@@ -5322,12 +5400,355 @@ class AgyntViewModel internal constructor(
 
     fun toggleVoiceMicMuted() = voiceEngine.toggleMicMuted()
     fun toggleVoiceAgentMuted() = voiceEngine.toggleAgentMuted()
+    fun setVoiceScreenOffCockpitEnabled(enabled: Boolean) = voiceEngine.setScreenOffCockpitEnabled(enabled)
     fun cycleVoiceSpeed() = voiceEngine.cycleSpeed()
     fun setVoiceMinimized(minimized: Boolean) = voiceEngine.setMinimized(minimized)
     fun setShowVoicePicker(show: Boolean) = voiceEngine.setShowVoicePicker(show)
     fun selectVoice(voiceId: String) = voiceEngine.selectVoice(voiceId)
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeakingAndListen()
     fun retryVoiceListening() = voiceEngine.retryListening()
+    fun skipToNextVoiceApproval() {
+        val next = voiceSupervisionQueue.skipToNext()
+        voiceEngine.setApprovalQueue(voiceSupervisionQueue.snapshot())
+        if (next != null) {
+            lastSpokenApprovalKey = next.key
+            voiceEngine.speak(VoiceSupervisionQueue.formatSpokenApprovalPrompt(next))
+        } else {
+            voiceEngine.speak("No pending approvals.")
+        }
+    }
+
+    fun resolveVoiceApprovalOnScreen(item: VoiceApprovalQueueItem, allowOnce: Boolean) {
+        when (item.source) {
+            VoiceApprovalSource.FOREGROUND_ACTION_GUARD -> {
+                resolveActionGuard(
+                    item.requestId,
+                    if (allowOnce) ActionGuardDecision.ALLOW_ONCE else ActionGuardDecision.DENY,
+                )
+            }
+            VoiceApprovalSource.FOREGROUND_ACP -> {
+                resolvePermission(
+                    item.requestId,
+                    if (allowOnce) PermissionDecision.ALLOW_ONCE else PermissionDecision.DENY,
+                )
+            }
+            VoiceApprovalSource.REMOTE_HANDOFF -> {
+                resolveHandoffPermission(
+                    item.conversationId,
+                    item.requestId,
+                    if (allowOnce) PermissionDecision.ALLOW_ONCE else PermissionDecision.DENY,
+                )
+            }
+        }
+        _voiceSupervisionRevision.update { it + 1L }
+    }
+
+    fun switchVoiceSessionFocus(conversationId: String) {
+        val handle = remoteSessionPool.get(conversationId)
+        openConversation(conversationId)
+        if (handle != null) {
+            val scope = if (handle.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                VoiceSessionScope.CLOUD
+            } else {
+                VoiceSessionScope.REMOTE_SSH
+            }
+            val label = formatRemoteSessionLabel(handle)
+            voiceEngine.setSessionScope(scope, label)
+            if (voiceEngine.state.value.isActive) {
+                voiceEngine.speak("Switched focus to $label.")
+            }
+        }
+        _voiceSupervisionRevision.update { it + 1L }
+    }
+
+    internal fun handleVoiceCockpitMediaAction(action: VoiceCockpitMediaAction) {
+        val st = voiceEngine.state.value
+        if (!st.isActive) return
+        val resolved = VoiceMediaButtonMapper.resolve(
+            action = action,
+            isSpeaking = st.phase == VoiceModePhase.SPEAKING,
+            hasPendingApproval = voiceSupervisionQueue.activeItem() != null || pendingActionGuard.value != null || _sessionState.value.pendingPermission != null,
+            hasQueuedBriefing = st.briefingQueue?.isActive == true,
+        )
+        when (resolved) {
+            VoiceCockpitResolvedMediaAction.INTERRUPT_TTS -> interruptVoiceSpeaking()
+            VoiceCockpitResolvedMediaAction.TOGGLE_MIC_MUTE -> toggleVoiceMicMuted()
+            VoiceCockpitResolvedMediaAction.APPROVE_ACTIVE -> resolveActiveQueuedApprovalByVoice("allow_once")
+            VoiceCockpitResolvedMediaAction.DENY_ACTIVE -> resolveActiveQueuedApprovalByVoice("deny")
+            VoiceCockpitResolvedMediaAction.NEXT_QUEUED_EVENT -> {
+                if (st.briefingQueue?.isActive == true) {
+                    nextBriefing()
+                } else {
+                    skipToNextVoiceApproval()
+                }
+            }
+            VoiceCockpitResolvedMediaAction.END_VOICE_MODE -> stopVoiceMode()
+        }
+    }
+
+    private fun formatRemoteSessionLabel(handle: RemoteSessionHandle): String {
+        val clean = handle.targetLabel.trim().ifBlank { "Remote" }
+        return if (handle.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+            "Cloud Agent · $clean"
+        } else {
+            "Remote · $clean"
+        }
+    }
+
+    private fun syncVoiceSupervisionQueue(
+        activeId: String?,
+        sessionState: SessionUiState,
+        guard: PendingActionGuard?,
+    ): List<VoiceApprovalQueueItem> {
+        val candidates = mutableListOf<VoiceApprovalQueueItem>()
+        val foregroundLabel = voiceEngine.state.value.sessionScopeLabel.ifBlank {
+            sessionState.title.ifBlank { "Local Voice" }
+        }
+        if (guard != null) {
+            candidates += VoiceSupervisionQueue.createActionGuardItem(
+                conversationId = activeId.orEmpty(),
+                requestId = guard.requestId,
+                sessionLabel = foregroundLabel,
+                toolName = guard.toolName,
+                headline = guard.headline,
+                summary = guard.summary,
+                isSensitive = guard.isSensitive,
+            )
+        }
+        val fgPerm = sessionState.pendingPermission
+        if (fgPerm != null) {
+            candidates += VoiceSupervisionQueue.createAcpPermissionItem(
+                conversationId = activeId.orEmpty(),
+                requestId = fgPerm.requestId,
+                sessionLabel = foregroundLabel,
+                toolTitle = fgPerm.title,
+                commandPreview = fgPerm.summary,
+                isRemoteHandoff = false,
+            )
+        }
+        val remoteHandles = remoteSessionPool.snapshot()
+        val activeSessions = mutableListOf<VoiceActiveSessionItem>()
+        for (handle in remoteHandles) {
+            val handleState = handle.controller?.state?.value
+            val label = formatRemoteSessionLabel(handle)
+            val remotePerm = handleState?.pendingPermission
+            if (remotePerm != null && handle.conversationId != activeId) {
+                candidates += VoiceSupervisionQueue.createAcpPermissionItem(
+                    conversationId = handle.conversationId,
+                    requestId = remotePerm.requestId,
+                    sessionLabel = label,
+                    toolTitle = remotePerm.title,
+                    commandPreview = remotePerm.summary,
+                    isRemoteHandoff = true,
+                )
+            }
+            val changedCount = handleState?.items?.let { RemoteOutcomeExtractor.extractChangedFiles(it).size } ?: 0
+            val conciseOutcome = handleState?.items?.let { RemoteOutcomeExtractor.extractConciseOutcome(it, maxChars = 60) }
+            val statusSummary = when {
+                remotePerm != null -> "Needs approval · ${SecretRedactor.redact(remotePerm.title).take(40)}"
+                handle.isBusy -> {
+                    val base = conciseOutcome ?: "Running task"
+                    if (changedCount > 0) "$base · $changedCount file${if (changedCount == 1) "" else "s"}" else base
+                }
+                else -> conciseOutcome ?: "Idle"
+            }
+            activeSessions += VoiceActiveSessionItem(
+                conversationId = handle.conversationId,
+                label = label,
+                statusSummary = statusSummary,
+                scope = if (handle.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                    VoiceSessionScope.CLOUD
+                } else {
+                    VoiceSessionScope.REMOTE_SSH
+                },
+                isFocused = handle.conversationId == activeId,
+                isBusy = handle.isBusy || remotePerm != null,
+            )
+        }
+        val synced = voiceSupervisionQueue.sync(candidates)
+        voiceEngine.setApprovalQueue(synced)
+        voiceEngine.setActiveSessions(activeSessions)
+        return synced
+    }
+
+    private fun postOnScreenConfirmationNotification(item: VoiceApprovalQueueItem) {
+        if (item.source == VoiceApprovalSource.FOREGROUND_ACTION_GUARD) {
+            val notif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
+                context = app,
+                title = item.sessionLabel,
+                subtitle = "On-screen confirmation required",
+                needsAttention = true,
+                inlineGuard = us.snakepit.agynt.service.InlineActionGuardPrompt(
+                    requestId = item.requestId,
+                    headline = item.toolTitle,
+                    summary = item.commandPreview,
+                    isSensitive = true,
+                ),
+                conversationId = item.conversationId.takeIf { it.isNotBlank() },
+            )
+            us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+                app,
+                us.snakepit.agynt.service.AgyntNotifications.actionGuardNotificationId(item.requestId),
+                notif,
+            )
+            return
+        }
+        val notifId = us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(
+            conversationId = item.conversationId,
+            requestId = item.requestId,
+        )
+        val prompt = us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+            conversationId = item.conversationId,
+            requestId = item.requestId,
+            sessionLabel = item.sessionLabel,
+            toolTitle = item.toolTitle,
+            commandPreview = item.commandPreview,
+            isRemoteHandoff = item.isRemoteHandoff,
+        )
+        us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+            context = app,
+            id = notifId,
+            notification = us.snakepit.agynt.service.AgyntNotifications.buildAcpApprovalNotification(
+                context = app,
+                prompt = prompt,
+                notificationId = notifId,
+            ),
+        )
+    }
+
+    private fun resolveActiveQueuedApprovalByVoice(decisionKey: String) {
+        val activeItem = voiceSupervisionQueue.activeItem()
+        if (activeItem != null) {
+            val isDeny = decisionKey == "deny"
+            if (!isDeny && activeItem.isDestructive) {
+                postOnScreenConfirmationNotification(activeItem)
+                voiceEngine.speak("That command looks destructive. Please tap Allow on screen.")
+                return
+            }
+            if (!isDeny && activeItem.isMandatoryOneTime) {
+                postOnScreenConfirmationNotification(activeItem)
+                voiceEngine.speak("That sensitive action requires on-screen confirmation.")
+                return
+            }
+            when (activeItem.source) {
+                VoiceApprovalSource.FOREGROUND_ACTION_GUARD -> {
+                    val decision = when (decisionKey) {
+                        "deny" -> ActionGuardDecision.DENY
+                        "allow_rule" -> ActionGuardDecision.ALLOW_ALWAYS
+                        else -> ActionGuardDecision.ALLOW_ONCE
+                    }
+                    resolveActionGuard(activeItem.requestId, decision)
+                }
+                VoiceApprovalSource.FOREGROUND_ACP -> {
+                    val decision = when (decisionKey) {
+                        "deny" -> PermissionDecision.DENY
+                        "allow_rule" -> PermissionDecision.ALLOW_ALWAYS
+                        else -> PermissionDecision.ALLOW_ONCE
+                    }
+                    resolvePermission(activeItem.requestId, decision)
+                }
+                VoiceApprovalSource.REMOTE_HANDOFF -> {
+                    val decision = when (decisionKey) {
+                        "deny" -> PermissionDecision.DENY
+                        "allow_rule" -> PermissionDecision.ALLOW_ALWAYS
+                        else -> PermissionDecision.ALLOW_ONCE
+                    }
+                    resolveHandoffPermission(activeItem.conversationId, activeItem.requestId, decision)
+                }
+            }
+            val verb = when (decisionKey) {
+                "deny" -> "Denied"
+                "allow_rule" -> "Always allowed"
+                else -> "Allowed once"
+            }
+            voiceEngine.speak("$verb for ${activeItem.sessionLabel}.")
+            _voiceSupervisionRevision.update { it + 1L }
+            return
+        }
+        val guard = pendingActionGuard.value
+        if (guard != null) {
+            val decision = when (decisionKey) {
+                "deny" -> ActionGuardDecision.DENY
+                "allow_rule" -> ActionGuardDecision.ALLOW_ALWAYS
+                else -> ActionGuardDecision.ALLOW_ONCE
+            }
+            if (decision != ActionGuardDecision.DENY &&
+                (VoiceCommandParser.isDestructiveCommand(guard.summary) ||
+                    guard.isSensitive ||
+                    us.snakepit.agynt.mcp.ActionGuardBroker.isMandatoryOneTimeTool(guard.toolName))
+            ) {
+                voiceEngine.speak("That looks destructive or sensitive. Please tap Approve on screen.")
+            } else {
+                resolveActionGuard(guard.requestId, decision)
+            }
+            return
+        }
+        val perm = _sessionState.value.pendingPermission
+        if (perm != null) {
+            val decision = when (decisionKey) {
+                "deny" -> PermissionDecision.DENY
+                "allow_rule" -> PermissionDecision.ALLOW_ALWAYS
+                else -> PermissionDecision.ALLOW_ONCE
+            }
+            if (decision != PermissionDecision.DENY && VoiceCommandParser.isDestructiveCommand(perm.summary)) {
+                voiceEngine.speak("That command looks destructive. Please tap Allow on screen.")
+            } else {
+                resolvePermission(perm.requestId, decision)
+            }
+        }
+    }
+
+    private fun speakActiveSessionsSummary() {
+        val handles = remoteSessionPool.snapshot()
+        val activeSt = _sessionState.value
+        val parts = mutableListOf<String>()
+        val fgStatus = when {
+            activeSt.pendingPermission != null || pendingActionGuard.value != null -> "waiting for approval"
+            activeSt.status == "streaming" || activeSt.status == "connecting" -> "working"
+            else -> "idle"
+        }
+        parts += "${voiceEngine.state.value.sessionScopeLabel} is $fgStatus"
+        for (handle in handles) {
+            if (handle.conversationId == _activeConversationId.value) continue
+            val label = formatRemoteSessionLabel(handle)
+            val st = handle.controller?.state?.value
+            val statusWord = when {
+                st?.pendingPermission != null -> "waiting for approval"
+                handle.isBusy -> "running"
+                else -> "idle"
+            }
+            parts += "$label is $statusWord"
+        }
+        voiceEngine.speak(parts.joinToString(". ") + ".")
+    }
+
+    private fun handleSwitchVoiceSessionFocusByQuery(query: String) {
+        val norm = query.trim().lowercase(java.util.Locale.US)
+        if (norm.contains("local") || norm.contains("assistant")) {
+            val localConv = _conversations.value.firstOrNull {
+                it.mode == ConversationRecord.MODE_ASSISTANT_LOCAL
+            }
+            if (localConv != null) {
+                openConversation(localConv.conversationId)
+                voiceEngine.setSessionScope(VoiceSessionScope.LOCAL, "Local Voice")
+                voiceEngine.speak("Switched focus to Local Voice.")
+                return
+            }
+        }
+        val handles = remoteSessionPool.snapshot()
+        val match = handles.firstOrNull { handle ->
+            val label = formatRemoteSessionLabel(handle).lowercase(java.util.Locale.US)
+            label.contains(norm) ||
+                handle.targetLabel.lowercase(java.util.Locale.US).contains(norm) ||
+                (norm.contains("cloud") && handle.mode == ConversationRecord.MODE_PROJECT_CLOUD) ||
+                (norm.contains("ssh") && handle.mode == ConversationRecord.MODE_PROJECT_SSH)
+        }
+        if (match != null) {
+            switchVoiceSessionFocus(match.conversationId)
+        } else {
+            voiceEngine.speak("I couldn't find an active session matching $query.")
+        }
+    }
     fun onAudioPermissionDenied(
         permanentlyDenied: Boolean,
         mode: VoiceRecoveryMode = VoiceRecoveryMode.VOICE,
@@ -5342,45 +5763,21 @@ class AgyntViewModel internal constructor(
     private fun handleVoiceUtterance(utterance: String) {
         val st = _sessionState.value
         val guard = pendingActionGuard.value
-        val hasPerm = guard != null || st.pendingPermission != null
+        val hasPerm = voiceSupervisionQueue.activeItem() != null || guard != null || st.pendingPermission != null
         val isTurnActive = st.status == "streaming" || st.status == "connecting"
         val isBriefingActive = voiceEngine.state.value.briefingQueue?.isActive == true
         when (val intent = VoiceCommandParser.parseUtterance(utterance, hasPerm, isTurnActive, isBriefingActive)) {
             VoiceIntent.EndCall -> stopVoiceMode()
             VoiceIntent.StopTurn -> cancelTurn()
+            VoiceIntent.ListActiveSessions -> speakActiveSessionsSummary()
+            VoiceIntent.NextQueuedApproval -> skipToNextVoiceApproval()
+            is VoiceIntent.SwitchSessionFocus -> handleSwitchVoiceSessionFocusByQuery(intent.targetQuery)
             VoiceIntent.ReadBriefings -> playUnreadBriefings(isolateLocalSession = false)
             VoiceIntent.NextBriefing -> nextBriefing()
             VoiceIntent.SkipBriefing -> skipBriefing()
             VoiceIntent.MarkBriefingRead -> markCurrentBriefingRead()
             VoiceIntent.FollowUpBriefing -> followUpCurrentBriefing()
-            is VoiceIntent.PermissionDecision -> {
-                if (guard != null) {
-                    val decision = when (intent.decision) {
-                        "deny" -> ActionGuardDecision.DENY
-                        "allow_rule" -> ActionGuardDecision.ALLOW_ALWAYS
-                        else -> ActionGuardDecision.ALLOW_ONCE
-                    }
-                    if (decision != ActionGuardDecision.DENY && VoiceCommandParser.isDestructiveCommand(guard.summary)) {
-                        voiceEngine.speak("That looks destructive. Please tap Approve on screen.")
-                    } else {
-                        resolveActionGuard(guard.requestId, decision)
-                    }
-                } else {
-                    val perm = st.pendingPermission
-                    if (perm != null) {
-                        val decision = when (intent.decision) {
-                            "deny" -> PermissionDecision.DENY
-                            "allow_rule" -> PermissionDecision.ALLOW_ALWAYS
-                            else -> PermissionDecision.ALLOW_ONCE
-                        }
-                        if (decision != PermissionDecision.DENY && VoiceCommandParser.isDestructiveCommand(perm.summary)) {
-                            voiceEngine.speak("That command looks destructive. Please tap Allow on screen.")
-                        } else {
-                            resolvePermission(perm.requestId, decision)
-                        }
-                    }
-                }
-            }
+            is VoiceIntent.PermissionDecision -> resolveActiveQueuedApprovalByVoice(intent.decision)
             is VoiceIntent.PromptText -> sendPrompt(intent.text)
         }
     }
@@ -5505,6 +5902,8 @@ class AgyntViewModel internal constructor(
         app.onRoutineFinished = null
         app.onQuotaQueueChanged = null
         app.onStopActiveSession = null
+        app.onVoiceCockpitMediaAction = null
+        app.onVoiceCockpitTimeout = null
         app.onResolveAcpPermission = null
         app.onDispatchInlineReply = null
         app.isSessionActive = false
