@@ -19,7 +19,7 @@ class BackupSyncReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_SCHEDULED_BACKUP) return
         val app = context.applicationContext as? AgyntApp ?: return
-        if (!app.preferences.webdavAutoSyncEnabled.value || app.preferences.webdavServerUrl.value.isBlank()) {
+        if (!app.preferences.webdavAutoSyncEnabled.value || !app.preferences.hasConfiguredCloudBackupEndpoint()) {
             BackupSyncScheduler.cancel(context)
             return
         }

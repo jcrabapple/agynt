@@ -448,6 +448,8 @@ fun MindScreen(
     onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit,
     onRollbackSnapshot: (String) -> Unit,
     onDismissRestoredSshNotice: () -> Unit,
+    onSaveS3Config: (String, String, String, String, String?, String?, String?, Boolean, Int) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onTestS3Connection: (String, String, String, String, String?, String?) -> Unit = { _, _, _, _, _, _ -> },
     onSelectTheme: (AgyntThemePreset) -> Unit,
     onToggleKeepalive: (Boolean) -> Unit,
     onSelectIdleTimeout: (Int) -> Unit,
@@ -1403,6 +1405,8 @@ fun MindScreen(
                                 onRestoreFromLocalUri = onRestoreFromLocalUri,
                                 onRollbackSnapshot = onRollbackSnapshot,
                                 onDismissSshNotice = onDismissRestoredSshNotice,
+                                onSaveS3Config = onSaveS3Config,
+                                onTestS3Connection = onTestS3Connection,
                             )
                         }
                     }

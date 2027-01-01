@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldState
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -70,12 +74,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.R
+import us.snakepit.agynt.backup.CloudBackupProviderType
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
@@ -130,10 +137,16 @@ internal val DEFAULT_RESTORE_MODE: RestoreMode = RestoreMode.MERGE
 
 data class BackupUiState(
     val summary: WorkspaceBackupSummary = WorkspaceBackupSummary(),
+    val backupProvider: CloudBackupProviderType = CloudBackupProviderType.WEBDAV,
     val webdavServerUrl: String = "",
     val webdavRemotePath: String = PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
     val webdavUsername: String = "",
     val hasWebdavPassword: Boolean = false,
+    val s3EndpointUrl: String = "",
+    val s3Bucket: String = "",
+    val s3Region: String = PortablePreferences.DEFAULT_S3_REGION,
+    val s3Prefix: String = PortablePreferences.DEFAULT_S3_PREFIX,
+    val hasS3Credentials: Boolean = false,
     val hasSavedPassphrase: Boolean = false,
     val webdavAutoSyncEnabled: Boolean = false,
     val webdavSyncIntervalHours: Int = PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS,
@@ -157,35 +170,47 @@ data class BackupUiState(
 ) {
     val isWebDavConfigured: Boolean
         get() = webdavServerUrl.isNotBlank() && webdavUsername.isNotBlank() && hasWebdavPassword
+
+    val isS3Configured: Boolean
+        get() = s3EndpointUrl.isNotBlank() && s3Bucket.isNotBlank() && hasS3Credentials
+
+    val isCloudBackupConfigured: Boolean
+        get() = when (backupProvider) {
+            CloudBackupProviderType.WEBDAV -> isWebDavConfigured
+            CloudBackupProviderType.S3 -> isS3Configured
+        }
 }
 
 internal fun resolveWebDavStatusDisplay(
     state: BackupUiState,
     nowMs: Long = System.currentTimeMillis(),
-): WebDavStatusDisplay = when {
-    state.busy && !state.busyLabel.isNullOrBlank() ->
-        WebDavStatusDisplay(state.busyLabel, WebDavStatusTone.INFO)
-    !state.isWebDavConfigured ->
-        WebDavStatusDisplay("Local backups ready · WebDAV not configured", WebDavStatusTone.NEUTRAL)
-    state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING ->
-        WebDavStatusDisplay("Testing WebDAV connection...", WebDavStatusTone.INFO)
-    state.webdavConnectionStatus == WebDavConnectionStatus.FAILED ->
-        WebDavStatusDisplay(
-            "WebDAV check failed · ${state.webdavConnectionMessage ?: "Check settings"}",
-            WebDavStatusTone.ERROR,
-        )
-    state.lastSyncedAtMs > 0L ->
-        WebDavStatusDisplay(
-            "WebDAV synced · Last synced ${formatRelativeSyncAge(state.lastSyncedAtMs, nowMs)}",
-            WebDavStatusTone.POSITIVE,
-        )
-    state.webdavConnectionStatus == WebDavConnectionStatus.VERIFIED && state.webdavLastVerifiedAtMs > 0L ->
-        WebDavStatusDisplay(
-            "WebDAV verified · ${formatRelativeSyncAge(state.webdavLastVerifiedAtMs, nowMs)}",
-            WebDavStatusTone.POSITIVE,
-        )
-    else ->
-        WebDavStatusDisplay("WebDAV configured · Not yet tested", WebDavStatusTone.WARNING)
+): WebDavStatusDisplay {
+    val providerLabel = state.backupProvider.label
+    return when {
+        state.busy && !state.busyLabel.isNullOrBlank() ->
+            WebDavStatusDisplay(state.busyLabel, WebDavStatusTone.INFO)
+        !state.isCloudBackupConfigured ->
+            WebDavStatusDisplay("Local backups ready · $providerLabel not configured", WebDavStatusTone.NEUTRAL)
+        state.webdavConnectionStatus == WebDavConnectionStatus.CHECKING ->
+            WebDavStatusDisplay("Testing $providerLabel connection...", WebDavStatusTone.INFO)
+        state.webdavConnectionStatus == WebDavConnectionStatus.FAILED ->
+            WebDavStatusDisplay(
+                "$providerLabel check failed · ${state.webdavConnectionMessage ?: "Check settings"}",
+                WebDavStatusTone.ERROR,
+            )
+        state.lastSyncedAtMs > 0L ->
+            WebDavStatusDisplay(
+                "$providerLabel synced · Last synced ${formatRelativeSyncAge(state.lastSyncedAtMs, nowMs)}",
+                WebDavStatusTone.POSITIVE,
+            )
+        state.webdavConnectionStatus == WebDavConnectionStatus.VERIFIED && state.webdavLastVerifiedAtMs > 0L ->
+            WebDavStatusDisplay(
+                "$providerLabel verified · ${formatRelativeSyncAge(state.webdavLastVerifiedAtMs, nowMs)}",
+                WebDavStatusTone.POSITIVE,
+            )
+        else ->
+            WebDavStatusDisplay("$providerLabel configured · Not yet tested", WebDavStatusTone.WARNING)
+    }
 }
 
 internal fun buildRemoteRestoreConfirmationCopy(
@@ -229,6 +254,25 @@ fun BackupSyncCard(
     onRestoreFromLocalUri: (uri: Uri, passphrase: String?, mode: RestoreMode) -> Unit,
     onRollbackSnapshot: (snapshotId: String) -> Unit,
     onDismissSshNotice: () -> Unit,
+    onSaveS3Config: (
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+        backupPassphrase: String?,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onTestS3Connection: (
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+    ) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     val colors = AgyntTheme.colors
 
@@ -380,7 +424,7 @@ fun BackupSyncCard(
             )
         }
 
-        // 2. Compact Raised Row: WebDAV Server
+        // 2. Compact Raised Row: Active Cloud Backup Provider
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -395,20 +439,36 @@ fun BackupSyncCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                val providerTitle = when (state.backupProvider) {
+                    CloudBackupProviderType.WEBDAV -> "WebDAV Server"
+                    CloudBackupProviderType.S3 -> "S3-Compatible Storage"
+                }
+                val displayTarget = when (state.backupProvider) {
+                    CloudBackupProviderType.WEBDAV -> if (state.webdavServerUrl.isNotBlank()) {
+                        "${state.webdavServerUrl.trimEnd('/')}/${state.webdavRemotePath.trim('/')}/"
+                    } else {
+                        "Not configured"
+                    }
+                    CloudBackupProviderType.S3 -> if (state.s3EndpointUrl.isNotBlank() && state.s3Bucket.isNotBlank()) {
+                        val prefixSuffix = state.s3Prefix.trim('/').takeIf { it.isNotEmpty() }?.let { "/$it/" } ?: ""
+                        "${state.s3Bucket}$prefixSuffix · ${state.s3EndpointUrl.trimEnd('/')}"
+                    } else {
+                        "Not configured"
+                    }
+                }
+                val hasTarget = when (state.backupProvider) {
+                    CloudBackupProviderType.WEBDAV -> state.webdavServerUrl.isNotBlank()
+                    CloudBackupProviderType.S3 -> state.s3EndpointUrl.isNotBlank() && state.s3Bucket.isNotBlank()
+                }
                 Text(
-                    text = "WebDAV Server",
+                    text = providerTitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.inkMuted,
                 )
-                val displayUrl = if (state.webdavServerUrl.isNotBlank()) {
-                    "${state.webdavServerUrl.trimEnd('/')}/${state.webdavRemotePath.trim('/')}/"
-                } else {
-                    "Not configured"
-                }
                 Text(
-                    text = displayUrl,
+                    text = displayTarget,
                     style = AgyntTextStyles.monoMicro,
-                    color = if (state.webdavServerUrl.isNotBlank()) colors.inkPrimary else colors.inkMuted,
+                    color = if (hasTarget) colors.inkPrimary else colors.inkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -424,7 +484,7 @@ fun BackupSyncCard(
         // 3. Primary Full-Width Sky-Blue Pill Button: Back up now
         Button(
             onClick = {
-                if (!state.isWebDavConfigured) {
+                if (!state.isCloudBackupConfigured) {
                     showConfigSheet = true
                 } else if (state.hasSavedPassphrase) {
                     onBackupNow(null)
@@ -462,7 +522,7 @@ fun BackupSyncCard(
         ) {
             OutlinedButton(
                 onClick = {
-                    if (state.isWebDavConfigured) {
+                    if (state.isCloudBackupConfigured) {
                         onRefreshRemoteBackups()
                     }
                     showRestoreSheet = true
@@ -555,12 +615,14 @@ fun BackupSyncCard(
         }
     }
 
-    // ── WebDAV & Passphrase Configuration Sheet ─────────────────────────────
+    // ── Cloud Backup & Encryption Configuration Sheet ───────────────────────
     if (showConfigSheet) {
-        WebDavConfigSheet(
+        CloudBackupConfigSheet(
             state = state,
-            onTestConnection = onTestWebDavConnection,
-            onSave = onSaveWebDavConfig,
+            onTestWebDavConnection = onTestWebDavConnection,
+            onSaveWebDav = onSaveWebDavConfig,
+            onTestS3Connection = onTestS3Connection,
+            onSaveS3 = onSaveS3Config,
             onSavedAndDismiss = { showConfigSheet = false },
             onDismiss = { showConfigSheet = false },
         )
@@ -689,37 +751,101 @@ fun BackupSyncCard(
 
 private enum class ForgetCredentialAction {
     WEBDAV_PASSWORD,
+    S3_KEYS,
     BACKUP_PASSPHRASE,
     DISCONNECT_WEBDAV,
+    DISCONNECT_S3,
+}
+
+@Composable
+internal fun CloudProviderSegmentedToggle(
+    selected: CloudBackupProviderType,
+    onSelect: (CloudBackupProviderType) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CircleShape)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairlineStrong, CircleShape)
+            .padding(4.dp)
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        CloudBackupProviderType.entries.forEach { provider ->
+            val isSelected = selected == provider
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) colors.signalSky else Color.Transparent)
+                    .selectable(
+                        selected = isSelected,
+                        role = Role.Tab,
+                        onClick = { onSelect(provider) },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = provider.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isSelected) colors.inkInverse else colors.inkSecondary,
+                )
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WebDavConfigSheet(
+private fun CloudBackupConfigSheet(
     state: BackupUiState,
-    onTestConnection: (String, String, String, String?) -> Unit,
-    onSave: (String, String, String, String?, String?, Boolean, Int) -> Unit,
+    onTestWebDavConnection: (String, String, String, String?) -> Unit,
+    onSaveWebDav: (String, String, String, String?, String?, Boolean, Int) -> Unit,
+    onTestS3Connection: (String, String, String, String, String?, String?) -> Unit,
+    onSaveS3: (String, String, String, String, String?, String?, String?, Boolean, Int) -> Unit,
     onSavedAndDismiss: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    var selectedProviderName by rememberSaveable(state.backupProvider) { mutableStateOf(state.backupProvider.name) }
+    val selectedProvider = CloudBackupProviderType.entries.firstOrNull { it.name == selectedProviderName }
+        ?: CloudBackupProviderType.WEBDAV
+
+    // WebDAV fields
     var serverUrl by rememberSaveable(state.webdavServerUrl) { mutableStateOf(state.webdavServerUrl) }
     var remotePath by rememberSaveable(state.webdavRemotePath) { mutableStateOf(state.webdavRemotePath) }
     var username by rememberSaveable(state.webdavUsername) { mutableStateOf(state.webdavUsername) }
     val passwordState = remember { TextFieldState() }
-    val backupPassphraseState = remember { TextFieldState() }
     val password = passwordState.text.toString()
+
+    // S3 fields
+    var s3EndpointUrl by rememberSaveable(state.s3EndpointUrl) { mutableStateOf(state.s3EndpointUrl) }
+    var s3Bucket by rememberSaveable(state.s3Bucket) { mutableStateOf(state.s3Bucket) }
+    var s3Region by rememberSaveable(state.s3Region) { mutableStateOf(state.s3Region) }
+    var s3Prefix by rememberSaveable(state.s3Prefix) { mutableStateOf(state.s3Prefix) }
+    val s3AccessKeyState = remember { TextFieldState() }
+    val s3SecretKeyState = remember { TextFieldState() }
+    val s3AccessKey = s3AccessKeyState.text.toString()
+    val s3SecretKey = s3SecretKeyState.text.toString()
+
+    // Shared fields
+    val backupPassphraseState = remember { TextFieldState() }
     val backupPassphrase = backupPassphraseState.text.toString()
     var autoSyncEnabled by rememberSaveable(state.webdavAutoSyncEnabled) { mutableStateOf(state.webdavAutoSyncEnabled) }
     var intervalHours by rememberSaveable(state.webdavSyncIntervalHours) { mutableIntStateOf(state.webdavSyncIntervalHours) }
     var showSecrets by rememberSaveable { mutableStateOf(false) }
+    var showPassphrase by rememberSaveable { mutableStateOf(false) }
     var configError by rememberSaveable { mutableStateOf<String?>(null) }
     var savingPending by remember { mutableStateOf(false) }
     var closeAfterSave by remember { mutableStateOf(true) }
     var targetSaveSeq by remember { mutableLongStateOf(state.configSaveSequence) }
     var pendingForgetAction by rememberSaveable { mutableStateOf<ForgetCredentialAction?>(null) }
 
-    LaunchedEffect(backupPassphrase, serverUrl, username) {
+    LaunchedEffect(backupPassphrase, serverUrl, username, s3EndpointUrl, s3Bucket, selectedProvider) {
         if (configError != null) configError = null
     }
 
@@ -729,6 +855,8 @@ private fun WebDavConfigSheet(
             val err = state.configSaveError
             if (err == null) {
                 passwordState.clearText()
+                s3AccessKeyState.clearText()
+                s3SecretKeyState.clearText()
                 backupPassphraseState.clearText()
                 if (closeAfterSave) {
                     onSavedAndDismiss()
@@ -758,88 +886,194 @@ private fun WebDavConfigSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "WebDAV & Encryption Setup",
+                text = "Cloud Backup & Encryption",
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.inkPrimary,
                 modifier = Modifier.semantics { heading() },
             )
             Text(
-                text = "Credentials and saved backup passphrase are encrypted in Android KeyStore and never exported.",
+                text = "Credentials and backup passphrase are encrypted in Android KeyStore and never exported.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkSecondary,
             )
 
-            OutlinedTextField(
-                value = serverUrl,
-                onValueChange = { serverUrl = it },
-                label = { Text("WebDAV Server URL") },
-                placeholder = { Text("https://cloud.example.org/remote.php/dav/files/user") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+            CloudProviderSegmentedToggle(
+                selected = selectedProvider,
+                onSelect = { selectedProviderName = it.name },
             )
-            OutlinedTextField(
-                value = remotePath,
-                onValueChange = { remotePath = it },
-                label = { Text("Remote Folder") },
-                placeholder = { Text("agynt-backups") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = username,
-                onValueChange = { username = it },
-                label = { Text("Username") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedSecureTextField(
-                state = passwordState,
-                label = {
-                    Text(
-                        stringResource(
-                            if (state.hasWebdavPassword) R.string.backup_password_label_saved else R.string.backup_password_label,
-                        ),
+
+            if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("WebDAV Server URL") },
+                    placeholder = { Text("https://cloud.example.org/remote.php/dav/files/user") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = remotePath,
+                    onValueChange = { remotePath = it },
+                    label = { Text("Remote Folder") },
+                    placeholder = { Text("agynt-backups") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = passwordState,
+                    label = {
+                        Text(
+                            stringResource(
+                                if (state.hasWebdavPassword) R.string.backup_password_label_saved else R.string.backup_password_label,
+                            ),
+                        )
+                    },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showSecrets = !showSecrets },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                OutlinedTextField(
+                    value = s3EndpointUrl,
+                    onValueChange = { s3EndpointUrl = it },
+                    label = { Text("Endpoint URL") },
+                    placeholder = { Text("https://account.r2.cloudflarestorage.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedTextField(
+                        value = s3Bucket,
+                        onValueChange = { s3Bucket = it },
+                        label = { Text("Bucket") },
+                        placeholder = { Text("agynt-backups") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
                     )
-                },
-                textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
-                trailingIcon = {
-                    IconButton(
-                        onClick = { showSecrets = !showSecrets },
-                        modifier = Modifier.size(48.dp),
+                    OutlinedTextField(
+                        value = s3Region,
+                        onValueChange = { s3Region = it },
+                        label = { Text("Region") },
+                        placeholder = { Text("auto") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedTextField(
+                    value = s3Prefix,
+                    onValueChange = { s3Prefix = it },
+                    label = { Text("Key Prefix") },
+                    placeholder = { Text("phone-backups/") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = s3AccessKeyState,
+                    label = {
+                        Text(
+                            if (state.hasS3Credentials) {
+                                "Access Key ID (blank keeps saved)"
+                            } else {
+                                "Access Key ID"
+                            },
+                        )
+                    },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = s3SecretKeyState,
+                    label = {
+                        Text(
+                            if (state.hasS3Credentials) {
+                                "Secret Access Key (blank keeps saved)"
+                            } else {
+                                "Secret Access Key"
+                            },
+                        )
+                    },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showSecrets = !showSecrets },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle Secret Access Key visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedSecureTextField(
+                    state = backupPassphraseState,
+                    label = {
+                        Text(
+                            if (state.hasSavedPassphrase) {
+                                "Backup Passphrase (blank keeps saved)"
+                            } else {
+                                "Backup Passphrase"
+                            },
+                        )
+                    },
+                    textObfuscationMode = if (showPassphrase) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showPassphrase = !showPassphrase },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                if (showPassphrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle passphrase visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (state.hasSavedPassphrase) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 4.dp),
                     ) {
                         Icon(
-                            if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                            contentDescription = "Toggle visibility",
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = colors.signalEmerald,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Saved in KeyStore",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalEmerald,
                         )
                     }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedSecureTextField(
-                state = backupPassphraseState,
-                label = {
-                    Text(
-                        if (state.hasSavedPassphrase) {
-                            "Backup Passphrase (blank keeps saved)"
-                        } else {
-                            "Backup Passphrase (for 1-tap & scheduled backup)"
-                        },
-                    )
-                },
-                textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
-                trailingIcon = {
-                    IconButton(
-                        onClick = { showSecrets = !showSecrets },
-                        modifier = Modifier.size(48.dp),
-                    ) {
-                        Icon(
-                            if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                            contentDescription = "Toggle passphrase visibility",
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+                }
+            }
 
             AgyntToggleRow(
                 checked = autoSyncEnabled,
@@ -850,9 +1084,13 @@ private fun WebDavConfigSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Scheduled Background Sync", style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                    Text("Scheduled Auto-Sync", style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
                     Text(
-                        text = "Automatically upload an encrypted backup periodically",
+                        text = when (intervalHours) {
+                            12 -> "Every 12 hours"
+                            168 -> "Every 7 days"
+                            else -> "Every 24 hours"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.inkMuted,
                     )
@@ -903,25 +1141,49 @@ private fun WebDavConfigSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        if (serverUrl.isBlank()) {
-                            configError = "Enter a WebDAV server URL to test."
-                            return@OutlinedButton
+                        if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                            if (serverUrl.isBlank()) {
+                                configError = "Enter a WebDAV server URL to test."
+                                return@OutlinedButton
+                            }
+                            if (username.isBlank()) {
+                                configError = "Enter a WebDAV username to test."
+                                return@OutlinedButton
+                            }
+                            if (password.isBlank() && !state.hasWebdavPassword) {
+                                configError = "Enter a WebDAV password to test connection."
+                                return@OutlinedButton
+                            }
+                            configError = null
+                            onTestWebDavConnection(
+                                serverUrl.trim(),
+                                remotePath.trim(),
+                                username.trim(),
+                                password.ifBlank { null },
+                            )
+                        } else {
+                            if (s3EndpointUrl.isBlank()) {
+                                configError = "Enter an S3 endpoint URL to test."
+                                return@OutlinedButton
+                            }
+                            if (s3Bucket.isBlank()) {
+                                configError = "Enter an S3 bucket name to test."
+                                return@OutlinedButton
+                            }
+                            if ((s3AccessKey.isBlank() || s3SecretKey.isBlank()) && !state.hasS3Credentials) {
+                                configError = "Enter your S3 Access Key ID and Secret Access Key to test."
+                                return@OutlinedButton
+                            }
+                            configError = null
+                            onTestS3Connection(
+                                s3EndpointUrl.trim(),
+                                s3Bucket.trim(),
+                                s3Region.trim(),
+                                s3Prefix.trim(),
+                                s3AccessKey.ifBlank { null },
+                                s3SecretKey.ifBlank { null },
+                            )
                         }
-                        if (username.isBlank()) {
-                            configError = "Enter a WebDAV username to test."
-                            return@OutlinedButton
-                        }
-                        if (password.isBlank() && !state.hasWebdavPassword) {
-                            configError = "Enter a WebDAV password to test connection."
-                            return@OutlinedButton
-                        }
-                        configError = null
-                        onTestConnection(
-                            serverUrl.trim(),
-                            remotePath.trim(),
-                            username.trim(),
-                            password.ifBlank { null },
-                        )
                     },
                     enabled = !savingPending && !state.busy,
                     shape = AgyntShapes.pill,
@@ -941,31 +1203,61 @@ private fun WebDavConfigSheet(
                 }
                 Button(
                     onClick = {
-                        if (serverUrl.isBlank()) {
-                            configError = "Enter a WebDAV server URL."
-                            return@Button
-                        }
                         val hasPassphrase = backupPassphrase.isNotBlank() || state.hasSavedPassphrase
                         if (autoSyncEnabled && !hasPassphrase) {
                             configError = "Enter a backup passphrase to enable scheduled sync."
                             return@Button
                         }
-                        configError = null
-                        closeAfterSave = true
-                        targetSaveSeq = state.configSaveSequence
-                        savingPending = true
-                        onSave(
-                            serverUrl.trim(),
-                            remotePath.trim(),
-                            username.trim(),
-                            password.ifBlank { null },
-                            backupPassphrase.ifBlank { null },
-                            autoSyncEnabled,
-                            intervalHours,
-                        )
+                        if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                            if (serverUrl.isBlank()) {
+                                configError = "Enter a WebDAV server URL."
+                                return@Button
+                            }
+                            configError = null
+                            closeAfterSave = true
+                            targetSaveSeq = state.configSaveSequence
+                            savingPending = true
+                            onSaveWebDav(
+                                serverUrl.trim(),
+                                remotePath.trim(),
+                                username.trim(),
+                                password.ifBlank { null },
+                                backupPassphrase.ifBlank { null },
+                                autoSyncEnabled,
+                                intervalHours,
+                            )
+                        } else {
+                            if (s3EndpointUrl.isBlank()) {
+                                configError = "Enter an S3 endpoint URL."
+                                return@Button
+                            }
+                            if (s3Bucket.isBlank()) {
+                                configError = "Enter an S3 bucket name."
+                                return@Button
+                            }
+                            configError = null
+                            closeAfterSave = true
+                            targetSaveSeq = state.configSaveSequence
+                            savingPending = true
+                            onSaveS3(
+                                s3EndpointUrl.trim(),
+                                s3Bucket.trim(),
+                                s3Region.trim(),
+                                s3Prefix.trim(),
+                                s3AccessKey.ifBlank { null },
+                                s3SecretKey.ifBlank { null },
+                                backupPassphrase.ifBlank { null },
+                                autoSyncEnabled,
+                                intervalHours,
+                            )
+                        }
                     },
                     enabled = !savingPending && !state.busy,
                     shape = AgyntShapes.pill,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalSky,
+                        contentColor = colors.inkInverse,
+                    ),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
@@ -974,7 +1266,10 @@ private fun WebDavConfigSheet(
                 }
             }
 
-            if (state.hasWebdavPassword || state.hasSavedPassphrase || state.webdavServerUrl.isNotBlank()) {
+            val hasSavedAnything = state.hasSavedPassphrase ||
+                (selectedProvider == CloudBackupProviderType.WEBDAV && (state.hasWebdavPassword || state.webdavServerUrl.isNotBlank())) ||
+                (selectedProvider == CloudBackupProviderType.S3 && (state.hasS3Credentials || state.s3EndpointUrl.isNotBlank()))
+            if (hasSavedAnything) {
                 HorizontalDivider(color = colors.hairline)
                 Text(
                     text = stringResource(R.string.backup_saved_credentials_heading),
@@ -995,31 +1290,61 @@ private fun WebDavConfigSheet(
                         Text(stringResource(R.string.backup_forget_passphrase_action), color = colors.signalAmber)
                     }
                 }
-                if (state.hasWebdavPassword) {
-                    OutlinedButton(
-                        onClick = { pendingForgetAction = ForgetCredentialAction.WEBDAV_PASSWORD },
-                        enabled = !savingPending && !state.busy,
-                        shape = AgyntShapes.pill,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.backup_forget_webdav_password_action), color = colors.signalAmber)
+                if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                    if (state.hasWebdavPassword) {
+                        OutlinedButton(
+                            onClick = { pendingForgetAction = ForgetCredentialAction.WEBDAV_PASSWORD },
+                            enabled = !savingPending && !state.busy,
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.backup_forget_webdav_password_action), color = colors.signalAmber)
+                        }
                     }
-                }
-                if (state.webdavServerUrl.isNotBlank() || state.hasWebdavPassword) {
-                    TextButton(
-                        onClick = { pendingForgetAction = ForgetCredentialAction.DISCONNECT_WEBDAV },
-                        enabled = !savingPending && !state.busy,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.backup_disconnect_webdav_action), color = colors.signalCrimson)
+                    if (state.webdavServerUrl.isNotBlank() || state.hasWebdavPassword) {
+                        TextButton(
+                            onClick = { pendingForgetAction = ForgetCredentialAction.DISCONNECT_WEBDAV },
+                            enabled = !savingPending && !state.busy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.backup_disconnect_webdav_action), color = colors.signalCrimson)
+                        }
+                    }
+                } else {
+                    if (state.hasS3Credentials) {
+                        OutlinedButton(
+                            onClick = { pendingForgetAction = ForgetCredentialAction.S3_KEYS },
+                            enabled = !savingPending && !state.busy,
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.signalAmber, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.backup_forget_s3_keys_action), color = colors.signalAmber)
+                        }
+                    }
+                    if (state.s3EndpointUrl.isNotBlank() || state.hasS3Credentials) {
+                        TextButton(
+                            onClick = { pendingForgetAction = ForgetCredentialAction.DISCONNECT_S3 },
+                            enabled = !savingPending && !state.busy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = colors.signalCrimson, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.backup_disconnect_s3_action), color = colors.signalCrimson)
+                        }
                     }
                 }
             }
@@ -1039,10 +1364,20 @@ private fun WebDavConfigSheet(
                 R.string.backup_forget_webdav_password_body,
                 R.string.backup_forget_webdav_password_confirm,
             )
+            ForgetCredentialAction.S3_KEYS -> Triple(
+                R.string.backup_forget_s3_keys_title,
+                R.string.backup_forget_s3_keys_body,
+                R.string.backup_forget_s3_keys_confirm,
+            )
             ForgetCredentialAction.DISCONNECT_WEBDAV -> Triple(
                 R.string.backup_disconnect_webdav_title,
                 R.string.backup_disconnect_webdav_body,
                 R.string.backup_disconnect_webdav_confirm,
+            )
+            ForgetCredentialAction.DISCONNECT_S3 -> Triple(
+                R.string.backup_disconnect_s3_title,
+                R.string.backup_disconnect_s3_body,
+                R.string.backup_disconnect_s3_confirm,
             )
         }
         AlertDialog(
@@ -1061,23 +1396,52 @@ private fun WebDavConfigSheet(
                             ForgetCredentialAction.BACKUP_PASSPHRASE -> {
                                 autoSyncEnabled = false
                                 closeAfterSave = false
-                                onSave(
-                                    serverUrl.trim().ifBlank { state.webdavServerUrl },
-                                    remotePath.trim().ifBlank { state.webdavRemotePath },
-                                    username.trim().ifBlank { state.webdavUsername },
-                                    null,
-                                    "",
-                                    false,
-                                    intervalHours,
-                                )
+                                if (selectedProvider == CloudBackupProviderType.S3) {
+                                    onSaveS3(
+                                        s3EndpointUrl.trim().ifBlank { state.s3EndpointUrl },
+                                        s3Bucket.trim().ifBlank { state.s3Bucket },
+                                        s3Region.trim().ifBlank { state.s3Region },
+                                        s3Prefix.trim(),
+                                        null,
+                                        null,
+                                        "",
+                                        false,
+                                        intervalHours,
+                                    )
+                                } else {
+                                    onSaveWebDav(
+                                        serverUrl.trim().ifBlank { state.webdavServerUrl },
+                                        remotePath.trim().ifBlank { state.webdavRemotePath },
+                                        username.trim().ifBlank { state.webdavUsername },
+                                        null,
+                                        "",
+                                        false,
+                                        intervalHours,
+                                    )
+                                }
                             }
                             ForgetCredentialAction.WEBDAV_PASSWORD -> {
                                 autoSyncEnabled = false
                                 closeAfterSave = false
-                                onSave(
+                                onSaveWebDav(
                                     serverUrl.trim().ifBlank { state.webdavServerUrl },
                                     remotePath.trim().ifBlank { state.webdavRemotePath },
                                     username.trim().ifBlank { state.webdavUsername },
+                                    "",
+                                    null,
+                                    false,
+                                    intervalHours,
+                                )
+                            }
+                            ForgetCredentialAction.S3_KEYS -> {
+                                autoSyncEnabled = false
+                                closeAfterSave = false
+                                onSaveS3(
+                                    s3EndpointUrl.trim().ifBlank { state.s3EndpointUrl },
+                                    s3Bucket.trim().ifBlank { state.s3Bucket },
+                                    s3Region.trim().ifBlank { state.s3Region },
+                                    s3Prefix.trim(),
+                                    "",
                                     "",
                                     null,
                                     false,
@@ -1090,9 +1454,28 @@ private fun WebDavConfigSheet(
                                 username = ""
                                 autoSyncEnabled = false
                                 closeAfterSave = true
-                                onSave(
+                                onSaveWebDav(
                                     "",
                                     PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
+                                    "",
+                                    "",
+                                    null,
+                                    false,
+                                    intervalHours,
+                                )
+                            }
+                            ForgetCredentialAction.DISCONNECT_S3 -> {
+                                s3EndpointUrl = ""
+                                s3Bucket = ""
+                                s3Region = PortablePreferences.DEFAULT_S3_REGION
+                                s3Prefix = PortablePreferences.DEFAULT_S3_PREFIX
+                                autoSyncEnabled = false
+                                closeAfterSave = true
+                                onSaveS3(
+                                    "",
+                                    "",
+                                    PortablePreferences.DEFAULT_S3_REGION,
+                                    PortablePreferences.DEFAULT_S3_PREFIX,
                                     "",
                                     "",
                                     null,
@@ -1219,15 +1602,15 @@ private fun RestoreBackupSheet(
                 Text("Choose local .agyntbak or legacy .zip")
             }
 
-            // Remote WebDAV section
-            if (state.isWebDavConfigured) {
+            // Remote Cloud section (WebDAV or S3-Compatible)
+            if (state.isCloudBackupConfigured) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "WebDAV Backups",
+                        text = if (state.backupProvider == CloudBackupProviderType.S3) "S3 Backups" else "WebDAV Backups",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.inkPrimary,
                         modifier = Modifier.semantics { heading() },
@@ -1392,7 +1775,7 @@ private fun RestoreBackupSheet(
 }
 
 @Composable
-private fun PassphrasePromptDialog(
+internal fun PassphrasePromptDialog(
     title: String,
     description: String,
     confirmLabel: String,
@@ -1556,7 +1939,7 @@ private fun RollbackSnapshotDialog(
 }
 
 @Composable
-private fun RestoreSecurityReviewDialog(review: RestoreSecurityReview) {
+internal fun RestoreSecurityReviewDialog(review: RestoreSecurityReview) {
     val colors = AgyntTheme.colors
     val modeLabel = if (review.mode == RestoreMode.OVERWRITE) "Overwrite" else "Merge"
     AlertDialog(

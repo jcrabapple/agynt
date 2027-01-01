@@ -54,9 +54,16 @@ data class PortablePreferences(
     val webdavRemotePath: String = DEFAULT_WEBDAV_REMOTE_PATH,
     val webdavAutoSyncEnabled: Boolean = false,
     val webdavSyncIntervalHours: Int = DEFAULT_SYNC_INTERVAL_HOURS,
+    val backupProvider: String = CloudBackupProviderType.WEBDAV.storageKey,
+    val s3EndpointUrl: String = "",
+    val s3Bucket: String = "",
+    val s3Region: String = DEFAULT_S3_REGION,
+    val s3Prefix: String = DEFAULT_S3_PREFIX,
 ) {
     companion object {
         const val DEFAULT_WEBDAV_REMOTE_PATH = "agynt-backups"
+        const val DEFAULT_S3_REGION = "auto"
+        const val DEFAULT_S3_PREFIX = "agynt-backups"
         const val DEFAULT_SYNC_INTERVAL_HOURS = 24
     }
 }
@@ -65,6 +72,12 @@ data class PortablePreferences(
 data class WebDavCredentials(
     val username: String,
     val password: String,
+)
+
+@Serializable
+data class S3Credentials(
+    val accessKeyId: String,
+    val secretAccessKey: String,
 )
 
 enum class RestoreMode {

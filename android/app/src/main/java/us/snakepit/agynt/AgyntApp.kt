@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.backup.BackupSyncService
+import us.snakepit.agynt.backup.S3BackupClient
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.network.NetworkConnectivityMonitor
@@ -364,6 +365,8 @@ class AgyntApp : Application() {
     val workspaceBackupManager: WorkspaceBackupManager by workspaceBackupManagerDelegate
     lateinit var webDavClient: WebDavClient
         private set
+    lateinit var s3BackupClient: S3BackupClient
+        private set
     private val ntfyPushSubscriberDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         NtfyPushSubscriber(
             context = this,
@@ -504,6 +507,7 @@ class AgyntApp : Application() {
         uiRecipeStore = UiRecipeStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
+        s3BackupClient = S3BackupClient()
         remoteOrchestrationCoordinator = RemoteOrchestrationCoordinator(
             context = this,
             appScope = appScope,
@@ -550,7 +554,7 @@ class AgyntApp : Application() {
                     val prefs = preferences
                     if (prefs.pendingDeferredBackup.value &&
                         prefs.webdavAutoSyncEnabled.value &&
-                        prefs.webdavServerUrl.value.isNotBlank()
+                        prefs.hasConfiguredCloudBackupEndpoint()
                     ) {
                         BackupSyncService.start(this@AgyntApp)
                     }

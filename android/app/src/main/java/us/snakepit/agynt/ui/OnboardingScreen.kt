@@ -96,7 +96,20 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedSecureTextField
 import us.snakepit.agynt.R
+import us.snakepit.agynt.backup.CloudBackupConfig
+import us.snakepit.agynt.backup.CloudBackupProviderType
+import us.snakepit.agynt.backup.PortablePreferences
+import us.snakepit.agynt.backup.RemoteBackupEntry
+import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.PersonalizationRules
@@ -223,6 +236,11 @@ fun OnboardingScreen(
     onClearProbeState: () -> Unit,
     onApplyPersonalization: (String, AssistantTone, Boolean) -> Unit,
     onCompletePersonalization: () -> Unit,
+    backupUiState: BackupUiState = BackupUiState(),
+    onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit = { _, _, _ -> },
+    onListRemoteBackupsForConfig: (CloudBackupConfig) -> Unit = {},
+    onRestoreFromRemoteConfig: (CloudBackupConfig, RemoteBackupEntry, String, RestoreMode) -> Unit = { _, _, _, _ -> },
+    onDismissRestoredSshNotice: () -> Unit = {},
 ) {
     if (bootstrapState is BootstrapState.Ready) {
         MakeItYoursStep(
@@ -246,6 +264,11 @@ fun OnboardingScreen(
             onClearProbeState = onClearProbeState,
             onApplyPersonalization = onApplyPersonalization,
             onSkip = onCompletePersonalization,
+            backupUiState = backupUiState,
+            onRestoreFromLocalUri = onRestoreFromLocalUri,
+            onListRemoteBackupsForConfig = onListRemoteBackupsForConfig,
+            onRestoreFromRemoteConfig = onRestoreFromRemoteConfig,
+            onDismissRestoredSshNotice = onDismissRestoredSshNotice,
         )
         return
     }
@@ -834,7 +857,7 @@ fun OnboardingScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun MakeItYoursStep(
     enabledToolGroups: Set<PhoneToolGroup>,
@@ -857,6 +880,11 @@ private fun MakeItYoursStep(
     onClearProbeState: () -> Unit,
     onApplyPersonalization: (String, AssistantTone, Boolean) -> Unit,
     onSkip: () -> Unit,
+    backupUiState: BackupUiState = BackupUiState(),
+    onRestoreFromLocalUri: (Uri, String?, RestoreMode) -> Unit = { _, _, _ -> },
+    onListRemoteBackupsForConfig: (CloudBackupConfig) -> Unit = {},
+    onRestoreFromRemoteConfig: (CloudBackupConfig, RemoteBackupEntry, String, RestoreMode) -> Unit = { _, _, _, _ -> },
+    onDismissRestoredSshNotice: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
@@ -867,6 +895,9 @@ private fun MakeItYoursStep(
         ?: AssistantTone.CALM_CONCISE
     var hasEditedPersonaAfterRestore by rememberSaveable { mutableStateOf(false) }
     var showAddHostSheet by rememberSaveable { mutableStateOf(false) }
+    var showRestoreSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingLocalRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingLocalRestoreMode by remember { mutableStateOf(DEFAULT_RESTORE_MODE) }
     var calendarLevel by remember { mutableStateOf(checkCalendarPermissionLevel(context)) }
     var calendarDeniedNotice by rememberSaveable { mutableStateOf(false) }
     var notificationsGranted by remember { mutableStateOf(AgyntNotifications.hasNotificationPermission(context)) }
@@ -899,7 +930,9 @@ private fun MakeItYoursStep(
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) onImportMemoryZip(uri)
+        if (uri != null) {
+            pendingLocalRestoreUri = uri
+        }
     }
 
     val calendarPermLauncher = rememberLauncherForActivityResult(
@@ -1259,16 +1292,14 @@ private fun MakeItYoursStep(
 
                 SetupActionRow(
                     icon = Icons.Rounded.FolderZip,
-                    title = "Restore backup ZIP",
+                    title = "Restore workspace",
                     subtitle = if (preserveRestoredSoul) {
-                        "Backup restored · SOUL.md preserved"
+                        "Workspace restored · SOUL.md preserved"
                     } else {
-                        "Import memory and notes from another device"
+                        "Restore local .agyntbak, legacy .zip, or cloud backup"
                     },
                     highlightSubtitle = preserveRestoredSoul,
-                    onClick = {
-                        importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
-                    },
+                    onClick = { showRestoreSheet = true },
                 )
 
                 SetupActionRow(
@@ -1313,6 +1344,65 @@ private fun MakeItYoursStep(
                 )
             }
         }
+    }
+
+    if (showRestoreSheet) {
+        OnboardingRestoreSheet(
+            backupUiState = backupUiState,
+            onPickLocalFile = { mode ->
+                pendingLocalRestoreMode = mode
+                showRestoreSheet = false
+                importLauncher.launch(arrayOf("application/octet-stream", "application/zip", "*/*"))
+            },
+            onListRemoteBackups = onListRemoteBackupsForConfig,
+            onRestoreRemote = { config, entry, passphrase, mode ->
+                showRestoreSheet = false
+                onRestoreFromRemoteConfig(config, entry, passphrase, mode)
+            },
+            onDismiss = { showRestoreSheet = false },
+        )
+    }
+
+    pendingLocalRestoreUri?.let { localUri ->
+        PassphrasePromptDialog(
+            title = "Restore Local Backup",
+            description = "Enter the backup passphrase for encrypted .agyntbak archives, or leave blank for legacy unencrypted .zip memory backups.",
+            requireConfirmation = false,
+            confirmLabel = "Restore",
+            allowBlank = true,
+            onConfirm = { passphrase ->
+                pendingLocalRestoreUri = null
+                onRestoreFromLocalUri(localUri, passphrase.ifBlank { null }, pendingLocalRestoreMode)
+            },
+            onDismiss = { pendingLocalRestoreUri = null },
+        )
+    }
+
+    backupUiState.pendingSecurityReview?.let { review ->
+        RestoreSecurityReviewDialog(review = review)
+    }
+
+    if (backupUiState.hostsNeedingSshKeys.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = onDismissRestoredSshNotice,
+            containerColor = colors.stratumRaised,
+            title = { Text("Re-import SSH Private Keys", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    text = "SSH host profiles were restored, but private keys are never included in backups. Re-import keys for: ${backupUiState.hostsNeedingSshKeys.joinToString(", ")}.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = onDismissRestoredSshNotice,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("OK", color = colors.signalSky)
+                }
+            },
+        )
     }
 
     if (showAddHostSheet) {
@@ -1558,4 +1648,352 @@ private fun openAuthUrl(context: Context, url: String): Boolean {
             context.startActivity(fallback)
         },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OnboardingRestoreSheet(
+    backupUiState: BackupUiState,
+    onPickLocalFile: (RestoreMode) -> Unit,
+    onListRemoteBackups: (CloudBackupConfig) -> Unit,
+    onRestoreRemote: (CloudBackupConfig, RemoteBackupEntry, String, RestoreMode) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var restoreMode by rememberSaveable { mutableStateOf(DEFAULT_RESTORE_MODE) }
+    var selectedProviderName by rememberSaveable { mutableStateOf(backupUiState.backupProvider.name) }
+    val selectedProvider = CloudBackupProviderType.entries.firstOrNull { it.name == selectedProviderName }
+        ?: CloudBackupProviderType.WEBDAV
+
+    // WebDAV fields
+    var serverUrl by rememberSaveable { mutableStateOf(backupUiState.webdavServerUrl) }
+    var remotePath by rememberSaveable { mutableStateOf(backupUiState.webdavRemotePath.ifBlank { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }) }
+    var username by rememberSaveable { mutableStateOf(backupUiState.webdavUsername) }
+    val passwordState = rememberTextFieldState("")
+
+    // S3 fields
+    var s3EndpointUrl by rememberSaveable { mutableStateOf(backupUiState.s3EndpointUrl) }
+    var s3Bucket by rememberSaveable { mutableStateOf(backupUiState.s3Bucket) }
+    var s3Region by rememberSaveable { mutableStateOf(backupUiState.s3Region.ifBlank { PortablePreferences.DEFAULT_S3_REGION }) }
+    var s3Prefix by rememberSaveable { mutableStateOf(backupUiState.s3Prefix.ifBlank { PortablePreferences.DEFAULT_S3_PREFIX }) }
+    val s3AccessKeyState = rememberTextFieldState("")
+    val s3SecretKeyState = rememberTextFieldState("")
+
+    val isLoading = backupUiState.busy || backupUiState.remoteBackupsLoading
+
+    var showSecrets by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+    var activeRemoteConfig by remember { mutableStateOf<CloudBackupConfig?>(null) }
+    var pendingRemoteEntry by remember { mutableStateOf<RemoteBackupEntry?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.stratumBase,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Restore Workspace",
+                style = MaterialTheme.typography.titleLarge,
+                color = colors.inkPrimary,
+            )
+            Text(
+                text = "Restore a full encrypted .agyntbak workspace, a legacy .zip memory archive, or pull from WebDAV or S3-compatible storage.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkSecondary,
+            )
+
+            // Restore mode selector
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = restoreMode == RestoreMode.MERGE,
+                    onClick = { restoreMode = RestoreMode.MERGE },
+                    label = { Text("Merge (keep newer)") },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+                FilterChip(
+                    selected = restoreMode == RestoreMode.OVERWRITE,
+                    onClick = { restoreMode = RestoreMode.OVERWRITE },
+                    label = { Text("Overwrite") },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+
+            // Section 1: Local archive
+            OutlinedButton(
+                onClick = { onPickLocalFile(restoreMode) },
+                enabled = !isLoading,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Choose local .agyntbak or legacy .zip")
+            }
+
+            HorizontalDivider(color = colors.hairline)
+
+            // Section 2: Cloud restore
+            Text(
+                text = "Restore from Cloud Storage",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+            )
+
+            CloudProviderSegmentedToggle(
+                selected = selectedProvider,
+                onSelect = {
+                    selectedProviderName = it.name
+                    validationError = null
+                },
+            )
+
+            if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("WebDAV Server URL") },
+                    placeholder = { Text("https://cloud.example.org/remote.php/dav/files/user") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = remotePath,
+                    onValueChange = { remotePath = it },
+                    label = { Text("Remote Folder") },
+                    placeholder = { Text("agynt-backups") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = passwordState,
+                    label = { Text("Password") },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showSecrets = !showSecrets },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle password visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                OutlinedTextField(
+                    value = s3EndpointUrl,
+                    onValueChange = { s3EndpointUrl = it },
+                    label = { Text("Endpoint URL") },
+                    placeholder = { Text("https://account.r2.cloudflarestorage.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedTextField(
+                        value = s3Bucket,
+                        onValueChange = { s3Bucket = it },
+                        label = { Text("Bucket") },
+                        placeholder = { Text("agynt-backups") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = s3Region,
+                        onValueChange = { s3Region = it },
+                        label = { Text("Region") },
+                        placeholder = { Text("auto") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedTextField(
+                    value = s3Prefix,
+                    onValueChange = { s3Prefix = it },
+                    label = { Text("Key Prefix") },
+                    placeholder = { Text("agynt-backups/") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = s3AccessKeyState,
+                    label = { Text("Access Key ID") },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedSecureTextField(
+                    state = s3SecretKeyState,
+                    label = { Text("Secret Access Key") },
+                    textObfuscationMode = if (showSecrets) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showSecrets = !showSecrets },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                if (showSecrets) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle Secret Access Key visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            validationError?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalCrimson,
+                    modifier = Modifier.alertLiveRegion(),
+                )
+            }
+
+            Button(
+                onClick = {
+                    val cfg = if (selectedProvider == CloudBackupProviderType.WEBDAV) {
+                        val u = serverUrl.trim()
+                        val usr = username.trim()
+                        val pwd = passwordState.text.toString()
+                        if (u.isBlank() || usr.isBlank() || pwd.isBlank()) {
+                            validationError = "Enter WebDAV server URL, username, and password."
+                            return@Button
+                        }
+                        CloudBackupConfig.WebDav(
+                            serverUrl = u,
+                            remotePath = remotePath.trim().ifBlank { "agynt-backups" },
+                            username = usr,
+                            password = pwd,
+                        )
+                    } else {
+                        val ep = s3EndpointUrl.trim()
+                        val b = s3Bucket.trim()
+                        val ak = s3AccessKeyState.text.toString().trim()
+                        val sk = s3SecretKeyState.text.toString()
+                        if (ep.isBlank() || b.isBlank() || ak.isBlank() || sk.isBlank()) {
+                            validationError = "Enter S3 endpoint URL, bucket, access key ID, and secret access key."
+                            return@Button
+                        }
+                        CloudBackupConfig.S3(
+                            endpointUrl = ep,
+                            bucket = b,
+                            region = s3Region.trim().ifBlank { PortablePreferences.DEFAULT_S3_REGION },
+                            prefix = s3Prefix.trim(),
+                            accessKeyId = ak,
+                            secretAccessKey = sk,
+                        )
+                    }
+                    validationError = null
+                    activeRemoteConfig = cfg
+                    onListRemoteBackups(cfg)
+                },
+                enabled = !isLoading,
+                shape = AgyntShapes.pill,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (isLoading) "Loading backups…" else "Load Remote Backups")
+            }
+
+            if (isLoading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            backupUiState.remoteBackupsError?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalCrimson,
+                    modifier = Modifier.alertLiveRegion(),
+                )
+            }
+
+            if (activeRemoteConfig != null) {
+                if (backupUiState.remoteBackups.isEmpty() && !isLoading && backupUiState.remoteBackupsError == null) {
+                    Text(
+                        text = "No .agyntbak backups found at this location.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkMuted,
+                    )
+                } else {
+                    backupUiState.remoteBackups.forEach { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumWell)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${formatSnapshotTimestamp(entry.lastModifiedMs)} · ${formatArchiveSize(entry.sizeBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                            TextButton(
+                                onClick = { pendingRemoteEntry = entry },
+                                enabled = !isLoading,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Restore", color = colors.signalSky)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val entryToRestore = pendingRemoteEntry
+    val cfgToUse = activeRemoteConfig
+    if (entryToRestore != null && cfgToUse != null) {
+        PassphrasePromptDialog(
+            title = "Restore ${entryToRestore.name}",
+            description = "${buildRemoteRestoreConfirmationCopy(entryToRestore, restoreMode)} Enter the backup passphrase to decrypt.",
+            requireConfirmation = false,
+            confirmLabel = "Restore",
+            allowBlank = false,
+            onConfirm = { passphrase ->
+                pendingRemoteEntry = null
+                onRestoreRemote(cfgToUse, entryToRestore, passphrase, restoreMode)
+            },
+            onDismiss = { pendingRemoteEntry = null },
+        )
+    }
 }
