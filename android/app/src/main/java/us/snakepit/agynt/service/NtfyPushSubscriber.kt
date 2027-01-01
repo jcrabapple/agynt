@@ -395,33 +395,44 @@ class NtfyPushSubscriber(
                 }
             }
         }
-        val itemId = "push_${UUID.randomUUID().toString().take(10)}"
-        routineStore.addInboxItem(
-            InboxItemRecord(
-                itemId = itemId,
-                source = InboxItemRecord.SOURCE_PUSH_HOOK,
-                title = alert.title,
-                summaryMarkdown = alert.message,
-                conversationId = null,
-                isRead = false,
-                createdAt = ConversationStore.nowIso(),
-            ),
-        )
-        val notifId = notificationIdFor(alert.id)
-        AgyntNotifications.safeNotify(
+        val dispatch = RoutineTriggerDispatcher.dispatchPushAlert(
             context = context,
-            id = notifId,
-            notification = AgyntNotifications.buildInboxNotification(
-                context = context,
-                title = alert.title,
-                body = alert.message.take(400),
-                conversationId = null,
-                itemId = itemId,
-                notificationId = notifId,
-            ),
+            routineStore = routineStore,
+            source = "ntfy",
+            title = alert.title,
+            message = alert.message,
+            topic = preferences.ntfyTopic.value.takeIf { it.isNotBlank() },
+            messageId = alert.id,
         )
-        AgyntWidgets.refreshAll(context)
-        onInboxUpdated()
+        if (dispatch.triggeredCount == 0) {
+            val itemId = "push_${UUID.randomUUID().toString().take(10)}"
+            routineStore.addInboxItem(
+                InboxItemRecord(
+                    itemId = itemId,
+                    source = InboxItemRecord.SOURCE_PUSH_HOOK,
+                    title = alert.title,
+                    summaryMarkdown = alert.message,
+                    conversationId = null,
+                    isRead = false,
+                    createdAt = ConversationStore.nowIso(),
+                ),
+            )
+            val notifId = notificationIdFor(alert.id)
+            AgyntNotifications.safeNotify(
+                context = context,
+                id = notifId,
+                notification = AgyntNotifications.buildInboxNotification(
+                    context = context,
+                    title = alert.title,
+                    body = alert.message.take(400),
+                    conversationId = null,
+                    itemId = itemId,
+                    notificationId = notifId,
+                ),
+            )
+            AgyntWidgets.refreshAll(context)
+            onInboxUpdated()
+        }
     }
 
     companion object {

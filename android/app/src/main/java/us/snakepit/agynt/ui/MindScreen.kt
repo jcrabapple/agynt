@@ -163,6 +163,7 @@ import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.RoutineSchedule
+import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.runtime.AgyQuotaParser
@@ -247,7 +248,9 @@ internal fun isMindSaveSuccess(kind: PendingMindSave, statusMessage: String): Bo
     PendingMindSave.SKILL_EDIT -> statusMessage.startsWith("Saved skill ")
     PendingMindSave.NEW_SKILL -> statusMessage.startsWith("Created skill ")
     PendingMindSave.SKILL_IMPORT -> statusMessage.startsWith("Imported ")
-    PendingMindSave.ROUTINE -> statusMessage.startsWith("Updated \"") || statusMessage.startsWith("Scheduled \"")
+    PendingMindSave.ROUTINE -> statusMessage.startsWith("Updated \"") ||
+        statusMessage.startsWith("Scheduled \"") ||
+        statusMessage.startsWith("Saved \"")
     PendingMindSave.PERSONA_CREATE, PendingMindSave.PERSONA_EDIT ->
         statusMessage.startsWith("Created persona ") || statusMessage.startsWith("Updated persona ")
 }
@@ -1648,11 +1651,22 @@ fun MindScreen(
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
+                                                    val constraintPolicyLabel = if (rt.requireWifi || rt.requireCharging) {
+                                                        if (rt.waitsForConstraints) {
+                                                            val hours = (rt.expiryMinutes / 60).coerceAtLeast(1)
+                                                            " · Wait ${hours}h"
+                                                        } else {
+                                                            " · Skip if unmet"
+                                                        }
+                                                    } else {
+                                                        ""
+                                                    }
                                                     Text(
-                                                        text = RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule) +
+                                                        text = RoutineTriggerDispatcher.formatTriggerLabel(rt) +
                                                             targetLabel +
                                                             (if (rt.requireWifi) " · Wi-Fi" else "") +
                                                             (if (rt.requireCharging) " · Charging" else "") +
+                                                            constraintPolicyLabel +
                                                             (if (rt.silentUnlessNotable) " · News only" else "") +
                                                             (if (rt.protectsQuota) " · Quota guard" else ""),
                                                         style = AgyntTextStyles.monoMicro,
@@ -1669,6 +1683,24 @@ fun MindScreen(
                                                     text = "Running now...",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = colors.signalSky,
+                                                )
+                                            } else if (rt.queuedConstraintsUntilIso != null || rt.lastStatus == "queued_constraints") {
+                                                val expiryCountdown = rt.queuedConstraintsUntilIso?.let {
+                                                    AgyQuotaParser.formatFriendlyReset(it, System.currentTimeMillis())
+                                                }
+                                                val waitingFor = buildList {
+                                                    if (rt.requireWifi) add("Wi-Fi")
+                                                    if (rt.requireCharging) add("charging")
+                                                }.joinToString(" + ").ifEmpty { "constraints" }
+                                                Text(
+                                                    text = if (expiryCountdown != null) {
+                                                        "Queued for $waitingFor · expires $expiryCountdown"
+                                                    } else {
+                                                        rt.lastSummary ?: "Queued until $waitingFor is met"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.signalAmber,
+                                                    maxLines = 2,
                                                 )
                                             } else if (rt.deferredUntilIso != null || rt.lastStatus == "deferred_quota") {
                                                 val deferReset = rt.deferredUntilIso?.let {
@@ -1695,6 +1727,8 @@ fun MindScreen(
                                                 val statusPrefix = when (rt.lastStatus) {
                                                     "error" -> "Failed"
                                                     "silent" -> "Quiet run"
+                                                    "expired_constraints" -> "Expired"
+                                                    "skipped_constraints" -> "Skipped"
                                                     else -> "Last run"
                                                 }
                                                 Text(

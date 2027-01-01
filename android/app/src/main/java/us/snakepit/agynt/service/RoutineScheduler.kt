@@ -97,6 +97,16 @@ object RoutineScheduler {
             cancelRoutine(context, routine.routineId)
             return false
         }
+        if (routine.triggerKind != RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+            cancelAlarmOnly(context, routine.routineId)
+            return if (routine.triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE) {
+                RoutineConstraintQueue.syncDeviceStateRoutine(context, routine)
+            } else {
+                RoutineConstraintQueue.cancelRoutineWork(context, routine.routineId)
+                false
+            }
+        }
+        RoutineConstraintQueue.syncDeviceStateRoutine(context, routine)
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
         val intent = Intent(context, RoutineReceiver::class.java).apply {
             action = RoutineReceiver.ACTION_FIRE_ROUTINE
@@ -147,6 +157,9 @@ object RoutineScheduler {
             cancelRoutine(context, routine.routineId)
             return false
         }
+        if (routine.triggerKind != RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+            return false
+        }
         val firstNext = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs) ?: return false
         val effectiveNowMs = if (firstNext - nowMs < EARLY_FIRE_GUARD_MS) {
             firstNext + 1_000L
@@ -157,6 +170,11 @@ object RoutineScheduler {
     }
 
     fun cancelRoutine(context: Context, routineId: String) {
+        cancelAlarmOnly(context, routineId)
+        RoutineConstraintQueue.cancelRoutineWork(context, routineId)
+    }
+
+    private fun cancelAlarmOnly(context: Context, routineId: String) {
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         val existing = PendingIntent.getBroadcast(
             context,

@@ -148,15 +148,33 @@ object AgyntNotifications {
         title: String,
         notes: String,
         reminderId: String? = null,
+        conversationId: String? = null,
         notificationId: Int? = null,
     ): Notification {
         ensureChannels(context)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!conversationId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_CONVERSATION_ID, conversationId)
+            }
+            if (!reminderId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_ID, reminderId)
+            }
+            if (title.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_TITLE, title)
+            }
+            if (notes.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_REMINDER_NOTES, notes)
+            }
+        }
+        val reqCode = when {
+            !conversationId.isNullOrBlank() -> conversationId.hashCode()
+            !reminderId.isNullOrBlank() -> reminderNotificationId(reminderId)
+            else -> 1
         }
         val contentIntent = PendingIntent.getActivity(
             context,
-            reminderId?.let { reminderNotificationId(it) } ?: 1,
+            reqCode,
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
