@@ -68,9 +68,14 @@ interface SystemDoctorProbe {
 
 class AndroidSystemDoctorProbe(
     private val runtimeManager: ProotRuntimeManager,
-    private val mcpServer: AgyntAndroidMcpServer,
+    mcpServer: AgyntAndroidMcpServer? = null,
     private val workspaceManager: AssistantWorkspaceManager,
+    private val mcpServerProvider: () -> AgyntAndroidMcpServer = {
+        requireNotNull(mcpServer) { "mcpServer or mcpServerProvider must be provided" }
+    },
 ) : SystemDoctorProbe {
+    private val mcpServer: AgyntAndroidMcpServer
+        get() = mcpServerProvider()
 
     override fun probeInstallState(): InstallProbeResult = runtimeManager.probeInstallState()
 

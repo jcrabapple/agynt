@@ -640,6 +640,14 @@ class AndroidVoiceEngine(
     )
     val state: StateFlow<VoiceModeUiState> = _state.asStateFlow()
 
+    internal fun syncPersistedPreferences(speed: Float, voiceId: String?) {
+        val clamped = speed.coerceIn(0.75f, 2.0f)
+        _state.value = _state.value.copy(
+            speed = clamped,
+            selectedVoiceId = voiceId,
+        )
+    }
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false

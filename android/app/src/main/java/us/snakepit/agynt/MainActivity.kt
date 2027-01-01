@@ -57,7 +57,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
-        splashScreen.setKeepOnScreenCondition { vm.keepSplashOnScreen.value }
+        splashScreen.setKeepOnScreenCondition { !vm.isPreferencesLoaded.value || vm.keepSplashOnScreen.value }
         if (savedInstanceState != null) {
             restorePendingIntentState(savedInstanceState)
         } else {

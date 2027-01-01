@@ -43,8 +43,8 @@ class RoutineAndPushCoordinator(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val routineStore: RoutineStore,
     private val preferences: AgyntPreferences,
-    private val sshKeyVault: SshKeyVault,
-    private val ntfySubscriber: NtfyPushSubscriber,
+    sshKeyVault: SshKeyVault? = null,
+    ntfySubscriber: NtfyPushSubscriber? = null,
     private val runtimeManager: ProotRuntimeManager,
     private val onNavigateToChatConversation: (String) -> Unit,
     private val onStartNewChatWithPrompt: (String) -> Unit,
@@ -55,7 +55,18 @@ class RoutineAndPushCoordinator(
     private val onRoutineTriggerNow: (String) -> Unit = { routineId -> RoutineRunnerService.triggerNow(app, routineId) },
     private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
+    private val sshKeyVaultProvider: () -> SshKeyVault = {
+        requireNotNull(sshKeyVault) { "sshKeyVault or sshKeyVaultProvider must be provided" }
+    },
+    private val ntfySubscriberProvider: () -> NtfyPushSubscriber = {
+        requireNotNull(ntfySubscriber) { "ntfySubscriber or ntfySubscriberProvider must be provided" }
+    },
 ) {
+    private val sshKeyVault: SshKeyVault
+        get() = sshKeyVaultProvider()
+
+    private val ntfySubscriber: NtfyPushSubscriber
+        get() = ntfySubscriberProvider()
     private val _routines = MutableStateFlow<List<RoutineRecord>>(emptyList())
     val routines: StateFlow<List<RoutineRecord>> = _routines.asStateFlow()
 
@@ -77,9 +88,7 @@ class RoutineAndPushCoordinator(
     private val _unreadInboxCount = MutableStateFlow(0)
     val unreadInboxCount: StateFlow<Int> = _unreadInboxCount.asStateFlow()
 
-    private val _quotaSnapshot = MutableStateFlow<AgyQuotaSnapshot?>(
-        preferences.cachedQuotaJson.value?.let { AgyQuotaParser.parse(it, preferences.cachedQuotaFetchedAt.value) },
-    )
+    private val _quotaSnapshot = MutableStateFlow<AgyQuotaSnapshot?>(null)
     val quotaSnapshot: StateFlow<AgyQuotaSnapshot?> = _quotaSnapshot.asStateFlow()
 
     private val _quotaRefreshing = MutableStateFlow(false)

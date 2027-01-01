@@ -2,6 +2,7 @@ package us.snakepit.agynt.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,8 +105,10 @@ interface WebSearchPreferences {
     fun setWebSearchConfig(provider: WebSearchProvider, searxngUrl: String)
 }
 
-class AgyntPreferences internal constructor(
-    private val prefs: SharedPreferences,
+class AgyntPreferences private constructor(
+    private val prefsProvider: () -> SharedPreferences,
+    private val onDiskOpen: ((Thread) -> Unit)? = null,
+    hydrateImmediately: Boolean = false,
 ) : ThemePreferences,
     RuntimePreferences,
     ToolGroupPreferences,
@@ -113,251 +116,659 @@ class AgyntPreferences internal constructor(
     BackupPreferences,
     VoicePreferences,
     WebSearchPreferences {
+    internal constructor(prefs: SharedPreferences) : this(
+        prefsProvider = { prefs },
+        onDiskOpen = null,
+        hydrateImmediately = true,
+    )
+
     constructor(context: Context) : this(
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        context = context,
+        onDiskOpen = null,
     )
 
-    private val _themePreset = MutableStateFlow(readThemePreset())
-    override val themePreset: StateFlow<AgyntThemePreset> = _themePreset.asStateFlow()
-
-    private val _keepaliveEnabled = MutableStateFlow(prefs.getBoolean(KEY_KEEPALIVE, true))
-    override val keepaliveEnabled: StateFlow<Boolean> = _keepaliveEnabled.asStateFlow()
-
-    private val _idleTimeoutMinutes = MutableStateFlow(prefs.getInt(KEY_IDLE_MINUTES, DEFAULT_IDLE_MINUTES))
-    override val idleTimeoutMinutes: StateFlow<Int> = _idleTimeoutMinutes.asStateFlow()
-
-    private val _enabledToolGroups = MutableStateFlow(readEnabledToolGroups())
-    override val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
-
-    private val _ntfyEnabled = MutableStateFlow(prefs.getBoolean(KEY_NTFY_ENABLED, false))
-    override val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
-
-    private val _ntfyServerUrl = MutableStateFlow(
-        prefs.getString(KEY_NTFY_SERVER_URL, DEFAULT_NTFY_SERVER_URL) ?: DEFAULT_NTFY_SERVER_URL,
+    internal constructor(
+        context: Context,
+        onDiskOpen: ((Thread) -> Unit)?,
+    ) : this(
+        prefsProvider = { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) },
+        onDiskOpen = onDiskOpen,
+        hydrateImmediately = false,
     )
-    override val ntfyServerUrl: StateFlow<String> = _ntfyServerUrl.asStateFlow()
 
-    private val _ntfyTopic = MutableStateFlow(prefs.getString(KEY_NTFY_TOPIC, "").orEmpty())
-    override val ntfyTopic: StateFlow<String> = _ntfyTopic.asStateFlow()
+    private val hydrateLock = Any()
+    private val stateLock = Any()
 
-    private val _upDistributorPackage = MutableStateFlow(prefs.getString(KEY_UP_DISTRIBUTOR, null))
-    val upDistributorPackage: StateFlow<String?> = _upDistributorPackage.asStateFlow()
+    @Volatile
+    private var openedPrefs: SharedPreferences? = null
 
-    private val _upEndpoint = MutableStateFlow(prefs.getString(KEY_UP_ENDPOINT, null))
-    override val upEndpoint: StateFlow<String?> = _upEndpoint.asStateFlow()
+    @Volatile
+    private var hydrated: Boolean = false
 
-    private val _upRegistrationError = MutableStateFlow(prefs.getString(KEY_UP_ERROR, null))
-    override val upRegistrationError: StateFlow<String?> = _upRegistrationError.asStateFlow()
+    private val dirtyKeysBeforeHydrate = mutableSetOf<String>()
+    private val pendingWritesBeforeHydrate = mutableListOf<(SharedPreferences.Editor) -> Unit>()
+
+    private val _isLoaded = MutableStateFlow(false)
+    val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    private val _themePreset = MutableStateFlow(AgyntThemePreset.OBSIDIAN)
+    private val themePresetFlow: StateFlow<AgyntThemePreset> = _themePreset.asStateFlow()
+    override val themePreset: StateFlow<AgyntThemePreset>
+        get() {
+            ensureHydratedIfBackground()
+            return themePresetFlow
+        }
+
+    private val _keepaliveEnabled = MutableStateFlow(true)
+    private val keepaliveEnabledFlow: StateFlow<Boolean> = _keepaliveEnabled.asStateFlow()
+    override val keepaliveEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return keepaliveEnabledFlow
+        }
+
+    private val _idleTimeoutMinutes = MutableStateFlow(DEFAULT_IDLE_MINUTES)
+    private val idleTimeoutMinutesFlow: StateFlow<Int> = _idleTimeoutMinutes.asStateFlow()
+    override val idleTimeoutMinutes: StateFlow<Int>
+        get() {
+            ensureHydratedIfBackground()
+            return idleTimeoutMinutesFlow
+        }
+
+    private val _enabledToolGroups = MutableStateFlow(DEFAULT_TOOL_GROUPS)
+    private val enabledToolGroupsFlow: StateFlow<Set<PhoneToolGroup>> = _enabledToolGroups.asStateFlow()
+    override val enabledToolGroups: StateFlow<Set<PhoneToolGroup>>
+        get() {
+            ensureHydratedIfBackground()
+            return enabledToolGroupsFlow
+        }
+
+    private val _ntfyEnabled = MutableStateFlow(false)
+    private val ntfyEnabledFlow: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
+    override val ntfyEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return ntfyEnabledFlow
+        }
+
+    private val _ntfyServerUrl = MutableStateFlow(DEFAULT_NTFY_SERVER_URL)
+    private val ntfyServerUrlFlow: StateFlow<String> = _ntfyServerUrl.asStateFlow()
+    override val ntfyServerUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return ntfyServerUrlFlow
+        }
+
+    private val _ntfyTopic = MutableStateFlow("")
+    private val ntfyTopicFlow: StateFlow<String> = _ntfyTopic.asStateFlow()
+    override val ntfyTopic: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return ntfyTopicFlow
+        }
+
+    private val _upDistributorPackage = MutableStateFlow<String?>(null)
+    private val upDistributorPackageFlow: StateFlow<String?> = _upDistributorPackage.asStateFlow()
+    val upDistributorPackage: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return upDistributorPackageFlow
+        }
+
+    private val _upEndpoint = MutableStateFlow<String?>(null)
+    private val upEndpointFlow: StateFlow<String?> = _upEndpoint.asStateFlow()
+    override val upEndpoint: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return upEndpointFlow
+        }
+
+    private val _upRegistrationError = MutableStateFlow<String?>(null)
+    private val upRegistrationErrorFlow: StateFlow<String?> = _upRegistrationError.asStateFlow()
+    override val upRegistrationError: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return upRegistrationErrorFlow
+        }
+
+    @Volatile
+    private var cachedUpAutoConfigDismissed: Boolean = false
 
     val upAutoConfigDismissed: Boolean
-        get() = prefs.getBoolean(KEY_UP_DISMISSED, false)
+        get() {
+            ensureHydratedIfBackground()
+            return cachedUpAutoConfigDismissed
+        }
 
-    private val _cachedQuotaJson = MutableStateFlow(prefs.getString(KEY_QUOTA_JSON, null))
-    override val cachedQuotaJson: StateFlow<String?> = _cachedQuotaJson.asStateFlow()
+    @Volatile
+    private var cachedUpToken: String? = null
 
-    private val _cachedQuotaFetchedAt = MutableStateFlow(prefs.getString(KEY_QUOTA_FETCHED_AT, null))
-    override val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
+    @Volatile
+    private var cachedHasPromptedNotifications: Boolean = false
 
-    private val _quotaAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_QUOTA_AUTO_SYNC, true))
-    val quotaAutoSyncEnabled: StateFlow<Boolean> = _quotaAutoSyncEnabled.asStateFlow()
+    private val _cachedQuotaJson = MutableStateFlow<String?>(null)
+    private val cachedQuotaJsonFlow: StateFlow<String?> = _cachedQuotaJson.asStateFlow()
+    override val cachedQuotaJson: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return cachedQuotaJsonFlow
+        }
 
-    private val _nextQuotaResetWakeupMs = MutableStateFlow(
-        prefs.getLong(KEY_QUOTA_NEXT_WAKEUP_MS, 0L).takeIf { it > 0L },
-    )
-    val nextQuotaResetWakeupMs: StateFlow<Long?> = _nextQuotaResetWakeupMs.asStateFlow()
+    private val _cachedQuotaFetchedAt = MutableStateFlow<String?>(null)
+    private val cachedQuotaFetchedAtFlow: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
+    override val cachedQuotaFetchedAt: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return cachedQuotaFetchedAtFlow
+        }
 
-    private val _voiceSpeed = MutableStateFlow(prefs.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f))
-    override val voiceSpeed: StateFlow<Float> = _voiceSpeed.asStateFlow()
+    private val _quotaAutoSyncEnabled = MutableStateFlow(true)
+    private val quotaAutoSyncEnabledFlow: StateFlow<Boolean> = _quotaAutoSyncEnabled.asStateFlow()
+    val quotaAutoSyncEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return quotaAutoSyncEnabledFlow
+        }
 
-    private val _voiceId = MutableStateFlow(prefs.getString(KEY_VOICE_ID, null))
-    override val voiceId: StateFlow<String?> = _voiceId.asStateFlow()
+    private val _nextQuotaResetWakeupMs = MutableStateFlow<Long?>(null)
+    private val nextQuotaResetWakeupMsFlow: StateFlow<Long?> = _nextQuotaResetWakeupMs.asStateFlow()
+    val nextQuotaResetWakeupMs: StateFlow<Long?>
+        get() {
+            ensureHydratedIfBackground()
+            return nextQuotaResetWakeupMsFlow
+        }
 
-    private val _hasCompletedPersonalization = MutableStateFlow(
-        prefs.getBoolean(KEY_PERSONALIZATION_COMPLETED, false),
-    )
-    override val hasCompletedPersonalization: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
+    private val _voiceSpeed = MutableStateFlow(1.0f)
+    private val voiceSpeedFlow: StateFlow<Float> = _voiceSpeed.asStateFlow()
+    override val voiceSpeed: StateFlow<Float>
+        get() {
+            ensureHydratedIfBackground()
+            return voiceSpeedFlow
+        }
 
-    private val _webdavServerUrl = MutableStateFlow(prefs.getString(KEY_WEBDAV_SERVER_URL, "").orEmpty())
-    override val webdavServerUrl: StateFlow<String> = _webdavServerUrl.asStateFlow()
+    private val _voiceId = MutableStateFlow<String?>(null)
+    private val voiceIdFlow: StateFlow<String?> = _voiceId.asStateFlow()
+    override val voiceId: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return voiceIdFlow
+        }
 
-    private val _webdavRemotePath = MutableStateFlow(
-        prefs.getString(KEY_WEBDAV_REMOTE_PATH, PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH)
-            ?: PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH,
-    )
-    override val webdavRemotePath: StateFlow<String> = _webdavRemotePath.asStateFlow()
+    private val _hasCompletedPersonalization = MutableStateFlow(false)
+    private val hasCompletedPersonalizationFlow: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
+    override val hasCompletedPersonalization: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return hasCompletedPersonalizationFlow
+        }
 
-    private val _webdavAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_WEBDAV_AUTO_SYNC, false))
-    override val webdavAutoSyncEnabled: StateFlow<Boolean> = _webdavAutoSyncEnabled.asStateFlow()
+    private val _webdavServerUrl = MutableStateFlow("")
+    private val webdavServerUrlFlow: StateFlow<String> = _webdavServerUrl.asStateFlow()
+    override val webdavServerUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return webdavServerUrlFlow
+        }
 
-    private val _webdavSyncIntervalHours = MutableStateFlow(
-        prefs.getInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
-            .coerceAtLeast(1),
-    )
-    override val webdavSyncIntervalHours: StateFlow<Int> = _webdavSyncIntervalHours.asStateFlow()
+    private val _webdavRemotePath = MutableStateFlow(PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH)
+    private val webdavRemotePathFlow: StateFlow<String> = _webdavRemotePath.asStateFlow()
+    override val webdavRemotePath: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return webdavRemotePathFlow
+        }
 
-    private val _lastBackupSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L))
-    override val lastBackupSyncedAtMs: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
+    private val _webdavAutoSyncEnabled = MutableStateFlow(false)
+    private val webdavAutoSyncEnabledFlow: StateFlow<Boolean> = _webdavAutoSyncEnabled.asStateFlow()
+    override val webdavAutoSyncEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return webdavAutoSyncEnabledFlow
+        }
 
-    private val _pendingDeferredBackup = MutableStateFlow(prefs.getBoolean(KEY_PENDING_DEFERRED_BACKUP, false))
-    val pendingDeferredBackup: StateFlow<Boolean> = _pendingDeferredBackup.asStateFlow()
+    private val _webdavSyncIntervalHours = MutableStateFlow(PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
+    private val webdavSyncIntervalHoursFlow: StateFlow<Int> = _webdavSyncIntervalHours.asStateFlow()
+    override val webdavSyncIntervalHours: StateFlow<Int>
+        get() {
+            ensureHydratedIfBackground()
+            return webdavSyncIntervalHoursFlow
+        }
 
-    private val _cloudShareMemoryByDefault = MutableStateFlow(
-        prefs.getBoolean(KEY_CLOUD_SHARE_MEMORY, true),
-    )
-    override val cloudShareMemoryByDefault: StateFlow<Boolean> = _cloudShareMemoryByDefault.asStateFlow()
+    private val _lastBackupSyncedAtMs = MutableStateFlow(0L)
+    private val lastBackupSyncedAtMsFlow: StateFlow<Long> = _lastBackupSyncedAtMs.asStateFlow()
+    override val lastBackupSyncedAtMs: StateFlow<Long>
+        get() {
+            ensureHydratedIfBackground()
+            return lastBackupSyncedAtMsFlow
+        }
 
-    private val _autoDistillProjectSessions = MutableStateFlow(
-        prefs.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false),
-    )
-    override val autoDistillProjectSessions: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
+    private val _pendingDeferredBackup = MutableStateFlow(false)
+    private val pendingDeferredBackupFlow: StateFlow<Boolean> = _pendingDeferredBackup.asStateFlow()
+    val pendingDeferredBackup: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return pendingDeferredBackupFlow
+        }
 
-    private val _webSearchProvider = MutableStateFlow(
-        WebSearchProvider.fromStorage(prefs.getString(KEY_WEB_SEARCH_PROVIDER, null)),
-    )
-    override val webSearchProvider: StateFlow<WebSearchProvider> = _webSearchProvider.asStateFlow()
+    private val _cloudShareMemoryByDefault = MutableStateFlow(true)
+    private val cloudShareMemoryByDefaultFlow: StateFlow<Boolean> = _cloudShareMemoryByDefault.asStateFlow()
+    override val cloudShareMemoryByDefault: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return cloudShareMemoryByDefaultFlow
+        }
 
-    private val _webSearchSearxngUrl = MutableStateFlow(
-        prefs.getString(KEY_WEB_SEARCH_SEARXNG_URL, "").orEmpty(),
-    )
-    override val webSearchSearxngUrl: StateFlow<String> = _webSearchSearxngUrl.asStateFlow()
+    private val _autoDistillProjectSessions = MutableStateFlow(false)
+    private val autoDistillProjectSessionsFlow: StateFlow<Boolean> = _autoDistillProjectSessions.asStateFlow()
+    override val autoDistillProjectSessions: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return autoDistillProjectSessionsFlow
+        }
+
+    private val _webSearchProvider = MutableStateFlow(WebSearchProvider.DEFAULT_KEYLESS)
+    private val webSearchProviderFlow: StateFlow<WebSearchProvider> = _webSearchProvider.asStateFlow()
+    override val webSearchProvider: StateFlow<WebSearchProvider>
+        get() {
+            ensureHydratedIfBackground()
+            return webSearchProviderFlow
+        }
+
+    private val _webSearchSearxngUrl = MutableStateFlow("")
+    private val webSearchSearxngUrlFlow: StateFlow<String> = _webSearchSearxngUrl.asStateFlow()
+    override val webSearchSearxngUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return webSearchSearxngUrlFlow
+        }
+
+    init {
+        if (hydrateImmediately) {
+            hydrate()
+        }
+    }
+
+    /**
+     * Opens [SharedPreferences] once and populates all in-memory flows with persisted values.
+     * Any keys modified in memory before hydration completes are preserved and flushed to disk.
+     * Safe to call multiple times from any thread; subsequent calls are no-ops.
+     */
+    fun hydrate() {
+        if (hydrated) return
+        synchronized(hydrateLock) {
+            if (hydrated) return
+            onDiskOpen?.invoke(Thread.currentThread())
+            val sp = prefsProvider()
+            synchronized(stateLock) {
+                if (KEY_THEME !in dirtyKeysBeforeHydrate) {
+                    _themePreset.value = readThemePreset(sp)
+                }
+                if (KEY_KEEPALIVE !in dirtyKeysBeforeHydrate) {
+                    _keepaliveEnabled.value = sp.getBoolean(KEY_KEEPALIVE, true)
+                }
+                if (KEY_IDLE_MINUTES !in dirtyKeysBeforeHydrate) {
+                    _idleTimeoutMinutes.value = sp.getInt(KEY_IDLE_MINUTES, DEFAULT_IDLE_MINUTES)
+                }
+                if (KEY_TOOL_GROUPS !in dirtyKeysBeforeHydrate) {
+                    _enabledToolGroups.value = readEnabledToolGroups(sp)
+                }
+                if (KEY_NTFY_ENABLED !in dirtyKeysBeforeHydrate) {
+                    _ntfyEnabled.value = sp.getBoolean(KEY_NTFY_ENABLED, false)
+                }
+                if (KEY_NTFY_SERVER_URL !in dirtyKeysBeforeHydrate) {
+                    _ntfyServerUrl.value = sp.getString(KEY_NTFY_SERVER_URL, DEFAULT_NTFY_SERVER_URL)
+                        ?: DEFAULT_NTFY_SERVER_URL
+                }
+                if (KEY_NTFY_TOPIC !in dirtyKeysBeforeHydrate) {
+                    _ntfyTopic.value = sp.getString(KEY_NTFY_TOPIC, "").orEmpty()
+                }
+                if (KEY_UP_DISTRIBUTOR !in dirtyKeysBeforeHydrate) {
+                    _upDistributorPackage.value = sp.getString(KEY_UP_DISTRIBUTOR, null)
+                }
+                if (KEY_UP_ENDPOINT !in dirtyKeysBeforeHydrate) {
+                    _upEndpoint.value = sp.getString(KEY_UP_ENDPOINT, null)
+                }
+                if (KEY_UP_ERROR !in dirtyKeysBeforeHydrate) {
+                    _upRegistrationError.value = sp.getString(KEY_UP_ERROR, null)
+                }
+                if (KEY_UP_DISMISSED !in dirtyKeysBeforeHydrate) {
+                    cachedUpAutoConfigDismissed = sp.getBoolean(KEY_UP_DISMISSED, false)
+                }
+                if (KEY_UP_TOKEN !in dirtyKeysBeforeHydrate) {
+                    cachedUpToken = sp.getString(KEY_UP_TOKEN, null)?.takeIf { it.isNotBlank() }
+                }
+                if (KEY_PROMPTED_NOTIFICATIONS !in dirtyKeysBeforeHydrate) {
+                    cachedHasPromptedNotifications = sp.getBoolean(KEY_PROMPTED_NOTIFICATIONS, false)
+                }
+                if (KEY_QUOTA_JSON !in dirtyKeysBeforeHydrate) {
+                    _cachedQuotaJson.value = sp.getString(KEY_QUOTA_JSON, null)
+                }
+                if (KEY_QUOTA_FETCHED_AT !in dirtyKeysBeforeHydrate) {
+                    _cachedQuotaFetchedAt.value = sp.getString(KEY_QUOTA_FETCHED_AT, null)
+                }
+                if (KEY_QUOTA_AUTO_SYNC !in dirtyKeysBeforeHydrate) {
+                    _quotaAutoSyncEnabled.value = sp.getBoolean(KEY_QUOTA_AUTO_SYNC, true)
+                }
+                if (KEY_QUOTA_NEXT_WAKEUP_MS !in dirtyKeysBeforeHydrate) {
+                    _nextQuotaResetWakeupMs.value = sp.getLong(KEY_QUOTA_NEXT_WAKEUP_MS, 0L).takeIf { it > 0L }
+                }
+                if (KEY_VOICE_SPEED !in dirtyKeysBeforeHydrate) {
+                    _voiceSpeed.value = sp.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f)
+                }
+                if (KEY_VOICE_ID !in dirtyKeysBeforeHydrate) {
+                    _voiceId.value = sp.getString(KEY_VOICE_ID, null)
+                }
+                if (KEY_PERSONALIZATION_COMPLETED !in dirtyKeysBeforeHydrate) {
+                    _hasCompletedPersonalization.value = sp.getBoolean(KEY_PERSONALIZATION_COMPLETED, false)
+                }
+                if (KEY_WEBDAV_SERVER_URL !in dirtyKeysBeforeHydrate) {
+                    _webdavServerUrl.value = sp.getString(KEY_WEBDAV_SERVER_URL, "").orEmpty()
+                }
+                if (KEY_WEBDAV_REMOTE_PATH !in dirtyKeysBeforeHydrate) {
+                    _webdavRemotePath.value = sp.getString(KEY_WEBDAV_REMOTE_PATH, PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH)
+                        ?: PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH
+                }
+                if (KEY_WEBDAV_AUTO_SYNC !in dirtyKeysBeforeHydrate) {
+                    _webdavAutoSyncEnabled.value = sp.getBoolean(KEY_WEBDAV_AUTO_SYNC, false)
+                }
+                if (KEY_WEBDAV_SYNC_INTERVAL_HOURS !in dirtyKeysBeforeHydrate) {
+                    _webdavSyncIntervalHours.value = sp.getInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
+                        .coerceAtLeast(1)
+                }
+                if (KEY_LAST_BACKUP_SYNCED_MS !in dirtyKeysBeforeHydrate) {
+                    _lastBackupSyncedAtMs.value = sp.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L)
+                }
+                if (KEY_PENDING_DEFERRED_BACKUP !in dirtyKeysBeforeHydrate) {
+                    _pendingDeferredBackup.value = sp.getBoolean(KEY_PENDING_DEFERRED_BACKUP, false)
+                }
+                if (KEY_CLOUD_SHARE_MEMORY !in dirtyKeysBeforeHydrate) {
+                    _cloudShareMemoryByDefault.value = sp.getBoolean(KEY_CLOUD_SHARE_MEMORY, true)
+                }
+                if (KEY_AUTO_DISTILL_PROJECT_SESSIONS !in dirtyKeysBeforeHydrate) {
+                    _autoDistillProjectSessions.value = sp.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false)
+                }
+                if (KEY_WEB_SEARCH_PROVIDER !in dirtyKeysBeforeHydrate) {
+                    _webSearchProvider.value = WebSearchProvider.fromStorage(sp.getString(KEY_WEB_SEARCH_PROVIDER, null))
+                }
+                if (KEY_WEB_SEARCH_SEARXNG_URL !in dirtyKeysBeforeHydrate) {
+                    _webSearchSearxngUrl.value = sp.getString(KEY_WEB_SEARCH_SEARXNG_URL, "").orEmpty()
+                }
+
+                if (pendingWritesBeforeHydrate.isNotEmpty()) {
+                    val editor = sp.edit()
+                    pendingWritesBeforeHydrate.forEach { write -> write(editor) }
+                    editor.apply()
+                    pendingWritesBeforeHydrate.clear()
+                }
+                dirtyKeysBeforeHydrate.clear()
+                openedPrefs = sp
+                hydrated = true
+            }
+            _isLoaded.value = true
+        }
+    }
+
+    private fun isMainThread(): Boolean =
+        runCatching { Looper.getMainLooper()?.thread === Thread.currentThread() }.getOrDefault(false)
+
+    private fun ensureHydratedIfBackground() {
+        if (!hydrated && !isMainThread()) {
+            hydrate()
+        }
+    }
+
+    private fun editPrefs(
+        keys: Collection<String>,
+        inMemoryUpdate: () -> Unit,
+        diskWrite: (SharedPreferences.Editor) -> Unit,
+    ) {
+        ensureHydratedIfBackground()
+        synchronized(stateLock) {
+            inMemoryUpdate()
+            val sp = openedPrefs
+            if (sp != null) {
+                val editor = sp.edit()
+                diskWrite(editor)
+                editor.apply()
+            } else {
+                dirtyKeysBeforeHydrate.addAll(keys)
+                pendingWritesBeforeHydrate.add(diskWrite)
+            }
+        }
+    }
 
     override fun setThemePreset(preset: AgyntThemePreset) {
-        prefs.edit().putString(KEY_THEME, preset.storageValue).apply()
-        _themePreset.value = preset
+        editPrefs(
+            keys = listOf(KEY_THEME),
+            inMemoryUpdate = { _themePreset.value = preset },
+            diskWrite = { it.putString(KEY_THEME, preset.storageValue) },
+        )
     }
 
     override fun setKeepaliveEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_KEEPALIVE, enabled).apply()
-        _keepaliveEnabled.value = enabled
+        editPrefs(
+            keys = listOf(KEY_KEEPALIVE),
+            inMemoryUpdate = { _keepaliveEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_KEEPALIVE, enabled) },
+        )
     }
 
     override fun setIdleTimeoutMinutes(minutes: Int) {
         val clamped = minutes.coerceAtLeast(0)
-        prefs.edit().putInt(KEY_IDLE_MINUTES, clamped).apply()
-        _idleTimeoutMinutes.value = clamped
+        editPrefs(
+            keys = listOf(KEY_IDLE_MINUTES),
+            inMemoryUpdate = { _idleTimeoutMinutes.value = clamped },
+            diskWrite = { it.putInt(KEY_IDLE_MINUTES, clamped) },
+        )
     }
 
     override fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
-        val updated = _enabledToolGroups.value.toMutableSet()
-        if (enabled) updated.add(group) else updated.remove(group)
-        prefs.edit().putStringSet(KEY_TOOL_GROUPS, updated.map { it.storageKey }.toSet()).apply()
-        _enabledToolGroups.value = updated
+        ensureHydratedIfBackground()
+        synchronized(stateLock) {
+            val updated = _enabledToolGroups.value.toMutableSet()
+            if (enabled) updated.add(group) else updated.remove(group)
+            val encoded = updated.map { it.storageKey }.toSet()
+            _enabledToolGroups.value = updated
+            val sp = openedPrefs
+            if (sp != null) {
+                sp.edit().putStringSet(KEY_TOOL_GROUPS, encoded).apply()
+            } else {
+                dirtyKeysBeforeHydrate.add(KEY_TOOL_GROUPS)
+                pendingWritesBeforeHydrate.add { it.putStringSet(KEY_TOOL_GROUPS, encoded) }
+            }
+        }
     }
 
     override fun setNtfyConfig(enabled: Boolean, serverUrl: String, topic: String) {
         val cleanUrl = serverUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
         val cleanTopic = topic.trim().trim('/')
-        prefs.edit()
-            .putBoolean(KEY_NTFY_ENABLED, enabled)
-            .putString(KEY_NTFY_SERVER_URL, cleanUrl)
-            .putString(KEY_NTFY_TOPIC, cleanTopic)
-            .apply()
-        _ntfyEnabled.value = enabled
-        _ntfyServerUrl.value = cleanUrl
-        _ntfyTopic.value = cleanTopic
+        editPrefs(
+            keys = listOf(KEY_NTFY_ENABLED, KEY_NTFY_SERVER_URL, KEY_NTFY_TOPIC),
+            inMemoryUpdate = {
+                _ntfyEnabled.value = enabled
+                _ntfyServerUrl.value = cleanUrl
+                _ntfyTopic.value = cleanTopic
+            },
+            diskWrite = {
+                it.putBoolean(KEY_NTFY_ENABLED, enabled)
+                    .putString(KEY_NTFY_SERVER_URL, cleanUrl)
+                    .putString(KEY_NTFY_TOPIC, cleanTopic)
+            },
+        )
     }
 
-    fun getUpToken(): String? = prefs.getString(KEY_UP_TOKEN, null)?.takeIf { it.isNotBlank() }
+    fun getUpToken(): String? {
+        ensureHydratedIfBackground()
+        return cachedUpToken?.takeIf { it.isNotBlank() }
+    }
 
     fun getOrCreateUpToken(): String {
-        getUpToken()?.let { return it }
-        val created = "agynt_${UUID.randomUUID()}"
-        prefs.edit().putString(KEY_UP_TOKEN, created).apply()
-        return created
+        ensureHydratedIfBackground()
+        synchronized(stateLock) {
+            cachedUpToken?.takeIf { it.isNotBlank() }?.let { return it }
+            val created = "agynt_${UUID.randomUUID()}"
+            cachedUpToken = created
+            val sp = openedPrefs
+            if (sp != null) {
+                sp.edit().putString(KEY_UP_TOKEN, created).apply()
+            } else {
+                dirtyKeysBeforeHydrate.add(KEY_UP_TOKEN)
+                pendingWritesBeforeHydrate.add { it.putString(KEY_UP_TOKEN, created) }
+            }
+            return created
+        }
     }
 
     fun setUpPendingRegistration(distributorPackage: String) {
-        prefs.edit()
-            .putString(KEY_UP_DISTRIBUTOR, distributorPackage)
-            .remove(KEY_UP_ERROR)
-            .putBoolean(KEY_UP_DISMISSED, false)
-            .apply()
-        _upDistributorPackage.value = distributorPackage
-        _upRegistrationError.value = null
+        editPrefs(
+            keys = listOf(KEY_UP_DISTRIBUTOR, KEY_UP_ERROR, KEY_UP_DISMISSED),
+            inMemoryUpdate = {
+                _upDistributorPackage.value = distributorPackage
+                _upRegistrationError.value = null
+                cachedUpAutoConfigDismissed = false
+            },
+            diskWrite = {
+                it.putString(KEY_UP_DISTRIBUTOR, distributorPackage)
+                    .remove(KEY_UP_ERROR)
+                    .putBoolean(KEY_UP_DISMISSED, false)
+            },
+        )
     }
 
     fun saveUpEndpoint(endpoint: String, serverUrl: String, topic: String) {
         val cleanEndpoint = endpoint.trim()
         val cleanUrl = serverUrl.trim().trimEnd('/').ifEmpty { DEFAULT_NTFY_SERVER_URL }
         val cleanTopic = topic.trim().trim('/')
-        prefs.edit()
-            .putString(KEY_UP_ENDPOINT, cleanEndpoint)
-            .putString(KEY_NTFY_SERVER_URL, cleanUrl)
-            .putString(KEY_NTFY_TOPIC, cleanTopic)
-            .putBoolean(KEY_NTFY_ENABLED, true)
-            .remove(KEY_UP_ERROR)
-            .apply()
-        _upEndpoint.value = cleanEndpoint
-        _ntfyServerUrl.value = cleanUrl
-        _ntfyTopic.value = cleanTopic
-        _ntfyEnabled.value = true
-        _upRegistrationError.value = null
+        editPrefs(
+            keys = listOf(KEY_UP_ENDPOINT, KEY_NTFY_SERVER_URL, KEY_NTFY_TOPIC, KEY_NTFY_ENABLED, KEY_UP_ERROR),
+            inMemoryUpdate = {
+                _upEndpoint.value = cleanEndpoint
+                _ntfyServerUrl.value = cleanUrl
+                _ntfyTopic.value = cleanTopic
+                _ntfyEnabled.value = true
+                _upRegistrationError.value = null
+            },
+            diskWrite = {
+                it.putString(KEY_UP_ENDPOINT, cleanEndpoint)
+                    .putString(KEY_NTFY_SERVER_URL, cleanUrl)
+                    .putString(KEY_NTFY_TOPIC, cleanTopic)
+                    .putBoolean(KEY_NTFY_ENABLED, true)
+                    .remove(KEY_UP_ERROR)
+            },
+        )
     }
 
     fun setUpRegistrationError(error: String) {
         val clean = error.trim().ifEmpty { "UnifiedPush registration failed." }
-        prefs.edit().putString(KEY_UP_ERROR, clean).apply()
-        _upRegistrationError.value = clean
+        editPrefs(
+            keys = listOf(KEY_UP_ERROR),
+            inMemoryUpdate = { _upRegistrationError.value = clean },
+            diskWrite = { it.putString(KEY_UP_ERROR, clean) },
+        )
     }
 
     fun clearUpRegistration(dismissAutoConfig: Boolean) {
-        val editor = prefs.edit()
-            .remove(KEY_UP_ENDPOINT)
-            .remove(KEY_UP_DISTRIBUTOR)
-            .remove(KEY_UP_ERROR)
-            .putBoolean(KEY_NTFY_ENABLED, false)
-            .putBoolean(KEY_UP_DISMISSED, dismissAutoConfig)
+        val keys = mutableListOf(
+            KEY_UP_ENDPOINT,
+            KEY_UP_DISTRIBUTOR,
+            KEY_UP_ERROR,
+            KEY_NTFY_ENABLED,
+            KEY_UP_DISMISSED,
+        )
         if (dismissAutoConfig) {
-            editor.remove(KEY_UP_TOKEN)
+            keys.add(KEY_UP_TOKEN)
         }
-        editor.apply()
-        _upEndpoint.value = null
-        _upDistributorPackage.value = null
-        _upRegistrationError.value = null
-        _ntfyEnabled.value = false
+        editPrefs(
+            keys = keys,
+            inMemoryUpdate = {
+                _upEndpoint.value = null
+                _upDistributorPackage.value = null
+                _upRegistrationError.value = null
+                _ntfyEnabled.value = false
+                cachedUpAutoConfigDismissed = dismissAutoConfig
+                if (dismissAutoConfig) {
+                    cachedUpToken = null
+                }
+            },
+            diskWrite = { editor ->
+                editor
+                    .remove(KEY_UP_ENDPOINT)
+                    .remove(KEY_UP_DISTRIBUTOR)
+                    .remove(KEY_UP_ERROR)
+                    .putBoolean(KEY_NTFY_ENABLED, false)
+                    .putBoolean(KEY_UP_DISMISSED, dismissAutoConfig)
+                if (dismissAutoConfig) {
+                    editor.remove(KEY_UP_TOKEN)
+                }
+            },
+        )
     }
 
     override fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String) {
-        prefs.edit()
-            .putString(KEY_QUOTA_JSON, rawJson)
-            .putString(KEY_QUOTA_FETCHED_AT, fetchedAtIso)
-            .apply()
-        _cachedQuotaJson.value = rawJson
-        _cachedQuotaFetchedAt.value = fetchedAtIso
+        editPrefs(
+            keys = listOf(KEY_QUOTA_JSON, KEY_QUOTA_FETCHED_AT),
+            inMemoryUpdate = {
+                _cachedQuotaJson.value = rawJson
+                _cachedQuotaFetchedAt.value = fetchedAtIso
+            },
+            diskWrite = {
+                it.putString(KEY_QUOTA_JSON, rawJson)
+                    .putString(KEY_QUOTA_FETCHED_AT, fetchedAtIso)
+            },
+        )
     }
 
     fun setQuotaAutoSyncEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_QUOTA_AUTO_SYNC, enabled).apply()
-        _quotaAutoSyncEnabled.value = enabled
+        editPrefs(
+            keys = listOf(KEY_QUOTA_AUTO_SYNC),
+            inMemoryUpdate = { _quotaAutoSyncEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_QUOTA_AUTO_SYNC, enabled) },
+        )
     }
 
     fun setNextQuotaResetWakeupMs(wakeupMs: Long?) {
         val clean = wakeupMs?.takeIf { it > 0L }
-        val editor = prefs.edit()
-        if (clean != null) {
-            editor.putLong(KEY_QUOTA_NEXT_WAKEUP_MS, clean)
-        } else {
-            editor.remove(KEY_QUOTA_NEXT_WAKEUP_MS)
-        }
-        editor.apply()
-        _nextQuotaResetWakeupMs.value = clean
+        editPrefs(
+            keys = listOf(KEY_QUOTA_NEXT_WAKEUP_MS),
+            inMemoryUpdate = { _nextQuotaResetWakeupMs.value = clean },
+            diskWrite = { editor ->
+                if (clean != null) {
+                    editor.putLong(KEY_QUOTA_NEXT_WAKEUP_MS, clean)
+                } else {
+                    editor.remove(KEY_QUOTA_NEXT_WAKEUP_MS)
+                }
+            },
+        )
     }
 
     override fun setVoiceSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.75f, 2.0f)
-        prefs.edit().putFloat(KEY_VOICE_SPEED, clamped).apply()
-        _voiceSpeed.value = clamped
+        editPrefs(
+            keys = listOf(KEY_VOICE_SPEED),
+            inMemoryUpdate = { _voiceSpeed.value = clamped },
+            diskWrite = { it.putFloat(KEY_VOICE_SPEED, clamped) },
+        )
     }
 
     override fun setVoiceId(id: String?) {
-        prefs.edit().putString(KEY_VOICE_ID, id).apply()
-        _voiceId.value = id
+        editPrefs(
+            keys = listOf(KEY_VOICE_ID),
+            inMemoryUpdate = { _voiceId.value = id },
+            diskWrite = { it.putString(KEY_VOICE_ID, id) },
+        )
     }
 
     override var hasPromptedNotifications: Boolean
-        get() = prefs.getBoolean(KEY_PROMPTED_NOTIFICATIONS, false)
+        get() {
+            ensureHydratedIfBackground()
+            return cachedHasPromptedNotifications
+        }
         private set(value) {
-            prefs.edit().putBoolean(KEY_PROMPTED_NOTIFICATIONS, value).apply()
+            editPrefs(
+                keys = listOf(KEY_PROMPTED_NOTIFICATIONS),
+                inMemoryUpdate = { cachedHasPromptedNotifications = value },
+                diskWrite = { it.putBoolean(KEY_PROMPTED_NOTIFICATIONS, value) },
+            )
         }
 
     override fun markNotificationsPrompted() {
@@ -365,8 +776,11 @@ class AgyntPreferences internal constructor(
     }
 
     override fun setPersonalizationCompleted(completed: Boolean) {
-        prefs.edit().putBoolean(KEY_PERSONALIZATION_COMPLETED, completed).apply()
-        _hasCompletedPersonalization.value = completed
+        editPrefs(
+            keys = listOf(KEY_PERSONALIZATION_COMPLETED),
+            inMemoryUpdate = { _hasCompletedPersonalization.value = completed },
+            diskWrite = { it.putBoolean(KEY_PERSONALIZATION_COMPLETED, completed) },
+        )
     }
 
     override fun setWebDavConfig(
@@ -378,90 +792,134 @@ class AgyntPreferences internal constructor(
         val cleanUrl = serverUrl.trim().trimEnd('/')
         val cleanPath = remotePath.trim().trim('/').ifEmpty { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }
         val cleanInterval = syncIntervalHours.coerceAtLeast(1)
-        prefs.edit()
-            .putString(KEY_WEBDAV_SERVER_URL, cleanUrl)
-            .putString(KEY_WEBDAV_REMOTE_PATH, cleanPath)
-            .putBoolean(KEY_WEBDAV_AUTO_SYNC, autoSyncEnabled)
-            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, cleanInterval)
-            .apply()
-        _webdavServerUrl.value = cleanUrl
-        _webdavRemotePath.value = cleanPath
-        _webdavAutoSyncEnabled.value = autoSyncEnabled
-        _webdavSyncIntervalHours.value = cleanInterval
+        editPrefs(
+            keys = listOf(
+                KEY_WEBDAV_SERVER_URL,
+                KEY_WEBDAV_REMOTE_PATH,
+                KEY_WEBDAV_AUTO_SYNC,
+                KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+            ),
+            inMemoryUpdate = {
+                _webdavServerUrl.value = cleanUrl
+                _webdavRemotePath.value = cleanPath
+                _webdavAutoSyncEnabled.value = autoSyncEnabled
+                _webdavSyncIntervalHours.value = cleanInterval
+            },
+            diskWrite = {
+                it.putString(KEY_WEBDAV_SERVER_URL, cleanUrl)
+                    .putString(KEY_WEBDAV_REMOTE_PATH, cleanPath)
+                    .putBoolean(KEY_WEBDAV_AUTO_SYNC, autoSyncEnabled)
+                    .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, cleanInterval)
+            },
+        )
     }
 
     override fun clearWebDavConfig() {
         val defaultPath = PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH
         val defaultInterval = PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS
-        prefs.edit()
-            .remove(KEY_WEBDAV_SERVER_URL)
-            .remove(KEY_WEBDAV_REMOTE_PATH)
-            .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
-            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
-            .remove(KEY_LAST_BACKUP_SYNCED_MS)
-            .remove(KEY_PENDING_DEFERRED_BACKUP)
-            .apply()
-        _webdavServerUrl.value = ""
-        _webdavRemotePath.value = defaultPath
-        _webdavAutoSyncEnabled.value = false
-        _webdavSyncIntervalHours.value = defaultInterval
-        _lastBackupSyncedAtMs.value = 0L
-        _pendingDeferredBackup.value = false
+        editPrefs(
+            keys = listOf(
+                KEY_WEBDAV_SERVER_URL,
+                KEY_WEBDAV_REMOTE_PATH,
+                KEY_WEBDAV_AUTO_SYNC,
+                KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+                KEY_LAST_BACKUP_SYNCED_MS,
+                KEY_PENDING_DEFERRED_BACKUP,
+            ),
+            inMemoryUpdate = {
+                _webdavServerUrl.value = ""
+                _webdavRemotePath.value = defaultPath
+                _webdavAutoSyncEnabled.value = false
+                _webdavSyncIntervalHours.value = defaultInterval
+                _lastBackupSyncedAtMs.value = 0L
+                _pendingDeferredBackup.value = false
+            },
+            diskWrite = {
+                it.remove(KEY_WEBDAV_SERVER_URL)
+                    .remove(KEY_WEBDAV_REMOTE_PATH)
+                    .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
+                    .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
+                    .remove(KEY_LAST_BACKUP_SYNCED_MS)
+                    .remove(KEY_PENDING_DEFERRED_BACKUP)
+            },
+        )
     }
 
     override fun markBackupSynced(timestampMs: Long) {
-        prefs.edit()
-            .putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs)
-            .putBoolean(KEY_PENDING_DEFERRED_BACKUP, false)
-            .apply()
-        _lastBackupSyncedAtMs.value = timestampMs
-        _pendingDeferredBackup.value = false
+        editPrefs(
+            keys = listOf(KEY_LAST_BACKUP_SYNCED_MS, KEY_PENDING_DEFERRED_BACKUP),
+            inMemoryUpdate = {
+                _lastBackupSyncedAtMs.value = timestampMs
+                _pendingDeferredBackup.value = false
+            },
+            diskWrite = {
+                it.putLong(KEY_LAST_BACKUP_SYNCED_MS, timestampMs)
+                    .putBoolean(KEY_PENDING_DEFERRED_BACKUP, false)
+            },
+        )
     }
 
     fun setPendingDeferredBackup(pending: Boolean) {
-        prefs.edit().putBoolean(KEY_PENDING_DEFERRED_BACKUP, pending).apply()
-        _pendingDeferredBackup.value = pending
+        editPrefs(
+            keys = listOf(KEY_PENDING_DEFERRED_BACKUP),
+            inMemoryUpdate = { _pendingDeferredBackup.value = pending },
+            diskWrite = { it.putBoolean(KEY_PENDING_DEFERRED_BACKUP, pending) },
+        )
     }
 
     override fun setCloudShareMemoryByDefault(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_CLOUD_SHARE_MEMORY, enabled).apply()
-        _cloudShareMemoryByDefault.value = enabled
+        editPrefs(
+            keys = listOf(KEY_CLOUD_SHARE_MEMORY),
+            inMemoryUpdate = { _cloudShareMemoryByDefault.value = enabled },
+            diskWrite = { it.putBoolean(KEY_CLOUD_SHARE_MEMORY, enabled) },
+        )
     }
 
     override fun setAutoDistillProjectSessions(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, enabled).apply()
-        _autoDistillProjectSessions.value = enabled
+        editPrefs(
+            keys = listOf(KEY_AUTO_DISTILL_PROJECT_SESSIONS),
+            inMemoryUpdate = { _autoDistillProjectSessions.value = enabled },
+            diskWrite = { it.putBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, enabled) },
+        )
     }
 
     override fun setWebSearchConfig(provider: WebSearchProvider, searxngUrl: String) {
         val cleanUrl = searxngUrl.trim().trimEnd('/')
-        prefs.edit()
-            .putString(KEY_WEB_SEARCH_PROVIDER, provider.storageKey)
-            .putString(KEY_WEB_SEARCH_SEARXNG_URL, cleanUrl)
-            .apply()
-        _webSearchProvider.value = provider
-        _webSearchSearxngUrl.value = cleanUrl
+        editPrefs(
+            keys = listOf(KEY_WEB_SEARCH_PROVIDER, KEY_WEB_SEARCH_SEARXNG_URL),
+            inMemoryUpdate = {
+                _webSearchProvider.value = provider
+                _webSearchSearxngUrl.value = cleanUrl
+            },
+            diskWrite = {
+                it.putString(KEY_WEB_SEARCH_PROVIDER, provider.storageKey)
+                    .putString(KEY_WEB_SEARCH_SEARXNG_URL, cleanUrl)
+            },
+        )
     }
 
     /**
      * Exports only portable user settings. Excludes device-specific UnifiedPush
      * registration tokens/endpoints/errors, transient quota caches, and one-time prompt flags.
      */
-    fun exportPortablePreferences(): PortablePreferences = PortablePreferences(
-        themePreset = _themePreset.value.storageValue,
-        keepaliveEnabled = _keepaliveEnabled.value,
-        idleTimeoutMinutes = _idleTimeoutMinutes.value,
-        enabledToolGroups = _enabledToolGroups.value.map { it.storageKey }.sorted(),
-        ntfyEnabled = _ntfyEnabled.value,
-        ntfyServerUrl = _ntfyServerUrl.value,
-        ntfyTopic = _ntfyTopic.value,
-        voiceSpeed = _voiceSpeed.value,
-        voiceId = _voiceId.value,
-        webdavServerUrl = _webdavServerUrl.value,
-        webdavRemotePath = _webdavRemotePath.value,
-        webdavAutoSyncEnabled = _webdavAutoSyncEnabled.value,
-        webdavSyncIntervalHours = _webdavSyncIntervalHours.value,
-    )
+    fun exportPortablePreferences(): PortablePreferences {
+        ensureHydratedIfBackground()
+        return PortablePreferences(
+            themePreset = _themePreset.value.storageValue,
+            keepaliveEnabled = _keepaliveEnabled.value,
+            idleTimeoutMinutes = _idleTimeoutMinutes.value,
+            enabledToolGroups = _enabledToolGroups.value.map { it.storageKey }.sorted(),
+            ntfyEnabled = _ntfyEnabled.value,
+            ntfyServerUrl = _ntfyServerUrl.value,
+            ntfyTopic = _ntfyTopic.value,
+            voiceSpeed = _voiceSpeed.value,
+            voiceId = _voiceId.value,
+            webdavServerUrl = _webdavServerUrl.value,
+            webdavRemotePath = _webdavRemotePath.value,
+            webdavAutoSyncEnabled = _webdavAutoSyncEnabled.value,
+            webdavSyncIntervalHours = _webdavSyncIntervalHours.value,
+        )
+    }
 
     /**
      * Applies portable settings from a backup without touching device-bound
@@ -481,44 +939,62 @@ class AgyntPreferences internal constructor(
         val cleanWebdavPath = portable.webdavRemotePath.trim().trim('/').ifEmpty { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }
         val clampedSyncInterval = portable.webdavSyncIntervalHours.coerceAtLeast(1)
 
-        prefs.edit()
-            .putString(KEY_THEME, preset.storageValue)
-            .putBoolean(KEY_KEEPALIVE, portable.keepaliveEnabled)
-            .putInt(KEY_IDLE_MINUTES, clampedIdle)
-            .putStringSet(KEY_TOOL_GROUPS, restoredGroups.map { it.storageKey }.toSet())
-            .putBoolean(KEY_NTFY_ENABLED, portable.ntfyEnabled)
-            .putString(KEY_NTFY_SERVER_URL, cleanNtfyUrl)
-            .putString(KEY_NTFY_TOPIC, cleanNtfyTopic)
-            .putFloat(KEY_VOICE_SPEED, clampedVoiceSpeed)
-            .putString(KEY_VOICE_ID, portable.voiceId)
-            .putString(KEY_WEBDAV_SERVER_URL, cleanWebdavUrl)
-            .putString(KEY_WEBDAV_REMOTE_PATH, cleanWebdavPath)
-            .putBoolean(KEY_WEBDAV_AUTO_SYNC, portable.webdavAutoSyncEnabled)
-            .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, clampedSyncInterval)
-            .apply()
-
-        _themePreset.value = preset
-        _keepaliveEnabled.value = portable.keepaliveEnabled
-        _idleTimeoutMinutes.value = clampedIdle
-        _enabledToolGroups.value = restoredGroups
-        _ntfyEnabled.value = portable.ntfyEnabled
-        _ntfyServerUrl.value = cleanNtfyUrl
-        _ntfyTopic.value = cleanNtfyTopic
-        _voiceSpeed.value = clampedVoiceSpeed
-        _voiceId.value = portable.voiceId
-        _webdavServerUrl.value = cleanWebdavUrl
-        _webdavRemotePath.value = cleanWebdavPath
-        _webdavAutoSyncEnabled.value = portable.webdavAutoSyncEnabled
-        _webdavSyncIntervalHours.value = clampedSyncInterval
+        editPrefs(
+            keys = listOf(
+                KEY_THEME,
+                KEY_KEEPALIVE,
+                KEY_IDLE_MINUTES,
+                KEY_TOOL_GROUPS,
+                KEY_NTFY_ENABLED,
+                KEY_NTFY_SERVER_URL,
+                KEY_NTFY_TOPIC,
+                KEY_VOICE_SPEED,
+                KEY_VOICE_ID,
+                KEY_WEBDAV_SERVER_URL,
+                KEY_WEBDAV_REMOTE_PATH,
+                KEY_WEBDAV_AUTO_SYNC,
+                KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+            ),
+            inMemoryUpdate = {
+                _themePreset.value = preset
+                _keepaliveEnabled.value = portable.keepaliveEnabled
+                _idleTimeoutMinutes.value = clampedIdle
+                _enabledToolGroups.value = restoredGroups
+                _ntfyEnabled.value = portable.ntfyEnabled
+                _ntfyServerUrl.value = cleanNtfyUrl
+                _ntfyTopic.value = cleanNtfyTopic
+                _voiceSpeed.value = clampedVoiceSpeed
+                _voiceId.value = portable.voiceId
+                _webdavServerUrl.value = cleanWebdavUrl
+                _webdavRemotePath.value = cleanWebdavPath
+                _webdavAutoSyncEnabled.value = portable.webdavAutoSyncEnabled
+                _webdavSyncIntervalHours.value = clampedSyncInterval
+            },
+            diskWrite = {
+                it.putString(KEY_THEME, preset.storageValue)
+                    .putBoolean(KEY_KEEPALIVE, portable.keepaliveEnabled)
+                    .putInt(KEY_IDLE_MINUTES, clampedIdle)
+                    .putStringSet(KEY_TOOL_GROUPS, restoredGroups.map { g -> g.storageKey }.toSet())
+                    .putBoolean(KEY_NTFY_ENABLED, portable.ntfyEnabled)
+                    .putString(KEY_NTFY_SERVER_URL, cleanNtfyUrl)
+                    .putString(KEY_NTFY_TOPIC, cleanNtfyTopic)
+                    .putFloat(KEY_VOICE_SPEED, clampedVoiceSpeed)
+                    .putString(KEY_VOICE_ID, portable.voiceId)
+                    .putString(KEY_WEBDAV_SERVER_URL, cleanWebdavUrl)
+                    .putString(KEY_WEBDAV_REMOTE_PATH, cleanWebdavPath)
+                    .putBoolean(KEY_WEBDAV_AUTO_SYNC, portable.webdavAutoSyncEnabled)
+                    .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, clampedSyncInterval)
+            },
+        )
     }
 
-    private fun readEnabledToolGroups(): Set<PhoneToolGroup> {
-        val raw = prefs.getStringSet(KEY_TOOL_GROUPS, null) ?: return DEFAULT_TOOL_GROUPS
+    private fun readEnabledToolGroups(sp: SharedPreferences): Set<PhoneToolGroup> {
+        val raw = sp.getStringSet(KEY_TOOL_GROUPS, null) ?: return DEFAULT_TOOL_GROUPS
         return raw.mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }.toSet()
     }
 
-    private fun readThemePreset(): AgyntThemePreset {
-        val raw = prefs.getString(KEY_THEME, AgyntThemePreset.OBSIDIAN.storageValue)
+    private fun readThemePreset(sp: SharedPreferences): AgyntThemePreset {
+        val raw = sp.getString(KEY_THEME, AgyntThemePreset.OBSIDIAN.storageValue)
         return AgyntThemePreset.entries.firstOrNull { it.storageValue == raw }
             ?: AgyntThemePreset.OBSIDIAN
     }
