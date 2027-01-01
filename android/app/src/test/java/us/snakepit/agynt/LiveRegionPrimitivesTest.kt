@@ -341,6 +341,7 @@ class LiveRegionPrimitivesTest {
                 block(collectSemanticsNodes(activity, mergingEnabled = true))
             } finally {
                 controller.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
             }
         }
 

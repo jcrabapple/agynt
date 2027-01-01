@@ -508,7 +508,7 @@ fun MindScreen(
     onSignOut: () -> Unit,
     onClearStatusMessage: () -> Unit,
     clockMs: () -> Long = { System.currentTimeMillis() },
-    tickerDelay: suspend (Long) -> Unit = { delay(it) },
+    tickerDelay: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
@@ -2345,10 +2345,10 @@ fun MindScreen(
                                     ambientExcludedPackages.sorted()
                                 }
 
-                                Row(
+                                AgyntToggleRow(
+                                    checked = ambientScreenCaptureEnabled,
+                                    onCheckedChange = onToggleAmbientScreenCapture,
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                         Text(
@@ -2362,10 +2362,6 @@ fun MindScreen(
                                             color = colors.inkMuted,
                                         )
                                     }
-                                    Switch(
-                                        checked = ambientScreenCaptureEnabled,
-                                        onCheckedChange = onToggleAmbientScreenCapture,
-                                    )
                                 }
 
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

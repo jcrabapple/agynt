@@ -756,7 +756,10 @@ fun PersonaEditorDialog(
                                     val visual = personaVisualStyle(key, colors)
                                     val selected = key == iconKey
                                     val iconLabel = key.replace('_', ' ').replaceFirstChar { it.titlecase(Locale.US) }
-                                    Box(
+                                    AgyntRadioRow(
+                                        selected = selected,
+                                        onClick = { iconKey = key },
+                                        contentDescription = iconLabel,
                                         modifier = Modifier
                                             .size(48.dp)
                                             .clip(CircleShape)
@@ -765,13 +768,12 @@ fun PersonaEditorDialog(
                                                 width = if (selected) 2.dp else 1.dp,
                                                 color = if (selected) colors.signalSky else colors.hairline,
                                                 shape = CircleShape,
-                                            )
-                                            .clickable { iconKey = key },
-                                        contentAlignment = Alignment.Center,
+                                            ),
+                                        horizontalArrangement = Arrangement.Center,
                                     ) {
                                         Icon(
                                             imageVector = visual.icon,
-                                            contentDescription = iconLabel,
+                                            contentDescription = null,
                                             tint = visual.iconTint,
                                             modifier = Modifier.size(20.dp),
                                         )
@@ -830,22 +832,21 @@ fun PersonaEditorDialog(
                             PhoneToolGroup.entries.forEach { group ->
                                 val checked = group in enabledGroups
                                 val globallyEnabled = group in globalEnabledGroups
-                                Row(
+                                AgyntCheckboxRow(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        enabledGroups = if (isChecked) enabledGroups + group else enabledGroups - group
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .clip(AgyntShapes.compactRow)
-                                        .clickable {
-                                            enabledGroups = if (checked) enabledGroups - group else enabledGroups + group
-                                        }
-                                        .padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .clip(AgyntShapes.compactRow),
+                                    minHeight = 48.dp,
+                                    contentPadding = PaddingValues(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.Start,
                                 ) {
                                     Checkbox(
                                         checked = checked,
-                                        onCheckedChange = { isChecked ->
-                                            enabledGroups = if (isChecked) enabledGroups + group else enabledGroups - group
-                                        },
+                                        onCheckedChange = null,
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1028,7 +1029,7 @@ fun PersonaEditorDialog(
                                             .semantics {
                                                 contentDescription = "Insert ${spec.label} (${spec.token})"
                                             }
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 instructionsValue = insertPromptVariableAtCursor(
                                                     current = instructionsValue,
                                                     token = spec.token,
@@ -1194,7 +1195,7 @@ private fun PersonaModelSelectorSection(
                 .clip(AgyntShapes.cardExpressive)
                 .background(colors.stratumBase)
                 .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
-                .clickable(onClick = onClick)
+                .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1314,7 +1315,7 @@ fun PersonaModelPickerSheet(
                         color = if (isCliDefault) colors.signalSky else colors.hairline,
                         shape = AgyntShapes.compactRow,
                     )
-                    .clickable { onSelectModel(null) }
+                    .clickable(role = Role.RadioButton) { onSelectModel(null) }
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1357,7 +1358,7 @@ fun PersonaModelPickerSheet(
                                     color = if (isSelected) colors.signalSky else colors.hairline,
                                     shape = AgyntShapes.compactRow,
                                 )
-                                .clickable { onSelectModel(choice.value) }
+                                .clickable(role = Role.RadioButton) { onSelectModel(choice.value) }
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1519,77 +1520,109 @@ fun PersonaSnippetsSection(
                     } else {
                         "@${snippet.personaSlug}"
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 64.dp)
-                            .clip(AgyntShapes.cardExpressive)
-                            .background(colors.stratumBase)
-                            .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
-                            .clickable { onEditSnippet(snippet) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                    if (snippet.kind == PromptSnippetKind.INSTRUCTION_CARD) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.cardExpressive)
+                                .background(colors.stratumBase)
+                                .border(1.dp, colors.hairline, AgyntShapes.cardExpressive),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = if (snippet.kind == PromptSnippetKind.QUICK_PHRASE) {
-                                    "/${snippet.triggerSlug}"
-                                } else {
-                                    snippet.title
-                                },
-                                style = if (snippet.kind == PromptSnippetKind.QUICK_PHRASE) {
-                                    AgyntTextStyles.monoCode
-                                } else {
-                                    MaterialTheme.typography.titleMedium
-                                },
-                                color = colors.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = when (snippet.kind) {
-                                    PromptSnippetKind.INSTRUCTION_CARD ->
-                                        "Instruction card · ${if (snippet.enabled) "Auto-inject" else "Paused"} · $scopeTag"
-                                    PromptSnippetKind.QUICK_PHRASE ->
-                                        "Quick phrase · Slash insert · $scopeTag"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (snippet.kind == PromptSnippetKind.INSTRUCTION_CARD) {
-                            Switch(
+                            AgyntSplitToggleRow(
                                 checked = snippet.enabled,
                                 onCheckedChange = { onToggleEnabled(snippet.snippetId, it) },
-                                modifier = Modifier.semantics {
-                                    contentDescription = "Toggle ${snippet.title}"
-                                },
-                            )
-                        } else {
+                                switchContentDescription = "Toggle ${snippet.title}",
+                                onRowClick = { onEditSnippet(snippet) },
+                                modifier = Modifier.weight(1f),
+                                minHeight = 64.dp,
+                                bodyPadding = PaddingValues(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
+                                trailingPadding = PaddingValues(end = if (onDeleteSnippet != null) 0.dp else 12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = snippet.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "Instruction card · ${if (snippet.enabled) "Auto-inject" else "Paused"} · $scopeTag",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (onDeleteSnippet != null) {
+                                IconButton(
+                                    onClick = { onDeleteSnippet(snippet.snippetId) },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = "Delete ${snippet.title}",
+                                        tint = colors.signalCrimson,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 64.dp)
+                                .clip(AgyntShapes.cardExpressive)
+                                .background(colors.stratumBase)
+                                .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                                .clickable(role = Role.Button) { onEditSnippet(snippet) }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "/${snippet.triggerSlug}",
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "Quick phrase · Slash insert · $scopeTag",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Icon(
                                 imageVector = Icons.Rounded.ChevronRight,
                                 contentDescription = "Edit ${snippet.title}",
                                 tint = colors.inkSecondary,
                                 modifier = Modifier.size(20.dp),
                             )
-                        }
-                        if (onDeleteSnippet != null) {
-                            IconButton(
-                                onClick = { onDeleteSnippet(snippet.snippetId) },
-                                modifier = Modifier.size(48.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Delete,
-                                    contentDescription = "Delete ${snippet.title}",
-                                    tint = colors.signalCrimson,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                            if (onDeleteSnippet != null) {
+                                IconButton(
+                                    onClick = { onDeleteSnippet(snippet.snippetId) },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = "Delete ${snippet.title}",
+                                        tint = colors.signalCrimson,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }

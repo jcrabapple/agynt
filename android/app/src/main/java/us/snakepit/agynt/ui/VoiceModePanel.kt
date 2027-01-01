@@ -717,7 +717,7 @@ fun VoiceModeCallPanel(
                                 contentDescription = "Speech speed $speedLabel. Tap to change."
                                 role = Role.Button
                             }
-                            .clickable(onClick = onCycleSpeed),
+                            .clickable(role = Role.Button, onClick = onCycleSpeed),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
@@ -816,7 +816,7 @@ fun PriorScreenContextChip(
                     role = Role.Button
                     contentDescription = "Inspect screen context from ${snapshot.appLabel}"
                 }
-                .clickable(onClick = onInspect)
+                .clickable(role = Role.Button, onClick = onInspect)
                 .padding(horizontal = 6.dp, vertical = 2.dp),
         )
         Box(
@@ -828,7 +828,7 @@ fun PriorScreenContextChip(
                     role = Role.Button
                     contentDescription = "Dismiss screen context"
                 }
-                .clickable(onClick = onDismiss),
+                .clickable(role = Role.Button, onClick = onDismiss),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -930,15 +930,23 @@ private fun VoiceScreenOffCockpitRow(
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    AgyntToggleRow(
+        checked = enabled,
+        onCheckedChange = onToggle,
         modifier = modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
+        switchColors = SwitchDefaults.colors(
+            checkedThumbColor = colors.inkInverse,
+            checkedTrackColor = colors.signalEmerald,
+            uncheckedThumbColor = colors.inkSecondary,
+            uncheckedTrackColor = colors.stratumBase,
+            uncheckedBorderColor = colors.hairline,
+        ),
     ) {
         Column(
             modifier = Modifier.weight(1f),
@@ -959,17 +967,6 @@ private fun VoiceScreenOffCockpitRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Switch(
-            checked = enabled,
-            onCheckedChange = onToggle,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = colors.inkInverse,
-                checkedTrackColor = colors.signalEmerald,
-                uncheckedThumbColor = colors.inkSecondary,
-                uncheckedTrackColor = colors.stratumBase,
-                uncheckedBorderColor = colors.hairline,
-            ),
-        )
     }
 }
 

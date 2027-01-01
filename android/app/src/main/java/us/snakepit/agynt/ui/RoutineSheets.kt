@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -1284,7 +1285,7 @@ fun RoutineEditorSheet(
                                                 role = Role.Button
                                                 contentDescription = "Pick run time: $formattedTime"
                                             }
-                                            .clickable { showTimePicker = true }
+                                            .clickable(role = Role.Button) { showTimePicker = true }
                                             .padding(horizontal = 14.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2069,7 +2070,7 @@ fun RoutineEditorSheet(
                                 .heightIn(min = 48.dp)
                                 .clip(AgyntShapes.compactRow)
                                 .background(if (selectedTimezoneId == null) colors.signalSkyDim else colors.stratumBase)
-                                .clickable {
+                                .clickable(role = Role.RadioButton) {
                                     selectedTimezoneId = null
                                     showTimezonePicker = false
                                 }
@@ -2090,7 +2091,7 @@ fun RoutineEditorSheet(
                                     .heightIn(min = 48.dp)
                                     .clip(AgyntShapes.compactRow)
                                     .background(if (isSelected) colors.signalSkyDim else colors.stratumBase)
-                                    .clickable {
+                                    .clickable(role = Role.RadioButton) {
                                         selectedTimezoneId = zone
                                         showTimezonePicker = false
                                     }
@@ -2133,16 +2134,12 @@ fun RoutineEditorSheet(
             title = { Text("Repeat limit", color = colors.inkPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable { unlimited = !unlimited },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    AgyntToggleRow(
+                        checked = unlimited,
+                        onCheckedChange = { unlimited = it },
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Unlimited repeats", color = colors.inkPrimary)
-                        Switch(checked = unlimited, onCheckedChange = { unlimited = it })
                     }
                     if (!unlimited) {
                         OutlinedTextField(
@@ -2219,7 +2216,7 @@ fun RoutineEditorSheet(
                                         color = if (isSelected) colors.signalSky else colors.hairline,
                                         shape = AgyntShapes.compactRow,
                                     )
-                                    .clickable {
+                                    .clickable(role = Role.RadioButton) {
                                         deliveryConversationId = conv.conversationId
                                         showConversationPicker = false
                                     }

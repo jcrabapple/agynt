@@ -30,6 +30,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -1287,7 +1288,7 @@ internal fun ChatConsoleScreenContent(
                                 role = Role.Button
                                 contentDescription = "$remotePersonaName. Switch persona"
                             }
-                            .clickable(enabled = !isStreaming) { showPersonaSheet = true }
+                            .clickable(enabled = !isStreaming, role = Role.Button) { showPersonaSheet = true }
                             .padding(horizontal = 10.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2811,17 +2812,17 @@ internal fun ChatConsoleScreenContent(
                                 .background(colors.stratumBase)
                                 .border(1.dp, colors.controlOutline.copy(alpha = 0.5f), containerShape),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clickable { undoChangesChecked = !undoChangesChecked }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            AgyntCheckboxRow(
+                                checked = undoChangesChecked,
+                                onCheckedChange = { undoChangesChecked = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                minHeight = 48.dp,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.Start,
                             ) {
                                 Checkbox(
                                     checked = undoChangesChecked,
-                                    onCheckedChange = { undoChangesChecked = it },
+                                    onCheckedChange = null,
                                     colors = CheckboxDefaults.colors(
                                         checkedColor = if (isEdit) colors.signalAmber else colors.signalSky,
                                         checkmarkColor = colors.inkInverse,
@@ -4490,23 +4491,35 @@ private fun OrchestrationBatchCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = "Auto-synthesize",
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.inkSecondary,
-                maxLines = 1,
-            )
-            Switch(
-                checked = autoSynthesize,
-                onCheckedChange = { enabled -> onToggleAutoSynthesize(batchId, enabled) },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = colors.inkInverse,
-                    checkedTrackColor = colors.signalEmerald,
-                    uncheckedThumbColor = colors.inkSecondary,
-                    uncheckedTrackColor = colors.stratumElevated,
-                    uncheckedBorderColor = colors.hairline,
-                ),
-            )
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .toggleable(
+                        value = autoSynthesize,
+                        role = Role.Switch,
+                        onValueChange = { enabled -> onToggleAutoSynthesize(batchId, enabled) },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Auto-synthesize",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                )
+                Switch(
+                    checked = autoSynthesize,
+                    onCheckedChange = null,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = colors.inkInverse,
+                        checkedTrackColor = colors.signalEmerald,
+                        uncheckedThumbColor = colors.inkSecondary,
+                        uncheckedTrackColor = colors.stratumElevated,
+                        uncheckedBorderColor = colors.hairline,
+                    ),
+                )
+            }
         }
 
         // Per-host rows
@@ -4571,7 +4584,7 @@ private fun OrchestrationBatchCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onOpenHost(card.targetConversationId) }
+                    .clickable(role = Role.Button) { onOpenHost(card.targetConversationId) }
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -6967,7 +6980,9 @@ private fun OfflineOutboxDockTray(
                     color = colors.signalAmber,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .statusLiveRegion(announcement = debouncedStripLabel),
                 )
             }
         }

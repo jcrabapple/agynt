@@ -884,14 +884,15 @@ private fun ConsolidationMergeCard(
     onToggle: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    AgyntCheckboxRow(
+        checked = checked,
+        onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
-            .clickable(onClick = onToggle)
-            .padding(14.dp),
+            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp)),
+        contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -953,14 +954,15 @@ private fun ConsolidationPruneCard(
     onToggle: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    AgyntCheckboxRow(
+        checked = checked,
+        onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
-            .clickable(onClick = onToggle)
-            .padding(14.dp),
+            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp)),
+        contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -997,14 +999,15 @@ private fun ConsolidationSkillDraftCard(
     onToggle: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    Row(
+    AgyntCheckboxRow(
+        checked = checked,
+        onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(colors.stratumRaised)
-            .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-            .clickable(onClick = onToggle)
-            .padding(14.dp),
+            .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), RoundedCornerShape(16.dp)),
+        contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
     ) {

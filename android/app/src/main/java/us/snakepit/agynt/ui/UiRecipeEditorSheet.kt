@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -190,7 +191,7 @@ fun UiRecipesCard(
                             .clip(AgyntShapes.compactRow)
                             .background(colors.stratumWell)
                             .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                            .clickable { onEditRecipe(recipe) }
+                            .clickable(role = Role.Button) { onEditRecipe(recipe) }
                             .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -701,7 +702,7 @@ private fun RecipeEditorStepRow(
                         },
                     )
                 }
-                .clickable(enabled = totalSteps > 1) {
+                .clickable(enabled = totalSteps > 1, role = Role.Button) {
                     val target = if (stepIndex > 0) stepIndex - 1 else 1
                     onMoveStep(stepIndex, target)
                 },
@@ -768,7 +769,7 @@ private fun RecipeEditorStepRow(
                             .clip(RoundedCornerShape(8.dp))
                             .background(colors.signalSkyDim)
                             .border(1.dp, colors.signalSky, RoundedCornerShape(8.dp))
-                            .clickable(onClick = onEditParameterOrText)
+                            .clickable(role = Role.Button, onClick = onEditParameterOrText)
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     ) {
                         Text(
@@ -791,7 +792,7 @@ private fun RecipeEditorStepRow(
                                 if (isParamActive) colors.signalSky else colors.hairline,
                                 CircleShape,
                             )
-                            .clickable(enabled = !isSecret, onClick = onToggleParameter)
+                            .clickable(enabled = !isSecret, role = Role.Button, onClick = onToggleParameter)
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
