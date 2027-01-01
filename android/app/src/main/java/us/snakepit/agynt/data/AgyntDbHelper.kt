@@ -829,6 +829,28 @@ class AgyntDbHelper(
                 "ALTER TABLE routines ADD COLUMN persona_slug TEXT NOT NULL DEFAULT 'agynt'",
             )
         }
+        // PR #61: prompt snippets & instruction cards
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS prompt_snippets (
+                snippet_id           TEXT PRIMARY KEY,
+                kind                 TEXT NOT NULL,
+                title                TEXT NOT NULL,
+                trigger_slug         TEXT NOT NULL,
+                content              TEXT NOT NULL,
+                persona_slug         TEXT,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                updated_at           TEXT NOT NULL,
+                created_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_prompt_snippets_scope_kind
+                ON prompt_snippets(persona_slug, kind, updated_at DESC)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

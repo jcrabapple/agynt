@@ -140,8 +140,11 @@ import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaModelCatalogState
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PromptSnippetKind
+import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
@@ -322,6 +325,8 @@ fun MindScreen(
     skillImporting: Boolean,
     personas: List<PersonaRecord> = emptyList(),
     activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
+    modelCatalog: PersonaModelCatalogState = PersonaModelCatalogState(),
+    promptSnippets: List<PromptSnippetRecord> = emptyList(),
     statusMessage: String?,
     bootstrapLogs: List<String>,
     stderrTail: List<String>,
@@ -392,6 +397,17 @@ fun MindScreen(
     onDuplicatePersona: (String) -> Unit = {},
     onDeletePersona: (String) -> Unit = {},
     onStartChatWithPersona: (String) -> Unit = {},
+    onSavePromptSnippet: (
+        existingSnippetId: String?,
+        kind: PromptSnippetKind,
+        title: String,
+        triggerSlug: String,
+        content: String,
+        personaSlug: String?,
+        enabled: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onDeletePromptSnippet: (String) -> Unit = {},
     onReadSkill: suspend (String) -> String,
     onCreateSkill: (String, String, String) -> Unit,
     onSaveSkill: (String, String) -> Unit,
@@ -529,6 +545,9 @@ fun MindScreen(
     var showDiscardMemoryDialog by rememberSaveable { mutableStateOf(false) }
     var showDiscardNewNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
+    var showCreateSnippetDialog by rememberSaveable { mutableStateOf(false) }
+    var editingSnippetId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingSnippet = editingSnippetId?.let { id -> promptSnippets.firstOrNull { it.snippetId == id } }
     val openMemoryEntry: (MemoryFileEntry) -> Unit = { entry ->
         showDiscardMemoryDialog = false
         sheetInlineError = null
@@ -1227,7 +1246,7 @@ fun MindScreen(
                                                     }
                                                 }
                                                 Text(
-                                                    text = formatPersonaSummary(persona, enabledToolGroups),
+                                                    text = formatPersonaSummary(persona, enabledToolGroups, modelCatalog),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = colors.inkSecondary,
                                                     maxLines = 1,
@@ -1300,6 +1319,34 @@ fun MindScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Quick Phrases & Instruction Cards
+                        item(key = "prompt_snippets_card") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.cardExpressive)
+                                    .background(colors.stratumBase)
+                                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                PersonaSnippetsSection(
+                                    snippets = promptSnippets,
+                                    personaSlug = null,
+                                    onAddClick = {
+                                        editingSnippetId = null
+                                        showCreateSnippetDialog = true
+                                    },
+                                    onEditSnippet = { snippet ->
+                                        showCreateSnippetDialog = false
+                                        editingSnippetId = snippet.snippetId
+                                    },
+                                    onToggleEnabled = onTogglePromptSnippetEnabled,
+                                    onDeleteSnippet = onDeletePromptSnippet,
+                                )
                             }
                         }
 
@@ -3776,6 +3823,11 @@ fun MindScreen(
             initialInstructions = "",
             globalEnabledGroups = enabledToolGroups,
             externalMcpServers = mcpServers,
+            modelCatalog = modelCatalog,
+            snippets = promptSnippets,
+            onSaveSnippet = onSavePromptSnippet,
+            onToggleSnippetEnabled = onTogglePromptSnippetEnabled,
+            onDeleteSnippet = onDeletePromptSnippet,
             onDismiss = {
                 showCreatePersonaDialog = false
                 sheetInlineError = null
@@ -3806,6 +3858,11 @@ fun MindScreen(
             initialInstructions = editingPersonaInstructions,
             globalEnabledGroups = enabledToolGroups,
             externalMcpServers = mcpServers,
+            modelCatalog = modelCatalog,
+            snippets = promptSnippets,
+            onSaveSnippet = onSavePromptSnippet,
+            onToggleSnippetEnabled = onTogglePromptSnippetEnabled,
+            onDeleteSnippet = onDeletePromptSnippet,
             onDismiss = {
                 editingPersonaId = null
                 sheetInlineError = null
@@ -3826,6 +3883,37 @@ fun MindScreen(
                     false,
                     allowedMcpIds,
                 )
+            },
+        )
+    }
+
+    if (showCreateSnippetDialog || editingSnippet != null) {
+        val currentEditing = editingSnippet
+        PromptSnippetEditorDialog(
+            editingSnippet = currentEditing,
+            defaultPersonaSlug = currentEditing?.personaSlug,
+            onDismiss = {
+                showCreateSnippetDialog = false
+                editingSnippetId = null
+            },
+            onSave = { kind, title, triggerSlug, content, scopeSlug, enabled ->
+                onSavePromptSnippet(
+                    currentEditing?.snippetId,
+                    kind,
+                    title,
+                    triggerSlug,
+                    content,
+                    scopeSlug,
+                    enabled,
+                )
+                showCreateSnippetDialog = false
+                editingSnippetId = null
+            },
+            onDelete = currentEditing?.let { target ->
+                {
+                    onDeletePromptSnippet(target.snippetId)
+                    editingSnippetId = null
+                }
             },
         )
     }

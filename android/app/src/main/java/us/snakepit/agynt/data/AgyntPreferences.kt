@@ -57,6 +57,7 @@ interface RuntimePreferences {
     val autoDistillProjectSessions: StateFlow<Boolean>
     val cachedQuotaJson: StateFlow<String?>
     val cachedQuotaFetchedAt: StateFlow<String?>
+    val cachedModelOptionsJson: StateFlow<String?>
     val hasPromptedNotifications: Boolean
     fun setKeepaliveEnabled(enabled: Boolean)
     fun setIdleTimeoutMinutes(minutes: Int)
@@ -64,6 +65,7 @@ interface RuntimePreferences {
     fun setCloudShareMemoryByDefault(enabled: Boolean)
     fun setAutoDistillProjectSessions(enabled: Boolean)
     fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String)
+    fun saveCachedModelOptions(rawJson: String)
     fun markNotificationsPrompted()
 }
 
@@ -277,6 +279,14 @@ class AgyntPreferences private constructor(
             return cachedQuotaJsonFlow
         }
 
+    private val _cachedModelOptionsJson = MutableStateFlow<String?>(null)
+    private val cachedModelOptionsJsonFlow: StateFlow<String?> = _cachedModelOptionsJson.asStateFlow()
+    override val cachedModelOptionsJson: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return cachedModelOptionsJsonFlow
+        }
+
     private val _cachedQuotaFetchedAt = MutableStateFlow<String?>(null)
     private val cachedQuotaFetchedAtFlow: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
     override val cachedQuotaFetchedAt: StateFlow<String?>
@@ -482,6 +492,9 @@ class AgyntPreferences private constructor(
                 }
                 if (KEY_QUOTA_FETCHED_AT !in dirtyKeysBeforeHydrate) {
                     _cachedQuotaFetchedAt.value = sp.getString(KEY_QUOTA_FETCHED_AT, null)
+                }
+                if (KEY_CACHED_MODEL_OPTIONS_JSON !in dirtyKeysBeforeHydrate) {
+                    _cachedModelOptionsJson.value = sp.getString(KEY_CACHED_MODEL_OPTIONS_JSON, null)
                 }
                 if (KEY_QUOTA_AUTO_SYNC !in dirtyKeysBeforeHydrate) {
                     _quotaAutoSyncEnabled.value = sp.getBoolean(KEY_QUOTA_AUTO_SYNC, true)
@@ -802,6 +815,14 @@ class AgyntPreferences private constructor(
         )
     }
 
+    override fun saveCachedModelOptions(rawJson: String) {
+        editPrefs(
+            keys = listOf(KEY_CACHED_MODEL_OPTIONS_JSON),
+            inMemoryUpdate = { _cachedModelOptionsJson.value = rawJson },
+            diskWrite = { it.putString(KEY_CACHED_MODEL_OPTIONS_JSON, rawJson) },
+        )
+    }
+
     fun setQuotaAutoSyncEnabled(enabled: Boolean) {
         editPrefs(
             keys = listOf(KEY_QUOTA_AUTO_SYNC),
@@ -1119,6 +1140,7 @@ class AgyntPreferences private constructor(
         private const val KEY_UP_DISMISSED = "up_auto_config_dismissed"
         private const val KEY_QUOTA_JSON = "cached_quota_json"
         private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
+        private const val KEY_CACHED_MODEL_OPTIONS_JSON = "cached_model_options_json"
         private const val KEY_QUOTA_AUTO_SYNC = "quota_auto_sync_enabled"
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
         private const val KEY_VOICE_SPEED = "voice_speed"

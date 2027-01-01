@@ -192,10 +192,15 @@ class AssistantWorkspaceManager(
 
     /**
      * Writes `/root/agynt/personas/<slug>.md` (and mirrors `SOUL.md` for `agynt`)
-     * and syncs `.gemini/config/agents/<slug>.md` with YAML frontmatter so
-     * `agy acp --stdio --agent <slug>` loads the exact persona profile.
+     * with raw template tokens intact, and syncs `.gemini/config/agents/<slug>.md`
+     * with YAML frontmatter and resolved dynamic `{{variable}}` placeholders so
+     * `agy acp --stdio --agent <slug>` loads the live persona profile.
      */
-    fun writePersonaAndSyncAgent(persona: PersonaRecord, instructionsMarkdown: String) {
+    fun writePersonaAndSyncAgent(
+        persona: PersonaRecord,
+        instructionsMarkdown: String,
+        variableContext: PromptVariableContext? = null,
+    ) {
         val validSlug = PersonaSlugValidator.requireValid(persona.slug)
         seedIfMissing()
         val cleanBody = instructionsMarkdown.trimEnd() + "\n"
@@ -203,7 +208,30 @@ class AssistantWorkspaceManager(
         if (validSlug == BuiltinPersonas.SLUG_AGYNT) {
             writeRawWorkspaceFile("SOUL.md", cleanBody)
         }
-        writeAgentProfile(persona.copy(slug = validSlug), cleanBody)
+        val normalizedPersona = persona.copy(slug = validSlug)
+        writeAgentProfile(
+            persona = normalizedPersona,
+            instructionsMarkdown = cleanBody,
+            variableContext = variableContext ?: PromptVariableContext.forPersona(normalizedPersona),
+        )
+    }
+
+    /**
+     * Re-evaluates dynamic `{{variable}}` placeholders from the raw template in
+     * `personas/<slug>.md` (or `SOUL.md` for `agynt`) and writes the resolved
+     * agent profile to `.gemini/config/agents/<slug>.md` without altering the raw template.
+     */
+    fun syncPersonaAgentProfile(
+        persona: PersonaRecord,
+        variableContext: PromptVariableContext = PromptVariableContext.forPersona(persona),
+    ) {
+        val validSlug = PersonaSlugValidator.requireValid(persona.slug)
+        val rawInstructions = readPersonaInstructions(validSlug)
+        writeAgentProfile(
+            persona = persona.copy(slug = validSlug),
+            instructionsMarkdown = rawInstructions,
+            variableContext = variableContext,
+        )
     }
 
     /**
@@ -211,7 +239,10 @@ class AssistantWorkspaceManager(
      * and a synced agent file under `.gemini/config/agents/<slug>.md`.
      * Preserves any existing user edits to `SOUL.md` for the default `agynt` persona.
      */
-    fun syncAllPersonas(personas: List<PersonaRecord>) {
+    fun syncAllPersonas(
+        personas: List<PersonaRecord>,
+        variableContextProvider: (PersonaRecord) -> PromptVariableContext = { PromptVariableContext.forPersona(it) },
+    ) {
         seedIfMissing()
         for (persona in personas) {
             val validSlug = runCatching { PersonaSlugValidator.requireValid(persona.slug) }.getOrNull() ?: continue
@@ -230,7 +261,12 @@ class AssistantWorkspaceManager(
                     seeded
                 }
             }
-            writeAgentProfile(persona.copy(slug = validSlug), instructions)
+            val normalizedPersona = persona.copy(slug = validSlug)
+            writeAgentProfile(
+                persona = normalizedPersona,
+                instructionsMarkdown = instructions,
+                variableContext = variableContextProvider(normalizedPersona),
+            )
         }
     }
 
@@ -258,10 +294,14 @@ class AssistantWorkspaceManager(
         return resolveAgentFileForHost(File(parent, "$slug.md"))
     }
 
-    private fun writeAgentProfile(persona: PersonaRecord, instructionsMarkdown: String) {
+    private fun writeAgentProfile(
+        persona: PersonaRecord,
+        instructionsMarkdown: String,
+        variableContext: PromptVariableContext = PromptVariableContext.forPersona(persona),
+    ) {
         val target = resolveAgentFileForSlug(persona.slug) ?: return
         target.parentFile?.mkdirs()
-        val profileContent = buildAgentProfileMarkdown(persona, instructionsMarkdown)
+        val profileContent = buildAgentProfileMarkdown(persona, instructionsMarkdown, variableContext)
         val temp = File.createTempFile(".agynt_agent_", ".md", target.parentFile)
         try {
             temp.writeText(profileContent, Charsets.UTF_8)
@@ -275,7 +315,11 @@ class AssistantWorkspaceManager(
         }
     }
 
-    private fun buildAgentProfileMarkdown(persona: PersonaRecord, instructionsMarkdown: String): String {
+    private fun buildAgentProfileMarkdown(
+        persona: PersonaRecord,
+        instructionsMarkdown: String,
+        variableContext: PromptVariableContext = PromptVariableContext.forPersona(persona),
+    ): String {
         val cleanDisplayName = persona.displayName
             .replace('\n', ' ')
             .replace('\r', ' ')
@@ -287,7 +331,7 @@ class AssistantWorkspaceManager(
             .trim()
             .ifEmpty { "$cleanDisplayName persona running on-device via Agynt." }
         val quotedDesc = "\"" + cleanDesc.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-        val body = instructionsMarkdown.trim()
+        val body = PromptVariableEngine.interpolate(instructionsMarkdown, variableContext).trim()
         return buildString {
             appendLine("---")
             appendLine("name: ${persona.slug}")

@@ -1,6 +1,8 @@
 package us.snakepit.agynt.ui
 
 import us.snakepit.agynt.acp.AvailableCommand
+import us.snakepit.agynt.data.PromptSnippetKind
+import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.memory.CompiledInlineSkills
 import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SkillEntry
@@ -16,6 +18,23 @@ sealed interface SlashPickerItem {
         override val slashLabel: String = "/${entry.slug}"
         override val description: String = entry.description
         override val badge: String = "Skill"
+    }
+
+    data class QuickPhrase(val snippet: PromptSnippetRecord) : SlashPickerItem {
+        override val key: String = "phrase:${snippet.snippetId}"
+        override val slashLabel: String = "/${snippet.triggerSlug}"
+        override val description: String = snippet.title.ifBlank { snippet.content.lineSequence().firstOrNull().orEmpty() }
+        override val badge: String = "Phrase"
+    }
+
+    data class InstructionCard(
+        val snippet: PromptSnippetRecord,
+        val isActive: Boolean = snippet.enabled,
+    ) : SlashPickerItem {
+        override val key: String = "card:${snippet.snippetId}"
+        override val slashLabel: String = "/${snippet.triggerSlug}"
+        override val description: String = snippet.title.ifBlank { snippet.content.lineSequence().firstOrNull().orEmpty() }
+        override val badge: String = if (isActive) "Active Card" else "Card"
     }
 
     data class Command(val command: AvailableCommand) : SlashPickerItem {
@@ -41,14 +60,19 @@ object SlashPromptBuilder {
     }
 
     /**
-     * Merges enabled local skills with ACP `availableCommands` and filters by [query].
-     * Disabled skills are never exposed.
+     * Merges enabled local skills, quick phrases, toggleable instruction cards,
+     * and ACP `availableCommands` and filters by [query].
+     * Disabled skills and disabled quick phrases are never exposed; instruction cards
+     * are always exposed so users can toggle them on or off from the slash picker.
      */
     fun filterItems(
         skills: List<SkillEntry>,
         commands: List<AvailableCommand>,
         query: String,
         includeLocalSkills: Boolean = true,
+        quickPhrases: List<PromptSnippetRecord> = emptyList(),
+        instructionCards: List<PromptSnippetRecord> = emptyList(),
+        activeInstructionCardIds: Set<String> = emptySet(),
     ): List<SlashPickerItem> {
         val needle = query.trim().removePrefix("/")
         val needleLower = needle.lowercase()
@@ -78,6 +102,57 @@ object SlashPromptBuilder {
             emptyList()
         }
 
+        val matchingPhrases = quickPhrases.asSequence()
+            .filter { it.kind == PromptSnippetKind.QUICK_PHRASE && it.enabled }
+            .filter { snippet ->
+                needle.isEmpty() ||
+                    snippet.triggerSlug.contains(needle, ignoreCase = true) ||
+                    snippet.title.contains(needle, ignoreCase = true) ||
+                    snippet.content.contains(needle, ignoreCase = true)
+            }
+            .toList()
+        val orderedPhrases = if (needleLower.isEmpty()) {
+            matchingPhrases
+        } else {
+            matchingPhrases.sortedBy { snippet ->
+                when {
+                    snippet.triggerSlug.lowercase().startsWith(needleLower) ||
+                        snippet.title.lowercase().startsWith(needleLower) -> 0
+                    else -> 1
+                }
+            }
+        }
+        val phraseItems = orderedPhrases.map { SlashPickerItem.QuickPhrase(it) }
+
+        val matchingCards = instructionCards.asSequence()
+            .filter { it.kind == PromptSnippetKind.INSTRUCTION_CARD }
+            .filter { snippet ->
+                needle.isEmpty() ||
+                    snippet.triggerSlug.contains(needle, ignoreCase = true) ||
+                    snippet.title.contains(needle, ignoreCase = true) ||
+                    snippet.content.contains(needle, ignoreCase = true)
+            }
+            .toList()
+        val orderedCards = if (needleLower.isEmpty()) {
+            matchingCards.sortedByDescending { it.snippetId in activeInstructionCardIds || it.enabled }
+        } else {
+            matchingCards.sortedBy { snippet ->
+                when {
+                    snippet.triggerSlug.lowercase().startsWith(needleLower) ||
+                        snippet.title.lowercase().startsWith(needleLower) -> 0
+                    else -> 1
+                }
+            }
+        }
+        val cardItems = orderedCards.map { card ->
+            val isActive = if (activeInstructionCardIds.isNotEmpty()) {
+                card.snippetId in activeInstructionCardIds
+            } else {
+                card.enabled
+            }
+            SlashPickerItem.InstructionCard(card, isActive = isActive)
+        }
+
         val skillSlugs = skillItems.mapTo(HashSet()) { it.entry.slug.lowercase() }
         val matchingCommands = commands.asSequence()
             .filter { cmd ->
@@ -99,7 +174,26 @@ object SlashPromptBuilder {
         }
         val commandItems = orderedCommands.map { SlashPickerItem.Command(it) }
 
-        return skillItems + commandItems
+        return skillItems + phraseItems + cardItems + commandItems
+    }
+
+    /**
+     * Expands a [PromptSnippetKind.QUICK_PHRASE] into the composer draft.
+     * Replaces the typed `/query` token when triggered via slash input, or appends
+     * cleanly to an existing draft when selected from the `+` menu.
+     */
+    fun expandQuickPhrase(
+        currentDraft: String,
+        phraseContent: String,
+        hadSlashQuery: Boolean,
+    ): String {
+        val cleanPhrase = phraseContent.trim()
+        if (cleanPhrase.isEmpty()) return currentDraft
+        if (hadSlashQuery || currentDraft.isBlank()) {
+            return cleanPhrase
+        }
+        val sep = if (currentDraft.endsWith(" ") || currentDraft.endsWith("\n")) "" else " "
+        return "$currentDraft$sep$cleanPhrase"
     }
 
     /**
@@ -119,7 +213,7 @@ object SlashPromptBuilder {
         current.filterNot { it.slug == slug }
 
     /**
-     * Clean user-facing display text without `/root/agynt/skills/...` boilerplate.
+     * Clean user-facing display text without `/root/agynt/skills/...` or instruction card boilerplate.
      */
     fun formatDisplayPrompt(userPrompt: String, stackedSkills: List<SkillEntry>): String {
         val cleanPrompt = userPrompt.trim()
@@ -134,26 +228,52 @@ object SlashPromptBuilder {
 
     /**
      * Assembles the outgoing prompt with progressive-disclosure references for up to
-     * [MAX_STACKED_SKILLS] stacked skills. Returns [userPrompt] trimmed when no skills
-     * are stacked.
+     * [MAX_STACKED_SKILLS] stacked skills and any active [PromptSnippetKind.INSTRUCTION_CARD]
+     * guidance blocks. Returns [userPrompt] trimmed when neither skills nor cards are active.
      */
-    fun assemblePrompt(userPrompt: String, stackedSkills: List<SkillEntry>): String {
+    fun assemblePrompt(
+        userPrompt: String,
+        stackedSkills: List<SkillEntry>,
+        activeInstructionCards: List<PromptSnippetRecord> = emptyList(),
+    ): String {
         val cleanPrompt = userPrompt.trim()
         val uniqueSkills = stackedSkills
             .filter { it.enabled }
             .distinctBy { it.slug }
             .take(MAX_STACKED_SKILLS)
-        if (uniqueSkills.isEmpty()) return cleanPrompt
+        val validCards = activeInstructionCards
+            .filter { it.kind == PromptSnippetKind.INSTRUCTION_CARD && it.enabled && it.content.isNotBlank() }
+            .distinctBy { it.snippetId }
 
-        val header = buildString {
-            appendLine("[Active Skills — read and follow each SKILL.md for this request:")
-            uniqueSkills.forEach { skill ->
-                appendLine("- /${skill.slug} (/root/agynt/skills/${skill.slug}/SKILL.md)")
-            }
-            append("]")
+        if (uniqueSkills.isEmpty() && validCards.isEmpty()) return cleanPrompt
+
+        val sections = mutableListOf<String>()
+        if (uniqueSkills.isNotEmpty()) {
+            sections.add(
+                buildString {
+                    appendLine("[Active Skills — read and follow each SKILL.md for this request:")
+                    uniqueSkills.forEach { skill ->
+                        appendLine("- /${skill.slug} (/root/agynt/skills/${skill.slug}/SKILL.md)")
+                    }
+                    append("]")
+                },
+            )
         }
+        if (validCards.isNotEmpty()) {
+            sections.add(
+                buildString {
+                    appendLine("[Active Instruction Cards — follow these instructions for this request:")
+                    validCards.forEach { card ->
+                        appendLine("- ${card.title.trim()}: ${card.content.trim()}")
+                    }
+                    append("]")
+                },
+            )
+        }
+
+        val header = sections.joinToString("\n\n")
         return if (cleanPrompt.isEmpty()) {
-            "$header\n\nApply the selected skill(s)."
+            "$header\n\nApply the selected instructions."
         } else {
             "$header\n\n$cleanPrompt"
         }

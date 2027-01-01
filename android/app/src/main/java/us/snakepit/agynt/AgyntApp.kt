@@ -36,6 +36,7 @@ import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.PersonaToolScope
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PromptSnippetStore
 import us.snakepit.agynt.data.QueuedPromptStore
 import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
@@ -86,6 +87,8 @@ class AgyntApp : Application() {
     lateinit var permissionRuleStore: PermissionRuleStore
         private set
     lateinit var personaStore: PersonaStore
+        private set
+    lateinit var promptSnippetStore: PromptSnippetStore
         private set
     lateinit var reminderStore: ReminderStore
         private set
@@ -481,6 +484,7 @@ class AgyntApp : Application() {
         conversationStore = ConversationStore(dbHelper)
         permissionRuleStore = PermissionRuleStore(dbHelper)
         personaStore = PersonaStore(dbHelper)
+        promptSnippetStore = PromptSnippetStore(dbHelper)
         reminderStore = ReminderStore(dbHelper)
         remoteHostStore = RemoteHostStore(dbHelper)
         routineStore = RoutineStore(dbHelper)

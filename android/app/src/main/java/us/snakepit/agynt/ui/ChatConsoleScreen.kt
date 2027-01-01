@@ -202,9 +202,13 @@ import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.OrchestrationBatchRecord
+import us.snakepit.agynt.data.PersonaModelCatalogState
+import us.snakepit.agynt.data.PersonaModelWarning
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PinnedProjectRecord
+import us.snakepit.agynt.data.PromptSnippetKind
+import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.mcp.ActionGuardDecision
@@ -696,6 +700,21 @@ internal fun ChatConsoleScreenContent(
     activePersonaSlug: String = "agynt",
     enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
     externalMcpServers: List<us.snakepit.agynt.data.McpServerRecord> = emptyList(),
+    modelCatalog: PersonaModelCatalogState = PersonaModelCatalogState(),
+    personaModelWarning: PersonaModelWarning? = null,
+    onDismissPersonaModelWarning: () -> Unit = {},
+    promptSnippets: List<PromptSnippetRecord> = emptyList(),
+    onSavePromptSnippet: (
+        existingSnippetId: String?,
+        kind: PromptSnippetKind,
+        title: String,
+        triggerSlug: String,
+        content: String,
+        personaSlug: String?,
+        enabled: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onDeletePromptSnippet: (String) -> Unit = {},
     pendingActionGuard: PendingActionGuard?,
     remoteDiffState: DiffUiState,
     remoteDiffActionBusyPath: String? = null,
@@ -2089,6 +2108,56 @@ internal fun ChatConsoleScreenContent(
                             onCancel = onCancelOfflineQueuedPrompt,
                         )
                     }
+                    if (personaModelWarning != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.signalAmberDim)
+                                .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = "Model warning",
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = personaModelWarning.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    onDismissPersonaModelWarning()
+                                    showModelSheet = true
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    text = "Switch model",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalAmber,
+                                )
+                            }
+                            IconButton(
+                                onClick = onDismissPersonaModelWarning,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss model warning",
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
                     if (editingOfflineQueuedPromptId != null) {
                         Row(
                             modifier = Modifier
@@ -2899,6 +2968,7 @@ internal fun ChatConsoleScreenContent(
             personas = personas,
             activePersonaSlug = activePersonaSlug,
             globalEnabledGroups = enabledToolGroups,
+            modelCatalog = modelCatalog,
             onDismiss = { showPersonaSheet = false },
             onSelectPersona = { selected ->
                 if (selected.slug != activePersonaSlug) {
@@ -2917,6 +2987,11 @@ internal fun ChatConsoleScreenContent(
             initialInstructions = "",
             globalEnabledGroups = enabledToolGroups,
             externalMcpServers = externalMcpServers,
+            modelCatalog = modelCatalog,
+            snippets = promptSnippets,
+            onSaveSnippet = onSavePromptSnippet,
+            onToggleSnippetEnabled = onTogglePromptSnippetEnabled,
+            onDeleteSnippet = onDeletePromptSnippet,
             onDismiss = { showCreatePersonaDialog = false },
             onSave = { displayName, slugInput, description, iconKey, defaultModelId, defaultThoughtLevel, groups, instructions, allowedMcpIds ->
                 onSavePersona(
@@ -3418,6 +3493,8 @@ internal fun ChatComposerBar(
     skills: List<SkillEntry> = emptyList(),
     stackedSkills: List<SkillEntry> = emptyList(),
     availableCommands: List<AvailableCommand> = emptyList(),
+    promptSnippets: List<PromptSnippetRecord> = emptyList(),
+    activePersonaSlug: String = "agynt",
     isProjectMode: Boolean = false,
     isCloudMode: Boolean = false,
     isStreaming: Boolean,
@@ -3440,6 +3517,7 @@ internal fun ChatComposerBar(
     onOpenRemoteFilePicker: () -> Unit = {},
     onAddStackedSkill: (SkillEntry) -> Unit = {},
     onRemoveStackedSkill: (String) -> Unit = {},
+    onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onOpenMind: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
@@ -3517,7 +3595,23 @@ internal fun ChatComposerBar(
         if (isEditing) null else SlashPromptBuilder.extractSlashQuery(draftText)
     }
     val showSlashPicker = !isEditing && (slashQuery != null || manualSlashPickerOpen)
-    val slashPickerItems = remember(skills, availableCommands, slashQuery, showSlashPicker) {
+    val scopedSnippets = remember(promptSnippets, activePersonaSlug) {
+        promptSnippets.filter { it.personaSlug == null || it.personaSlug == activePersonaSlug }
+    }
+    val quickPhraseSnippets = remember(scopedSnippets) {
+        scopedSnippets.filter { it.kind == PromptSnippetKind.QUICK_PHRASE }
+    }
+    val instructionCardSnippets = remember(scopedSnippets) {
+        scopedSnippets.filter { it.kind == PromptSnippetKind.INSTRUCTION_CARD }
+    }
+    val slashPickerItems = remember(
+        skills,
+        availableCommands,
+        quickPhraseSnippets,
+        instructionCardSnippets,
+        slashQuery,
+        showSlashPicker,
+    ) {
         if (!showSlashPicker) {
             emptyList()
         } else {
@@ -3526,6 +3620,8 @@ internal fun ChatComposerBar(
                 commands = availableCommands,
                 query = slashQuery.orEmpty(),
                 includeLocalSkills = true,
+                quickPhrases = quickPhraseSnippets,
+                instructionCards = instructionCardSnippets,
             )
         }
     }
@@ -3574,6 +3670,21 @@ internal fun ChatComposerBar(
                         is SlashPickerItem.Command -> {
                             onDraftChange("${item.slashLabel} ")
                             manualSlashPickerOpen = false
+                        }
+                        is SlashPickerItem.QuickPhrase -> {
+                            val expanded = SlashPromptBuilder.expandQuickPhrase(
+                                currentDraft = draftText,
+                                phraseContent = item.snippet.content,
+                                hadSlashQuery = slashQuery != null,
+                            )
+                            onDraftChange(expanded)
+                            manualSlashPickerOpen = false
+                        }
+                        is SlashPickerItem.InstructionCard -> {
+                            onTogglePromptSnippetEnabled(item.snippet.snippetId, !item.isActive)
+                            if (slashQuery != null) {
+                                onDraftChange("")
+                            }
                         }
                     }
                 },
@@ -5954,7 +6065,7 @@ private fun DockedSlashPickerPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Skills & Commands",
+                text = "Skills, Snippets & Commands",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.inkPrimary,
                 modifier = Modifier.semantics { heading() },
@@ -5985,7 +6096,7 @@ private fun DockedSlashPickerPanel(
 
         if (items.isEmpty()) {
             Text(
-                text = "No matching skills or commands.",
+                text = "No matching skills, snippets, or commands.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkMuted,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
@@ -5999,13 +6110,34 @@ private fun DockedSlashPickerPanel(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items.forEach { item ->
+                    val isActiveCard = item is SlashPickerItem.InstructionCard && item.isActive
+                    val titleColor = when (item) {
+                        is SlashPickerItem.Skill -> colors.signalSky
+                        is SlashPickerItem.QuickPhrase -> colors.signalAmber
+                        is SlashPickerItem.InstructionCard -> if (item.isActive) colors.signalEmerald else colors.signalViolet
+                        is SlashPickerItem.Command -> colors.inkSecondary
+                    }
+                    val badgeBg = when (item) {
+                        is SlashPickerItem.InstructionCard -> if (item.isActive) colors.signalEmeraldDim else colors.stratumElevated
+                        is SlashPickerItem.QuickPhrase -> colors.signalAmberDim
+                        else -> colors.stratumElevated
+                    }
+                    val badgeText = when (item) {
+                        is SlashPickerItem.InstructionCard -> if (item.isActive) colors.signalEmerald else colors.inkSecondary
+                        is SlashPickerItem.QuickPhrase -> colors.signalAmber
+                        else -> colors.inkSecondary
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
                             .clip(AgyntShapes.compactRow)
-                            .background(colors.stratumRaised)
-                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .background(if (isActiveCard) colors.signalEmeraldDim else colors.stratumRaised)
+                            .border(
+                                1.dp,
+                                if (isActiveCard) colors.signalEmerald.copy(alpha = 0.4f) else colors.hairline,
+                                AgyntShapes.compactRow,
+                            )
                             .clickable { onSelectItem(item) }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -6020,7 +6152,7 @@ private fun DockedSlashPickerPanel(
                             Text(
                                 text = item.slashLabel,
                                 style = AgyntTextStyles.monoCode,
-                                color = if (item is SlashPickerItem.Skill) colors.signalSky else colors.inkSecondary,
+                                color = titleColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -6035,14 +6167,14 @@ private fun DockedSlashPickerPanel(
                         Box(
                             modifier = Modifier
                                 .clip(AgyntShapes.pill)
-                                .background(colors.stratumElevated)
+                                .background(badgeBg)
                                 .border(1.dp, colors.hairline, AgyntShapes.pill)
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
                             Text(
                                 text = item.badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkSecondary,
+                                color = badgeText,
                             )
                         }
                     }
