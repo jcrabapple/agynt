@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -51,7 +53,9 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
@@ -72,12 +76,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -99,16 +105,18 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -572,26 +580,41 @@ fun MindScreen(
     val pendingDeleteInboxItem = pendingDeleteInboxItemId?.let { id -> inboxItems.firstOrNull { it.itemId == id } }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val undoActionLabel = stringResource(R.string.action_undo)
+    var undoAutoDismissPaused by rememberSaveable(pendingUndoAction?.id) { mutableStateOf(false) }
+    val undoBaseTimeoutMs = rememberAccessibleTimeoutMillis(
+        baseDurationMillis = UNDO_SNACKBAR_BASE_TIMEOUT_MS,
+        containsIcons = true,
+        containsText = true,
+        containsControls = true,
+        isPaused = false,
+    )
+    val undoEffectiveTimeoutMs = rememberAccessibleTimeoutMillis(
+        baseDurationMillis = UNDO_SNACKBAR_BASE_TIMEOUT_MS,
+        containsIcons = true,
+        containsText = true,
+        containsControls = true,
+        isPaused = undoAutoDismissPaused,
+    )
     LaunchedEffect(pendingUndoAction?.id) {
         val action = pendingUndoAction ?: return@LaunchedEffect
         snackbarHostState.currentSnackbarData?.dismiss()
-        val timeoutJob = launch {
-            delay(5_000L)
-            snackbarHostState.currentSnackbarData?.dismiss()
-        }
-        val result = try {
-            snackbarHostState.showSnackbar(
-                message = action.message,
-                actionLabel = "Undo",
-                duration = SnackbarDuration.Indefinite,
-            )
-        } finally {
-            timeoutJob.cancel()
-        }
+        val result = snackbarHostState.showSnackbar(
+            message = action.message,
+            actionLabel = undoActionLabel,
+            duration = SnackbarDuration.Indefinite,
+        )
         if (result == SnackbarResult.ActionPerformed) {
             onUndoPendingDeletion(action.id)
         } else {
             onClearPendingUndo(action.id)
+        }
+    }
+    val undoAutoDismissDelay = LocalAccessibleAutoDismissDelay.current
+    LaunchedEffect(pendingUndoAction?.id, undoEffectiveTimeoutMs) {
+        if (pendingUndoAction == null) return@LaunchedEffect
+        awaitAccessibleAutoDismiss(undoEffectiveTimeoutMs, delayFn = undoAutoDismissDelay) {
+            snackbarHostState.currentSnackbarData?.dismiss()
         }
     }
     LaunchedEffect(statusMessage) {
@@ -2754,44 +2777,17 @@ fun MindScreen(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 84.dp),
         ) { data ->
-            val isUndoSnackbar = data.visuals.actionLabel == "Undo"
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.compactRow)
-                    .background(if (isUndoSnackbar) colors.stratumElevated else colors.signalSky)
-                    .then(
-                        if (isUndoSnackbar) {
-                            Modifier.border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = data.visuals.message,
-                    style = if (isUndoSnackbar) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
-                    color = if (isUndoSnackbar) colors.inkPrimary else colors.inkInverse,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                data.visuals.actionLabel?.let { label ->
-                    TextButton(
-                        onClick = { data.performAction() },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = if (isUndoSnackbar) colors.signalSky else colors.inkInverse,
-                        )
-                    }
-                }
-            }
+            val isUndoSnackbar = data.visuals.actionLabel == undoActionLabel
+            MindSnackbarRow(
+                data = data,
+                isUndoSnackbar = isUndoSnackbar,
+                isAutoDismissPaused = undoAutoDismissPaused,
+                onToggleAutoDismissPaused = if (isUndoSnackbar && (undoBaseTimeoutMs != null || undoAutoDismissPaused)) {
+                    { undoAutoDismissPaused = !undoAutoDismissPaused }
+                } else {
+                    null
+                },
+            )
         }
     }
 
@@ -4241,3 +4237,105 @@ private fun formatMb(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1
 
 private fun formatBytes(bytes: Long): String =
     if (bytes < 1024) "$bytes B" else "%.1f KB".format(bytes / 1024.0)
+
+@Composable
+internal fun MindSnackbarRow(
+    data: SnackbarData,
+    isUndoSnackbar: Boolean,
+    isAutoDismissPaused: Boolean = false,
+    onToggleAutoDismissPaused: (() -> Unit)? = null,
+) {
+    val colors = AgyntTheme.colors
+    val pausedStateDesc = stringResource(R.string.action_auto_dismiss_paused)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(if (isUndoSnackbar) colors.stratumElevated else colors.signalSky)
+            .then(
+                if (isUndoSnackbar) {
+                    Modifier.border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                } else {
+                    Modifier
+                },
+            )
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+            }
+            .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = data.visuals.message,
+            style = if (isUndoSnackbar) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
+            color = if (isUndoSnackbar) colors.inkPrimary else colors.inkInverse,
+            maxLines = if (isUndoSnackbar) 2 else 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        data.visuals.actionLabel?.let { label ->
+            TextButton(
+                onClick = { data.performAction() },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = if (isUndoSnackbar) colors.signalSky else colors.inkInverse,
+                )
+            }
+        }
+        if (isUndoSnackbar && onToggleAutoDismissPaused != null) {
+            IconButton(
+                onClick = onToggleAutoDismissPaused,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics {
+                        if (isAutoDismissPaused) {
+                            stateDescription = pausedStateDesc
+                        }
+                    },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isAutoDismissPaused) {
+                                colors.signalSky.copy(alpha = 0.18f)
+                            } else {
+                                androidx.compose.ui.graphics.Color.Transparent
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isAutoDismissPaused) Icons.Rounded.PushPin else Icons.Rounded.Pause,
+                        contentDescription = if (isAutoDismissPaused) {
+                            stringResource(R.string.action_resume_auto_dismiss)
+                        } else {
+                            stringResource(R.string.action_keep_open)
+                        },
+                        tint = if (isAutoDismissPaused) colors.signalSky else colors.inkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        if (isUndoSnackbar) {
+            IconButton(
+                onClick = { data.dismiss() },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_dismiss),
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
