@@ -21,7 +21,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -47,6 +49,7 @@ import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.LocalProotAcpTransport
+import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
@@ -184,6 +187,48 @@ private data class GuardNotificationState(
     val inForeground: Boolean,
     val overlayShowing: Boolean,
     val runningCloudConversationId: String?,
+)
+
+private data class SessionNotificationSnapshot(
+    val status: String,
+    val title: String,
+    val pendingPermission: PendingPermission?,
+)
+
+private data class VoiceNotificationSnapshot(
+    val voiceCockpitActive: Boolean,
+    val voiceMicMuted: Boolean,
+    val voiceAudioRouteLabel: String,
+    val voiceScopeLabel: String,
+    val activeQueuedApprovalKey: String?,
+    val activeQueuedApprovalLabel: String?,
+)
+
+private data class SessionAndUiNotificationInputs(
+    val session: SessionNotificationSnapshot,
+    val guard: PendingActionGuard?,
+    val inForeground: Boolean,
+    val overlayShowing: Boolean,
+    val runningCloudConversationId: String?,
+)
+
+private data class OngoingNotificationKey(
+    val sessionStatus: String,
+    val sessionTitle: String,
+    val pendingPermission: PendingPermission?,
+    val guard: PendingActionGuard?,
+    val inForeground: Boolean,
+    val overlayShowing: Boolean,
+    val runningCloudConversationId: String?,
+    val activeConversationId: String?,
+    val cloudSessionTitle: String?,
+    val keepaliveEnabled: Boolean,
+    val voiceCockpitActive: Boolean,
+    val voiceMicMuted: Boolean,
+    val voiceAudioRouteLabel: String,
+    val voiceScopeLabel: String,
+    val activeQueuedApprovalKey: String?,
+    val activeQueuedApprovalLabel: String?,
 )
 
 class AgyntViewModel internal constructor(
@@ -1385,29 +1430,8 @@ class AgyntViewModel internal constructor(
                     val foregroundBusy = guard != null || st.status == "awaiting_approval" || st.status == "streaming" || st.status == "connecting"
                     val cloudBackgroundBusy = runningCloudId != null
                     val busy = foregroundBusy || cloudBackgroundBusy
-                    val inlineFallback = if (guard != null && !inForeground && !overlayShowing) {
-                        us.snakepit.agynt.service.InlineActionGuardPrompt(
-                            requestId = guard.requestId,
-                            headline = guard.headline,
-                            summary = guard.summary,
-                            isSensitive = guard.isSensitive,
-                        )
-                    } else {
-                        null
-                    }
-                    val inlineAcpFallback = if (guard == null && st.pendingPermission != null && !inForeground) {
-                        val perm = st.pendingPermission
-                        us.snakepit.agynt.service.InlineAcpPermissionPrompt(
-                            conversationId = activeId.orEmpty(),
-                            requestId = perm.requestId,
-                            sessionLabel = st.title.ifBlank { "Agynt" },
-                            toolTitle = SecretRedactor.redact(perm.title),
-                            commandPreview = SecretRedactor.redact(perm.summary),
-                            isRemoteHandoff = false,
-                        )
-                    } else {
-                        null
-                    }
+                    val hasInlineFallback = (guard != null && !inForeground && !overlayShowing) ||
+                        (guard == null && st.pendingPermission != null && !inForeground)
 
                     if (voiceSt.isActive) {
                         val lastAssistant = st.items.lastOrNull { it is TimelineItem.AssistantMessage } as? TimelineItem.AssistantMessage
@@ -1457,56 +1481,9 @@ class AgyntViewModel internal constructor(
                     }
 
                     val voiceCockpitActive = voiceSt.isActive && voiceSt.screenOffCockpitEnabled
-                    app.isSessionActive = busy || voiceCockpitActive
-                    if (voiceCockpitActive || (busy && preferences.keepaliveEnabled.value)) {
+                    if (voiceCockpitActive || (busy && preferences.keepaliveEnabled.value) || hasInlineFallback) {
                         idleReaper.markBusy()
-                        val notifTitle = when {
-                            voiceCockpitActive -> voiceSt.sessionScopeLabel.ifBlank { "Agynt Voice Cockpit" }
-                            !foregroundBusy && cloudBackgroundBusy -> {
-                                remoteSessionPool.get(runningCloudId)?.controller?.state?.value?.title
-                                    ?.takeIf { it.isNotBlank() } ?: "Cloud Agent"
-                            }
-                            else -> st.title.ifBlank { "Agynt" }
-                        }
-                        val notifSubtitle = when {
-                            activeQueuedApproval != null -> "Waiting for approval · ${activeQueuedApproval.sessionLabel}"
-                            needsApproval -> "Waiting for your approval"
-                            voiceCockpitActive && voiceSt.micMuted -> "Voice Cockpit · Microphone muted"
-                            voiceCockpitActive -> "Voice Cockpit · Listening (${voiceSt.audioRouteLabel})"
-                            !foregroundBusy && cloudBackgroundBusy -> "Working in Cloud..."
-                            else -> "Working..."
-                        }
-                        val notifConvId = if (!foregroundBusy && cloudBackgroundBusy) runningCloudId else activeId
-                        AgyntSessionService.startOrUpdate(
-                            context = app,
-                            title = notifTitle,
-                            subtitle = notifSubtitle,
-                            needsAttention = needsApproval,
-                            inlineGuard = inlineFallback,
-                            inlineAcpPermission = inlineAcpFallback,
-                            conversationId = notifConvId,
-                            voiceCockpitActive = voiceCockpitActive,
-                            voiceMicMuted = voiceSt.micMuted,
-                            voiceScopeLabel = voiceSt.sessionScopeLabel,
-                        )
-                    } else if (inlineFallback != null || inlineAcpFallback != null) {
-                        idleReaper.markBusy()
-                        val fallbackNotif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
-                            context = app,
-                            title = st.title.ifBlank { "Agynt" },
-                            subtitle = "Waiting for your approval",
-                            needsAttention = true,
-                            inlineGuard = inlineFallback,
-                            inlineAcpPermission = inlineAcpFallback,
-                            conversationId = activeId,
-                        )
-                        us.snakepit.agynt.service.AgyntNotifications.safeNotify(
-                            app,
-                            us.snakepit.agynt.service.AgyntNotifications.NOTIF_ID_ONGOING,
-                            fallbackNotif,
-                        )
                     } else {
-                        AgyntSessionService.stop(app)
                         val localAwake = localController.state.value.transportState is TransportState.Connected
                         if (localAwake && !inForeground) {
                             idleReaper.markIdle()
@@ -1529,6 +1506,161 @@ class AgyntViewModel internal constructor(
                         wasTurnActiveForQuota = true
                     } else if (st.status == "error") {
                         wasTurnActiveForQuota = false
+                    }
+                }
+        }
+        viewModelScope.launch {
+            val sessionNotificationFlow = _sessionState
+                .map { st ->
+                    SessionNotificationSnapshot(
+                        status = st.status,
+                        title = st.title,
+                        pendingPermission = st.pendingPermission,
+                    )
+                }
+                .distinctUntilChanged()
+            val voiceNotificationFlow = voiceEngine.state
+                .map { voiceSt ->
+                    val topApproval = voiceSt.approvalQueue.firstOrNull()
+                    VoiceNotificationSnapshot(
+                        voiceCockpitActive = voiceSt.isActive && voiceSt.screenOffCockpitEnabled,
+                        voiceMicMuted = voiceSt.micMuted,
+                        voiceAudioRouteLabel = voiceSt.audioRouteLabel,
+                        voiceScopeLabel = voiceSt.sessionScopeLabel,
+                        activeQueuedApprovalKey = topApproval?.key,
+                        activeQueuedApprovalLabel = topApproval?.sessionLabel,
+                    )
+                }
+                .distinctUntilChanged()
+            val sessionAndUiFlow = combine(
+                sessionNotificationFlow,
+                pendingActionGuard,
+                foregroundTracker.isInForeground,
+                us.snakepit.agynt.accessibility.AgyntAccessibilityService.isOverlayShowing,
+                _runningCloudConversationId,
+            ) { session, guard, inForeground, overlayShowing, runningCloudId ->
+                SessionAndUiNotificationInputs(
+                    session = session,
+                    guard = guard,
+                    inForeground = inForeground,
+                    overlayShowing = overlayShowing,
+                    runningCloudConversationId = runningCloudId,
+                )
+            }
+            combine(
+                sessionAndUiFlow,
+                _activeConversationId,
+                preferences.keepaliveEnabled,
+                voiceNotificationFlow,
+            ) { inputs, activeId, keepaliveEnabled, voice ->
+                val cloudSessionTitle = inputs.runningCloudConversationId?.let { cloudId ->
+                    remoteSessionPool.get(cloudId)?.controller?.state?.value?.title
+                        ?.takeIf { it.isNotBlank() }
+                }
+                OngoingNotificationKey(
+                    sessionStatus = inputs.session.status,
+                    sessionTitle = inputs.session.title,
+                    pendingPermission = inputs.session.pendingPermission,
+                    guard = inputs.guard,
+                    inForeground = inputs.inForeground,
+                    overlayShowing = inputs.overlayShowing,
+                    runningCloudConversationId = inputs.runningCloudConversationId,
+                    activeConversationId = activeId,
+                    cloudSessionTitle = cloudSessionTitle,
+                    keepaliveEnabled = keepaliveEnabled,
+                    voiceCockpitActive = voice.voiceCockpitActive,
+                    voiceMicMuted = voice.voiceMicMuted,
+                    voiceAudioRouteLabel = voice.voiceAudioRouteLabel,
+                    voiceScopeLabel = voice.voiceScopeLabel,
+                    activeQueuedApprovalKey = voice.activeQueuedApprovalKey,
+                    activeQueuedApprovalLabel = voice.activeQueuedApprovalLabel,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { key ->
+                    val needsApproval = key.guard != null ||
+                        key.sessionStatus == "awaiting_approval" ||
+                        key.activeQueuedApprovalKey != null
+                    val foregroundBusy = key.guard != null ||
+                        key.sessionStatus == "awaiting_approval" ||
+                        key.sessionStatus == "streaming" ||
+                        key.sessionStatus == "connecting"
+                    val cloudBackgroundBusy = key.runningCloudConversationId != null
+                    val busy = foregroundBusy || cloudBackgroundBusy
+                    val inlineFallback = if (key.guard != null && !key.inForeground && !key.overlayShowing) {
+                        us.snakepit.agynt.service.InlineActionGuardPrompt(
+                            requestId = key.guard.requestId,
+                            headline = key.guard.headline,
+                            summary = key.guard.summary,
+                            isSensitive = key.guard.isSensitive,
+                        )
+                    } else {
+                        null
+                    }
+                    val inlineAcpFallback = if (key.guard == null && key.pendingPermission != null && !key.inForeground) {
+                        val perm = key.pendingPermission
+                        us.snakepit.agynt.service.InlineAcpPermissionPrompt(
+                            conversationId = key.activeConversationId.orEmpty(),
+                            requestId = perm.requestId,
+                            sessionLabel = key.sessionTitle.ifBlank { "Agynt" },
+                            toolTitle = SecretRedactor.redact(perm.title),
+                            commandPreview = SecretRedactor.redact(perm.summary),
+                            isRemoteHandoff = false,
+                            isRedacted = true,
+                        )
+                    } else {
+                        null
+                    }
+
+                    app.isSessionActive = busy || key.voiceCockpitActive
+                    if (key.voiceCockpitActive || (busy && key.keepaliveEnabled)) {
+                        val notifTitle = when {
+                            key.voiceCockpitActive -> key.voiceScopeLabel.ifBlank { "Agynt Voice Cockpit" }
+                            !foregroundBusy && cloudBackgroundBusy -> key.cloudSessionTitle ?: "Cloud Agent"
+                            else -> key.sessionTitle.ifBlank { "Agynt" }
+                        }
+                        val notifSubtitle = when {
+                            key.activeQueuedApprovalLabel != null -> "Waiting for approval · ${key.activeQueuedApprovalLabel}"
+                            needsApproval -> "Waiting for your approval"
+                            key.voiceCockpitActive && key.voiceMicMuted -> "Voice Cockpit · Microphone muted"
+                            key.voiceCockpitActive -> "Voice Cockpit · Listening (${key.voiceAudioRouteLabel})"
+                            !foregroundBusy && cloudBackgroundBusy -> "Working in Cloud..."
+                            else -> "Working..."
+                        }
+                        val notifConvId = if (!foregroundBusy && cloudBackgroundBusy) {
+                            key.runningCloudConversationId
+                        } else {
+                            key.activeConversationId
+                        }
+                        AgyntSessionService.startOrUpdate(
+                            context = app,
+                            title = notifTitle,
+                            subtitle = notifSubtitle,
+                            needsAttention = needsApproval,
+                            inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
+                            conversationId = notifConvId,
+                            voiceCockpitActive = key.voiceCockpitActive,
+                            voiceMicMuted = key.voiceMicMuted,
+                            voiceScopeLabel = key.voiceScopeLabel,
+                        )
+                    } else if (inlineFallback != null || inlineAcpFallback != null) {
+                        val fallbackNotif = us.snakepit.agynt.service.AgyntNotifications.buildOngoingNotification(
+                            context = app,
+                            title = key.sessionTitle.ifBlank { "Agynt" },
+                            subtitle = "Waiting for your approval",
+                            needsAttention = true,
+                            inlineGuard = inlineFallback,
+                            inlineAcpPermission = inlineAcpFallback,
+                            conversationId = key.activeConversationId,
+                        )
+                        us.snakepit.agynt.service.AgyntNotifications.safeNotify(
+                            app,
+                            us.snakepit.agynt.service.AgyntNotifications.NOTIF_ID_ONGOING,
+                            fallbackNotif,
+                        )
+                    } else {
+                        AgyntSessionService.stop(app)
                     }
                 }
         }

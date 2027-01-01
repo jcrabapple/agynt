@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.voice.VoiceCockpitMediaAction
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service protecting active local proot turns (`dataSync`) and
@@ -39,6 +40,7 @@ class AgyntSessionService : Service() {
         if (intent?.action == ACTION_STOP) {
             isRunning = false
             isVoiceCockpitRunning = false
+            ongoingNotificationActive.set(false)
             releaseMediaSession()
             (applicationContext as? AgyntApp)?.let { app ->
                 app.isSessionActive = false
@@ -71,17 +73,17 @@ class AgyntSessionService : Service() {
         val inlineAcpPermission = intent?.getStringExtra(EXTRA_ACP_REQUEST_ID)
             ?.takeIf { it.isNotBlank() }
             ?.let { reqId ->
+                val alreadyRedacted = intent.getBooleanExtra(EXTRA_ACP_ALREADY_REDACTED, false)
+                val rawToolTitle = intent.getStringExtra(EXTRA_ACP_TOOL_TITLE).orEmpty().ifBlank { subtitle }
+                val rawCommandPreview = intent.getStringExtra(EXTRA_ACP_COMMAND_PREVIEW).orEmpty()
                 InlineAcpPermissionPrompt(
                     conversationId = intent.getStringExtra(EXTRA_ACP_CONVERSATION_ID).orEmpty(),
                     requestId = reqId,
                     sessionLabel = intent.getStringExtra(EXTRA_ACP_SESSION_LABEL).orEmpty().ifBlank { title },
-                    toolTitle = SecretRedactor.redact(
-                        intent.getStringExtra(EXTRA_ACP_TOOL_TITLE).orEmpty().ifBlank { subtitle },
-                    ),
-                    commandPreview = SecretRedactor.redact(
-                        intent.getStringExtra(EXTRA_ACP_COMMAND_PREVIEW).orEmpty(),
-                    ),
+                    toolTitle = if (alreadyRedacted) rawToolTitle else SecretRedactor.redact(rawToolTitle),
+                    commandPreview = if (alreadyRedacted) rawCommandPreview else SecretRedactor.redact(rawCommandPreview),
                     isRemoteHandoff = intent.getBooleanExtra(EXTRA_ACP_IS_REMOTE, false),
+                    isRedacted = true,
                 )
             }
         val conversationId = intent?.getStringExtra(EXTRA_CONVERSATION_ID)
@@ -117,6 +119,7 @@ class AgyntSessionService : Service() {
                 fgsType,
             )
             isRunning = true
+            ongoingNotificationActive.set(true)
             val promotedToVoiceCockpit = voiceCockpitActive && hasMicrophoneOrPlaybackType(Build.VERSION.SDK_INT, fgsType)
             isVoiceCockpitRunning = promotedToVoiceCockpit
             if (promotedToVoiceCockpit) {
@@ -134,6 +137,7 @@ class AgyntSessionService : Service() {
             }
             isRunning = false
             isVoiceCockpitRunning = false
+            ongoingNotificationActive.set(false)
             releaseMediaSession()
             stopSelf(startId)
         }
@@ -240,6 +244,7 @@ class AgyntSessionService : Service() {
         val wasVoiceCockpit = isVoiceCockpitRunning
         isRunning = false
         isVoiceCockpitRunning = false
+        ongoingNotificationActive.set(false)
         releaseMediaSession()
         (applicationContext as? AgyntApp)?.let { app ->
             app.isSessionActive = false
@@ -274,6 +279,7 @@ class AgyntSessionService : Service() {
     override fun onDestroy() {
         isRunning = false
         isVoiceCockpitRunning = false
+        ongoingNotificationActive.set(false)
         releaseMediaSession()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
@@ -300,7 +306,10 @@ class AgyntSessionService : Service() {
         private const val EXTRA_ACP_TOOL_TITLE = "acp_tool_title"
         private const val EXTRA_ACP_COMMAND_PREVIEW = "acp_command_preview"
         private const val EXTRA_ACP_IS_REMOTE = "acp_is_remote"
+        internal const val EXTRA_ACP_ALREADY_REDACTED = "acp_already_redacted"
         private const val EXTRA_CONVERSATION_ID = "conversation_id"
+
+        private val ongoingNotificationActive = AtomicBoolean(false)
 
         @Volatile
         var isRunning: Boolean = false
@@ -309,6 +318,20 @@ class AgyntSessionService : Service() {
         @Volatile
         var isVoiceCockpitRunning: Boolean = false
             internal set
+
+        @Volatile
+        internal var onStartOrUpdateForTesting: (() -> Unit)? = null
+
+        internal fun markOngoingNotificationActive(active: Boolean) {
+            ongoingNotificationActive.set(active)
+        }
+
+        internal fun resetForTesting() {
+            isRunning = false
+            isVoiceCockpitRunning = false
+            ongoingNotificationActive.set(false)
+            onStartOrUpdateForTesting = null
+        }
 
         @Volatile
         internal var testMediaActionHook: ((VoiceCockpitMediaAction) -> Unit)? = null
@@ -366,6 +389,7 @@ class AgyntSessionService : Service() {
             voiceMicMuted: Boolean = false,
             voiceScopeLabel: String? = null,
         ) {
+            onStartOrUpdateForTesting?.invoke()
             val intent = Intent(context, AgyntSessionService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
                 putExtra(EXTRA_TITLE, title)
@@ -383,12 +407,23 @@ class AgyntSessionService : Service() {
                     putExtra(EXTRA_GUARD_SENSITIVE, inlineGuard.isSensitive)
                 }
                 if (inlineAcpPermission != null) {
+                    val safeToolTitle = if (inlineAcpPermission.isRedacted) {
+                        inlineAcpPermission.toolTitle
+                    } else {
+                        SecretRedactor.redact(inlineAcpPermission.toolTitle)
+                    }
+                    val safeCommandPreview = if (inlineAcpPermission.isRedacted) {
+                        inlineAcpPermission.commandPreview
+                    } else {
+                        SecretRedactor.redact(inlineAcpPermission.commandPreview)
+                    }
                     putExtra(EXTRA_ACP_CONVERSATION_ID, inlineAcpPermission.conversationId)
                     putExtra(EXTRA_ACP_REQUEST_ID, inlineAcpPermission.requestId)
                     putExtra(EXTRA_ACP_SESSION_LABEL, inlineAcpPermission.sessionLabel)
-                    putExtra(EXTRA_ACP_TOOL_TITLE, SecretRedactor.redact(inlineAcpPermission.toolTitle))
-                    putExtra(EXTRA_ACP_COMMAND_PREVIEW, SecretRedactor.redact(inlineAcpPermission.commandPreview))
+                    putExtra(EXTRA_ACP_TOOL_TITLE, safeToolTitle)
+                    putExtra(EXTRA_ACP_COMMAND_PREVIEW, safeCommandPreview)
                     putExtra(EXTRA_ACP_IS_REMOTE, inlineAcpPermission.isRemoteHandoff)
+                    putExtra(EXTRA_ACP_ALREADY_REDACTED, true)
                 }
                 if (!conversationId.isNullOrBlank()) {
                     putExtra(EXTRA_CONVERSATION_ID, conversationId)
@@ -401,16 +436,25 @@ class AgyntSessionService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        fun stop(
+            context: Context,
+            forceCancelNotification: Boolean = false,
+        ) {
+            val wasRunning = isRunning
+            val hadOngoingNotification = ongoingNotificationActive.getAndSet(false)
             isRunning = false
             isVoiceCockpitRunning = false
-            val intent = Intent(context, AgyntSessionService::class.java).apply {
-                action = ACTION_STOP
+            if (wasRunning) {
+                val intent = Intent(context, AgyntSessionService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                runCatching {
+                    context.stopService(intent)
+                }
             }
-            runCatching {
-                context.stopService(intent)
+            if (wasRunning || hadOngoingNotification || forceCancelNotification) {
+                AgyntNotifications.cancel(context, AgyntNotifications.NOTIF_ID_ONGOING)
             }
-            AgyntNotifications.cancel(context, AgyntNotifications.NOTIF_ID_ONGOING)
         }
     }
 }

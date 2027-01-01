@@ -1392,6 +1392,7 @@ internal class RemoteOrchestrationCoordinator(
                     toolTitle = SecretRedactor.redact(pendingPerm.title),
                     commandPreview = SecretRedactor.redact(pendingPerm.summary),
                     isRemoteHandoff = true,
+                    isRedacted = true,
                 )
                 AgyntNotifications.safeNotify(
                     context = context,
