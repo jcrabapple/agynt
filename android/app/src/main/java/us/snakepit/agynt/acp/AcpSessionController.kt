@@ -400,11 +400,12 @@ class AcpSessionController(
         imageEncoder: (ComposerAttachment) -> Pair<String, String>? = { att ->
             AttachmentStagingManager.encodeImageToBase64(att.localPath)
         },
+        appendUserMessage: Boolean = true,
         onDispatched: (() -> Unit)? = null,
     ) {
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
-        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (trimmed.isEmpty() && wireTrimmed.isEmpty() && attachments.isEmpty()) return
 
         val expectedGen = promptGeneration.get()
         promptMutex.withLock {
@@ -413,8 +414,13 @@ class AcpSessionController(
             }
             val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
 
-            val userItemId = nextItemId("u")
-            appendItem(TimelineItem.UserMessage(userItemId, trimmed, attachments))
+            val userItemId = if (appendUserMessage) {
+                nextItemId("u").also { id ->
+                    appendItem(TimelineItem.UserMessage(id, trimmed, attachments))
+                }
+            } else {
+                null
+            }
             _state.update { it.copy(status = "streaming", errorMessage = null) }
 
             val structuredBlocks = if (attachments.isEmpty()) {
@@ -488,7 +494,7 @@ class AcpSessionController(
                         flushJob?.cancel()
                         flushJob = null
                         finalizeTailLocked()
-                        if (backingItems.removeAll { it.id == userItemId }) {
+                        if (userItemId != null && backingItems.removeAll { it.id == userItemId }) {
                             rebuildToolCallIndexLocked()
                         }
                         timelineDirty = false
@@ -602,6 +608,23 @@ class AcpSessionController(
 
     fun appendExternalItem(item: TimelineItem) {
         appendItem(item)
+    }
+
+    fun tagLatestAssistantMessageAsSynthesis(batchId: String, hostsCount: Int): String? {
+        var taggedId: String? = null
+        _state.update { cur ->
+            val lastIdx = cur.items.indexOfLast { it is TimelineItem.AssistantMessage }
+            if (lastIdx < 0) return@update cur
+            val updated = cur.items.toMutableList()
+            val target = updated[lastIdx] as TimelineItem.AssistantMessage
+            taggedId = target.id
+            updated[lastIdx] = target.copy(
+                synthesizedFromHostsCount = hostsCount,
+                synthesisBatchId = batchId,
+            )
+            cur.copy(items = updated)
+        }
+        return taggedId
     }
 
     fun updateHandoffCardStatus(targetConversationId: String, status: String) {

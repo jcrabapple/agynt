@@ -16,6 +16,7 @@ object ChatFindEngine {
     fun extractSearchableText(entry: ChatDisplayEntry): String = when (entry) {
         is ChatDisplayEntry.Single -> extractItemText(entry.item)
         is ChatDisplayEntry.ToolGroup -> entry.tools.joinToString("\n") { extractItemText(it) }
+        is ChatDisplayEntry.OrchestrationBatchGroup -> entry.cards.joinToString("\n") { extractItemText(it) }
     }
 
     fun extractItemText(item: TimelineItem): String = when (item) {
@@ -78,6 +79,7 @@ object ChatFindEngine {
             when (entry) {
                 is ChatDisplayEntry.Single -> entry.item.id == targetId
                 is ChatDisplayEntry.ToolGroup -> entry.tools.any { it.id == targetId }
+                is ChatDisplayEntry.OrchestrationBatchGroup -> entry.cards.any { it.id == targetId }
             }
         }
         return index.takeIf { it >= 0 }

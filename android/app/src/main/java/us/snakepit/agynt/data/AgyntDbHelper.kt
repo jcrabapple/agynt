@@ -650,6 +650,55 @@ class AgyntDbHelper(
         } finally {
             db.endTransaction()
         }
+        // PR #48: orchestration batches & tasks
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS orchestration_batches (
+                batch_id               TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL,
+                parent_turn_key        TEXT NOT NULL,
+                auto_synthesize        INTEGER NOT NULL DEFAULT 1,
+                status                 TEXT NOT NULL DEFAULT 'running',
+                synthesis_depth        INTEGER NOT NULL DEFAULT 0,
+                synthesis_triggered    INTEGER NOT NULL DEFAULT 0,
+                synthesized_message_id TEXT,
+                created_at             TEXT NOT NULL,
+                updated_at             TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_orch_batches_parent_created
+                ON orchestration_batches(parent_conversation_id, created_at DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS orchestration_batch_tasks (
+                batch_id               TEXT NOT NULL,
+                child_conversation_id  TEXT NOT NULL,
+                target_type            TEXT NOT NULL,
+                host_label             TEXT NOT NULL,
+                workspace_path         TEXT NOT NULL,
+                status                 TEXT NOT NULL DEFAULT 'starting',
+                outcome_summary        TEXT,
+                error_message          TEXT,
+                changed_files_json     TEXT NOT NULL DEFAULT '[]',
+                pending_approval_id    TEXT,
+                pending_approval_title TEXT,
+                updated_at             TEXT NOT NULL,
+                PRIMARY KEY (batch_id, child_conversation_id),
+                FOREIGN KEY (batch_id) REFERENCES orchestration_batches(batch_id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_orch_batch_tasks_child
+                ON orchestration_batch_tasks(child_conversation_id)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
