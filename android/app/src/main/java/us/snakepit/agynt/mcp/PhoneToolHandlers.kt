@@ -1180,8 +1180,12 @@ class PhoneToolRegistry(
             batchSteps = previews,
             isSensitiveOverride = false,
         )
-        if (batchDecision == ActionGuardDecision.DENY) {
-            return denied()
+        when (batchDecision) {
+            ActionGuardDecision.ALLOW_ONCE,
+            ActionGuardDecision.ALLOW_ALWAYS,
+            -> Unit
+            ActionGuardDecision.STAGED -> return staged(toolName, headline)
+            ActionGuardDecision.DENY -> return denied()
         }
 
         val completedResults = mutableListOf<String>()
@@ -1407,7 +1411,8 @@ class PhoneToolRegistry(
             isBatchApproval = false,
             isSensitiveOverride = true,
         )
-        return decision != ActionGuardDecision.DENY
+        return decision == ActionGuardDecision.ALLOW_ONCE ||
+            decision == ActionGuardDecision.ALLOW_ALWAYS
     }
 
     private fun batchPausedResult(
