@@ -16,6 +16,13 @@ enum class ActionGuardDecision {
     DENY,
 }
 
+data class ActionGuardBatchStepPreview(
+    val stepNumber: Int,
+    val description: String,
+    val isSensitive: Boolean = false,
+    val sensitivityReason: String? = null,
+)
+
 data class PendingActionGuard(
     val requestId: String,
     val toolName: String,
@@ -25,6 +32,9 @@ data class PendingActionGuard(
     val isSensitive: Boolean = false,
     val targetBounds: ScreenBounds? = null,
     val targetPackageName: String? = null,
+    val allowAlways: Boolean = !isSensitive,
+    val isBatchApproval: Boolean = false,
+    val batchSteps: List<ActionGuardBatchStepPreview> = emptyList(),
 )
 
 /**
@@ -52,8 +62,11 @@ class ActionGuardBroker(
         allowSavedRule: Boolean = true,
         targetBounds: ScreenBounds? = null,
         targetPackageName: String? = null,
+        isBatchApproval: Boolean = false,
+        batchSteps: List<ActionGuardBatchStepPreview> = emptyList(),
+        isSensitiveOverride: Boolean? = null,
     ): ActionGuardDecision {
-        val effectiveAllowSavedRule = allowSavedRule && !isMandatoryOneTimeTool(toolName)
+        val effectiveAllowSavedRule = allowSavedRule && !isMandatoryOneTimeTool(toolName) && !isBatchApproval
         if (effectiveAllowSavedRule && hasAllowRule(toolName)) {
             return ActionGuardDecision.ALLOW_ALWAYS
         }
@@ -69,15 +82,19 @@ class ActionGuardBroker(
             val requestId = "guard_${UUID.randomUUID().toString().take(8)}"
             val deferred = CompletableDeferred<ActionGuardDecision>()
             activeDeferred = requestId to deferred
+            val effectiveSensitive = isSensitiveOverride ?: (!effectiveAllowSavedRule && !isBatchApproval)
             _pendingGuard.value = PendingActionGuard(
                 requestId = requestId,
                 toolName = toolName,
                 headline = headline,
                 summary = summary,
                 rawArgsJson = rawArgsJson,
-                isSensitive = !effectiveAllowSavedRule,
+                isSensitive = effectiveSensitive,
                 targetBounds = targetBounds,
                 targetPackageName = targetPackageName,
+                allowAlways = effectiveAllowSavedRule,
+                isBatchApproval = isBatchApproval,
+                batchSteps = batchSteps,
             )
             try {
                 val decision = deferred.await()
@@ -118,6 +135,8 @@ class ActionGuardBroker(
             "screen_type",
             "screen_scroll",
             "app_launch",
+            "ui_recipe_run",
+            "screen_execute_batch",
         )
 
         fun isMandatoryOneTimeTool(toolName: String): Boolean =

@@ -789,6 +789,27 @@ class AgyntDbHelper(
                 ON workspace_checkpoints(created_at_ms ASC)
             """.trimIndent(),
         )
+        // PR #65: teach-by-demonstration UI recipes
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS ui_recipes (
+                recipe_id            TEXT PRIMARY KEY,
+                name                 TEXT NOT NULL,
+                target_package       TEXT NOT NULL DEFAULT '',
+                target_app_label     TEXT NOT NULL DEFAULT '',
+                steps_json           TEXT NOT NULL DEFAULT '[]',
+                parameters_json      TEXT NOT NULL DEFAULT '[]',
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ui_recipes_updated
+                ON ui_recipes(updated_at DESC)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

@@ -40,6 +40,7 @@ import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.data.UiRecipeStore
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
 import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
@@ -115,6 +116,8 @@ class AgyntApp : Application() {
     var activeTurnContext: ActiveTurnContext? = null
     @Volatile
     var onSideEffectRecorded: ((String) -> Unit)? = null
+    lateinit var uiRecipeStore: UiRecipeStore
+        private set
     private val sshKeyVaultDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
     }
@@ -242,6 +245,7 @@ class AgyntApp : Application() {
         },
         conversationStore = conversationStore,
         webResearchEngine = webResearchEngine,
+        uiRecipeStore = uiRecipeStore,
     )
 
     val phoneToolRegistry: PhoneToolRegistry by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -473,6 +477,7 @@ class AgyntApp : Application() {
             dbHelper = dbHelper,
             checkpointsDir = File(filesDir, "workspace_checkpoints"),
         )
+        uiRecipeStore = UiRecipeStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
         remoteOrchestrationCoordinator = RemoteOrchestrationCoordinator(

@@ -1053,6 +1053,10 @@ private fun MindRoute(
     val upRegistrationError by vm.upRegistrationError.collectAsState()
     val detectedPushDistributor by vm.detectedPushDistributor.collectAsState()
     val backupUiState by vm.backupUiState.collectAsState()
+    val uiRecipes by vm.uiRecipes.collectAsState()
+    val isRecordingUiRecipe by vm.isRecordingUiRecipe.collectAsState()
+    val recordedUiRecipeStepCount by vm.recordedUiRecipeStepCount.collectAsState()
+    val editingUiRecipe by vm.editingUiRecipe.collectAsState()
 
     MindScreen(
         bootstrapState = bootstrapState,
@@ -1087,6 +1091,10 @@ private fun MindRoute(
         enabledToolGroups = enabledToolGroups,
         ambientScreenCaptureEnabled = ambientScreenCaptureEnabled,
         ambientExcludedPackages = ambientExcludedPackages,
+        uiRecipes = uiRecipes,
+        isRecordingUiRecipe = isRecordingUiRecipe,
+        recordedUiRecipeStepCount = recordedUiRecipeStepCount,
+        editingUiRecipe = editingUiRecipe,
         webSearchProvider = webSearchProvider,
         webSearchSearxngUrl = webSearchSearxngUrl,
         webSearchSavedKeyProviders = webSearchSavedKeyProviders,
@@ -1167,6 +1175,12 @@ private fun MindRoute(
         onToggleAmbientScreenCapture = vm::setAmbientScreenCaptureEnabled,
         onAddAmbientExcludedPackage = vm::addAmbientExcludedPackage,
         onRemoveAmbientExcludedPackage = vm::removeAmbientExcludedPackage,
+        onStartUiRecipeRecording = vm::startUiRecipeRecording,
+        onStopUiRecipeRecording = vm::stopUiRecipeRecording,
+        onEditUiRecipe = vm::openUiRecipeEditor,
+        onDismissUiRecipeEditor = vm::dismissUiRecipeEditor,
+        onSaveUiRecipe = vm::saveUiRecipe,
+        onDeleteUiRecipe = vm::deleteUiRecipe,
         onSaveWebSearchConfig = vm::saveWebSearchConfig,
         onTestWebSearchConnection = vm::testWebSearchConnection,
         onClearWebSearchTestResult = vm::clearWebSearchTestResult,

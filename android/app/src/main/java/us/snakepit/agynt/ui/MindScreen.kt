@@ -132,6 +132,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.accessibility.UiRecipe
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.backup.RemoteBackupEntry
@@ -334,6 +335,10 @@ fun MindScreen(
     enabledToolGroups: Set<PhoneToolGroup>,
     ambientScreenCaptureEnabled: Boolean = true,
     ambientExcludedPackages: Set<String> = emptySet(),
+    uiRecipes: List<UiRecipe> = emptyList(),
+    isRecordingUiRecipe: Boolean = false,
+    recordedUiRecipeStepCount: Int = 0,
+    editingUiRecipe: UiRecipe? = null,
     webSearchProvider: WebSearchProvider = WebSearchProvider.DEFAULT_KEYLESS,
     webSearchSearxngUrl: String = "",
     webSearchSavedKeyProviders: Set<WebSearchProvider> = emptySet(),
@@ -411,6 +416,12 @@ fun MindScreen(
     onToggleAmbientScreenCapture: (Boolean) -> Unit = {},
     onAddAmbientExcludedPackage: (String) -> Boolean = { false },
     onRemoveAmbientExcludedPackage: (String) -> Unit = {},
+    onStartUiRecipeRecording: () -> Unit = {},
+    onStopUiRecipeRecording: () -> Unit = {},
+    onEditUiRecipe: (UiRecipe) -> Unit = {},
+    onDismissUiRecipeEditor: () -> Unit = {},
+    onSaveUiRecipe: (UiRecipe) -> Unit = {},
+    onDeleteUiRecipe: (String) -> Unit = {},
     onSaveWebSearchConfig: (WebSearchProvider, String?, String, Boolean) -> Unit = { _, _, _, _ -> },
     onTestWebSearchConnection: (WebSearchProvider, String?, String) -> Unit = { _, _, _ -> },
     onClearWebSearchTestResult: () -> Unit = {},
@@ -2297,6 +2308,21 @@ fun MindScreen(
                             }
                         }
 
+                        // UI Recipes (teach-by-demonstration recorder & batch replay)
+                        item(key = "ui_recipes") {
+                            UiRecipesCard(
+                                recipes = uiRecipes,
+                                accessibilityReady = PhoneToolGroup.ACCESSIBILITY in enabledToolGroups &&
+                                    accessibilityConnected,
+                                isRecording = isRecordingUiRecipe,
+                                recordedStepCount = recordedUiRecipeStepCount,
+                                onStartRecording = onStartUiRecipeRecording,
+                                onStopRecording = onStopUiRecipeRecording,
+                                onEditRecipe = onEditUiRecipe,
+                                onDeleteRecipe = onDeleteUiRecipe,
+                            )
+                        }
+
                         // Web Search configuration (keyless default + optional API providers)
                         item(key = "web_search_config") {
                             WebSearchConfigCard(
@@ -3547,6 +3573,18 @@ fun MindScreen(
             proposal = consolidationState.proposal,
             onDismiss = onDismissMemoryConsolidation,
             onApproveSelected = onApplyMemoryConsolidation,
+        )
+    }
+
+    editingUiRecipe?.let { recipe ->
+        UiRecipeEditorDialog(
+            recipe = recipe,
+            onSave = onSaveUiRecipe,
+            onDismiss = onDismissUiRecipeEditor,
+            onRecordAgain = {
+                onDismissUiRecipeEditor()
+                onStartUiRecipeRecording()
+            },
         )
     }
 
