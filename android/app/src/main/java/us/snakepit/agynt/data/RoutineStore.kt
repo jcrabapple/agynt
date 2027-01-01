@@ -61,6 +61,47 @@ data class InboxItemRecord(
     }
 }
 
+data class StagedActionRecord(
+    val actionId: String,
+    val inboxItemId: String? = null,
+    val routineId: String? = null,
+    val toolName: String,
+    val headline: String,
+    val summary: String,
+    val rawArgsJson: String,
+    val matcherJson: String? = null,
+    val allowSavedRule: Boolean = true,
+    val status: String = STATUS_PENDING,
+    val resultMessage: String? = null,
+    val createdAt: String,
+    val expiresAtMs: Long,
+    val resolvedAt: String? = null,
+) {
+    fun isExpiredAt(nowMs: Long = System.currentTimeMillis()): Boolean =
+        status == STATUS_EXPIRED || (status == STATUS_PENDING && nowMs >= expiresAtMs)
+
+    val canSaveScopedRule: Boolean
+        get() = allowSavedRule && !matcherJson.isNullOrBlank() && PermissionRuleMatcher.isScopedMatcher(matcherJson)
+
+    companion object {
+        const val STATUS_PENDING = "pending"
+        const val STATUS_EXECUTING = "executing"
+        const val STATUS_EXECUTED = "executed"
+        const val STATUS_DISMISSED = "dismissed"
+        const val STATUS_EXPIRED = "expired"
+        const val STATUS_FAILED = "failed"
+
+        const val DEFAULT_EXPIRATION_MS = 24L * 60L * 60L * 1000L
+    }
+}
+
+sealed class StagedActionClaimResult {
+    data class Claimed(val record: StagedActionRecord) : StagedActionClaimResult()
+    data class AlreadyResolved(val record: StagedActionRecord) : StagedActionClaimResult()
+    data class Expired(val record: StagedActionRecord) : StagedActionClaimResult()
+    data object NotFound : StagedActionClaimResult()
+}
+
 /**
  * Thread-safe SQLite repository for local scheduled routines and the assistant inbox.
  */
@@ -300,6 +341,216 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.delete("inbox_items", "item_id = ?", arrayOf(itemId)) > 0
     }
 
+    fun insertStagedAction(record: StagedActionRecord) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("action_id", record.actionId)
+            put("inbox_item_id", record.inboxItemId)
+            put("routine_id", record.routineId)
+            put("tool_name", record.toolName)
+            put("headline", record.headline)
+            put("summary", record.summary)
+            put("raw_args_json", record.rawArgsJson)
+            put("matcher_json", record.matcherJson)
+            put("allow_saved_rule", if (record.allowSavedRule) 1 else 0)
+            put("status", record.status)
+            put("result_message", record.resultMessage)
+            put("created_at", record.createdAt)
+            put("expires_at_ms", record.expiresAtMs)
+            put("resolved_at", record.resolvedAt)
+        }
+        db.insertWithOnConflict("staged_actions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun linkStagedActionsToInboxItem(actionIds: List<String>, inboxItemId: String) = synchronized(lock) {
+        if (actionIds.isEmpty()) return@synchronized
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val values = ContentValues().apply { put("inbox_item_id", inboxItemId) }
+            for (actionId in actionIds) {
+                db.update("staged_actions", values, "action_id = ?", arrayOf(actionId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteUnlinkedStagedActions(actionIds: List<String>) = synchronized(lock) {
+        if (actionIds.isEmpty()) return@synchronized
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (actionId in actionIds) {
+                db.delete("staged_actions", "action_id = ? AND inbox_item_id IS NULL", arrayOf(actionId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getStagedAction(actionId: String): StagedActionRecord? = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        db.rawQuery(
+            "SELECT * FROM staged_actions WHERE action_id = ? LIMIT 1",
+            arrayOf(actionId),
+        ).use { c ->
+            if (c.moveToFirst()) c.toStagedActionRecord() else null
+        }
+    }
+
+    fun listStagedActionsForInboxItem(inboxItemId: String): List<StagedActionRecord> = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        val out = mutableListOf<StagedActionRecord>()
+        db.rawQuery(
+            "SELECT * FROM staged_actions WHERE inbox_item_id = ? ORDER BY created_at ASC, rowid ASC",
+            arrayOf(inboxItemId),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.toStagedActionRecord())
+        }
+        out
+    }
+
+    fun listStagedActionsForInboxItems(inboxItemIds: Collection<String>): Map<String, List<StagedActionRecord>> =
+        synchronized(lock) {
+            if (inboxItemIds.isEmpty()) return@synchronized emptyMap()
+            val ids = inboxItemIds.distinct()
+            val placeholders = ids.joinToString(",") { "?" }
+            val db = dbHelper.readableDatabase
+            val grouped = LinkedHashMap<String, MutableList<StagedActionRecord>>()
+            db.rawQuery(
+                "SELECT * FROM staged_actions WHERE inbox_item_id IN ($placeholders) ORDER BY created_at ASC, rowid ASC",
+                ids.toTypedArray(),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val rec = c.toStagedActionRecord()
+                    val key = rec.inboxItemId ?: continue
+                    grouped.getOrPut(key) { mutableListOf() }.add(rec)
+                }
+            }
+            grouped
+        }
+
+    fun expireStaleStagedActions(
+        nowMs: Long = System.currentTimeMillis(),
+        resolvedAtIso: String = ConversationStore.nowIso(),
+    ): Int = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("status", StagedActionRecord.STATUS_EXPIRED)
+            put("resolved_at", resolvedAtIso)
+        }
+        db.update(
+            "staged_actions",
+            values,
+            "status = ? AND expires_at_ms <= ?",
+            arrayOf(StagedActionRecord.STATUS_PENDING, nowMs.toString()),
+        )
+    }
+
+    /**
+     * Atomically transitions a pending, unexpired staged action to `executing` so concurrent
+     * taps or replays can never execute the same proposal more than once.
+     */
+    fun claimStagedActionForExecution(
+        actionId: String,
+        nowMs: Long = System.currentTimeMillis(),
+        nowIso: String = ConversationStore.nowIso(),
+    ): StagedActionClaimResult = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val current = db.rawQuery(
+                "SELECT * FROM staged_actions WHERE action_id = ? LIMIT 1",
+                arrayOf(actionId),
+            ).use { c ->
+                if (c.moveToFirst()) c.toStagedActionRecord() else null
+            } ?: return@synchronized StagedActionClaimResult.NotFound
+
+            if (current.status != StagedActionRecord.STATUS_PENDING) {
+                db.setTransactionSuccessful()
+                return@synchronized StagedActionClaimResult.AlreadyResolved(current)
+            }
+
+            if (nowMs >= current.expiresAtMs) {
+                val expiredValues = ContentValues().apply {
+                    put("status", StagedActionRecord.STATUS_EXPIRED)
+                    put("resolved_at", nowIso)
+                }
+                db.update(
+                    "staged_actions",
+                    expiredValues,
+                    "action_id = ? AND status = ?",
+                    arrayOf(actionId, StagedActionRecord.STATUS_PENDING),
+                )
+                db.setTransactionSuccessful()
+                return@synchronized StagedActionClaimResult.Expired(
+                    current.copy(status = StagedActionRecord.STATUS_EXPIRED, resolvedAt = nowIso),
+                )
+            }
+
+            val claimValues = ContentValues().apply {
+                put("status", StagedActionRecord.STATUS_EXECUTING)
+            }
+            val updated = db.update(
+                "staged_actions",
+                claimValues,
+                "action_id = ? AND status = ?",
+                arrayOf(actionId, StagedActionRecord.STATUS_PENDING),
+            )
+            db.setTransactionSuccessful()
+            if (updated == 1) {
+                StagedActionClaimResult.Claimed(current.copy(status = StagedActionRecord.STATUS_EXECUTING))
+            } else {
+                StagedActionClaimResult.AlreadyResolved(current)
+            }
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun completeStagedActionExecution(
+        actionId: String,
+        success: Boolean,
+        resultMessage: String,
+        resolvedAtIso: String = ConversationStore.nowIso(),
+    ) = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put(
+                "status",
+                if (success) StagedActionRecord.STATUS_EXECUTED else StagedActionRecord.STATUS_FAILED,
+            )
+            put("result_message", resultMessage)
+            put("resolved_at", resolvedAtIso)
+        }
+        db.update(
+            "staged_actions",
+            values,
+            "action_id = ? AND status = ?",
+            arrayOf(actionId, StagedActionRecord.STATUS_EXECUTING),
+        )
+    }
+
+    fun dismissStagedAction(
+        actionId: String,
+        resolvedAtIso: String = ConversationStore.nowIso(),
+    ): Boolean = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("status", StagedActionRecord.STATUS_DISMISSED)
+            put("resolved_at", resolvedAtIso)
+        }
+        db.update(
+            "staged_actions",
+            values,
+            "action_id = ? AND status = ?",
+            arrayOf(actionId, StagedActionRecord.STATUS_PENDING),
+        ) > 0
+    }
+
     private fun Cursor.toRoutineRecord(): RoutineRecord = RoutineRecord(
         routineId = getString(getColumnIndexOrThrow("routine_id")),
         title = getString(getColumnIndexOrThrow("title")),
@@ -341,6 +592,23 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         conversationId = getNullableString("conversation_id"),
         isRead = getInt(getColumnIndexOrThrow("is_read")) != 0,
         createdAt = getString(getColumnIndexOrThrow("created_at")),
+    )
+
+    private fun Cursor.toStagedActionRecord(): StagedActionRecord = StagedActionRecord(
+        actionId = getString(getColumnIndexOrThrow("action_id")),
+        inboxItemId = getNullableString("inbox_item_id"),
+        routineId = getNullableString("routine_id"),
+        toolName = getString(getColumnIndexOrThrow("tool_name")),
+        headline = getString(getColumnIndexOrThrow("headline")),
+        summary = getString(getColumnIndexOrThrow("summary")),
+        rawArgsJson = getString(getColumnIndexOrThrow("raw_args_json")),
+        matcherJson = getNullableString("matcher_json"),
+        allowSavedRule = getInt(getColumnIndexOrThrow("allow_saved_rule")) != 0,
+        status = getString(getColumnIndexOrThrow("status")),
+        resultMessage = getNullableString("result_message"),
+        createdAt = getString(getColumnIndexOrThrow("created_at")),
+        expiresAtMs = getLong(getColumnIndexOrThrow("expires_at_ms")),
+        resolvedAt = getNullableString("resolved_at"),
     )
 
     private fun Cursor.getNullableString(col: String): String? {

@@ -49,6 +49,7 @@ import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
 import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import us.snakepit.agynt.mcp.StagedActionProposal
 import us.snakepit.agynt.mcp.WebResearchEngine
 import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
@@ -179,10 +180,10 @@ class AgyntApp : Application() {
         private set
     private val actionGuardBrokerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         ActionGuardBroker(
-            hasAllowRule = { toolName ->
-                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
+            hasAllowRuleForCall = { toolName, rawArgsJson ->
+                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
-            saveAllowRule = { toolName ->
+            saveAllowRuleForCall = { toolName, _ ->
                 permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
             },
             isInteractiveUiAvailable = { isInteractiveChatActive },
@@ -303,15 +304,17 @@ class AgyntApp : Application() {
     fun createPersonaScopedMcpServer(
         personaSlug: String,
         allowInteractiveUi: Boolean = false,
+        onStageAction: ((StagedActionProposal) -> Boolean)? = null,
     ): AgyntAndroidMcpServer {
         val scopedBroker = ActionGuardBroker(
-            hasAllowRule = { toolName ->
-                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
+            hasAllowRuleForCall = { toolName, rawArgsJson ->
+                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
-            saveAllowRule = { toolName ->
+            saveAllowRuleForCall = { toolName, _ ->
                 permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
             },
             isInteractiveUiAvailable = { allowInteractiveUi && isInteractiveChatActive },
+            onStageAction = onStageAction,
         )
         val scopedRegistry = PhoneToolRegistry(
             backend = createPhoneToolBackend(),

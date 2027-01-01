@@ -49,6 +49,22 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         ).use { it.moveToFirst() }
     }
 
+    fun hasAllowRule(scope: String, toolName: String, rawArgsJson: String): Boolean = synchronized(lock) {
+        val db = dbHelper.readableDatabase
+        db.rawQuery(
+            "SELECT matcher_json FROM permission_rules WHERE scope = ? AND tool_name = ? AND decision = 'allow'",
+            arrayOf(scope, toolName),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val matcherJson = c.getString(0).orEmpty()
+                if (PermissionRuleMatcher.matches(toolName, matcherJson, rawArgsJson)) {
+                    return@synchronized true
+                }
+            }
+        }
+        false
+    }
+
     fun upsertAllowRule(scope: String, toolName: String, matcherJson: String = "{}"): PermissionRuleRecord =
         synchronized(lock) {
             val db = dbHelper.writableDatabase
@@ -85,6 +101,52 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
                 db.endTransaction()
             }
         }
+
+    /**
+     * Inserts or updates a target-scoped allow rule deduplicated by `(scope, tool_name, matcher_json)`.
+     * Fails closed by rejecting blank or malformed matcher JSON.
+     */
+    fun upsertScopedAllowRule(
+        scope: String,
+        toolName: String,
+        matcherJson: String,
+    ): PermissionRuleRecord = synchronized(lock) {
+        val canonicalMatcher = PermissionRuleMatcher.canonicalizeMatcherJson(matcherJson, allowEmpty = false)
+            ?: throw IllegalArgumentException("Invalid or empty scoped matcher JSON")
+        val db = dbHelper.writableDatabase
+        val now = ConversationStore.nowIso()
+        db.beginTransaction()
+        try {
+            val existingId = db.rawQuery(
+                "SELECT rule_id FROM permission_rules WHERE scope = ? AND tool_name = ? AND matcher_json = ? LIMIT 1",
+                arrayOf(scope, toolName, canonicalMatcher),
+            ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+            val ruleId = existingId ?: "rule_${UUID.randomUUID().toString().take(8)}"
+            val values = ContentValues().apply {
+                put("scope", scope)
+                put("tool_name", toolName)
+                put("matcher_json", canonicalMatcher)
+                put("decision", "allow")
+                put("created_at", now)
+            }
+            val updated = if (existingId != null) {
+                db.update("permission_rules", values, "rule_id = ?", arrayOf(ruleId))
+            } else {
+                0
+            }
+            if (updated == 0) {
+                val insertValues = ContentValues(values).apply {
+                    put("rule_id", ruleId)
+                }
+                db.insert("permission_rules", null, insertValues)
+            }
+            db.setTransactionSuccessful()
+            PermissionRuleRecord(ruleId, scope, toolName, canonicalMatcher, "allow", now)
+        } finally {
+            db.endTransaction()
+        }
+    }
 
     fun deleteRule(ruleId: String): Boolean = synchronized(lock) {
         val db = dbHelper.writableDatabase

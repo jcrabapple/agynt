@@ -851,6 +851,34 @@ class AgyntDbHelper(
                 ON prompt_snippets(persona_slug, kind, updated_at DESC)
             """.trimIndent(),
         )
+        // PR #44: staged background routine actions
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS staged_actions (
+                action_id            TEXT PRIMARY KEY,
+                inbox_item_id        TEXT,
+                routine_id           TEXT,
+                tool_name            TEXT NOT NULL,
+                headline             TEXT NOT NULL,
+                summary              TEXT NOT NULL,
+                raw_args_json        TEXT NOT NULL DEFAULT '{}',
+                matcher_json         TEXT,
+                allow_saved_rule     INTEGER NOT NULL DEFAULT 1,
+                status               TEXT NOT NULL DEFAULT 'pending',
+                result_message       TEXT,
+                created_at           TEXT NOT NULL,
+                expires_at_ms        INTEGER NOT NULL,
+                resolved_at          TEXT,
+                FOREIGN KEY (inbox_item_id) REFERENCES inbox_items(item_id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_staged_actions_inbox_status
+                ON staged_actions(inbox_item_id, status, created_at ASC)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

@@ -8,14 +8,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.data.PermissionRuleMatcher
+import us.snakepit.agynt.data.PermissionRuleStore
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.RoutineStore
+import us.snakepit.agynt.data.StagedActionClaimResult
+import us.snakepit.agynt.data.StagedActionRecord
+import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
@@ -54,6 +62,10 @@ class RoutineAndPushCoordinator(
     },
     private val onRoutineTriggerNow: (String) -> Unit = { routineId -> RoutineRunnerService.triggerNow(app, routineId) },
     private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
+    private val permissionRuleStore: PermissionRuleStore? = null,
+    private val phoneToolRegistryProvider: (() -> PhoneToolRegistry)? = null,
+    private val onPermissionRulesChanged: () -> Unit = {},
+    private val stagedActionClockMs: () -> Long = { System.currentTimeMillis() },
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
     private val sshKeyVaultProvider: () -> SshKeyVault = {
         requireNotNull(sshKeyVault) { "sshKeyVault or sshKeyVaultProvider must be provided" }
@@ -84,6 +96,12 @@ class RoutineAndPushCoordinator(
 
     private val _inboxItems = MutableStateFlow<List<InboxItemRecord>>(emptyList())
     val inboxItems: StateFlow<List<InboxItemRecord>> = _inboxItems.asStateFlow()
+
+    private val _stagedActionsByInboxItem = MutableStateFlow<Map<String, List<StagedActionRecord>>>(emptyMap())
+    val stagedActionsByInboxItem: StateFlow<Map<String, List<StagedActionRecord>>> = _stagedActionsByInboxItem.asStateFlow()
+
+    private val _executingStagedActionIds = MutableStateFlow<Set<String>>(emptySet())
+    val executingStagedActionIds: StateFlow<Set<String>> = _executingStagedActionIds.asStateFlow()
 
     private val _unreadInboxCount = MutableStateFlow(0)
     val unreadInboxCount: StateFlow<Int> = _unreadInboxCount.asStateFlow()
@@ -120,7 +138,10 @@ class RoutineAndPushCoordinator(
         activeHistoryRoutineId?.let { id ->
             _activeRoutineRuns.value = routineStore.listRoutineRuns(id)
         }
-        _inboxItems.value = routineStore.listInboxItems(limit = 50)
+        routineStore.expireStaleStagedActions(nowMs = stagedActionClockMs())
+        val items = routineStore.listInboxItems(limit = 50)
+        _inboxItems.value = items
+        _stagedActionsByInboxItem.value = routineStore.listStagedActionsForInboxItems(items.map { it.itemId })
         _unreadInboxCount.value = routineStore.unreadCount()
         if (refreshWidgets) {
             onWidgetsRefresh()
@@ -262,6 +283,126 @@ class RoutineAndPushCoordinator(
         scope.launch(ioDispatcher) {
             routineStore.markInboxRead(itemId)
             refreshRoutineDataSync()
+        }
+    }
+
+    fun approveStagedAction(actionId: String, saveScopedRule: Boolean = false) {
+        scope.launch(ioDispatcher) {
+            val nowMs = stagedActionClockMs()
+            val claim = routineStore.claimStagedActionForExecution(actionId, nowMs = nowMs)
+            val record = when (claim) {
+                is StagedActionClaimResult.Claimed -> claim.record
+                is StagedActionClaimResult.Expired -> {
+                    refreshRoutineDataSync(refreshWidgets = false)
+                    emitNotice(NoticeScope.MIND, "Action expired and cannot be executed.", NoticeSeverity.WARNING)
+                    return@launch
+                }
+                is StagedActionClaimResult.AlreadyResolved -> {
+                    refreshRoutineDataSync(refreshWidgets = false)
+                    emitNotice(
+                        NoticeScope.MIND,
+                        "Action already ${claim.record.status}.",
+                        NoticeSeverity.INFO,
+                    )
+                    return@launch
+                }
+                StagedActionClaimResult.NotFound -> {
+                    refreshRoutineDataSync(refreshWidgets = false)
+                    emitNotice(NoticeScope.MIND, "Staged action not found.", NoticeSeverity.ERROR)
+                    return@launch
+                }
+            }
+
+            _executingStagedActionIds.value = _executingStagedActionIds.value + actionId
+            refreshRoutineDataSync(refreshWidgets = false)
+            try {
+                val registry = phoneToolRegistryProvider?.invoke()
+                    ?: throw IllegalStateException("Phone tool registry is unavailable.")
+                val argsObj: JsonObject = runCatching {
+                    Json.parseToJsonElement(record.rawArgsJson).jsonObject
+                }.getOrElse {
+                    routineStore.completeStagedActionExecution(
+                        actionId = actionId,
+                        success = false,
+                        resultMessage = "Invalid serialized tool arguments.",
+                    )
+                    refreshRoutineDataSync(refreshWidgets = false)
+                    emitNotice(NoticeScope.MIND, "Could not run ${record.headline}: invalid arguments.", NoticeSeverity.ERROR)
+                    return@launch
+                }
+
+                val toolResult = registry.callTool(
+                    name = record.toolName,
+                    args = argsObj,
+                    preApproved = true,
+                )
+                routineStore.completeStagedActionExecution(
+                    actionId = actionId,
+                    success = !toolResult.isError,
+                    resultMessage = toolResult.text.take(400),
+                )
+
+                var ruleSaved = false
+                if (!toolResult.isError && saveScopedRule && record.allowSavedRule) {
+                    val matcher = record.matcherJson
+                        ?.takeIf { PermissionRuleMatcher.isScopedMatcher(it) }
+                        ?: PermissionRuleMatcher.extractMatcherJson(record.toolName, record.rawArgsJson)
+                    val ruleStore = permissionRuleStore
+                    if (ruleStore != null && !matcher.isNullOrBlank()) {
+                        runCatching {
+                            ruleStore.upsertScopedAllowRule(
+                                scope = AgyntApp.MCP_RULE_SCOPE,
+                                toolName = record.toolName,
+                                matcherJson = matcher,
+                            )
+                            onPermissionRulesChanged()
+                            ruleSaved = true
+                        }
+                    }
+                }
+
+                refreshRoutineDataSync()
+                if (toolResult.isError) {
+                    emitNotice(
+                        NoticeScope.MIND,
+                        "${record.headline} failed: ${toolResult.text.take(160)}",
+                        NoticeSeverity.ERROR,
+                    )
+                } else if (ruleSaved) {
+                    emitNotice(
+                        NoticeScope.MIND,
+                        "Executed ${record.headline} and saved scoped allow rule.",
+                        NoticeSeverity.SUCCESS,
+                    )
+                } else {
+                    emitNotice(
+                        NoticeScope.MIND,
+                        "Executed ${record.headline}.",
+                        NoticeSeverity.SUCCESS,
+                    )
+                }
+            } catch (t: Throwable) {
+                val err = t.message ?: t::class.java.simpleName
+                routineStore.completeStagedActionExecution(
+                    actionId = actionId,
+                    success = false,
+                    resultMessage = err.take(400),
+                )
+                refreshRoutineDataSync(refreshWidgets = false)
+                emitNotice(NoticeScope.MIND, "${record.headline} failed: $err", NoticeSeverity.ERROR)
+            } finally {
+                _executingStagedActionIds.value = _executingStagedActionIds.value - actionId
+            }
+        }
+    }
+
+    fun dismissStagedAction(actionId: String) {
+        scope.launch(ioDispatcher) {
+            val dismissed = routineStore.dismissStagedAction(actionId)
+            refreshRoutineDataSync(refreshWidgets = false)
+            if (dismissed) {
+                emitNotice(NoticeScope.MIND, "Proposal dismissed.", NoticeSeverity.INFO)
+            }
         }
     }
 

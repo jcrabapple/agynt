@@ -139,10 +139,12 @@ import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.PermissionRuleMatcher
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaModelCatalogState
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.data.PromptSnippetKind
 import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.data.WebSearchProvider
@@ -360,6 +362,8 @@ fun MindScreen(
     runningRoutineIds: Set<String>,
     pinnedProjects: List<PinnedProjectRecord>,
     inboxItems: List<InboxItemRecord>,
+    stagedActionsByInboxItem: Map<String, List<StagedActionRecord>> = emptyMap(),
+    executingStagedActionIds: Set<String> = emptySet(),
     unreadInboxCount: Int,
     quotaSnapshot: AgyQuotaSnapshot?,
     quotaRefreshing: Boolean,
@@ -461,6 +465,9 @@ fun MindScreen(
     onPlayBriefings: () -> Unit = {},
     onPlayBriefingItem: (InboxItemRecord) -> Unit = {},
     onMarkInboxRead: (String) -> Unit,
+    onApproveStagedAction: (String) -> Unit = {},
+    onAlwaysAllowStagedAction: (String) -> Unit = {},
+    onDismissStagedAction: (String) -> Unit = {},
     onMarkAllInboxRead: () -> Unit,
     onDeleteInboxItem: (String) -> Unit,
     onSaveNtfyConfig: (Boolean, String, String, String?) -> Unit,
@@ -1544,6 +1551,27 @@ fun MindScreen(
                                                     )
                                                 }
                                             }
+                                            val itemStagedActions = stagedActionsByInboxItem[item.itemId].orEmpty()
+                                            if (itemStagedActions.isNotEmpty()) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 6.dp, end = 6.dp, bottom = 2.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    itemStagedActions.forEach { action ->
+                                                        StagedActionProposalCard(
+                                                            action = action,
+                                                            isExecuting = action.actionId in executingStagedActionIds ||
+                                                                action.status == StagedActionRecord.STATUS_EXECUTING,
+                                                            isInsideReadCard = item.isRead,
+                                                            onApprove = { onApproveStagedAction(action.actionId) },
+                                                            onAlwaysAllow = { onAlwaysAllowStagedAction(action.actionId) },
+                                                            onDismiss = { onDismissStagedAction(action.actionId) },
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2316,30 +2344,42 @@ fun MindScreen(
                                             color = colors.inkSecondary,
                                         )
                                         permissionRules.forEach { rule ->
+                                            val matcherSummary = remember(rule.matcherJson) {
+                                                PermissionRuleMatcher.formatMatcherSummary(rule.matcherJson)
+                                            }
+                                            val scopeDetail = remember(rule.scope, matcherSummary) {
+                                                if (rule.scope.isBlank() || rule.scope == "*") {
+                                                    matcherSummary
+                                                } else {
+                                                    "$matcherSummary · ${rule.scope}"
+                                                }
+                                            }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(AgyntShapes.compactRow)
                                                     .background(colors.stratumRaised)
-                                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                             ) {
-                                                Column(modifier = Modifier.weight(1f)) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                ) {
                                                     Text(
-                                                        text = PhoneToolRegistry.displayNameForTool(rule.toolName),
-                                                        style = MaterialTheme.typography.labelLarge,
+                                                        text = rule.toolName,
+                                                        style = AgyntTextStyles.monoMicro,
                                                         color = colors.inkPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    val scopeLabel = if (rule.scope.isBlank() || rule.scope == "*") {
-                                                        "Always allowed"
-                                                    } else {
-                                                        "Always allowed · ${rule.scope}"
-                                                    }
                                                     Text(
-                                                        text = scopeLabel,
+                                                        text = scopeDetail,
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.inkMuted,
+                                                        color = colors.inkSecondary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
                                                 TextButton(
@@ -4542,3 +4582,195 @@ private fun formatMb(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1
 
 private fun formatBytes(bytes: Long): String =
     if (bytes < 1024) "$bytes B" else "%.1f KB".format(bytes / 1024.0)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StagedActionProposalCard(
+    action: StagedActionRecord,
+    isExecuting: Boolean,
+    isInsideReadCard: Boolean,
+    onApprove: () -> Unit,
+    onAlwaysAllow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val nowMs = System.currentTimeMillis()
+    val effectiveStatus = when {
+        isExecuting -> StagedActionRecord.STATUS_EXECUTING
+        action.isExpiredAt(nowMs) -> StagedActionRecord.STATUS_EXPIRED
+        else -> action.status
+    }
+    val containerBg = if (isInsideReadCard) colors.stratumElevated else colors.stratumRaised
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(containerBg)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = action.headline,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.inkPrimary,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            when (effectiveStatus) {
+                StagedActionRecord.STATUS_PENDING -> {
+                    Text(
+                        text = formatStagedActionExpiry(action.expiresAtMs, nowMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted,
+                    )
+                }
+                StagedActionRecord.STATUS_EXECUTING -> {
+                    StagedActionStatusBadge(
+                        label = "Running",
+                        bgColor = colors.signalAmberDim,
+                        textColor = colors.signalAmber,
+                    )
+                }
+                StagedActionRecord.STATUS_EXECUTED -> {
+                    StagedActionStatusBadge(
+                        label = "Executed",
+                        bgColor = colors.signalEmeraldDim,
+                        textColor = colors.signalEmerald,
+                    )
+                }
+                StagedActionRecord.STATUS_DISMISSED -> {
+                    StagedActionStatusBadge(
+                        label = "Dismissed",
+                        bgColor = colors.signalCrimsonDim,
+                        textColor = colors.signalCrimson,
+                    )
+                }
+                StagedActionRecord.STATUS_EXPIRED -> {
+                    StagedActionStatusBadge(
+                        label = "Expired",
+                        bgColor = colors.stratumBase,
+                        textColor = colors.inkMuted,
+                    )
+                }
+                StagedActionRecord.STATUS_FAILED -> {
+                    StagedActionStatusBadge(
+                        label = "Failed",
+                        bgColor = colors.signalCrimsonDim,
+                        textColor = colors.signalCrimson,
+                    )
+                }
+            }
+        }
+
+        if (action.summary.isNotBlank()) {
+            Text(
+                text = action.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkSecondary,
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .clip(AgyntShapes.pill)
+                .background(colors.inlineCodeBg)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = action.toolName,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.inkSecondary,
+            )
+        }
+
+        if (effectiveStatus == StagedActionRecord.STATUS_PENDING) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onApprove,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalEmerald,
+                        contentColor = colors.inkInverse,
+                    ),
+                    shape = AgyntShapes.compactRow,
+                ) {
+                    Text("Approve")
+                }
+                if (action.canSaveScopedRule) {
+                    OutlinedButton(
+                        onClick = onAlwaysAllow,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        border = BorderStroke(1.dp, colors.signalSky),
+                        shape = AgyntShapes.compactRow,
+                    ) {
+                        Text("Always allow for target", color = colors.signalSky)
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Dismiss", color = colors.inkSecondary)
+                }
+            }
+        } else if (!action.resultMessage.isNullOrBlank()) {
+            Text(
+                text = action.resultMessage,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (effectiveStatus == StagedActionRecord.STATUS_FAILED) {
+                    colors.signalCrimson
+                } else {
+                    colors.inkMuted
+                },
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StagedActionStatusBadge(
+    label: String,
+    bgColor: androidx.compose.ui.graphics.Color,
+    textColor: androidx.compose.ui.graphics.Color,
+) {
+    Box(
+        modifier = Modifier
+            .clip(AgyntShapes.pill)
+            .background(bgColor)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor,
+        )
+    }
+}
+
+internal fun formatStagedActionExpiry(expiresAtMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val remainingMs = expiresAtMs - nowMs
+    if (remainingMs <= 0L) return "Expired"
+    val totalMinutes = remainingMs / 60_000L
+    val hours = totalMinutes / 60L
+    return when {
+        hours >= 1L -> "Expires in ${hours}h"
+        totalMinutes >= 1L -> "Expires in ${totalMinutes}m"
+        else -> "Expires soon"
+    }
+}
+
