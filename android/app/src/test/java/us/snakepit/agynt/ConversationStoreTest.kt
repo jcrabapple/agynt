@@ -795,4 +795,150 @@ class ConversationStoreTest {
             helper.close()
         }
     }
+
+    @Test
+    fun schemaUpgradeFromV8ToV9PreservesHistoricalMessagesAndCreatesVersionsTable() {
+        val (helper, store) = newStore()
+        try {
+            val db = helper.writableDatabase
+            seedConversation(store, "c_v8")
+            store.replaceMessages(
+                "c_v8",
+                listOf(
+                    TimelineItem.UserMessage("u1", "Historical prompt"),
+                    TimelineItem.AssistantMessage("a1", "Historical reply"),
+                ),
+            )
+
+            // Simulate a v8 database before message_response_versions existed, then run onUpgrade(8 -> 9).
+            db.execSQL("DROP TABLE IF EXISTS message_response_versions")
+            helper.onUpgrade(db, 8, 9)
+            // Idempotent re-run must not fail.
+            helper.onUpgrade(db, 8, 9)
+
+            val tableExists = db.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='message_response_versions'",
+                null,
+            ).use { it.moveToFirst() }
+            assertTrue("message_response_versions table must exist after v8->v9 upgrade", tableExists)
+
+            store.clearCaches()
+            val loaded = store.loadMessages("c_v8")
+            assertEquals(2, loaded.size)
+            val assistant = loaded[1] as TimelineItem.AssistantMessage
+            assertEquals("Historical reply", assistant.text)
+            assertNull(assistant.versionGroupId)
+            assertEquals(1, assistant.versionIndex)
+            assertEquals(1, assistant.versionCount)
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun archiveAndSwitchAssistantVersionsPersistsAcrossReloadAndUpdatesSearchIndex() {
+        val (helper, store) = newStore()
+        try {
+            seedConversation(store, "c_ver")
+            val userMsg = TimelineItem.UserMessage("u1", "Explain SQLite WAL")
+            val v1 = TimelineItem.AssistantMessage("a1", "Version one alpha explanation")
+            store.syncMessages("c_ver", listOf(userMsg, v1))
+
+            // 1. Archive v1 and rewind while preserving its version group.
+            val groupId = "vg_a1"
+            val reservation2 = store.archiveAssistantVersion("c_ver", groupId, v1)
+            assertEquals(groupId, reservation2.groupId)
+            assertEquals(2, reservation2.nextVersionIndex)
+            assertEquals(2, reservation2.totalVersionCount)
+            store.replaceMessages("c_ver", emptyList(), preserveVersionGroups = setOf(groupId))
+
+            // 2. Stream/sync regenerated v2 into timeline.
+            val v2 = TimelineItem.AssistantMessage(
+                id = "a2",
+                text = "Version two beta explanation",
+                versionGroupId = groupId,
+                versionIndex = 2,
+                versionCount = 2,
+            )
+            store.syncMessages("c_ver", listOf(userMsg, v2))
+
+            val storedVersions = store.listAssistantVersions("c_ver", groupId)
+            assertEquals(2, storedVersions.size)
+            assertEquals("Version one alpha explanation", storedVersions[0].contentMarkdown)
+            assertEquals(false, storedVersions[0].isActive)
+            assertEquals("Version two beta explanation", storedVersions[1].contentMarkdown)
+            assertEquals(true, storedVersions[1].isActive)
+
+            assertEquals(1, store.searchConversations("beta").size)
+            assertEquals(0, store.searchConversations("alpha").size)
+
+            // 3. Switch active version back to v1 and project into linear messages + FTS.
+            val switched = store.switchActiveAssistantVersion("c_ver", groupId, 1)
+            assertTrue(switched != null)
+            assertEquals(1, switched!!.versionIndex)
+            assertEquals(2, switched.versionCount)
+            assertEquals("Version one alpha explanation", switched.contentMarkdown)
+
+            val projectedV1 = v2.copy(
+                id = switched.messageId,
+                text = switched.contentMarkdown,
+                versionIndex = switched.versionIndex,
+                versionCount = switched.versionCount,
+            )
+            store.syncMessages("c_ver", listOf(userMsg, projectedV1))
+
+            // 4. Simulate app restart by clearing caches and reloading from SQLite.
+            store.clearCaches()
+            val reloaded = store.loadMessages("c_ver")
+            assertEquals(2, reloaded.size)
+            val reloadedAssistant = reloaded[1] as TimelineItem.AssistantMessage
+            assertEquals("a1", reloadedAssistant.id)
+            assertEquals("Version one alpha explanation", reloadedAssistant.text)
+            assertEquals(groupId, reloadedAssistant.versionGroupId)
+            assertEquals(1, reloadedAssistant.versionIndex)
+            assertEquals(2, reloadedAssistant.versionCount)
+
+            assertEquals(1, store.searchConversations("alpha").size)
+            assertEquals(0, store.searchConversations("beta").size)
+
+            // 5. Regenerating again while on v1 preserves both v1 and v2 and reserves v3.
+            val reservation3 = store.archiveAssistantVersion("c_ver", groupId, reloadedAssistant)
+            assertEquals(3, reservation3.nextVersionIndex)
+            assertEquals(3, reservation3.totalVersionCount)
+            assertEquals(2, store.listAssistantVersions("c_ver", groupId).size)
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun replaceMessagesPrunesOrphanedVersionGroupsWhilePreservingRetainedOnes() {
+        val (helper, store) = newStore()
+        try {
+            seedConversation(store, "c_prune")
+            val turn1V1 = TimelineItem.AssistantMessage("a1", "Turn 1 v1")
+            val turn2V1 = TimelineItem.AssistantMessage("a2", "Turn 2 v1")
+            store.archiveAssistantVersion("c_prune", "vg_a1", turn1V1)
+            store.archiveAssistantVersion("c_prune", "vg_a2", turn2V1)
+
+            val turn1V2 = TimelineItem.AssistantMessage("a1_v2", "Turn 1 v2", "vg_a1", 2, 2)
+            val turn2V2 = TimelineItem.AssistantMessage("a2_v2", "Turn 2 v2", "vg_a2", 2, 2)
+            val fullTimeline = listOf(
+                TimelineItem.UserMessage("u1", "Prompt 1"),
+                turn1V2,
+                TimelineItem.UserMessage("u2", "Prompt 2"),
+                turn2V2,
+            )
+            store.syncMessages("c_prune", fullTimeline)
+            assertEquals(2, store.listAssistantVersions("c_prune", "vg_a1").size)
+            assertEquals(2, store.listAssistantVersions("c_prune", "vg_a2").size)
+
+            // Rewind to before turn 2: vg_a1 must survive, vg_a2 must be pruned.
+            store.replaceMessages("c_prune", fullTimeline.take(2))
+            assertEquals(2, store.listAssistantVersions("c_prune", "vg_a1").size)
+            assertTrue(store.listAssistantVersions("c_prune", "vg_a2").isEmpty())
+        } finally {
+            helper.close()
+        }
+    }
 }

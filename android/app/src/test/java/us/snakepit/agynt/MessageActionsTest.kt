@@ -27,6 +27,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
+import us.snakepit.agynt.acp.AssistantVersionMeta
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
@@ -308,5 +309,207 @@ class MessageActionsTest {
         // Delete item via replaceTimelineItems
         controller.replaceTimelineItems(finalItems.filterNot { it.id == finalItems[3].id })
         assertEquals(3, controller.state.value.items.size)
+    }
+
+    @Test
+    fun computeRegenerateRewindPreservesArchivedAssistantAndStableVersionGroupId() {
+        val v1 = TimelineItem.AssistantMessage("a2", "Second reply v1")
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "First prompt"),
+            TimelineItem.AssistantMessage("a1", "First reply"),
+            TimelineItem.UserMessage("u2", "Second prompt"),
+            v1,
+        )
+
+        val firstPlan = MessageActionsHelper.computeRegenerateRewind(items, "a2")
+        assertNotNull(firstPlan)
+        assertEquals(v1, firstPlan!!.archivedAssistantMessage)
+        assertEquals("vg_a2", firstPlan.versionGroupId)
+        assertFalse(firstPlan.truncatesLaterTurns)
+
+        val v2 = TimelineItem.AssistantMessage(
+            id = "a2_v2",
+            text = "Second reply v2",
+            versionGroupId = "vg_a2",
+            versionIndex = 2,
+            versionCount = 2,
+        )
+        val itemsAfterRegen = listOf(
+            TimelineItem.UserMessage("u1", "First prompt"),
+            TimelineItem.AssistantMessage("a1", "First reply"),
+            TimelineItem.UserMessage("u2", "Second prompt"),
+            v2,
+        )
+        val secondPlan = MessageActionsHelper.computeRegenerateRewind(itemsAfterRegen, "a2_v2")
+        assertNotNull(secondPlan)
+        assertEquals(v2, secondPlan!!.archivedAssistantMessage)
+        assertEquals("vg_a2", secondPlan.versionGroupId)
+    }
+
+    @Test
+    fun applySwitchedAssistantVersionAndBuildSeededPromptUsesSelectedVersion() {
+        val itemsWithV2 = listOf(
+            TimelineItem.UserMessage("u1", "Summarize SQLite WAL migration."),
+            TimelineItem.AssistantMessage(
+                id = "a1_v2",
+                text = "Version 2 reply about triggers.",
+                versionGroupId = "vg_a1",
+                versionIndex = 2,
+                versionCount = 2,
+            ),
+        )
+
+        val itemsWithV1 = MessageActionsHelper.applySwitchedAssistantVersion(
+            items = itemsWithV2,
+            targetMessageId = "a1_v2",
+            switchedMessageId = "a1_v1",
+            switchedText = "Version 1 reply about additive CREATE TABLE IF NOT EXISTS.",
+            versionGroupId = "vg_a1",
+            versionIndex = 1,
+            versionCount = 2,
+        )
+        assertNotNull(itemsWithV1)
+        val switchedAssistant = itemsWithV1!![1] as TimelineItem.AssistantMessage
+        assertEquals("a1_v1", switchedAssistant.id)
+        assertEquals(1, switchedAssistant.versionIndex)
+        assertEquals(2, switchedAssistant.versionCount)
+        assertEquals("vg_a1", switchedAssistant.versionGroupId)
+
+        val seeded = MessageActionsHelper.buildSeededPrompt(itemsWithV1, "Show an example of onUpgrade.")
+        assertTrue(seeded.contains("Version 1 reply about additive CREATE TABLE IF NOT EXISTS."))
+        assertFalse(seeded.contains("Version 2 reply about triggers."))
+        assertTrue(seeded.endsWith("Show an example of onUpgrade."))
+    }
+
+    @Test
+    fun computeForkPrefixStripsVersionSwitcherMetadata() {
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "Prompt 1"),
+            TimelineItem.AssistantMessage(
+                id = "a1_v2",
+                text = "Reply 1 v2",
+                versionGroupId = "vg_a1",
+                versionIndex = 2,
+                versionCount = 2,
+            ),
+            TimelineItem.UserMessage("u2", "Prompt 2"),
+        )
+        val prefix = MessageActionsHelper.computeForkPrefix(items, "a1_v2")
+        assertNotNull(prefix)
+        val forkedAssistant = prefix!![1] as TimelineItem.AssistantMessage
+        assertNull(forkedAssistant.versionGroupId)
+        assertEquals(1, forkedAssistant.versionIndex)
+        assertEquals(1, forkedAssistant.versionCount)
+    }
+
+    @Test
+    fun acpSessionControllerTagsRegeneratedAssistantVersionAndClearsSessionOnSwitch() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val controllerScope = TestScope(dispatcher)
+        val transport = FakeAcpTransport()
+        val controller = AcpSessionController(
+            transport = transport,
+            target = ExecutionTarget.LocalAssistant("/root/agynt"),
+            scope = controllerScope,
+        )
+
+        var sessionCounter = 0
+        transport.onSend = { frame ->
+            val method = frame["method"]?.jsonPrimitive?.contentOrNull
+            val id = frame["id"]?.jsonPrimitive?.int
+            when (method) {
+                "initialize" -> transport.emitFromServer(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put(
+                            "result",
+                            buildJsonObject {
+                                put("protocolVersion", 1)
+                                put("agentInfo", buildJsonObject { put("name", "Antigravity"); put("version", "1.6.5") })
+                            },
+                        )
+                    },
+                )
+                "session/new" -> {
+                    sessionCounter++
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id!!)
+                            put(
+                                "result",
+                                buildJsonObject {
+                                    put("sessionId", "sess-$sessionCounter")
+                                    put("configOptions", buildJsonArray {})
+                                },
+                            )
+                        },
+                    )
+                }
+                "session/prompt" -> {
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("method", "session/update")
+                            put(
+                                "params",
+                                buildJsonObject {
+                                    put(
+                                        "update",
+                                        buildJsonObject {
+                                            put("sessionUpdate", "agent_message_chunk")
+                                            put("content", buildJsonObject { put("type", "text"); put("text", "Regenerated v2 answer.") })
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    transport.emitFromServer(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", id!!)
+                            put("result", buildJsonObject { put("stopReason", "end_turn") })
+                        },
+                    )
+                }
+            }
+        }
+
+        val freshSid = controller.startFreshSessionWithItems(
+            cwd = "/root/agynt",
+            title = "WAL Migration",
+            retainedItems = emptyList(),
+        )
+        assertEquals("sess-1", freshSid)
+
+        controller.sendPrompt(
+            text = "Summarize SQLite WAL migration",
+            assistantVersionMeta = AssistantVersionMeta(groupId = "vg_a1", versionIndex = 2, versionCount = 2),
+        )
+
+        val assistant = controller.state.value.items.last() as TimelineItem.AssistantMessage
+        assertEquals("Regenerated v2 answer.", assistant.text)
+        assertEquals("vg_a1", assistant.versionGroupId)
+        assertEquals(2, assistant.versionIndex)
+        assertEquals(2, assistant.versionCount)
+
+        // Switching version clears sessionId so the next user prompt starts a fresh seeded session.
+        val switchedItems = MessageActionsHelper.applySwitchedAssistantVersion(
+            items = controller.state.value.items,
+            targetMessageId = assistant.id,
+            switchedMessageId = "a1",
+            switchedText = "Original v1 answer.",
+            versionGroupId = "vg_a1",
+            versionIndex = 1,
+            versionCount = 2,
+        )!!
+        controller.replaceTimelineItems(switchedItems, clearSessionId = true)
+        assertNull(controller.state.value.sessionId)
+        val restored = controller.state.value.items.last() as TimelineItem.AssistantMessage
+        assertEquals("Original v1 answer.", restored.text)
+        assertEquals(1, restored.versionIndex)
+        assertEquals(2, restored.versionCount)
     }
 }

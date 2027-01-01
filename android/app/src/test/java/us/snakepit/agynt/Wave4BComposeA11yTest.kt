@@ -799,4 +799,190 @@ class Wave4BComposeA11yTest {
         assertTrue("Appearance & Behavior must have heading() semantics", settingsHeadings.contains("Appearance & Behavior"))
         assertTrue("Assistant & Storage must have heading() semantics", settingsHeadings.contains("Assistant & Storage"))
     }
+
+    @Test
+    @Config(qualifiers = "w411dp-h891dp-xxhdpi")
+    fun assistantVersionSwitcherPillHiddenForSingleVersionAndMeets48dpTargetsForMultiVersion() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val switchedCalls = mutableListOf<Pair<String, Int>>()
+        val itemsState = mutableStateOf<List<TimelineItem>>(
+            listOf(
+                TimelineItem.UserMessage(id = "u1", text = "Summarize SQLite WAL migration."),
+                TimelineItem.AssistantMessage(id = "a1", text = "Single version reply."),
+            ),
+        )
+
+        activity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                ChatConsoleScreenContent(
+                    bootstrapState = BootstrapState.Ready(
+                        agyVersion = "1.0.0",
+                        bootstrapElapsedMs = 100L,
+                    ),
+                    sessionState = SessionUiState(
+                        title = "SQLite WAL migration",
+                        items = itemsState.value,
+                    ),
+                    isProjectMode = false,
+                    isCloudMode = false,
+                    projectHostLabel = null,
+                    projectWorkspacePath = null,
+                    projectAttachMode = RemoteAttachMode.ACP_DIRECT,
+                    isReconnecting = false,
+                    runtimeAwake = true,
+                    bootstrapLogs = emptyList(),
+                    pendingActionGuard = null,
+                    remoteDiffState = DiffUiState(),
+                    remoteFiles = emptyList(),
+                    remoteFilesLoading = false,
+                    voiceState = VoiceModeUiState(),
+                    voiceRecoveryBanner = null,
+                    conversationId = "c_ver_ui",
+                    onSwitchAssistantVersion = { msgId, targetIdx ->
+                        switchedCalls.add(msgId to targetIdx)
+                    },
+                    onBack = {},
+                    onAppendFileMention = {},
+                    onNewChat = {},
+                    onOpenConversation = {},
+                    onReconnectRemote = {},
+                    onToggleAttachMode = {},
+                    onFetchRemoteDiff = {},
+                    onFetchRemoteFiles = {},
+                    onSelectConfigOption = { _, _ -> },
+                    onResolvePermission = { _, _, _ -> },
+                    onResolveQuestion = { _, _, _ -> },
+                    onResolveActionGuard = { _, _ -> },
+                    onStopVoiceMode = {},
+                    onToggleVoiceMicMuted = {},
+                    onToggleVoiceAgentMuted = {},
+                    onCycleVoiceSpeed = {},
+                    onSetVoiceMinimized = {},
+                    onSetShowVoicePicker = {},
+                    onSelectVoice = {},
+                    onInterruptVoiceSpeaking = {},
+                    onVoiceRecoveryAction = {},
+                    onDismissVoiceRecoveryBanner = {},
+                    onPruneBackups = {},
+                    onRunSystemDoctor = {},
+                    onBuildRedactedBundle = { "" },
+                    onSignOut = {},
+                    onOpenMind = {},
+                    composer = { _, _, _, _, _ -> },
+                )
+            }
+        }
+        repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
+
+        // Single-version reply must NOT display the version switcher pill.
+        val singleVersionLabels = collectSemanticsNodes(activity).flatMap { it.allTextAndContentDescriptions() }
+        assertTrue("Expected single-version assistant text to render (labels=$singleVersionLabels)", singleVersionLabels.contains("Single version reply."))
+        assertFalse("Single-version message must not show Previous version", singleVersionLabels.contains("Previous version"))
+        assertFalse("Single-version message must not show Next version", singleVersionLabels.contains("Next version"))
+
+        // Switch to a 2-version assistant message -> pill should appear with >= 48dp targets.
+        val multiActivity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        multiActivity.setContent {
+            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                ChatConsoleScreenContent(
+                    bootstrapState = BootstrapState.Ready(
+                        agyVersion = "1.0.0",
+                        bootstrapElapsedMs = 100L,
+                    ),
+                    sessionState = SessionUiState(
+                        title = "SQLite WAL migration",
+                        items = listOf(
+                            TimelineItem.UserMessage(id = "u1", text = "Summarize SQLite WAL migration."),
+                            TimelineItem.AssistantMessage(
+                                id = "a2",
+                                text = "Second version reply.",
+                                versionGroupId = "vg_a1",
+                                versionIndex = 2,
+                                versionCount = 2,
+                            ),
+                        ),
+                    ),
+                    isProjectMode = false,
+                    isCloudMode = false,
+                    projectHostLabel = null,
+                    projectWorkspacePath = null,
+                    projectAttachMode = RemoteAttachMode.ACP_DIRECT,
+                    isReconnecting = false,
+                    runtimeAwake = true,
+                    bootstrapLogs = emptyList(),
+                    pendingActionGuard = null,
+                    remoteDiffState = DiffUiState(),
+                    remoteFiles = emptyList(),
+                    remoteFilesLoading = false,
+                    voiceState = VoiceModeUiState(),
+                    voiceRecoveryBanner = null,
+                    conversationId = "c_ver_ui",
+                    onSwitchAssistantVersion = { msgId, targetIdx ->
+                        switchedCalls.add(msgId to targetIdx)
+                    },
+                    onBack = {},
+                    onAppendFileMention = {},
+                    onNewChat = {},
+                    onOpenConversation = {},
+                    onReconnectRemote = {},
+                    onToggleAttachMode = {},
+                    onFetchRemoteDiff = {},
+                    onFetchRemoteFiles = {},
+                    onSelectConfigOption = { _, _ -> },
+                    onResolvePermission = { _, _, _ -> },
+                    onResolveQuestion = { _, _, _ -> },
+                    onResolveActionGuard = { _, _ -> },
+                    onStopVoiceMode = {},
+                    onToggleVoiceMicMuted = {},
+                    onToggleVoiceAgentMuted = {},
+                    onCycleVoiceSpeed = {},
+                    onSetVoiceMinimized = {},
+                    onSetShowVoicePicker = {},
+                    onSelectVoice = {},
+                    onInterruptVoiceSpeaking = {},
+                    onVoiceRecoveryAction = {},
+                    onDismissVoiceRecoveryBanner = {},
+                    onPruneBackups = {},
+                    onRunSystemDoctor = {},
+                    onBuildRedactedBundle = { "" },
+                    onSignOut = {},
+                    onOpenMind = {},
+                    composer = { _, _, _, _, _ -> },
+                )
+            }
+        }
+        repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
+
+        val density = multiActivity.resources.displayMetrics.density
+        val minTargetPx = 48f * density - 0.5f
+        val multiNodes = collectSemanticsNodes(multiActivity, mergingEnabled = true)
+        val multiLabels = multiNodes.flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(
+            "Expected version counter '2 / 2' to be visible (labels=$multiLabels)",
+            multiLabels.contains("2 / 2"),
+        )
+
+        val prevNode = multiNodes.firstOrNull { node ->
+            node.allTextAndContentDescriptions().contains("Previous version") &&
+                node.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        }
+        val nextNode = multiNodes.firstOrNull { node ->
+            node.allTextAndContentDescriptions().contains("Next version") &&
+                node.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        }
+        assertTrue("Previous version button must exist", prevNode != null)
+        assertTrue("Next version button must exist", nextNode != null)
+        assertTrue(
+            "Previous version button width must be >= 48dp (was ${prevNode!!.boundsInRoot.width / density}dp)",
+            prevNode.boundsInRoot.width >= minTargetPx && prevNode.boundsInRoot.height >= minTargetPx,
+        )
+        assertTrue(
+            "Next version button width must be >= 48dp (was ${nextNode!!.boundsInRoot.width / density}dp)",
+            nextNode.boundsInRoot.width >= minTargetPx && nextNode.boundsInRoot.height >= minTargetPx,
+        )
+
+        // Clicking Previous version invokes onSwitchAssistantVersion("a2", 1).
+        prevNode.config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action?.invoke()
+        assertEquals(listOf("a2" to 1), switchedCalls)
+    }
 }

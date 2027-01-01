@@ -89,6 +89,8 @@ class AcpSessionController(
     private var tailKind: TailKind? = null
     private var tailId: String? = null
     private var tailAttachments: List<ComposerAttachment> = emptyList()
+    private var tailVersionMeta: AssistantVersionMeta? = null
+    private var pendingAssistantVersionMeta: AssistantVersionMeta? = null
     private val tailBuffer = StringBuilder()
     private var timelineDirty = false
     private var flushJob: Job? = null
@@ -362,11 +364,19 @@ class AcpSessionController(
         }
     }
 
-    fun replaceTimelineItems(items: List<TimelineItem>) {
+    fun replaceTimelineItems(
+        items: List<TimelineItem>,
+        clearSessionId: Boolean = false,
+    ) {
         synchronized(timelineLock) {
             resetTimelineLocked(items)
             val snapshot = snapshotLocked()
-            _state.update { it.copy(items = snapshot) }
+            _state.update {
+                it.copy(
+                    sessionId = if (clearSessionId) null else it.sessionId,
+                    items = snapshot,
+                )
+            }
         }
     }
 
@@ -397,6 +407,7 @@ class AcpSessionController(
         text: String,
         wirePromptText: String = text,
         attachments: List<ComposerAttachment> = emptyList(),
+        assistantVersionMeta: AssistantVersionMeta? = null,
         imageEncoder: (ComposerAttachment) -> Pair<String, String>? = { att ->
             AttachmentStagingManager.encodeImageToBase64(att.localPath)
         },
@@ -414,6 +425,9 @@ class AcpSessionController(
             }
             val sid = _state.value.sessionId ?: throw IllegalStateException("No active ACP session.")
 
+            synchronized(timelineLock) {
+                pendingAssistantVersionMeta = assistantVersionMeta
+            }
             val userItemId = if (appendUserMessage) {
                 nextItemId("u").also { id ->
                     appendItem(TimelineItem.UserMessage(id, trimmed, attachments))
@@ -529,6 +543,11 @@ class AcpSessionController(
                         technicalDetail = mapped.technicalDetail,
                     ),
                 )
+            } finally {
+                synchronized(timelineLock) {
+                    finalizeTailLocked()
+                    pendingAssistantVersionMeta = null
+                }
             }
         }
     }
@@ -1121,6 +1140,20 @@ class AcpSessionController(
             tailKind = targetKind
             tailId = nextItemId(prefix)
             tailAttachments = emptyList()
+            tailVersionMeta = if (targetKind == TailKind.ASSISTANT) {
+                val meta = pendingAssistantVersionMeta
+                if (meta != null) {
+                    for (i in backingItems.indices) {
+                        val existing = backingItems[i]
+                        if (existing is TimelineItem.AssistantMessage && existing.versionGroupId == meta.groupId) {
+                            backingItems[i] = existing.copy(versionGroupId = null, versionIndex = 1, versionCount = 1)
+                        }
+                    }
+                }
+                meta
+            } else {
+                null
+            }
             tailBuffer.setLength(0)
             tailBuffer.append(chunk)
             timelineDirty = true
@@ -1176,6 +1209,9 @@ class AcpSessionController(
                 tailKind = TailKind.ASSISTANT
                 tailId = last.id
                 tailAttachments = emptyList()
+                tailVersionMeta = last.versionGroupId?.let { gid ->
+                    AssistantVersionMeta(gid, last.versionIndex, last.versionCount)
+                } ?: pendingAssistantVersionMeta
                 tailBuffer.setLength(0)
                 tailBuffer.append(last.text)
                 return true
@@ -1186,6 +1222,7 @@ class AcpSessionController(
                 tailKind = TailKind.USER
                 tailId = last.id
                 tailAttachments = last.attachments
+                tailVersionMeta = null
                 tailBuffer.setLength(0)
                 tailBuffer.append(last.text)
                 return true
@@ -1196,6 +1233,7 @@ class AcpSessionController(
                 tailKind = TailKind.THOUGHT
                 tailId = last.id
                 tailAttachments = emptyList()
+                tailVersionMeta = null
                 tailBuffer.setLength(0)
                 tailBuffer.append(last.text)
                 return true
@@ -1208,7 +1246,13 @@ class AcpSessionController(
         val id = tailId ?: return null
         val text = tailBuffer.toString()
         return when (kind) {
-            TailKind.ASSISTANT -> TimelineItem.AssistantMessage(id, text)
+            TailKind.ASSISTANT -> TimelineItem.AssistantMessage(
+                id = id,
+                text = text,
+                versionGroupId = tailVersionMeta?.groupId,
+                versionIndex = tailVersionMeta?.versionIndex ?: 1,
+                versionCount = tailVersionMeta?.versionCount ?: 1,
+            )
             TailKind.USER -> TimelineItem.UserMessage(id, text, tailAttachments)
             TailKind.THOUGHT -> TimelineItem.ThoughtBlock(id, text)
         }
@@ -1220,6 +1264,7 @@ class AcpSessionController(
         tailKind = null
         tailId = null
         tailAttachments = emptyList()
+        tailVersionMeta = null
         tailBuffer.setLength(0)
     }
 
@@ -1229,6 +1274,7 @@ class AcpSessionController(
         tailKind = null
         tailId = null
         tailAttachments = emptyList()
+        tailVersionMeta = null
         tailBuffer.setLength(0)
         timelineDirty = false
         backingItems.clear()

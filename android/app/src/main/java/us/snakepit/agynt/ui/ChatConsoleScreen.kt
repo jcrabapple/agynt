@@ -71,6 +71,8 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
@@ -710,6 +712,7 @@ internal fun ChatConsoleScreenContent(
     onSendPrompt: (String) -> Unit = {},
     onEditAndResend: (String, String) -> Unit = { _, _ -> },
     onRegenerateMessage: (String) -> Unit = {},
+    onSwitchAssistantVersion: (String, Int) -> Unit = { _, _ -> },
     onForkAtMessage: (String) -> Unit = {},
     onDeleteMessage: (String) -> Unit = {},
     onSaveToMemory: (String) -> Unit = {},
@@ -1585,6 +1588,8 @@ internal fun ChatConsoleScreenContent(
                                                         messageId = item.id,
                                                         isSpeaking = isItemSpeaking,
                                                         isStreaming = isStreaming,
+                                                        versionIndex = item.versionIndex,
+                                                        versionCount = item.versionCount,
                                                         onCopy = { copyToClipboard(item.text) },
                                                         onToggleReadAloud = {
                                                             if (isItemSpeaking) {
@@ -1595,6 +1600,16 @@ internal fun ChatConsoleScreenContent(
                                                         },
                                                         onRegenerate = { triggerRegenerate(item) },
                                                         onMore = { actionSheetItemId = item.id },
+                                                        onPreviousVersion = {
+                                                            if (item.versionIndex > 1) {
+                                                                onSwitchAssistantVersion(item.id, item.versionIndex - 1)
+                                                            }
+                                                        },
+                                                        onNextVersion = {
+                                                            if (item.versionIndex < item.versionCount) {
+                                                                onSwitchAssistantVersion(item.id, item.versionIndex + 1)
+                                                            }
+                                                        },
                                                     )
                                                 }
                                             }
@@ -2488,11 +2503,32 @@ internal fun ChatConsoleScreenContent(
                 )
             },
             text = {
-                Text(
-                    text = "This will replace $count later message${if (count == 1) "" else "s"} in this conversation and start a fresh response from this turn.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkSecondary,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "This will replace $count later message${if (count == 1) "" else "s"} in this conversation and start a fresh response from this turn.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onForkAtMessage(pending.messageId)
+                            pendingTruncateAction = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        border = BorderStroke(1.dp, colors.controlOutline.copy(alpha = 0.5f)),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ForkRight,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Fork to new chat", color = colors.signalSky)
+                    }
+                }
             },
             confirmButton = {
                 Button(
@@ -2640,20 +2676,22 @@ internal fun ChatConsoleScreenContent(
 }
 
 private sealed interface PendingTruncateAction {
+    val messageId: String
     val truncatedCount: Int
 
     data class EditAndResend(
-        val messageId: String,
+        override val messageId: String,
         val editedText: String,
         override val truncatedCount: Int,
     ) : PendingTruncateAction
 
     data class Regenerate(
-        val messageId: String,
+        override val messageId: String,
         override val truncatedCount: Int,
     ) : PendingTruncateAction
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WebCitationSourcesRow(
     citations: List<WebCitation>,
@@ -2728,10 +2766,14 @@ private fun AssistantMessageActionRow(
     messageId: String,
     isSpeaking: Boolean,
     isStreaming: Boolean,
+    versionIndex: Int = 1,
+    versionCount: Int = 1,
     onCopy: () -> Unit,
     onToggleReadAloud: () -> Unit,
     onRegenerate: () -> Unit,
     onMore: () -> Unit,
+    onPreviousVersion: () -> Unit = {},
+    onNextVersion: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     var copied by remember(messageId) { mutableStateOf(false) }
@@ -2743,70 +2785,126 @@ private fun AssistantMessageActionRow(
         }
     }
 
-    Row(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.Center,
     ) {
         Row(
-            modifier = Modifier
-                .heightIn(min = 48.dp)
-                .clip(AgyntShapes.pill)
-                .clickable {
-                    onCopy()
-                    copied = true
-                }
-                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Icon(
-                imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                contentDescription = if (copied) "Copied message" else "Copy message",
-                tint = if (copied) colors.signalEmerald else colors.inkSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = if (copied) "Copied" else "Copy",
-                style = MaterialTheme.typography.labelLarge,
-                color = if (copied) colors.signalEmerald else colors.inkSecondary,
-            )
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.pill)
+                    .clickable {
+                        onCopy()
+                        copied = true
+                    }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = if (copied) "Copied message" else "Copy message",
+                    tint = if (copied) colors.signalEmerald else colors.inkSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (copied) "Copied" else "Copy",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (copied) colors.signalEmerald else colors.inkSecondary,
+                )
+            }
+            IconButton(
+                onClick = onToggleReadAloud,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = if (isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                    contentDescription = if (isSpeaking) "Stop reading" else "Read aloud",
+                    tint = if (isSpeaking) colors.signalSky else colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                onClick = onRegenerate,
+                enabled = !isStreaming,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Regenerate",
+                    tint = if (isStreaming) colors.inkMuted else colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                onClick = onMore,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreHoriz,
+                    contentDescription = "More actions",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
-        IconButton(
-            onClick = onToggleReadAloud,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = if (isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
-                contentDescription = if (isSpeaking) "Stop reading" else "Read aloud",
-                tint = if (isSpeaking) colors.signalSky else colors.inkSecondary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        IconButton(
-            onClick = onRegenerate,
-            enabled = !isStreaming,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Refresh,
-                contentDescription = "Regenerate",
-                tint = if (isStreaming) colors.inkMuted else colors.inkSecondary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        IconButton(
-            onClick = onMore,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.MoreHoriz,
-                contentDescription = "More actions",
-                tint = colors.inkSecondary,
-                modifier = Modifier.size(18.dp),
-            )
+
+        if (versionCount > 1) {
+            val canGoPrev = !isStreaming && versionIndex > 1
+            val canGoNext = !isStreaming && versionIndex < versionCount
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(AgyntShapes.pill)
+                    .background(colors.stratumRaised)
+                    .border(
+                        width = 1.dp,
+                        color = colors.controlOutline.copy(alpha = 0.4f),
+                        shape = AgyntShapes.pill,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onPreviousVersion,
+                    enabled = canGoPrev,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronLeft,
+                        contentDescription = "Previous version",
+                        tint = if (canGoPrev) colors.signalSky else colors.inkMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Text(
+                    text = "$versionIndex / $versionCount",
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.signalSky,
+                    maxLines = 1,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Response version $versionIndex of $versionCount"
+                    },
+                )
+                IconButton(
+                    onClick = onNextVersion,
+                    enabled = canGoNext,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Next version",
+                        tint = if (canGoNext) colors.signalSky else colors.inkMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }

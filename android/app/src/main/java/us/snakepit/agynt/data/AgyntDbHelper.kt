@@ -699,6 +699,30 @@ class AgyntDbHelper(
                 ON orchestration_batch_tasks(child_conversation_id)
             """.trimIndent(),
         )
+        // PR #52: per-turn response version archival
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS message_response_versions (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id      TEXT NOT NULL,
+                turn_group_id        TEXT NOT NULL,
+                version_index        INTEGER NOT NULL,
+                message_id           TEXT NOT NULL,
+                content_markdown     TEXT NOT NULL DEFAULT '',
+                metadata_json        TEXT NOT NULL DEFAULT '{}',
+                is_active            INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                UNIQUE (conversation_id, turn_group_id, version_index)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_message_response_versions_conv_group
+                ON message_response_versions(conversation_id, turn_group_id, version_index ASC)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
