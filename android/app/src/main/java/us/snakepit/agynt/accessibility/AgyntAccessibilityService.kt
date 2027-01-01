@@ -4,10 +4,13 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -51,7 +54,36 @@ class AgyntAccessibilityService : AccessibilityService() {
     @Volatile
     private var cachedSnapshotPackage: String? = null
 
+    private val ambientSnapshotLock = Any()
+
+    @Volatile
+    private var retainedPriorScreen: PriorScreenSnapshot? = null
+
+    @Volatile
+    private var lastAmbientCaptureElapsedMs: Long = Long.MIN_VALUE
+
+    @Volatile
+    private var lastAmbientCapturePackage: String? = null
+
     internal var rootInActiveWindowProvider: () -> AccessibilityNodeInfo? = { rootInActiveWindow }
+
+    internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+    internal var ambientCaptureConfigProvider: () -> AmbientCaptureConfig = {
+        val app = applicationContext as? AgyntApp
+        if (app != null) {
+            AmbientCaptureConfig(
+                enabled = app.preferences.ambientScreenCaptureEnabled.value,
+                excludedPackages = app.preferences.ambientExcludedPackages.value,
+            )
+        } else {
+            AmbientCaptureConfig()
+        }
+    }
+
+    internal var appLabelResolver: (String) -> String = { pkg -> resolveAppLabel(pkg) }
+
+    internal var launcherPackagesProvider: () -> Set<String> = { resolveLauncherPackages() }
 
     private var overlayScope: CoroutineScope? = null
     private var overlayController: ActionGuardOverlayController? = null
@@ -73,6 +105,7 @@ class AgyntAccessibilityService : AccessibilityService() {
             cachedNodes.clear()
             cachedSnapshotPackage = null
         }
+        maybeCaptureAmbientSnapshot(event)
     }
 
     override fun onInterrupt() = Unit
@@ -81,6 +114,7 @@ class AgyntAccessibilityService : AccessibilityService() {
         stopOverlayObserver()
         cachedNodes.clear()
         cachedSnapshotPackage = null
+        clearPriorScreenSnapshot()
         if (instance === this) {
             instance = null
         }
@@ -141,9 +175,17 @@ class AgyntAccessibilityService : AccessibilityService() {
         val safeMax = maxNodes.coerceIn(1, 200)
         val root = rootInActiveWindowProvider()
             ?: throw IllegalStateException("No active screen window is accessible right now.")
+        return captureTreeFromRoot(root, safeMax, updateInteractionCache = true)
+    }
+
+    private fun captureTreeFromRoot(
+        root: AccessibilityNodeInfo,
+        safeMax: Int,
+        updateInteractionCache: Boolean,
+    ): ScreenTreeSnapshot {
         val pkgName = root.packageName?.toString().orEmpty()
         val summaries = mutableListOf<UiNodeSummary>()
-        val nextCache = HashMap<String, CachedNodeLocator>()
+        val nextCache = if (updateInteractionCache) HashMap<String, CachedNodeLocator>() else null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
@@ -179,12 +221,15 @@ class AgyntAccessibilityService : AccessibilityService() {
                     bounds = boundsStr,
                 )
                 summaries.add(summary)
-                nextCache[id] = CachedNodeLocator(
-                    summary = summary,
-                    windowPackageName = pkgName,
-                    bounds = Rect(rect),
-                    centerX = rect.exactCenterX(),
-                    centerY = rect.exactCenterY(),
+                nextCache?.set(
+                    id,
+                    CachedNodeLocator(
+                        summary = summary,
+                        windowPackageName = pkgName,
+                        bounds = Rect(rect),
+                        centerX = rect.exactCenterX(),
+                        centerY = rect.exactCenterY(),
+                    ),
                 )
             }
 
@@ -204,9 +249,11 @@ class AgyntAccessibilityService : AccessibilityService() {
             safeRecycle(queue.removeFirst())
         }
 
-        cachedNodes.clear()
-        cachedNodes.putAll(nextCache)
-        cachedSnapshotPackage = pkgName.ifBlank { null }
+        if (updateInteractionCache && nextCache != null) {
+            cachedNodes.clear()
+            cachedNodes.putAll(nextCache)
+            cachedSnapshotPackage = pkgName.ifBlank { null }
+        }
         val formatted = AccessibilityTreeFormatter.format(pkgName, summaries, maxNodes = safeMax)
         return ScreenTreeSnapshot(
             packageName = pkgName,
@@ -214,6 +261,197 @@ class AgyntAccessibilityService : AccessibilityService() {
             formattedTree = formatted,
         )
     }
+
+    private fun maybeCaptureAmbientSnapshot(event: AccessibilityEvent) {
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            return
+        }
+
+        val config = ambientCaptureConfigProvider()
+        if (!config.enabled) {
+            clearPriorScreenSnapshot()
+            return
+        }
+
+        val selfPkg = packageName.orEmpty()
+        val launchers = launcherPackagesProvider()
+        val eventPkg = event.packageName?.toString().orEmpty()
+        if (eventPkg.isNotBlank()) {
+            when (
+                AmbientScreenSnapshotPolicy.evaluate(
+                    packageName = eventPkg,
+                    selfPackage = selfPkg,
+                    launcherPackages = launchers,
+                    userExcludedPackages = config.excludedPackages,
+                )
+            ) {
+                AmbientCaptureDisposition.DENY_AND_CLEAR -> {
+                    clearPriorScreenSnapshot()
+                    return
+                }
+                AmbientCaptureDisposition.IGNORE_TRANSIENT -> return
+                AmbientCaptureDisposition.CAPTURE -> Unit
+            }
+        }
+
+        val now = clockMs()
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            eventPkg.isNotBlank() &&
+            eventPkg == lastAmbientCapturePackage &&
+            lastAmbientCaptureElapsedMs != Long.MIN_VALUE &&
+            (now - lastAmbientCaptureElapsedMs) in 0L until AMBIENT_CONTENT_DEBOUNCE_MS
+        ) {
+            return
+        }
+
+        val root = runCatching { rootInActiveWindowProvider() }.getOrNull() ?: return
+        val rootPkg = root.packageName?.toString().orEmpty()
+        when (
+            AmbientScreenSnapshotPolicy.evaluate(
+                packageName = rootPkg,
+                selfPackage = selfPkg,
+                launcherPackages = launchers,
+                userExcludedPackages = config.excludedPackages,
+            )
+        ) {
+            AmbientCaptureDisposition.DENY_AND_CLEAR -> {
+                safeRecycle(root)
+                clearPriorScreenSnapshot()
+                return
+            }
+            AmbientCaptureDisposition.IGNORE_TRANSIENT -> {
+                safeRecycle(root)
+                return
+            }
+            AmbientCaptureDisposition.CAPTURE -> Unit
+        }
+
+        val treeSnapshot = runCatching {
+            captureTreeFromRoot(
+                root = root,
+                safeMax = PriorScreenSnapshot.MAX_AMBIENT_NODES,
+                updateInteractionCache = false,
+            )
+        }.getOrNull() ?: return
+
+        if (treeSnapshot.nodes.isEmpty()) return
+
+        val label = appLabelResolver(rootPkg).ifBlank {
+            AmbientScreenSnapshotPolicy.fallbackAppLabel(rootPkg)
+        }
+        val prior = PriorScreenSnapshot(
+            packageName = rootPkg,
+            appLabel = label,
+            formattedTree = treeSnapshot.formattedTree,
+            nodeCount = treeSnapshot.nodes.size,
+            capturedAtElapsedMs = now,
+        )
+        synchronized(ambientSnapshotLock) {
+            retainedPriorScreen = prior
+            lastAmbientCaptureElapsedMs = now
+            lastAmbientCapturePackage = rootPkg
+        }
+    }
+
+    fun peekFreshPriorScreenSnapshot(nowElapsedMs: Long = clockMs()): PriorScreenSnapshot? {
+        val config = ambientCaptureConfigProvider()
+        if (!config.enabled) {
+            clearPriorScreenSnapshot()
+            return null
+        }
+        val selfPkg = packageName.orEmpty()
+        val launchers = launcherPackagesProvider()
+        synchronized(ambientSnapshotLock) {
+            val current = retainedPriorScreen ?: return null
+            val disposition = AmbientScreenSnapshotPolicy.evaluate(
+                packageName = current.packageName,
+                selfPackage = selfPkg,
+                launcherPackages = launchers,
+                userExcludedPackages = config.excludedPackages,
+            )
+            if (disposition != AmbientCaptureDisposition.CAPTURE || !current.isFresh(nowElapsedMs)) {
+                retainedPriorScreen = null
+                return null
+            }
+            return current
+        }
+    }
+
+    fun consumeFreshPriorScreenSnapshot(nowElapsedMs: Long = clockMs()): PriorScreenSnapshot? {
+        val config = ambientCaptureConfigProvider()
+        if (!config.enabled) {
+            clearPriorScreenSnapshot()
+            return null
+        }
+        val selfPkg = packageName.orEmpty()
+        val launchers = launcherPackagesProvider()
+        synchronized(ambientSnapshotLock) {
+            val current = retainedPriorScreen ?: return null
+            retainedPriorScreen = null
+            val disposition = AmbientScreenSnapshotPolicy.evaluate(
+                packageName = current.packageName,
+                selfPackage = selfPkg,
+                launcherPackages = launchers,
+                userExcludedPackages = config.excludedPackages,
+            )
+            return if (disposition == AmbientCaptureDisposition.CAPTURE && current.isFresh(nowElapsedMs)) {
+                current
+            } else {
+                null
+            }
+        }
+    }
+
+    fun clearPriorScreenSnapshot() {
+        synchronized(ambientSnapshotLock) {
+            retainedPriorScreen = null
+            lastAmbientCaptureElapsedMs = Long.MIN_VALUE
+            lastAmbientCapturePackage = null
+        }
+    }
+
+    fun clearPriorScreenSnapshotIfPackageMatches(targetPackage: String) {
+        val clean = targetPackage.trim()
+        if (clean.isEmpty()) return
+        synchronized(ambientSnapshotLock) {
+            if (retainedPriorScreen?.packageName.equals(clean, ignoreCase = true)) {
+                retainedPriorScreen = null
+                lastAmbientCapturePackage = null
+                lastAmbientCaptureElapsedMs = Long.MIN_VALUE
+            }
+        }
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        if (pkg.isBlank()) return "Screen"
+        return runCatching {
+            val pm = packageManager
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+            pm.getApplicationLabel(appInfo).toString().trim()
+        }.getOrNull().orEmpty().ifBlank {
+            AmbientScreenSnapshotPolicy.fallbackAppLabel(pkg)
+        }
+    }
+
+    private fun resolveLauncherPackages(): Set<String> = runCatching {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val pm = packageManager
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(homeIntent, 0)
+        }
+        resolved.mapNotNull { it.activityInfo?.packageName }.toSet()
+    }.getOrDefault(emptySet())
 
     fun describeNode(nodeId: String): UiNodeSummary? {
         val locator = cachedNodes[nodeId] ?: return null
@@ -497,6 +735,8 @@ class AgyntAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        internal const val AMBIENT_CONTENT_DEBOUNCE_MS = 400L
+
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
@@ -506,6 +746,20 @@ class AgyntAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: AgyntAccessibilityService? = null
             private set
+
+        fun peekFreshPriorScreenSnapshot(): PriorScreenSnapshot? =
+            instance?.peekFreshPriorScreenSnapshot()
+
+        fun consumeFreshPriorScreenSnapshot(): PriorScreenSnapshot? =
+            instance?.consumeFreshPriorScreenSnapshot()
+
+        fun clearPriorScreenSnapshot() {
+            instance?.clearPriorScreenSnapshot()
+        }
+
+        fun clearPriorScreenSnapshotIfPackageMatches(packageName: String) {
+            instance?.clearPriorScreenSnapshotIfPackageMatches(packageName)
+        }
 
         fun isEnabledInSettings(context: Context): Boolean {
             if (_isConnected.value) return true

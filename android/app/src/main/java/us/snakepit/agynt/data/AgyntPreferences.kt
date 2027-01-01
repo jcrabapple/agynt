@@ -69,7 +69,12 @@ interface RuntimePreferences {
 
 interface ToolGroupPreferences {
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>>
+    val ambientScreenCaptureEnabled: StateFlow<Boolean>
+    val ambientExcludedPackages: StateFlow<Set<String>>
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean)
+    fun setAmbientScreenCaptureEnabled(enabled: Boolean)
+    fun addAmbientExcludedPackage(packageName: String): Boolean
+    fun removeAmbientExcludedPackage(packageName: String)
 }
 
 interface PushPreferences {
@@ -181,6 +186,22 @@ class AgyntPreferences private constructor(
         get() {
             ensureHydratedIfBackground()
             return enabledToolGroupsFlow
+        }
+
+    private val _ambientScreenCaptureEnabled = MutableStateFlow(true)
+    private val ambientScreenCaptureEnabledFlow: StateFlow<Boolean> = _ambientScreenCaptureEnabled.asStateFlow()
+    override val ambientScreenCaptureEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return ambientScreenCaptureEnabledFlow
+        }
+
+    private val _ambientExcludedPackages = MutableStateFlow<Set<String>>(emptySet())
+    private val ambientExcludedPackagesFlow: StateFlow<Set<String>> = _ambientExcludedPackages.asStateFlow()
+    override val ambientExcludedPackages: StateFlow<Set<String>>
+        get() {
+            ensureHydratedIfBackground()
+            return ambientExcludedPackagesFlow
         }
 
     private val _ntfyEnabled = MutableStateFlow(false)
@@ -412,6 +433,12 @@ class AgyntPreferences private constructor(
                 if (KEY_TOOL_GROUPS !in dirtyKeysBeforeHydrate) {
                     _enabledToolGroups.value = readEnabledToolGroups(sp)
                 }
+                if (KEY_AMBIENT_SCREEN_CAPTURE_ENABLED !in dirtyKeysBeforeHydrate) {
+                    _ambientScreenCaptureEnabled.value = sp.getBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, true)
+                }
+                if (KEY_AMBIENT_EXCLUDED_PACKAGES !in dirtyKeysBeforeHydrate) {
+                    _ambientExcludedPackages.value = readAmbientExcludedPackages(sp)
+                }
                 if (KEY_NTFY_ENABLED !in dirtyKeysBeforeHydrate) {
                     _ntfyEnabled.value = sp.getBoolean(KEY_NTFY_ENABLED, false)
                 }
@@ -575,6 +602,50 @@ class AgyntPreferences private constructor(
             } else {
                 dirtyKeysBeforeHydrate.add(KEY_TOOL_GROUPS)
                 pendingWritesBeforeHydrate.add { it.putStringSet(KEY_TOOL_GROUPS, encoded) }
+            }
+        }
+    }
+
+    override fun setAmbientScreenCaptureEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED),
+            inMemoryUpdate = { _ambientScreenCaptureEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, enabled) },
+        )
+    }
+
+    override fun addAmbientExcludedPackage(packageName: String): Boolean {
+        val clean = packageName.trim().lowercase(java.util.Locale.US)
+        if (!us.snakepit.agynt.accessibility.AndroidPackageNameValidator.isValid(clean)) {
+            return false
+        }
+        ensureHydratedIfBackground()
+        synchronized(stateLock) {
+            val updated = _ambientExcludedPackages.value + clean
+            _ambientExcludedPackages.value = updated
+            val sp = openedPrefs
+            if (sp != null) {
+                sp.edit().putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated).apply()
+            } else {
+                dirtyKeysBeforeHydrate.add(KEY_AMBIENT_EXCLUDED_PACKAGES)
+                pendingWritesBeforeHydrate.add { it.putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated) }
+            }
+        }
+        return true
+    }
+
+    override fun removeAmbientExcludedPackage(packageName: String) {
+        val clean = packageName.trim().lowercase(java.util.Locale.US)
+        ensureHydratedIfBackground()
+        synchronized(stateLock) {
+            val updated = _ambientExcludedPackages.value - clean
+            _ambientExcludedPackages.value = updated
+            val sp = openedPrefs
+            if (sp != null) {
+                sp.edit().putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated).apply()
+            } else {
+                dirtyKeysBeforeHydrate.add(KEY_AMBIENT_EXCLUDED_PACKAGES)
+                pendingWritesBeforeHydrate.add { it.putStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, updated) }
             }
         }
     }
@@ -993,6 +1064,14 @@ class AgyntPreferences private constructor(
         return raw.mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }.toSet()
     }
 
+    private fun readAmbientExcludedPackages(sp: SharedPreferences): Set<String> {
+        val raw = sp.getStringSet(KEY_AMBIENT_EXCLUDED_PACKAGES, null) ?: return emptySet()
+        return raw.mapNotNull { pkg ->
+            val clean = pkg.trim().lowercase(java.util.Locale.US)
+            clean.takeIf { us.snakepit.agynt.accessibility.AndroidPackageNameValidator.isValid(it) }
+        }.toSet()
+    }
+
     private fun readThemePreset(sp: SharedPreferences): AgyntThemePreset {
         val raw = sp.getString(KEY_THEME, AgyntThemePreset.OBSIDIAN.storageValue)
         return AgyntThemePreset.entries.firstOrNull { it.storageValue == raw }
@@ -1005,6 +1084,8 @@ class AgyntPreferences private constructor(
         private const val KEY_KEEPALIVE = "keepalive_enabled"
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"
+        private const val KEY_AMBIENT_SCREEN_CAPTURE_ENABLED = "ambient_screen_capture_enabled"
+        private const val KEY_AMBIENT_EXCLUDED_PACKAGES = "ambient_excluded_packages"
         private const val KEY_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
         private const val KEY_PERSONALIZATION_COMPLETED = "has_completed_personalization"
         private const val KEY_NTFY_ENABLED = "ntfy_enabled"

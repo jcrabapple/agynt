@@ -297,6 +297,8 @@ class AgyntViewModel internal constructor(
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
+    val ambientScreenCaptureEnabled: StateFlow<Boolean> = preferences.ambientScreenCaptureEnabled
+    val ambientExcludedPackages: StateFlow<Set<String>> = preferences.ambientExcludedPackages
     val webSearchProvider: StateFlow<WebSearchProvider> = preferences.webSearchProvider
     val webSearchSearxngUrl: StateFlow<String> = preferences.webSearchSearxngUrl
     private val _webSearchSavedKeyProviders = MutableStateFlow<Set<WebSearchProvider>>(emptySet())
@@ -3696,7 +3698,19 @@ class AgyntViewModel internal constructor(
         }
 
         val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
-        val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
+        val baseAssembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
+        val attachedPriorScreen = voiceEngine.consumeAttachedPriorScreenIfFresh()
+        if (attachedPriorScreen != null) {
+            us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+        }
+        val assembledPrompt = if (attachedPriorScreen != null) {
+            us.snakepit.agynt.accessibility.AmbientScreenContextFormatter.prependToPrompt(
+                prompt = baseAssembledPrompt,
+                snapshot = attachedPriorScreen,
+            )
+        } else {
+            baseAssembledPrompt
+        }
         viewModelScope.launch {
             val record = withContext(ioDispatcher) { conversationStore.getConversation(activeId) }
             val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record?.agentId ?: activePersonaSlug.value)
@@ -4651,6 +4665,35 @@ class AgyntViewModel internal constructor(
 
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
 
+    fun setAmbientScreenCaptureEnabled(enabled: Boolean) {
+        preferences.setAmbientScreenCaptureEnabled(enabled)
+        if (!enabled) {
+            us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+            voiceEngine.setAttachedPriorScreen(null)
+        }
+    }
+
+    fun addAmbientExcludedPackage(packageName: String): Boolean {
+        val added = preferences.addAmbientExcludedPackage(packageName)
+        if (added) {
+            val clean = packageName.trim()
+            us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshotIfPackageMatches(clean)
+            if (voiceEngine.state.value.attachedPriorScreen?.packageName.equals(clean, ignoreCase = true)) {
+                voiceEngine.setAttachedPriorScreen(null)
+            }
+        }
+        return added
+    }
+
+    fun removeAmbientExcludedPackage(packageName: String) {
+        preferences.removeAmbientExcludedPackage(packageName)
+    }
+
+    fun dismissAttachedPriorScreen() {
+        voiceEngine.setAttachedPriorScreen(null)
+        us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+    }
+
     fun refreshWebSearchSavedKeys() {
         viewModelScope.launch(ioDispatcher) {
             val saved = WebSearchProvider.entries
@@ -5153,12 +5196,22 @@ class AgyntViewModel internal constructor(
 
     // ── Voice Mode, Routines, Inbox, ntfy Push & Quota ──────────────────────
 
+    internal var priorScreenSnapshotConsumer: () -> us.snakepit.agynt.accessibility.PriorScreenSnapshot? = {
+        us.snakepit.agynt.accessibility.AgyntAccessibilityService.consumeFreshPriorScreenSnapshot()
+    }
+
     fun startVoiceMode(
         isolateLocalSession: Boolean = false,
         allowPlaybackOnly: Boolean = false,
         forcePlaybackOnly: Boolean = false,
+        attachPriorScreenContext: Boolean = false,
     ) {
         _voiceRecoveryBanner.value = null
+        val snapshotToAttach = if (attachPriorScreenContext && preferences.ambientScreenCaptureEnabled.value) {
+            priorScreenSnapshotConsumer()
+        } else {
+            null
+        }
         if (isolateLocalSession) {
             setCurrentTabState(AgyntTab.CHAT)
             val alreadyInIsolatedLocal = _activeConversationId.value != null &&
@@ -5177,6 +5230,7 @@ class AgyntViewModel internal constructor(
             val (scope, label) = resolveVoiceSessionScope()
             voiceEngine.setSessionScope(scope, label)
         }
+        voiceEngine.setAttachedPriorScreen(snapshotToAttach)
         voiceEngine.startVoiceMode(
             allowPlaybackOnly = allowPlaybackOnly,
             forcePlaybackOnly = forcePlaybackOnly,

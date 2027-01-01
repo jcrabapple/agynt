@@ -701,6 +701,7 @@ private fun ChatConsoleRoute(
         onMarkBriefingRead = vm::markCurrentBriefingRead,
         onSkipBriefing = vm::skipBriefing,
         onFollowUpBriefing = vm::followUpCurrentBriefing,
+        onDismissPriorScreenContext = vm::dismissAttachedPriorScreen,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onRunSystemDoctor = vm::runSystemDoctor,
@@ -998,6 +999,8 @@ private fun MindRoute(
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val ambientScreenCaptureEnabled by vm.ambientScreenCaptureEnabled.collectAsState()
+    val ambientExcludedPackages by vm.ambientExcludedPackages.collectAsState()
     val webSearchProvider by vm.webSearchProvider.collectAsState()
     val webSearchSearxngUrl by vm.webSearchSearxngUrl.collectAsState()
     val webSearchSavedKeyProviders by vm.webSearchSavedKeyProviders.collectAsState()
@@ -1065,6 +1068,8 @@ private fun MindRoute(
         idleTimeoutMinutes = idleTimeoutMinutes,
         mcpPort = vm.mcpPort,
         enabledToolGroups = enabledToolGroups,
+        ambientScreenCaptureEnabled = ambientScreenCaptureEnabled,
+        ambientExcludedPackages = ambientExcludedPackages,
         webSearchProvider = webSearchProvider,
         webSearchSearxngUrl = webSearchSearxngUrl,
         webSearchSavedKeyProviders = webSearchSavedKeyProviders,
@@ -1139,6 +1144,9 @@ private fun MindRoute(
         onToggleKeepalive = vm::setKeepaliveEnabled,
         onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
         onToggleToolGroup = vm::setToolGroupEnabled,
+        onToggleAmbientScreenCapture = vm::setAmbientScreenCaptureEnabled,
+        onAddAmbientExcludedPackage = vm::addAmbientExcludedPackage,
+        onRemoveAmbientExcludedPackage = vm::removeAmbientExcludedPackage,
         onSaveWebSearchConfig = vm::saveWebSearchConfig,
         onTestWebSearchConnection = vm::testWebSearchConnection,
         onClearWebSearchTestResult = vm::clearWebSearchTestResult,
