@@ -1037,4 +1037,85 @@ class WorkspaceBackupManagerTest {
             serverThread.join(1_000)
         }
     }
+
+    @Test
+    fun backupDropsSearchIndexMapAndRestoreRebuildsItForOverwriteAndMerge() {
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "c-map",
+                workspacePath = "/root/agynt",
+                title = "Indexed Map Chat",
+                preview = "Backup FTS map",
+                updatedAt = "2026-01-03T10:00:00Z",
+                createdAt = "2026-01-03T09:00:00Z",
+            ),
+        )
+        conversationStore.replaceMessages(
+            "c-map",
+            listOf(
+                TimelineItem.UserMessage(id = "u1", text = "search_map_alpha"),
+                TimelineItem.AssistantMessage(id = "a1", text = "search_map_beta"),
+            ),
+        )
+
+        val (encrypted, _) = backupManager.createEncryptedBackupBytes("map-pw")
+        val decryptedZip = BackupCrypto.decrypt(encrypted, "map-pw")
+        val extractedDb = File(tempRoot, "snapshot_inspect.db")
+        ZipInputStream(ByteArrayInputStream(decryptedZip)).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                if (e.name == BackupManifest.ENTRY_DATABASE) {
+                    extractedDb.writeBytes(zis.readBytes())
+                }
+                zis.closeEntry()
+            }
+        }
+        assertTrue(extractedDb.isFile)
+        android.database.sqlite.SQLiteDatabase.openDatabase(
+            extractedDb.absolutePath,
+            null,
+            android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
+        ).use { snapDb ->
+            assertFalse(dbHelper.tableExists(snapDb, "search_index"))
+            assertFalse(dbHelper.tableExists(snapDb, "search_index_map"))
+        }
+
+        fun assertMapMatchesSearchIndex() {
+            val db = dbHelper.readableDatabase
+            val ftsRows = mutableMapOf<Pair<String, Int>, Long>()
+            db.rawQuery("SELECT conversation_id, message_seq, rowid FROM search_index", null).use { c ->
+                while (c.moveToNext()) ftsRows[c.getString(0) to c.getInt(1)] = c.getLong(2)
+            }
+            val mapRows = mutableMapOf<Pair<String, Int>, Long>()
+            db.rawQuery("SELECT conversation_id, message_seq, fts_rowid FROM search_index_map", null).use { c ->
+                while (c.moveToNext()) mapRows[c.getString(0) to c.getInt(1)] = c.getLong(2)
+            }
+            assertEquals(ftsRows, mapRows)
+            assertTrue(mapRows.isNotEmpty())
+        }
+
+        // OVERWRITE restore rebuilds search_index and search_index_map
+        conversationStore.deleteConversation("c-map")
+        backupManager.restoreFromBytes(encrypted, "map-pw", RestoreMode.OVERWRITE)
+        assertMapMatchesSearchIndex()
+        assertEquals(1, conversationStore.searchConversations("search_map_alpha").size)
+        assertEquals(2, conversationStore.loadMessages("c-map").size)
+
+        // MERGE restore rebuilds search_index and search_index_map
+        conversationStore.deleteConversation("c-map")
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = "c-local",
+                workspacePath = "/root/agynt",
+                title = "Local Only Chat",
+                preview = "Local preview",
+                updatedAt = "2026-01-04T10:00:00Z",
+                createdAt = "2026-01-04T09:00:00Z",
+            ),
+        )
+        backupManager.restoreFromBytes(encrypted, "map-pw", RestoreMode.MERGE)
+        assertMapMatchesSearchIndex()
+        assertEquals(1, conversationStore.searchConversations("search_map_beta").size)
+        assertEquals(1, conversationStore.searchConversations("Local Only Chat").size)
+    }
 }

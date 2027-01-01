@@ -204,6 +204,7 @@ class AgyntDbHelper(
         upgradeToV6(db)
         upgradeToV7(db)
         upgradeToV8(db)
+        upgradeToV9(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -385,11 +386,38 @@ class AgyntDbHelper(
         )
     }
 
+    internal fun createSearchIndexMapTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS search_index_map (
+                conversation_id TEXT NOT NULL,
+                message_seq     INTEGER NOT NULL,
+                fts_rowid       INTEGER NOT NULL,
+                PRIMARY KEY (conversation_id, message_seq)
+            )
+            """.trimIndent(),
+        )
+    }
+
+    internal fun populateSearchIndexMapFromSearchIndex(db: SQLiteDatabase) {
+        if (!tableExists(db, "search_index") || !tableExists(db, "search_index_map")) return
+        db.execSQL("DELETE FROM search_index_map")
+        db.execSQL(
+            """
+            INSERT OR REPLACE INTO search_index_map(conversation_id, message_seq, fts_rowid)
+            SELECT conversation_id, message_seq, rowid
+            FROM search_index
+            """.trimIndent(),
+        )
+    }
+
     internal fun backfillSearchIndex(db: SQLiteDatabase) {
         if (!tableExists(db, "search_index")) return
         db.beginTransaction()
         try {
+            createSearchIndexMapTable(db)
             db.execSQL("DELETE FROM search_index")
+            db.execSQL("DELETE FROM search_index_map")
             if (tableExists(db, "conversations")) {
                 db.execSQL(
                     """
@@ -410,6 +438,7 @@ class AgyntDbHelper(
                 )
                 insertToolAndHandoffSearchIndex(db)
             }
+            populateSearchIndexMapFromSearchIndex(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -610,6 +639,19 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV9(db: SQLiteDatabase) {
+        db.beginTransaction()
+        try {
+            createSearchIndexMapTable(db)
+            if (tableExists(db, "search_index")) {
+                populateSearchIndexMapFromSearchIndex(db)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -632,6 +674,9 @@ class AgyntDbHelper(
         if (oldVersion < 8) {
             upgradeToV8(db)
         }
+        if (oldVersion < 9) {
+            upgradeToV9(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -641,6 +686,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
     }
 }
