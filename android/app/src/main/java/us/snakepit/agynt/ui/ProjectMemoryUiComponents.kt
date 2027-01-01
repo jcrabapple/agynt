@@ -107,11 +107,7 @@ fun ProjectMemoryContextChipBar(
         }
     }
 
-    AgyntActionRow(
-        onClick = onOpenSheet,
-        onClickLabel = "Manage project memory context",
-        contentPadding = PaddingValues(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.pill)
@@ -121,36 +117,46 @@ fun ProjectMemoryContextChipBar(
                 color = if (enabled) colors.signalSky.copy(alpha = 0.35f) else colors.hairline,
                 shape = AgyntShapes.pill,
             ),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = Icons.Rounded.AutoAwesome,
-            contentDescription = null,
-            tint = if (enabled) colors.signalSky else colors.inkMuted,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = summaryLabel,
-            style = AgyntTextStyles.monoMicro,
-            color = if (enabled) colors.inkPrimary else colors.inkMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        AccessibleRowTarget(
+            onClick = onOpenSheet,
+            onClickLabel = "Manage project memory context",
+            contentPadding = PaddingValues(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
-        )
-        if (isDistilling) {
-            val savingAnnouncement = rememberDebouncedStatusAnnouncement(
-                rawStatus = "Saving session memory…",
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = if (enabled) colors.signalSky else colors.inkMuted,
+                modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "Saving…",
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.signalSky,
-                modifier = Modifier.statusLiveRegion(announcement = savingAnnouncement),
+                text = summaryLabel,
+                style = AgyntTextStyles.monoMicro,
+                color = if (enabled) colors.inkPrimary else colors.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (isDistilling) {
+                val savingAnnouncement = rememberDebouncedStatusAnnouncement(
+                    rawStatus = "Saving session memory…",
+                )
+                Text(
+                    text = "Saving…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.signalSky,
+                    modifier = Modifier.statusLiveRegion(announcement = savingAnnouncement),
+                )
+            }
         }
-        TextButton(
+        AccessiblePillTarget(
             onClick = { onToggleEnabled(!enabled) },
+            contentDescription = if (enabled) "Memory sharing On. Turn off" else "Memory sharing Off. Turn on",
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.heightIn(min = 40.dp),
+            modifier = Modifier.padding(end = 4.dp),
         ) {
             Text(
                 text = if (enabled) "On" else "Off",
@@ -345,7 +351,7 @@ fun ProjectMemoryContextSheet(
                     enabled = hasMessagesToDistill && !isDistilling,
                     shape = AgyntShapes.pill,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    modifier = Modifier.heightIn(min = 44.dp),
+                    modifier = Modifier.heightIn(min = AgyntTouchTargets.MinSize),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.signalSky,
                         contentColor = colors.inkInverse,
@@ -448,17 +454,13 @@ fun SuggestedMemoryReviewCard(
                 )
             }
             if (facts.size > 1) {
-                IconButton(
+                AccessibleIconButton(
                     onClick = onDismissAll,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Dismiss all suggestions",
-                        tint = colors.inkMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "Dismiss all suggestions",
+                    tint = colors.inkMuted,
+                    iconSize = 18.dp,
+                )
             }
         }
 

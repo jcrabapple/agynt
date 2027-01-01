@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.webkit.WebView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -78,44 +79,30 @@ internal fun CardActionPill(
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .clip(AgyntShapes.pill)
-            .semantics(mergeDescendants = true) {
-                contentDescription = a11yDescription
-                if (highlighted) {
-                    liveRegion = LiveRegionMode.Polite
-                }
-            }
-            .clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
+    AccessiblePillTarget(
+        onClick = onClick,
+        contentDescription = a11yDescription,
+        liveRegionMode = if (highlighted) LiveRegionMode.Polite else null,
+        shape = AgyntShapes.pill,
+        containerColor = if (highlighted) colors.signalEmeraldDim else colors.stratumBase,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (highlighted) colors.signalEmerald.copy(alpha = 0.45f) else colors.hairline,
+        ),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .clip(AgyntShapes.pill)
-                .background(if (highlighted) colors.signalEmeraldDim else colors.stratumBase)
-                .border(
-                    width = 1.dp,
-                    color = if (highlighted) colors.signalEmerald.copy(alpha = 0.45f) else colors.hairline,
-                    shape = AgyntShapes.pill,
-                )
-                .padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (highlighted) colors.signalEmerald else colors.inkSecondary,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (highlighted) colors.signalEmerald else colors.inkSecondary,
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (highlighted) colors.signalEmerald else colors.inkSecondary,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlighted) colors.signalEmerald else colors.inkSecondary,
+        )
     }
 }
 
@@ -165,15 +152,14 @@ private fun SegmentPillButton(
     colors: AgyntColors,
     onClick: () -> Unit,
 ) {
-    AgyntSelectableTab(
+    AccessiblePillTarget(
         selected = isSelected,
+        role = Role.Tab,
         onClick = onClick,
-        minHeight = Dp.Unspecified,
         contentDescription = label,
+        shape = AgyntShapes.pill,
+        containerColor = if (isSelected) colors.signalSky else colors.stratumWell,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-        modifier = Modifier
-            .clip(AgyntShapes.pill)
-            .background(if (isSelected) colors.signalSky else colors.stratumWell),
     ) {
         Text(
             text = label,
