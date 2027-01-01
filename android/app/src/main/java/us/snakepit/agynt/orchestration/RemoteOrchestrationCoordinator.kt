@@ -78,6 +78,8 @@ internal interface RemoteOrchestrationUiBridge {
     fun onScheduleRemoteReconnect(conversationId: String)
     fun onRefreshConversationsAndInbox()
     fun onRunningCloudConversationChanged(conversationId: String?)
+    fun onChatWarningNotice(message: String) = Unit
+    fun onCancelDetachedTurn(conversationId: String) = Unit
 
     /**
      * Attempts to execute the synthesis turn interactively on the parent conversation.
@@ -527,7 +529,7 @@ internal class RemoteOrchestrationCoordinator(
                     executionJob = execJob,
                 )
                 val evicted = pool.put(placeholder, protectedConversationId = uiBridge?.activeConversationId)
-                teardownRemoteHandles(evicted)
+                teardownRemoteHandles(evicted, reason = "evicted")
             }
         }
         return "Dispatched task to ${host.label} ($resolvedWorkspace) as conversation $newConvId."
@@ -908,7 +910,7 @@ internal class RemoteOrchestrationCoordinator(
             }
         }
         val evicted = pool.put(handle, protectedConversationId = uiBridge?.activeConversationId)
-        teardownRemoteHandles(evicted, cancelExecutionJob = cancelHandoffJob)
+        teardownRemoteHandles(evicted, cancelExecutionJob = cancelHandoffJob, reason = "evicted")
         return ctrl
     }
 
@@ -991,7 +993,7 @@ internal class RemoteOrchestrationCoordinator(
             }
         }
         val evicted = pool.put(handle, protectedConversationId = uiBridge?.activeConversationId)
-        teardownRemoteHandles(evicted)
+        teardownRemoteHandles(evicted, reason = "evicted")
         return ctrl
     }
 
@@ -1001,7 +1003,45 @@ internal class RemoteOrchestrationCoordinator(
         decision: PermissionDecision,
     ) {
         val handle = pool.get(targetConversationId)
-        val ctrl = handle?.controller ?: return
+        val ctrl = handle?.controller
+        if (ctrl == null) {
+            AgyntNotifications.cancel(
+                context,
+                AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
+            )
+            val staleMessage = "Remote session disconnected before this approval was sent. Reconnect to check status or resume."
+            uiBridge?.onChatWarningNotice("Remote session disconnected before approval was sent. Tap Reconnect to re-attach.")
+            appScope.launch(ioDispatcher + NonCancellable) {
+                val existing = conversationStore.getConversation(targetConversationId)
+                if (existing != null &&
+                    existing.status in setOf("awaiting_approval", "streaming", "connecting", "needs approval", "running")
+                ) {
+                    conversationStore.upsertConversation(
+                        existing.copy(status = "disconnected", updatedAt = ConversationStore.nowIso()),
+                    )
+                }
+                val parentId = existing?.parentConversationId ?: uiBridge?.activeConversationId
+                updateParentHandoffCard(
+                    parentConversationId = parentId,
+                    targetConversationId = targetConversationId,
+                    persistScope = appScope,
+                ) { card ->
+                    card.copy(
+                        status = "disconnected",
+                        pendingApprovalId = null,
+                        pendingApprovalTitle = null,
+                        errorMessage = staleMessage,
+                    )
+                }
+                batchStore.updateTaskStatus(
+                    childConversationId = targetConversationId,
+                    status = OrchestrationBatchTaskRecord.STATUS_ERROR,
+                    errorMessage = staleMessage,
+                    clearPendingApproval = true,
+                )?.let { publishBatch(it) }
+            }
+            return
+        }
         ctrl.resolvePermission(requestId, decision)
         AgyntNotifications.cancel(
             context,
@@ -1046,30 +1086,92 @@ internal class RemoteOrchestrationCoordinator(
         handles: List<RemoteSessionHandle>,
         cancelExecutionJob: Boolean = true,
         teardownScope: CoroutineScope = appScope,
+        reason: String? = null,
     ) {
         var clearedRunningCloud = false
         handles.forEach { handle ->
             if (handle.conversationId == _runningCloudConversationId.value) {
                 clearedRunningCloud = true
             }
+            val controllerState = handle.controller?.state?.value
+            val wasAwaitingApproval = handle.isAwaitingApproval
+            val wasBusy = handle.isBusy || handle.isDetached || handle.executionJob?.isActive == true || wasAwaitingApproval
+            val isReplacedSameConversation = pool.get(handle.conversationId) != null
+
             handle.reconnectJob?.cancel()
             handle.reconnectJob = null
-            if (cancelExecutionJob) {
+            if (cancelExecutionJob || !isReplacedSameConversation) {
                 handle.executionJob?.cancel()
                 handle.executionJob = null
+                if (handle.isDetached) {
+                    uiBridge?.onCancelDetachedTurn(handle.conversationId)
+                }
             }
             handle.observerJob?.cancel()
             handle.observerJob = null
             val ctrl = handle.controller
-            if (ctrl != null) {
+            val shouldUpdateStatus = reason != null && wasBusy && !isReplacedSameConversation
+            val recoveryMessage = if (shouldUpdateStatus) {
+                when {
+                    reason == "evicted" && wasAwaitingApproval ->
+                        "Session evicted to free pool capacity. Previous approval expired; reconnect to check status or resume."
+                    reason == "evicted" ->
+                        "Session evicted to free pool capacity. Reconnect to check status or resume."
+                    wasAwaitingApproval ->
+                        "Remote session disconnected before approval was completed. Reconnect to check status or resume."
+                    else ->
+                        "Remote session disconnected. Reconnect to check status or resume."
+                }
+            } else {
+                null
+            }
+            if (ctrl != null || shouldUpdateStatus) {
                 teardownScope.launch(ioDispatcher + NonCancellable) {
-                    runCatching { ctrl.disconnectPreservingView() }
+                    if (shouldUpdateStatus) {
+                        val teardownReason = reason
+                        val existing = conversationStore.getConversation(handle.conversationId)
+                        if (existing != null) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = controllerState?.sessionId ?: existing.acpSessionId,
+                                    status = teardownReason,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                            updateParentHandoffCard(
+                                parentConversationId = existing.parentConversationId,
+                                targetConversationId = handle.conversationId,
+                                persistScope = teardownScope,
+                            ) { card ->
+                                card.copy(
+                                    status = teardownReason,
+                                    pendingApprovalId = null,
+                                    pendingApprovalTitle = null,
+                                    errorMessage = recoveryMessage,
+                                )
+                            }
+                        }
+                    }
+                    if (ctrl != null) {
+                        runCatching { ctrl.disconnectPreservingView() }
+                    }
                 }
             }
         }
         if (clearedRunningCloud) {
             refreshRunningCloudConversationId()
         }
+    }
+
+    fun detachAllRemoteSessions(teardownScope: CoroutineScope = appScope) {
+        val all = pool.removeAll()
+        _runningCloudConversationId.value = null
+        teardownRemoteHandles(
+            handles = all,
+            cancelExecutionJob = true,
+            teardownScope = teardownScope,
+            reason = "disconnected",
+        )
     }
 
     /**
@@ -1550,7 +1652,7 @@ internal class RemoteOrchestrationCoordinator(
             isDetached = true,
         )
         val evicted = pool.put(handle, protectedConversationId = uiBridge?.activeConversationId)
-        teardownRemoteHandles(evicted)
+        teardownRemoteHandles(evicted, reason = "evicted")
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
@@ -1603,11 +1705,12 @@ internal class RemoteOrchestrationCoordinator(
     private fun updateParentHandoffCard(
         parentConversationId: String?,
         targetConversationId: String,
+        persistScope: CoroutineScope = appScope,
         transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
     ) {
         if (parentConversationId == null) return
         uiBridge?.onParentHandoffCardUpdated(parentConversationId, targetConversationId, transform)
-        appScope.launch(ioDispatcher) {
+        persistScope.launch(ioDispatcher + NonCancellable) {
             conversationStore.updateHandoffCard(parentConversationId, targetConversationId, transform)
         }
     }

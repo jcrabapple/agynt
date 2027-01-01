@@ -23,6 +23,12 @@ internal data class RemoteSessionHandle(
     var lastTerminalNotificationKey: String? = null,
     var lastApprovalNotificationId: String? = null,
 ) {
+    val isAwaitingApproval: Boolean
+        get() {
+            val st = controller?.state?.value
+            return st?.status == "awaiting_approval" || st?.pendingPermission != null
+        }
+
     val isBusy: Boolean
         get() {
             val st = controller?.state?.value?.status
@@ -104,6 +110,10 @@ internal class RemoteSessionPool(
         val idleCompleted = eligible.filter { !it.isBusy }
         if (idleCompleted.isNotEmpty()) {
             return idleCompleted.minByOrNull { it.lastActivityMs }
+        }
+        val nonApprovalBusy = eligible.filter { !it.isAwaitingApproval }
+        if (nonApprovalBusy.isNotEmpty()) {
+            return nonApprovalBusy.minByOrNull { it.lastActivityMs }
         }
         return eligible.minByOrNull { it.lastActivityMs }
     }

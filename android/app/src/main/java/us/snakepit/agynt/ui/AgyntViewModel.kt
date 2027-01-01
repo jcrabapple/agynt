@@ -291,8 +291,7 @@ class AgyntViewModel internal constructor(
     private val voiceSupervisionQueue = VoiceSupervisionQueue()
     private val _voiceSupervisionRevision = MutableStateFlow(0L)
     private val orchestrationCoordinator: RemoteOrchestrationCoordinator = app.remoteOrchestrationCoordinator
-    private val remoteSessionPool: RemoteSessionPool
-        get() = orchestrationCoordinator.pool
+    private val remoteSessionPool: RemoteSessionPool = orchestrationCoordinator.pool
     val orchestrationBatches: StateFlow<Map<String, OrchestrationBatchRecord>> = orchestrationCoordinator.batchesById
 
     private val orchestrationUiBridge = object : RemoteOrchestrationUiBridge {
@@ -371,6 +370,14 @@ class AgyntViewModel internal constructor(
 
         override fun onRunningCloudConversationChanged(conversationId: String?) {
             _runningCloudConversationId.value = conversationId
+        }
+
+        override fun onChatWarningNotice(message: String) {
+            noticeChannel.emit(NoticeScope.CHAT, message, NoticeSeverity.WARNING)
+        }
+
+        override fun onCancelDetachedTurn(conversationId: String) {
+            detachedTurnCoordinator.cancelTurn(conversationId)
         }
 
         override suspend fun tryRunInteractiveSynthesis(
@@ -875,6 +882,15 @@ class AgyntViewModel internal constructor(
         onShouldDistill = { convId -> preferences.autoDistillProjectSessions.value && _activeConversationId.value == convId },
         onDistillSession = { distillActiveSessionToDailyLog(silent = true) },
         onRefreshAfterHandoff = { refreshAllData() },
+        onBackgroundHandoffCompleted = { convId, targetLabel, status, state ->
+            orchestrationCoordinator.notifyParentOfChildTransition(
+                childConversationId = convId,
+                targetLabel = targetLabel,
+                targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
+                status = status,
+                state = state,
+            )
+        },
     )
 
     // Exposed coordinator StateFlows
@@ -2305,10 +2321,28 @@ class AgyntViewModel internal constructor(
         return record to liveItems
     }
 
+    fun reconnectHandoffConversation(conversationId: String) {
+        openConversation(conversationId = conversationId, autoReconnect = true)
+    }
+
     fun openConversation(
         conversationId: String,
         targetMessageSeq: Int? = null,
         initialFindQuery: String? = null,
+    ) {
+        openConversation(
+            conversationId = conversationId,
+            targetMessageSeq = targetMessageSeq,
+            initialFindQuery = initialFindQuery,
+            autoReconnect = false,
+        )
+    }
+
+    private fun openConversation(
+        conversationId: String,
+        targetMessageSeq: Int? = null,
+        initialFindQuery: String? = null,
+        autoReconnect: Boolean,
     ) {
         val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         if (isLocalSessionBusy()) {
@@ -2402,6 +2436,9 @@ class AgyntViewModel internal constructor(
                         title = record.title,
                         items = messages,
                     )
+                    if (autoReconnect) {
+                        reconnectRemote()
+                    }
                 }
             } else if (record.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
                 val existingHandle = remoteSessionPool.get(record.conversationId)
@@ -2425,6 +2462,9 @@ class AgyntViewModel internal constructor(
                     title = record.title,
                     items = messages,
                 )
+                if (autoReconnect && existingHandle?.controller == null) {
+                    reconnectCloudConversation(record, messages)
+                }
             } else {
                 val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
@@ -3775,7 +3815,12 @@ class AgyntViewModel internal constructor(
                     withContext(ioDispatcher) {
                         conversationStore.getConversation(convId)?.let { existing ->
                             conversationStore.upsertConversation(
-                                existing.copy(acpSessionId = sid, workspacePath = resolvedCwd, updatedAt = ConversationStore.nowIso()),
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    workspacePath = resolvedCwd,
+                                    status = if (existing.status in setOf("evicted", "disconnected")) "idle" else existing.status,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
                             )
                         }
                     }
@@ -3825,24 +3870,72 @@ class AgyntViewModel internal constructor(
             ?.conversationId
     }
 
-    private fun teardownRemoteHandles(
+    private fun reconnectCloudConversation(
+        record: ConversationRecord,
+        cachedMessages: List<TimelineItem>,
+    ) {
+        val cleanProjectName = record.workspacePath.takeUnless { it == "default" || it.isBlank() }
+        val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
+        viewModelScope.launch {
+            _isReconnecting.value = true
+            _chatRecoveryState.value = null
+            runCatching {
+                val ctrl = ensureCloudController(
+                    conversationId = record.conversationId,
+                    projectName = cleanProjectName,
+                    agyVersion = agyVer,
+                    cachedSid = record.acpSessionId,
+                    projectId = record.projectId,
+                    targetLabel = record.title,
+                )
+                if (ctrl.state.value.items.isEmpty() && cachedMessages.isNotEmpty()) {
+                    ctrl.restoreCachedView(record.acpSessionId, record.title, cachedMessages)
+                }
+                val sid = ctrl.attachOrResume(record.acpSessionId, cleanProjectName ?: "default")
+                withContext(ioDispatcher + NonCancellable) {
+                    conversationStore.getConversation(record.conversationId)?.let { existing ->
+                        if (existing.acpSessionId != sid || existing.status in setOf("evicted", "disconnected")) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    status = "idle",
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }.onFailure { t ->
+                if (t is CancellationException) throw t
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_PROJECT_CLOUD,
+                    hasDraft = _activeDraft.value.isNotBlank(),
+                )
+            }
+            _isReconnecting.value = false
+        }
+    }
+
+    internal fun teardownRemoteHandles(
         handles: List<RemoteSessionHandle>,
         cancelExecutionJob: Boolean = true,
         teardownScope: CoroutineScope = app.appScope,
+        reason: String? = null,
     ) {
         orchestrationCoordinator.teardownRemoteHandles(
             handles = handles,
             cancelExecutionJob = cancelExecutionJob,
             teardownScope = teardownScope,
+            reason = reason,
         )
     }
 
-    private fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
-        val all = remoteSessionPool.removeAll()
+    internal fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
         _isReconnecting.value = false
         _isWaitingForNetwork.value = false
         _runningCloudConversationId.value = null
-        teardownRemoteHandles(all, cancelExecutionJob = true, teardownScope = teardownScope)
+        orchestrationCoordinator.detachAllRemoteSessions(teardownScope = teardownScope)
     }
 
     fun cancelTurn() {
@@ -3850,8 +3943,10 @@ class AgyntViewModel internal constructor(
         val activeId = _activeConversationId.value
         if (activeId != null) {
             remoteSessionPool.get(activeId)?.executionJob?.cancel()
+            detachedTurnCoordinator.cancelTurn(activeId)
+        } else {
+            detachedTurnCoordinator.cancelActiveTurn()
         }
-        detachedTurnCoordinator.cancelActiveTurn()
         viewModelScope.launch { currentController().cancelTurn() }
         if (voiceEngine.state.value.isActive && voiceEngine.state.value.phase == VoiceModePhase.PROCESSING) {
             wasStreamingForVoice = false
