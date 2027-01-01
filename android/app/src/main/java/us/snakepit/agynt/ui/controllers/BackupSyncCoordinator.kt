@@ -48,8 +48,8 @@ class BackupSyncCoordinator(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val preferences: BackupPreferences,
-    private val sshKeyVault: SshKeyVault,
-    private val backupManager: WorkspaceBackupManager,
+    sshKeyVault: SshKeyVault? = null,
+    backupManager: WorkspaceBackupManager? = null,
     private val webDavClient: WebDavClient,
     private val workspaceManager: AssistantWorkspaceManager,
     private val conversationStore: ConversationStore,
@@ -60,7 +60,18 @@ class BackupSyncCoordinator(
     private val prepareForWorkspaceRestore: suspend () -> Unit,
     private val onWorkspaceRestored: suspend () -> Int,
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
+    private val sshKeyVaultProvider: () -> SshKeyVault = {
+        requireNotNull(sshKeyVault) { "sshKeyVault or sshKeyVaultProvider must be provided" }
+    },
+    private val backupManagerProvider: () -> WorkspaceBackupManager = {
+        requireNotNull(backupManager) { "backupManager or backupManagerProvider must be provided" }
+    },
 ) {
+    private val sshKeyVault: SshKeyVault
+        get() = sshKeyVaultProvider()
+
+    private val backupManager: WorkspaceBackupManager
+        get() = backupManagerProvider()
     private val backupJson = SharedClients.json
 
     @Volatile

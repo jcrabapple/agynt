@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -182,7 +183,8 @@ class AgyntViewModel internal constructor(
 
     private val app = application as AgyntApp
     private val runtimeManager = app.runtimeManager
-    private val authFlow = app.authFlow
+    private val authFlowDelegate = lazy { app.authFlow }
+    private val authFlow by authFlowDelegate
     private val conversationStore = app.conversationStore
     private val permissionRuleStore = app.permissionRuleStore
     private val personaStore = app.personaStore
@@ -192,8 +194,10 @@ class AgyntViewModel internal constructor(
     private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val mcpServerStore = app.mcpServerStore
-    private val sshKeyVault = sshKeyVaultOverride ?: app.sshKeyVault
-    private val mcpSecretVault = app.mcpSecretVault
+    private val sshKeyVaultProvider: () -> us.snakepit.agynt.security.SshKeyVault = {
+        sshKeyVaultOverride ?: app.sshKeyVault
+    }
+    private val mcpSecretVault by lazy { app.mcpSecretVault }
     private val mcpConnectionTester = McpConnectionTester(
         clientVersion = BuildConfig.VERSION_NAME,
         prootExecutableChecker = { executable ->
@@ -205,14 +209,15 @@ class AgyntViewModel internal constructor(
         },
     )
     private val sshClient = app.sshClientManager
-    private val ntfySubscriber = app.ntfyPushSubscriber
+    private val ntfySubscriber by lazy { app.ntfyPushSubscriber }
     private val workspaceManager = app.workspaceManager
     private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
-    private val backupManager = app.workspaceBackupManager
+    private val backupManagerProvider = { app.workspaceBackupManager }
     private val webDavClient = app.webDavClient
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
-    private val actionGuardBroker = app.actionGuardBroker
+    private val actionGuardBrokerDelegate = lazy { app.actionGuardBroker }
+    private val actionGuardBroker by actionGuardBrokerDelegate
 
     private val noticeChannel = ScopedNoticeChannel()
     val chatNotice: StateFlow<ScopedUiNotice?> = noticeChannel.chatNotice
@@ -285,8 +290,9 @@ class AgyntViewModel internal constructor(
 
     val bootstrapState: StateFlow<BootstrapState> = runtimeManager.state
     val storageMetrics: StateFlow<StorageMetrics?> = runtimeManager.storageMetrics
-    val authState: StateFlow<AuthUiState> = authFlow.state
+    val authState: StateFlow<AuthUiState> by lazy { authFlow.state }
     val bootstrapLogs: StateFlow<List<String>> = runtimeManager.logLines
+    val isPreferencesLoaded: StateFlow<Boolean> = preferences.isLoaded
     val themePreset: StateFlow<AgyntThemePreset> = preferences.themePreset
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
@@ -309,6 +315,7 @@ class AgyntViewModel internal constructor(
         hasCompletedPersonalization = hasCompletedPersonalization.value,
         returningUserCheckComplete = false,
         hasExitedInitialSplash = false,
+        preferencesLoaded = isPreferencesLoaded.value,
     ).also { screen ->
         if (screen != LaunchScreen.SPLASH) {
             _hasExitedInitialSplash.value = true
@@ -324,12 +331,13 @@ class AgyntViewModel internal constructor(
     val ntfyEnabled: StateFlow<Boolean> = preferences.ntfyEnabled
     val ntfyServerUrl: StateFlow<String> = preferences.ntfyServerUrl
     val ntfyTopic: StateFlow<String> = preferences.ntfyTopic
-    val ntfyConnected: StateFlow<Boolean> = ntfySubscriber.isConnected
+    val ntfyConnected: StateFlow<Boolean> by lazy { ntfySubscriber.isConnected }
     val upEndpoint: StateFlow<String?> = preferences.upEndpoint
     val upRegistrationError: StateFlow<String?> = preferences.upRegistrationError
     val cloudShareMemoryByDefault: StateFlow<Boolean> = preferences.cloudShareMemoryByDefault
     val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
-    val pendingActionGuard: StateFlow<PendingActionGuard?> = actionGuardBroker.pendingGuard
+    private val _pendingActionGuard = MutableStateFlow<PendingActionGuard?>(null)
+    val pendingActionGuard: StateFlow<PendingActionGuard?> = _pendingActionGuard.asStateFlow()
 
     private val voiceEngine: AndroidVoiceEngine = AndroidVoiceEngine(
         context = app,
@@ -387,13 +395,15 @@ class AgyntViewModel internal constructor(
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
-    private val systemDoctor = SystemDoctor(
-        AndroidSystemDoctorProbe(
-            runtimeManager = runtimeManager,
-            mcpServer = app.mcpServer,
-            workspaceManager = workspaceManager,
-        ),
-    )
+    private val systemDoctor: SystemDoctor by lazy {
+        SystemDoctor(
+            AndroidSystemDoctorProbe(
+                runtimeManager = runtimeManager,
+                workspaceManager = workspaceManager,
+                mcpServerProvider = { app.mcpServer },
+            ),
+        )
+    }
 
     val mcpPort: Int
         get() = app.mcpServer.port
@@ -553,7 +563,6 @@ class AgyntViewModel internal constructor(
         defaultDispatcher = defaultDispatcher,
         sshClient = sshClient,
         remoteHostStore = remoteHostStore,
-        sshKeyVault = sshKeyVault,
         remoteDiffFetcher = remoteDiffFetcher,
         activeHostIdProvider = { _activeHostId.value },
         activeWorkspaceProvider = { _activeWorkspacePath.value },
@@ -566,6 +575,7 @@ class AgyntViewModel internal constructor(
             }
         },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+        sshKeyVaultProvider = sshKeyVaultProvider,
     )
 
     private val mindMemoryCoordinator: MindMemoryCoordinator = MindMemoryCoordinator(
@@ -604,8 +614,6 @@ class AgyntViewModel internal constructor(
         scope = viewModelScope,
         ioDispatcher = ioDispatcher,
         preferences = preferences,
-        sshKeyVault = sshKeyVault,
-        backupManager = backupManager,
         webDavClient = webDavClient,
         workspaceManager = workspaceManager,
         conversationStore = conversationStore,
@@ -615,7 +623,7 @@ class AgyntViewModel internal constructor(
         syncBackupSchedule = { BackupSyncScheduler.syncSchedule(app, preferences) },
         prepareForWorkspaceRestore = {
             idleReaper.cancel()
-            actionGuardBroker.cancelAll()
+            cancelActionGuardsIfInitialized()
             persistenceScheduler.cancelAllAndJoin()
             detachAllRemoteSessions()
             localController.disconnectPreservingView()
@@ -642,6 +650,8 @@ class AgyntViewModel internal constructor(
             _conversations.value.size
         },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+        sshKeyVaultProvider = sshKeyVaultProvider,
+        backupManagerProvider = backupManagerProvider,
     )
 
     private val routinePushCoordinator: RoutineAndPushCoordinator = RoutineAndPushCoordinator(
@@ -650,8 +660,6 @@ class AgyntViewModel internal constructor(
         ioDispatcher = ioDispatcher,
         routineStore = routineStore,
         preferences = preferences,
-        sshKeyVault = sshKeyVault,
-        ntfySubscriber = ntfySubscriber,
         runtimeManager = runtimeManager,
         onNavigateToChatConversation = { convId ->
             setCurrentTabState(AgyntTab.CHAT)
@@ -663,23 +671,23 @@ class AgyntViewModel internal constructor(
         },
         onPendingUndoAction = { action -> _pendingUndoAction.value = action },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+        sshKeyVaultProvider = sshKeyVaultProvider,
+        ntfySubscriberProvider = { ntfySubscriber },
     )
 
     private val mcpDiagnosticsCoordinator: McpAndDiagnosticsCoordinator = McpAndDiagnosticsCoordinator(
         scope = viewModelScope,
         ioDispatcher = ioDispatcher,
         mcpServerStore = mcpServerStore,
-        mcpSecretVault = mcpSecretVault,
         permissionRuleStore = permissionRuleStore,
         mcpConnectionTester = mcpConnectionTester,
         runtimeManager = runtimeManager,
-        systemDoctor = systemDoctor,
         awaitMcpInit = { app.mcpInitJob.join() },
         syncMcpConfig = { removed -> app.syncMcpConfig(removedNames = removed) },
         isRuntimeAwake = { _runtimeAwake.value },
         disconnectLocalRuntime = {
             idleReaper.cancel()
-            actionGuardBroker.cancelAll()
+            cancelActionGuardsIfInitialized()
             localController.disconnectPreservingView()
             AgyntSessionService.stop(app)
             _runtimeAwake.value = false
@@ -688,6 +696,8 @@ class AgyntViewModel internal constructor(
         bootstrapStateProvider = { bootstrapState.value },
         bootstrapLogsProvider = { bootstrapLogs.value },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
+        mcpSecretVaultProvider = { mcpSecretVault },
+        systemDoctorProvider = { systemDoctor },
     )
 
     private val detachedTurnCoordinator: DetachedSshTurnCoordinator = DetachedSshTurnCoordinator(
@@ -918,15 +928,34 @@ class AgyntViewModel internal constructor(
             }
         }
 
+        viewModelScope.launch(ioDispatcher) {
+            actionGuardBroker.pendingGuard.collect { guard ->
+                _pendingActionGuard.value = guard
+            }
+        }
+        viewModelScope.launch {
+            var syncedVoicePrefs = false
+            isPreferencesLoaded.collect { loaded ->
+                if (loaded && !syncedVoicePrefs) {
+                    syncedVoicePrefs = true
+                    voiceEngine.syncPersistedPreferences(
+                        speed = preferences.voiceSpeed.value,
+                        voiceId = preferences.voiceId.value,
+                    )
+                }
+            }
+        }
         viewModelScope.launch {
             combine(
                 preferences.cachedQuotaJson,
                 preferences.cachedQuotaFetchedAt,
             ) { raw, fetchedAt ->
                 raw?.let { AgyQuotaParser.parse(it, fetchedAt) }
-            }.collect { parsed ->
-                routinePushCoordinator.updateQuotaSnapshot(parsed)
             }
+                .flowOn(defaultDispatcher)
+                .collect { parsed ->
+                    routinePushCoordinator.updateQuotaSnapshot(parsed)
+                }
         }
         viewModelScope.launch {
             combine(
@@ -1169,14 +1198,16 @@ class AgyntViewModel internal constructor(
                 hasCompletedPersonalization,
                 _returningUserCheckComplete,
                 _splashTimedOut,
-            ) { bs, personalized, returningDone, timedOut ->
-                Quad(bs, personalized, returningDone, timedOut)
-            }.collect { (bs, personalized, returningDone, timedOut) ->
+                isPreferencesLoaded,
+            ) { bs, personalized, returningDone, timedOut, prefsLoaded ->
+                LaunchGateInputs(bs, personalized, returningDone, timedOut, prefsLoaded)
+            }.collect { (bs, personalized, returningDone, timedOut, prefsLoaded) ->
                 val next = LaunchGate.resolveScreen(
                     bootstrapState = bs,
                     hasCompletedPersonalization = personalized,
                     returningUserCheckComplete = returningDone,
                     hasExitedInitialSplash = _hasExitedInitialSplash.value,
+                    preferencesLoaded = prefsLoaded,
                 )
                 if (next != LaunchScreen.SPLASH) {
                     _hasExitedInitialSplash.value = true
@@ -1338,6 +1369,7 @@ class AgyntViewModel internal constructor(
             routinePushCoordinator.refreshPushDistributor()
             viewModelScope.launch(ioDispatcher) {
                 routinePushCoordinator.refreshRoutineDataSync()
+                routinePushCoordinator.refreshNtfyTokenStatusSync()
                 backupCoordinator.refreshBackupState()
             }
             viewModelScope.launch { runtimeManager.refreshReadyState() }
@@ -4907,13 +4939,25 @@ class AgyntViewModel internal constructor(
     fun signOut() {
         viewModelScope.launch {
             idleReaper.cancel()
-            actionGuardBroker.cancelAll()
+            cancelActionGuardsIfInitialized()
             detachAllRemoteSessions()
             AgyntSessionService.stop(app)
             localController.closeSession()
             setActiveConversationState(conversationId = null)
-            authFlow.cancel()
+            cancelAuthFlowIfInitialized()
             runtimeManager.signOut()
+        }
+    }
+
+    private fun cancelActionGuardsIfInitialized() {
+        if (actionGuardBrokerDelegate.isInitialized()) {
+            actionGuardBroker.cancelAll()
+        }
+    }
+
+    private fun cancelAuthFlowIfInitialized() {
+        if (authFlowDelegate.isInitialized()) {
+            authFlow.cancel()
         }
     }
 
@@ -5511,13 +5555,13 @@ class AgyntViewModel internal constructor(
         app.isInteractiveChatActive = false
         voiceEngine.release()
         idleReaper.cancel()
-        actionGuardBroker.cancelAll()
+        cancelActionGuardsIfInitialized()
         hostProjectsCoordinator.cancelOngoingWork()
         detachLocalControllerForCleared(teardownScope = app.appScope)
         detachAllRemoteSessions(teardownScope = app.appScope)
         sshClient.closeAll()
         AgyntSessionService.stop(app)
-        authFlow.cancel()
+        cancelAuthFlowIfInitialized()
         super.onCleared()
     }
 
@@ -5557,4 +5601,12 @@ private data class Quad<A, B, C, D>(
     val second: B,
     val third: C,
     val fourth: D,
+)
+
+private data class LaunchGateInputs(
+    val bootstrapState: BootstrapState,
+    val hasCompletedPersonalization: Boolean,
+    val returningUserCheckComplete: Boolean,
+    val splashTimedOut: Boolean,
+    val preferencesLoaded: Boolean,
 )

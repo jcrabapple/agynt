@@ -3,6 +3,7 @@ package us.snakepit.agynt
 import android.app.Application
 import android.os.StrictMode
 import android.util.Log
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,9 +62,10 @@ class AgyntApp : Application() {
             }
         }
     }
-    val authFlow: AgyAuthFlow by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val authFlowDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AgyAuthFlow(runtimeManager)
     }
+    val authFlow: AgyAuthFlow by authFlowDelegate
     lateinit var dbHelper: AgyntDbHelper
         private set
     lateinit var conversationStore: ConversationStore
@@ -84,29 +86,34 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServerStore: McpServerStore
         private set
-    val sshKeyVault: SshKeyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val sshKeyVaultDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
     }
-    val mcpSecretVault: McpSecretVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    val sshKeyVault: SshKeyVault by sshKeyVaultDelegate
+    private val mcpSecretVaultDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         McpSecretVault(File(filesDir, McpSecretVault.DEFAULT_VAULT_FILENAME))
     }
+    val mcpSecretVault: McpSecretVault by mcpSecretVaultDelegate
     lateinit var sshClientManager: SshClientManager
         private set
     val workspaceManager: AssistantWorkspaceManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         runtimeManager.workspaceManager
     }
     val preferences: AgyntPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        val current = Thread.currentThread()
-        onPreferencesInit?.invoke(current)
-        testOnPreferencesInitHook?.invoke(current)
-        AgyntPreferences(this)
+        AgyntPreferences(
+            context = this,
+            onDiskOpen = { thread ->
+                onPreferencesInit?.invoke(thread)
+                testOnPreferencesInitHook?.invoke(thread)
+            },
+        )
     }
     lateinit var foregroundTracker: AppForegroundTracker
         private set
     private val networkMonitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     lateinit var networkMonitor: NetworkConnectivityMonitor
         private set
-    val actionGuardBroker: ActionGuardBroker by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val actionGuardBrokerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         ActionGuardBroker(
             hasAllowRule = { toolName ->
                 permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName)
@@ -117,6 +124,7 @@ class AgyntApp : Application() {
             isInteractiveUiAvailable = { isInteractiveChatActive },
         )
     }
+    val actionGuardBroker: ActionGuardBroker by actionGuardBrokerDelegate
     val webResearchEngine: WebResearchEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         WebResearchEngine(
             httpClient = SharedClients.okHttp,
@@ -220,7 +228,7 @@ class AgyntApp : Application() {
         )
     }
     val mcpServer: AgyntAndroidMcpServer by mcpServerDelegate
-    val workspaceBackupManager: WorkspaceBackupManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val workspaceBackupManagerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         WorkspaceBackupManager(
             context = this,
             dbHelper = dbHelper,
@@ -230,6 +238,7 @@ class AgyntApp : Application() {
             mcpSecretVault = mcpSecretVault,
         )
     }
+    val workspaceBackupManager: WorkspaceBackupManager by workspaceBackupManagerDelegate
     lateinit var webDavClient: WebDavClient
         private set
     private val ntfyPushSubscriberDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -245,6 +254,27 @@ class AgyntApp : Application() {
 
     @Volatile
     var onBackupSyncFinished: (() -> Unit)? = null
+
+    internal val isMcpServerInitialized: Boolean
+        get() = mcpServerDelegate.isInitialized()
+
+    internal val isWorkspaceBackupManagerInitialized: Boolean
+        get() = workspaceBackupManagerDelegate.isInitialized()
+
+    internal val isSshKeyVaultInitialized: Boolean
+        get() = sshKeyVaultDelegate.isInitialized()
+
+    internal val isMcpSecretVaultInitialized: Boolean
+        get() = mcpSecretVaultDelegate.isInitialized()
+
+    internal val isNtfyPushSubscriberInitialized: Boolean
+        get() = ntfyPushSubscriberDelegate.isInitialized()
+
+    internal val isActionGuardBrokerInitialized: Boolean
+        get() = actionGuardBrokerDelegate.isInitialized()
+
+    internal val isAuthFlowInitialized: Boolean
+        get() = authFlowDelegate.isInitialized()
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -361,8 +391,10 @@ class AgyntApp : Application() {
             }
         }
 
-        startupInitJob = appScope.launch(Dispatchers.IO) {
+        val startupDispatcher = testStartupDispatcher ?: Dispatchers.IO
+        startupInitJob = appScope.launch(startupDispatcher) {
             val prefs = preferences
+            prefs.hydrate()
             val prefsThread = Thread.currentThread()
             onStartupBackgroundStep?.invoke(STEP_PREFERENCES, prefsThread)
             testOnStartupStepHook?.invoke(STEP_PREFERENCES, prefsThread)
@@ -385,7 +417,7 @@ class AgyntApp : Application() {
                 testOnStartupStepHook?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
             }.onFailure { t -> logStartupWarning(STEP_RESCHEDULE_ALL, t) }
         }
-        mcpInitJob = appScope.launch(Dispatchers.IO) {
+        mcpInitJob = appScope.launch(startupDispatcher) {
             val seeded = syncPersonasToWorkspaceInternal()
             if (activePersonaToolGroups == null) {
                 activePersonaToolGroups = seeded.firstOrNull { it.isDefaultAgynt }?.enabledToolGroups
@@ -500,5 +532,8 @@ class AgyntApp : Application() {
 
         @Volatile
         internal var testOnStartupStepHook: ((step: String, thread: Thread) -> Unit)? = null
+
+        @Volatile
+        internal var testStartupDispatcher: CoroutineDispatcher? = null
     }
 }

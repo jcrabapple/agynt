@@ -40,23 +40,29 @@ object LaunchGate {
         hasCompletedPersonalization: Boolean,
         returningUserCheckComplete: Boolean,
         hasExitedInitialSplash: Boolean,
-    ): LaunchScreen = when (bootstrapState) {
-        is BootstrapState.Ready -> when {
-            hasCompletedPersonalization -> LaunchScreen.SHELL
-            !returningUserCheckComplete && !hasExitedInitialSplash -> LaunchScreen.SPLASH
-            else -> LaunchScreen.ONBOARDING
+        preferencesLoaded: Boolean = true,
+    ): LaunchScreen {
+        if (!preferencesLoaded && !hasExitedInitialSplash) {
+            return LaunchScreen.SPLASH
         }
-        is BootstrapState.NotStarted,
-        is BootstrapState.Checking,
-        is BootstrapState.SeedingWorkspace,
-        -> if (hasExitedInitialSplash) LaunchScreen.ONBOARDING else LaunchScreen.SPLASH
-        is BootstrapState.AwaitingConsent,
-        is BootstrapState.DownloadingRootfs,
-        is BootstrapState.ExtractingRootfs,
-        is BootstrapState.InstallingAgy,
-        is BootstrapState.AwaitingSignIn,
-        is BootstrapState.Failed,
-        -> LaunchScreen.ONBOARDING
+        return when (bootstrapState) {
+            is BootstrapState.Ready -> when {
+                hasCompletedPersonalization -> LaunchScreen.SHELL
+                !returningUserCheckComplete && !hasExitedInitialSplash -> LaunchScreen.SPLASH
+                else -> LaunchScreen.ONBOARDING
+            }
+            is BootstrapState.NotStarted,
+            is BootstrapState.Checking,
+            is BootstrapState.SeedingWorkspace,
+            -> if (hasExitedInitialSplash) LaunchScreen.ONBOARDING else LaunchScreen.SPLASH
+            is BootstrapState.AwaitingConsent,
+            is BootstrapState.DownloadingRootfs,
+            is BootstrapState.ExtractingRootfs,
+            is BootstrapState.InstallingAgy,
+            is BootstrapState.AwaitingSignIn,
+            is BootstrapState.Failed,
+            -> LaunchScreen.ONBOARDING
+        }
     }
 
     fun shouldKeepSystemSplashOnScreen(

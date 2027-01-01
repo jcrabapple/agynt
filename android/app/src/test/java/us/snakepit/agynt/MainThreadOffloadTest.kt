@@ -8,6 +8,10 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Looper
 import android.os.StrictMode
+import android.os.strictmode.Violation
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,14 +35,20 @@ import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBroadcastPendingResult
+import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.InboxItemRecord
+import us.snakepit.agynt.runtime.AgyQuotaParser
+import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.service.BroadcastAsyncDiagnostics
 import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.ReminderReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.service.UnifiedPushReceiver
 import us.snakepit.agynt.service.goAsyncOn
+import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AgyntViewModel
+import us.snakepit.agynt.ui.LaunchScreen
 import us.snakepit.agynt.widget.ActiveTasksWidgetProvider
 import us.snakepit.agynt.widget.AgyntWidgets
 import us.snakepit.agynt.widget.QuickAskWidgetProvider
@@ -71,6 +83,8 @@ class MainThreadOffloadTest {
         AgyntApp.testOnDbAccessHook = null
         AgyntApp.testOnPreferencesInitHook = null
         AgyntApp.testOnStartupStepHook = null
+        AgyntApp.testStartupDispatcher = null
+        AgyQuotaParser.testOnParseHook = null
         AgyntWidgets.onRefreshAll = null
         BroadcastAsyncDiagnostics.logger = null
         UnifiedPushReceiver.resetDedupeCacheForTesting(app)
@@ -429,5 +443,344 @@ class MainThreadOffloadTest {
         receiver.onReceive(app, Intent("test.FINALLY_THROW"))
         awaitPendingResultFinished(receiver)
         assertTrue("Expected onFinally warning in logs, got: $logs", logs.any { it.contains("onFinally failed", ignoreCase = true) })
+    }
+
+    private fun seedPopulatedPrefsOnDisk(
+        context: Context,
+        themePreset: AgyntThemePreset = AgyntThemePreset.WARM_DAYLIGHT,
+        personalizationCompleted: Boolean = true,
+        quotaJson: String = SAMPLE_QUOTA_JSON,
+        quotaFetchedAt: String = "2027-01-01T00:00:00Z",
+    ) {
+        context.getSharedPreferences("agynt_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("theme_preset", themePreset.storageValue)
+            .putBoolean("has_completed_personalization", personalizationCompleted)
+            .putString("cached_quota_json", quotaJson)
+            .putString("cached_quota_fetched_at", quotaFetchedAt)
+            .putFloat("voice_speed", 1.35f)
+            .commit()
+    }
+
+    private fun createFreshColdApp(): AgyntApp {
+        val freshApp = AgyntApp()
+        val attachMethod = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+        attachMethod.isAccessible = true
+        attachMethod.invoke(freshApp, app.baseContext)
+        return freshApp
+    }
+
+    private fun waitUntilOnMain(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (predicate()) return
+            Thread.sleep(15)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Timed out after ${timeoutMs}ms waiting for condition", predicate())
+    }
+
+    @Test
+    fun coldStartViewModelConstructionPerformsZeroMainThreadPrefsDbOrQuotaParse() = runBlocking {
+        seedPopulatedPrefsOnDisk(app.baseContext)
+
+        val dbThreads = CopyOnWriteArrayList<Thread>()
+        val prefsThreads = CopyOnWriteArrayList<Thread>()
+        val quotaParseThreads = CopyOnWriteArrayList<Thread>()
+
+        AgyntApp.testOnDbAccessHook = { dbThreads.add(it) }
+        AgyntApp.testOnPreferencesInitHook = { prefsThreads.add(it) }
+        AgyQuotaParser.testOnParseHook = { quotaParseThreads.add(it) }
+
+        assertEquals("Test must run on main thread", mainThread, Thread.currentThread())
+
+        val freshApp = createFreshColdApp()
+        val store = ViewModelStore()
+        try {
+            freshApp.onCreate()
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    AgyntViewModel(freshApp, ioDispatcher = Dispatchers.IO) as T
+            }
+            val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+
+            // Immediately after AgyntApp.onCreate() + AgyntViewModel construction on mainThread:
+            assertTrue(
+                "Expected zero SharedPreferences disk reads on main thread, saw: $prefsThreads",
+                prefsThreads.none { it == mainThread },
+            )
+            assertTrue(
+                "Expected zero SQLite queries on main thread, saw: $dbThreads",
+                dbThreads.none { it == mainThread },
+            )
+            assertTrue(
+                "Expected zero AgyQuotaParser.parse calls on main thread, saw: $quotaParseThreads",
+                quotaParseThreads.none { it == mainThread },
+            )
+
+            freshApp.startupInitJob.join()
+            freshApp.mcpInitJob.join()
+            waitUntilOnMain { vm.isPreferencesLoaded.value && vm.quotaSnapshot.value != null }
+
+            assertTrue("Expected SharedPreferences hydration on background thread", prefsThreads.isNotEmpty())
+            assertTrue(
+                "Expected zero SharedPreferences disk reads on main thread overall, saw: $prefsThreads",
+                prefsThreads.none { it == mainThread },
+            )
+            assertTrue(
+                "Expected zero SQLite queries on main thread overall, saw: $dbThreads",
+                dbThreads.none { it == mainThread },
+            )
+            assertTrue("Expected quota JSON parsing on background dispatcher", quotaParseThreads.isNotEmpty())
+            assertTrue(
+                "Expected zero AgyQuotaParser.parse calls on main thread overall, saw: $quotaParseThreads",
+                quotaParseThreads.none { it == mainThread },
+            )
+
+            assertEquals(AgyntThemePreset.WARM_DAYLIGHT, vm.themePreset.value)
+            assertTrue(vm.hasCompletedPersonalization.value)
+            assertNotNull(vm.quotaSnapshot.value?.geminiFiveHour)
+        } finally {
+            store.clear()
+            if (freshApp.isMcpServerInitialized && freshApp.mcpServer.isRunning) {
+                freshApp.mcpServer.stop()
+            }
+            freshApp.appScope.cancel()
+        }
+    }
+
+    @Test
+    fun viewModelConstructionDoesNotInitializeDeferredColdServices() {
+        seedPopulatedPrefsOnDisk(app.baseContext)
+        val pausedStartup = StandardTestDispatcher()
+        val pausedIo = StandardTestDispatcher()
+        AgyntApp.testStartupDispatcher = pausedStartup
+
+        val freshApp = createFreshColdApp()
+        val store = ViewModelStore()
+        try {
+            freshApp.onCreate()
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    AgyntViewModel(freshApp, ioDispatcher = pausedIo) as T
+            }
+            val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+
+            assertFalse("AgyntViewModel must not initialize mcpServer on construction", freshApp.isMcpServerInitialized)
+            assertFalse("AgyntViewModel must not initialize workspaceBackupManager on construction", freshApp.isWorkspaceBackupManagerInitialized)
+            assertFalse("AgyntViewModel must not initialize sshKeyVault on construction", freshApp.isSshKeyVaultInitialized)
+            assertFalse("AgyntViewModel must not initialize mcpSecretVault on construction", freshApp.isMcpSecretVaultInitialized)
+            assertFalse("AgyntViewModel must not initialize ntfyPushSubscriber on construction", freshApp.isNtfyPushSubscriberInitialized)
+            assertFalse("AgyntViewModel must not initialize actionGuardBroker on construction", freshApp.isActionGuardBrokerInitialized)
+            assertFalse("AgyntViewModel must not initialize authFlow on construction", freshApp.isAuthFlowInitialized)
+            assertFalse("Preferences must not hydrate synchronously during ViewModel construction", vm.isPreferencesLoaded.value)
+            assertTrue("Splash must stay on screen while preferences are not loaded", vm.keepSplashOnScreen.value)
+        } finally {
+            store.clear()
+            freshApp.appScope.cancel()
+        }
+    }
+
+    @Test
+    fun returningUserKeepsSplashUntilPreferencesHydrateThenEntersShellWithSavedThemeAndNoOnboardingFlicker() = runBlocking {
+        seedPopulatedPrefsOnDisk(
+            context = app.baseContext,
+            themePreset = AgyntThemePreset.WARM_DAYLIGHT,
+            personalizationCompleted = true,
+        )
+        val pausedStartup = StandardTestDispatcher()
+        val pausedIo = StandardTestDispatcher()
+        AgyntApp.testStartupDispatcher = pausedStartup
+
+        val freshApp = createFreshColdApp()
+        val store = ViewModelStore()
+        try {
+            freshApp.onCreate()
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    AgyntViewModel(freshApp, ioDispatcher = pausedIo) as T
+            }
+            val vm = ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+
+            // Let initializeOnLaunch settle on IO, then simulate runtime Ready before preferences hydrate.
+            shadowOf(Looper.getMainLooper()).idle()
+            val stateField = freshApp.runtimeManager::class.java.getDeclaredField("_state")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(freshApp.runtimeManager) as kotlinx.coroutines.flow.MutableStateFlow<BootstrapState>
+            stateFlow.value = BootstrapState.Ready(agyVersion = "1.8.0", storage = null, bootstrapElapsedMs = 50L)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            // Before preferences finish hydrating: stay on SPLASH, never ONBOARDING.
+            assertFalse(vm.isPreferencesLoaded.value)
+            assertEquals(LaunchScreen.SPLASH, vm.launchScreen.value)
+            assertTrue(vm.keepSplashOnScreen.value)
+
+            // Hydrate preferences on IO thread (simulating startupInitJob).
+            withContext(Dispatchers.IO) {
+                freshApp.preferences.hydrate()
+            }
+            waitUntilOnMain { vm.isPreferencesLoaded.value && vm.launchScreen.value == LaunchScreen.SHELL }
+
+            assertEquals(AgyntThemePreset.WARM_DAYLIGHT, vm.themePreset.value)
+            assertTrue(vm.hasCompletedPersonalization.value)
+            assertEquals(LaunchScreen.SHELL, vm.launchScreen.value)
+            assertFalse(vm.keepSplashOnScreen.value)
+        } finally {
+            store.clear()
+            freshApp.appScope.cancel()
+        }
+    }
+
+    @Test
+    fun preferencesProtectEarlyWritesBeforeHydrationAndAutoHydrateOffMainThread() = runBlocking {
+        seedPopulatedPrefsOnDisk(
+            context = app.baseContext,
+            themePreset = AgyntThemePreset.WARM_DAYLIGHT,
+            personalizationCompleted = true,
+        )
+
+        val diskOpenThreads = CopyOnWriteArrayList<Thread>()
+        val prefs = AgyntPreferences(app.baseContext) { diskOpenThreads.add(it) }
+
+        // Constructor does not touch disk.
+        assertFalse(prefs.isLoaded.value)
+        assertTrue(diskOpenThreads.isEmpty())
+
+        // Early write on main thread before hydrate() updates in-memory state without opening disk.
+        prefs.setKeepaliveEnabled(false)
+        prefs.setIdleTimeoutMinutes(42)
+        assertFalse(prefs.keepaliveEnabled.value)
+        assertEquals(42, prefs.idleTimeoutMinutes.value)
+        assertTrue("Early main-thread writes must not open SharedPreferences on main thread", diskOpenThreads.isEmpty())
+
+        // Hydrating on IO loads untouched keys from disk while preserving early writes and flushing them.
+        withContext(Dispatchers.IO) {
+            prefs.hydrate()
+        }
+        assertTrue(prefs.isLoaded.value)
+        assertEquals(1, diskOpenThreads.size)
+        assertNotEquals(mainThread, diskOpenThreads.first())
+        assertEquals(AgyntThemePreset.WARM_DAYLIGHT, prefs.themePreset.value)
+        assertTrue(prefs.hasCompletedPersonalization.value)
+        assertFalse("Early keepalive write must not be overwritten by stale disk value", prefs.keepaliveEnabled.value)
+        assertEquals("Early idle timeout write must not be overwritten by stale disk value", 42, prefs.idleTimeoutMinutes.value)
+
+        // Calling hydrate() again is an idempotent no-op.
+        withContext(Dispatchers.IO) {
+            prefs.hydrate()
+        }
+        assertEquals(1, diskOpenThreads.size)
+
+        // A fresh instance read off the main thread auto-hydrates and observes flushed early writes.
+        val backgroundDiskOpenThreads = CopyOnWriteArrayList<Thread>()
+        val bgPrefs = AgyntPreferences(app.baseContext) { backgroundDiskOpenThreads.add(it) }
+        val (bgKeepalive, bgIdle, bgTheme) = withContext(Dispatchers.IO) {
+            Triple(
+                bgPrefs.keepaliveEnabled.value,
+                bgPrefs.idleTimeoutMinutes.value,
+                bgPrefs.themePreset.value,
+            )
+        }
+        assertTrue(bgPrefs.isLoaded.value)
+        assertEquals(1, backgroundDiskOpenThreads.size)
+        assertNotEquals(mainThread, backgroundDiskOpenThreads.first())
+        assertFalse(bgKeepalive)
+        assertEquals(42, bgIdle)
+        assertEquals(AgyntThemePreset.WARM_DAYLIGHT, bgTheme)
+    }
+
+    @Test
+    fun benchmarkColdStartViewModelConstructionAndStrictMode() = runBlocking {
+        seedPopulatedPrefsOnDisk(app.baseContext)
+
+        val violations = CopyOnWriteArrayList<Violation>()
+        val prevPolicy = StrictMode.getThreadPolicy()
+        val mainPrefsOpens = AtomicInteger(0)
+        val mainDbAccesses = AtomicInteger(0)
+        val mainQuotaParses = AtomicInteger(0)
+
+        AgyntApp.testOnPreferencesInitHook = { if (it == mainThread) mainPrefsOpens.incrementAndGet() }
+        AgyntApp.testOnDbAccessHook = { if (it == mainThread) mainDbAccesses.incrementAndGet() }
+        AgyQuotaParser.testOnParseHook = { if (it == mainThread) mainQuotaParses.incrementAndGet() }
+
+        try {
+            val durationsMs = mutableListOf<Double>()
+            val totalRuns = 6 // 1 warmup + 5 measured runs
+            for (run in 0 until totalRuns) {
+                val freshApp = createFreshColdApp()
+                val store = ViewModelStore()
+                try {
+                    freshApp.onCreate()
+                    // Re-apply listener policy after AgyntApp.onCreate()'s penaltyLog() policy so we capture violations.
+                    StrictMode.setThreadPolicy(
+                        StrictMode.ThreadPolicy.Builder()
+                            .detectDiskReads()
+                            .detectDiskWrites()
+                            .detectNetwork()
+                            .penaltyListener(Runnable::run) { violation -> violations.add(violation) }
+                            .build(),
+                    )
+                    val factory = object : ViewModelProvider.Factory {
+                        @Suppress("UNCHECKED_CAST")
+                        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                            AgyntViewModel(freshApp, ioDispatcher = Dispatchers.IO) as T
+                    }
+                    val t0 = System.nanoTime()
+                    ViewModelProvider(store, factory)[AgyntViewModel::class.java]
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+                    if (run > 0) {
+                        durationsMs.add(elapsedMs)
+                    }
+                    freshApp.startupInitJob.join()
+                    freshApp.mcpInitJob.join()
+                } finally {
+                    store.clear()
+                    if (freshApp.isMcpServerInitialized && freshApp.mcpServer.isRunning) {
+                        freshApp.mcpServer.stop()
+                    }
+                    freshApp.appScope.cancel()
+                }
+            }
+            val sorted = durationsMs.sorted()
+            val medianMs = sorted[sorted.size / 2]
+            println(
+                "COLD_START_BENCH runs=${durationsMs.size} median_ms=${"%.2f".format(medianMs)} " +
+                    "min_ms=${"%.2f".format(sorted.first())} max_ms=${"%.2f".format(sorted.last())} " +
+                    "strict_mode_violations=${violations.size} " +
+                    "main_prefs_opens=${mainPrefsOpens.get()} main_db_accesses=${mainDbAccesses.get()} " +
+                    "main_quota_parses=${mainQuotaParses.get()}",
+            )
+            assertEquals("Expected zero StrictMode violations during cold ViewModel construction", 0, violations.size)
+            assertEquals("Expected zero main-thread SharedPreferences opens", 0, mainPrefsOpens.get())
+            assertEquals("Expected zero main-thread SQLite accesses", 0, mainDbAccesses.get())
+            assertEquals("Expected zero main-thread quota JSON parses", 0, mainQuotaParses.get())
+        } finally {
+            StrictMode.setThreadPolicy(prevPolicy)
+        }
+    }
+
+    companion object {
+        private const val SAMPLE_QUOTA_JSON = """
+            {
+              "command": {
+                "data": {
+                  "groups": [
+                    {
+                      "name": "Gemini",
+                      "buckets": [
+                        {"id": "gemini-5h", "name": "Gemini 5h", "window": "5h", "remaining_percent": 82.0, "reset_time": "2027-01-01T05:00:00Z"},
+                        {"id": "gemini-weekly", "name": "Gemini Weekly", "window": "weekly", "remaining_percent": 91.0, "reset_time": "2027-01-07T00:00:00Z"}
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+        """
     }
 }

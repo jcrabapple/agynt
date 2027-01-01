@@ -41,11 +41,11 @@ class McpAndDiagnosticsCoordinator(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mcpServerStore: McpServerStore,
-    private val mcpSecretVault: McpSecretVault,
+    mcpSecretVault: McpSecretVault? = null,
     private val permissionRuleStore: PermissionRuleStore,
     private val mcpConnectionTester: McpConnectionTester,
     private val runtimeManager: ProotRuntimeManager,
-    private val systemDoctor: SystemDoctor,
+    systemDoctor: SystemDoctor? = null,
     private val awaitMcpInit: suspend () -> Unit,
     private val syncMcpConfig: (removedNames: Set<String>) -> Unit,
     private val isRuntimeAwake: () -> Boolean,
@@ -54,7 +54,18 @@ class McpAndDiagnosticsCoordinator(
     private val bootstrapStateProvider: () -> BootstrapState,
     private val bootstrapLogsProvider: () -> List<String>,
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
+    private val mcpSecretVaultProvider: () -> McpSecretVault = {
+        requireNotNull(mcpSecretVault) { "mcpSecretVault or mcpSecretVaultProvider must be provided" }
+    },
+    private val systemDoctorProvider: () -> SystemDoctor = {
+        requireNotNull(systemDoctor) { "systemDoctor or systemDoctorProvider must be provided" }
+    },
 ) {
+    private val mcpSecretVault: McpSecretVault
+        get() = mcpSecretVaultProvider()
+
+    private val systemDoctor: SystemDoctor
+        get() = systemDoctorProvider()
     private val _permissionRules = MutableStateFlow<List<PermissionRuleRecord>>(emptyList())
     val permissionRules: StateFlow<List<PermissionRuleRecord>> = _permissionRules.asStateFlow()
 

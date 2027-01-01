@@ -42,6 +42,9 @@ data class AgyQuotaSnapshot(
 object AgyQuotaParser {
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Volatile
+    internal var testOnParseHook: ((Thread) -> Unit)? = null
+
     fun tierFor(remainingPercent: Double): QuotaTier = when {
         remainingPercent < 15.0 -> QuotaTier.CRITICAL
         remainingPercent < 40.0 -> QuotaTier.WARNING
@@ -49,6 +52,7 @@ object AgyQuotaParser {
     }
 
     fun parse(rawJson: String, fetchedAtIso: String? = null): AgyQuotaSnapshot? {
+        testOnParseHook?.invoke(Thread.currentThread())
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return null
         val root = extractJsonObject(trimmed) ?: return null

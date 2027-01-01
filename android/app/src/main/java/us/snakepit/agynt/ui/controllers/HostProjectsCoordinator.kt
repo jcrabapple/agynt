@@ -42,14 +42,19 @@ class HostProjectsCoordinator(
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val sshClient: SshClientManager,
     private val remoteHostStore: RemoteHostStore,
-    private val sshKeyVault: SshKeyVault,
+    sshKeyVault: SshKeyVault? = null,
     private val remoteDiffFetcher: suspend (RemoteHostRecord, SshAuthConfig, String) -> String,
     private val activeHostIdProvider: () -> String?,
     private val activeWorkspaceProvider: () -> String?,
     private val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode, String?) -> Unit,
     private val onHostMemoryDefaultChanged: (hostId: String, enabled: Boolean) -> Unit,
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
+    private val sshKeyVaultProvider: () -> SshKeyVault = {
+        requireNotNull(sshKeyVault) { "sshKeyVault or sshKeyVaultProvider must be provided" }
+    },
 ) {
+    private val sshKeyVault: SshKeyVault
+        get() = sshKeyVaultProvider()
     private val _remoteHosts = MutableStateFlow<List<RemoteHostRecord>>(emptyList())
     val remoteHosts: StateFlow<List<RemoteHostRecord>> = _remoteHosts.asStateFlow()
 

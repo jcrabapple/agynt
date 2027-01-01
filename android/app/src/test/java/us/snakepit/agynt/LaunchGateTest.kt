@@ -135,4 +135,37 @@ class LaunchGateTest {
         assertFalse(LaunchGate.shouldKeepSystemSplashOnScreen(LaunchScreen.ONBOARDING, splashTimedOut = false))
         assertFalse(LaunchGate.shouldKeepSystemSplashOnScreen(LaunchScreen.SHELL, splashTimedOut = false))
     }
+
+    @Test
+    fun unhydratedPreferencesHoldSplashUntilLoadedThenTransitionDirectlyToShell() {
+        val beforeHydrateReady = LaunchGate.resolveScreen(
+            bootstrapState = readyState(),
+            hasCompletedPersonalization = false,
+            returningUserCheckComplete = true,
+            hasExitedInitialSplash = false,
+            preferencesLoaded = false,
+        )
+        assertEquals(LaunchScreen.SPLASH, beforeHydrateReady)
+        assertTrue(LaunchGate.shouldKeepSystemSplashOnScreen(beforeHydrateReady, splashTimedOut = false))
+
+        val beforeHydrateConsent = LaunchGate.resolveScreen(
+            bootstrapState = BootstrapState.AwaitingConsent(isPartialInstall = false),
+            hasCompletedPersonalization = false,
+            returningUserCheckComplete = false,
+            hasExitedInitialSplash = false,
+            preferencesLoaded = false,
+        )
+        assertEquals(LaunchScreen.SPLASH, beforeHydrateConsent)
+        assertTrue(LaunchGate.shouldKeepSystemSplashOnScreen(beforeHydrateConsent, splashTimedOut = false))
+
+        val afterHydrateReturning = LaunchGate.resolveScreen(
+            bootstrapState = readyState(),
+            hasCompletedPersonalization = true,
+            returningUserCheckComplete = true,
+            hasExitedInitialSplash = false,
+            preferencesLoaded = true,
+        )
+        assertEquals(LaunchScreen.SHELL, afterHydrateReturning)
+        assertFalse(LaunchGate.shouldKeepSystemSplashOnScreen(afterHydrateReturning, splashTimedOut = false))
+    }
 }
