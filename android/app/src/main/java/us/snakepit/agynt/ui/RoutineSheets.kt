@@ -675,6 +675,7 @@ fun RoutineEditorSheet(
                             color = colors.inkMuted,
                         )
                     }
+                }
 
                 // Schedule section
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
