@@ -10,6 +10,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -154,7 +156,8 @@ class AssistantWorkspaceManager(
         }
 
         val resolvedAgentFile = resolveAgentFileForHost(agentFile) ?: return
-        resolvedAgentFile.parentFile?.mkdirs()
+        if (!ensureContainedAgentParent(resolvedAgentFile)) return
+        if (Files.isSymbolicLink(resolvedAgentFile.toPath())) return
         if (!resolvedAgentFile.exists()) {
             resolvedAgentFile.writeText(DEFAULT_AGENT_PROFILE)
         } else {
@@ -284,14 +287,23 @@ class AssistantWorkspaceManager(
             promptFile.delete()
         }
         val agentTarget = resolveAgentFileForSlug(validSlug)
-        if (agentTarget != null) {
+        if (agentTarget != null &&
+            isContainedHostParent(agentTarget.parentFile) &&
+            !Files.isSymbolicLink(agentTarget.toPath())
+        ) {
             runCatching { Files.deleteIfExists(agentTarget.toPath()) }
         }
     }
 
-    private fun resolveAgentFileForSlug(slug: String): File? {
+    private fun resolveAgentFileForSlug(
+        slug: String,
+        allowReplaceContainedGuestSymlink: Boolean = false,
+    ): File? {
         val parent = agentFile.parentFile ?: return null
-        return resolveAgentFileForHost(File(parent, "$slug.md"))
+        return resolveAgentFileForHost(
+            candidate = File(parent, "$slug.md"),
+            allowReplaceContainedGuestSymlink = allowReplaceContainedGuestSymlink,
+        )
     }
 
     private fun writeAgentProfile(
@@ -299,15 +311,26 @@ class AssistantWorkspaceManager(
         instructionsMarkdown: String,
         variableContext: PromptVariableContext = PromptVariableContext.forPersona(persona),
     ) {
-        val target = resolveAgentFileForSlug(persona.slug) ?: return
-        target.parentFile?.mkdirs()
+        val target = resolveAgentFileForSlug(
+            slug = persona.slug,
+            allowReplaceContainedGuestSymlink = true,
+        ) ?: return
+        if (!ensureContainedAgentParent(target)) return
+        val targetPath = target.toPath()
+        if (Files.isSymbolicLink(targetPath) && !isContainedDanglingGuestRootSymlink(targetPath)) {
+            return
+        }
         val profileContent = buildAgentProfileMarkdown(persona, instructionsMarkdown, variableContext)
         val temp = File.createTempFile(".agynt_agent_", ".md", target.parentFile)
         try {
             temp.writeText(profileContent, Charsets.UTF_8)
             if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
+                if (Files.isSymbolicLink(targetPath)) {
+                    Files.move(temp.toPath(), targetPath, StandardCopyOption.REPLACE_EXISTING)
+                } else {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
             }
         } catch (t: Throwable) {
             temp.delete()
@@ -351,22 +374,169 @@ class AssistantWorkspaceManager(
      * `.gemini/antigravity-cli/agents` into `.gemini/config/agents` and leave an
      * absolute guest symlink pointing to `/root/...`. On the Android host (outside
      * proot), map `/root/...` targets back under the host home dir instead of
-     * failing with ENOENT.
+     * failing with ENOENT, while strictly enforcing hostHome containment and
+     * rejecting symlink escapes on ancestors, parent dirs, mapped destinations,
+     * and target files.
      */
-    private fun resolveAgentFileForHost(candidate: File): File? {
-        val parent = candidate.parentFile ?: return null
-        val parentPath = parent.toPath()
-        if (Files.isSymbolicLink(parentPath) && !parent.isDirectory) {
-            val linkTarget = runCatching { Files.readSymbolicLink(parentPath).toString() }.getOrNull()
-                ?: return null
-            val hostHome = workspaceDir.parentFile ?: return null
-            if (linkTarget.startsWith("/root/")) {
-                val mappedParent = File(hostHome, linkTarget.removePrefix("/root/"))
-                return File(mappedParent, candidate.name)
-            }
+    private fun resolveAgentFileForHost(
+        candidate: File,
+        allowReplaceContainedGuestSymlink: Boolean = false,
+    ): File? {
+        val hostHome = workspaceDir.parentFile ?: return null
+        val hostHomeCanonical = runCatching { hostHome.canonicalFile.toPath().normalize() }.getOrNull()
+            ?: return null
+        val hostHomeAbs = hostHome.toPath().toAbsolutePath().normalize()
+        val candidateName = candidate.name
+        if (candidateName.isEmpty() ||
+            candidateName == "." ||
+            candidateName == ".." ||
+            candidateName.contains('/') ||
+            candidateName.contains('\\') ||
+            candidateName.contains('\u0000')
+        ) {
             return null
         }
-        return candidate
+
+        val candidateAbs = candidate.toPath().toAbsolutePath().normalize()
+        val relCandidate = when {
+            candidateAbs.startsWith(hostHomeAbs) && candidateAbs != hostHomeAbs ->
+                hostHomeAbs.relativize(candidateAbs)
+            candidateAbs.startsWith(hostHomeCanonical) && candidateAbs != hostHomeCanonical ->
+                hostHomeCanonical.relativize(candidateAbs)
+            else -> return null
+        }
+        val rebasedCandidate = hostHomeCanonical.resolve(relCandidate).normalize()
+        if (!rebasedCandidate.startsWith(hostHomeCanonical) || rebasedCandidate == hostHomeCanonical) {
+            return null
+        }
+        val rebasedParent = rebasedCandidate.parent ?: return null
+        if (!rebasedParent.startsWith(hostHomeCanonical)) {
+            return null
+        }
+
+        var resolvedParent = hostHomeCanonical
+        if (rebasedParent != hostHomeCanonical) {
+            val relParent = hostHomeCanonical.relativize(rebasedParent)
+            val segmentCount = relParent.nameCount
+            var cursor = hostHomeCanonical
+            for (i in 0 until segmentCount) {
+                cursor = cursor.resolve(relParent.getName(i))
+                if (Files.isSymbolicLink(cursor)) {
+                    if (i < segmentCount - 1) {
+                        // Reject any symlink on intermediate ancestors (e.g. .gemini or .gemini/config).
+                        return null
+                    }
+                    val linkTarget = runCatching { Files.readSymbolicLink(cursor).toString() }.getOrNull()
+                        ?: return null
+                    val mappedParent = resolveContainedGuestRootPath(hostHomeCanonical, linkTarget)
+                        ?: return null
+                    cursor = mappedParent
+                }
+            }
+            resolvedParent = cursor
+        }
+
+        val resolvedTarget = resolvedParent.resolve(candidateName).normalize()
+        if (!resolvedTarget.startsWith(hostHomeCanonical) ||
+            resolvedTarget == hostHomeCanonical ||
+            resolvedTarget.parent != resolvedParent
+        ) {
+            return null
+        }
+        if (Files.isSymbolicLink(resolvedTarget)) {
+            if (!allowReplaceContainedGuestSymlink ||
+                !isContainedDanglingGuestRootSymlink(resolvedTarget, hostHomeCanonical)
+            ) {
+                return null
+            }
+        }
+        return resolvedTarget.toFile()
+    }
+
+    private fun resolveContainedGuestRootPath(hostHomeCanonical: Path, linkTarget: String): Path? {
+        if (linkTarget.contains('\u0000') || linkTarget.contains('\\')) {
+            return null
+        }
+        val mapped = when {
+            linkTarget == "/root" || linkTarget == "/root/" -> hostHomeCanonical
+            linkTarget.startsWith("/root/") -> {
+                val rawRel = linkTarget.removePrefix("/root/")
+                val segments = rawRel.split('/')
+                if (segments.any { it == ".." }) {
+                    return null
+                }
+                val cleanParts = segments.filter { it.isNotEmpty() && it != "." }
+                if (cleanParts.isEmpty()) {
+                    hostHomeCanonical
+                } else {
+                    hostHomeCanonical.resolve(cleanParts.joinToString("/")).normalize()
+                }
+            }
+            else -> return null
+        }
+        if (!mapped.startsWith(hostHomeCanonical)) {
+            return null
+        }
+        if (!hasNoSymlinkSegmentsUnder(hostHomeCanonical, mapped)) {
+            return null
+        }
+        return mapped
+    }
+
+    private fun isContainedDanglingGuestRootSymlink(
+        targetPath: Path,
+        hostHomeCanonical: Path? = hostHomeCanonicalPath(),
+    ): Boolean {
+        val canonicalHome = hostHomeCanonical ?: return false
+        if (!Files.isSymbolicLink(targetPath) || Files.exists(targetPath)) {
+            return false
+        }
+        val linkTarget = runCatching { Files.readSymbolicLink(targetPath).toString() }.getOrNull()
+            ?: return false
+        val mapped = resolveContainedGuestRootPath(canonicalHome, linkTarget) ?: return false
+        return mapped != canonicalHome
+    }
+
+    private fun hostHomeCanonicalPath(): Path? {
+        val hostHome = workspaceDir.parentFile ?: return null
+        return runCatching { hostHome.canonicalFile.toPath().normalize() }.getOrNull()
+    }
+
+    private fun hasNoSymlinkSegmentsUnder(rootCanonical: Path, descendant: Path): Boolean {
+        if (!descendant.startsWith(rootCanonical)) return false
+        if (descendant == rootCanonical) return true
+        var cursor = rootCanonical
+        for (part in rootCanonical.relativize(descendant)) {
+            cursor = cursor.resolve(part)
+            if (Files.isSymbolicLink(cursor)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isContainedHostParent(parent: File?): Boolean {
+        val dir = parent ?: return false
+        val hostHomeCanonical = hostHomeCanonicalPath() ?: return false
+        val parentCanonical = runCatching { dir.canonicalFile.toPath().normalize() }.getOrNull()
+            ?: return false
+        if (!parentCanonical.startsWith(hostHomeCanonical)) {
+            return false
+        }
+        val parentAbs = dir.toPath().toAbsolutePath().normalize()
+        if (parentAbs.startsWith(hostHomeCanonical) && !hasNoSymlinkSegmentsUnder(hostHomeCanonical, parentAbs)) {
+            return false
+        }
+        return hasNoSymlinkSegmentsUnder(hostHomeCanonical, parentCanonical)
+    }
+
+    private fun ensureContainedAgentParent(target: File): Boolean {
+        val parent = target.parentFile ?: return false
+        if (!isContainedHostParent(parent)) {
+            return false
+        }
+        parent.mkdirs()
+        return isContainedHostParent(parent)
     }
 
     fun listFiles(): List<MemoryFileEntry> {

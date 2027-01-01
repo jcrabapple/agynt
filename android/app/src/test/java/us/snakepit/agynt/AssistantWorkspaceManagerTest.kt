@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import java.io.ByteArrayInputStream
@@ -11,6 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -423,6 +425,183 @@ class AssistantWorkspaceManagerTest {
             assertFalse(File(dir, "agynt/notes/empty-${AssistantWorkspaceManager.MAX_ZIP_ENTRIES}.md").exists())
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsGuestRootTraversalSymlinkAcrossAgentOperations() {
+        val sandbox = Files.createTempDirectory("agynt-root-trav").toFile()
+        try {
+            val hostHome = File(sandbox, "home").apply { mkdirs() }
+            val outsideCanary = File(sandbox, "outside_root_canary").apply { mkdirs() }
+            val outsideCustom = File(outsideCanary, "custom.md").apply { writeText("DO_NOT_DELETE") }
+
+            val configDir = File(hostHome, ".gemini/config").apply { mkdirs() }
+            Files.createSymbolicLink(
+                File(configDir, "agents").toPath(),
+                Paths.get("/root/../outside_root_canary"),
+            )
+
+            val mgr = AssistantWorkspaceManager(
+                workspaceDir = File(hostHome, "agynt"),
+                agentFile = File(hostHome, ".gemini/config/agents/agynt.md"),
+            )
+            mgr.seedIfMissing()
+            mgr.syncAllPersonas(BuiltinPersonas.defaults("2026-12-30T00:00:00Z"))
+            mgr.writeFile("SOUL.md", "# Updated Soul\n\nShould not escape.\n")
+            mgr.deletePersonaFiles("custom")
+
+            assertFalse(File(outsideCanary, "agynt.md").exists())
+            assertFalse(File(outsideCanary, "coder.md").exists())
+            assertTrue(outsideCustom.isFile)
+            assertEquals("DO_NOT_DELETE", outsideCustom.readText())
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsExistingHostDirectorySymlinkAcrossAgentOperations() {
+        val sandbox = Files.createTempDirectory("agynt-host-dir-sym").toFile()
+        try {
+            val hostHome = File(sandbox, "home").apply { mkdirs() }
+            val outsideHostDir = File(sandbox, "outside_host_dir").apply { mkdirs() }
+            val outsideCustom = File(outsideHostDir, "custom.md").apply { writeText("KEEP_CUSTOM") }
+
+            val configDir = File(hostHome, ".gemini/config").apply { mkdirs() }
+            Files.createSymbolicLink(
+                File(configDir, "agents").toPath(),
+                outsideHostDir.toPath(),
+            )
+
+            val mgr = AssistantWorkspaceManager(
+                workspaceDir = File(hostHome, "agynt"),
+                agentFile = File(hostHome, ".gemini/config/agents/agynt.md"),
+            )
+            mgr.seedIfMissing()
+            mgr.syncAllPersonas(BuiltinPersonas.defaults("2026-12-30T00:00:00Z"))
+            mgr.writeFile("SOUL.md", "# Updated Soul\n\nShould not escape host dir symlink.\n")
+            mgr.deletePersonaFiles("custom")
+
+            assertFalse(File(outsideHostDir, "agynt.md").exists())
+            assertFalse(File(outsideHostDir, "coder.md").exists())
+            assertTrue(outsideCustom.isFile)
+            assertEquals("KEEP_CUSTOM", outsideCustom.readText())
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsIntermediateAncestorSymlinkAcrossAgentOperations() {
+        val sandbox = Files.createTempDirectory("agynt-ancestor-sym").toFile()
+        try {
+            val hostHome = File(sandbox, "home").apply { mkdirs() }
+            val outsideAncestorDir = File(sandbox, "outside_ancestor").apply { mkdirs() }
+            val outsideAgentsDir = File(outsideAncestorDir, "agents").apply { mkdirs() }
+            val outsideCustom = File(outsideAgentsDir, "custom.md").apply { writeText("KEEP_ANCESTOR_CUSTOM") }
+
+            val geminiDir = File(hostHome, ".gemini").apply { mkdirs() }
+            Files.createSymbolicLink(
+                File(geminiDir, "config").toPath(),
+                outsideAncestorDir.toPath(),
+            )
+
+            val mgr = AssistantWorkspaceManager(
+                workspaceDir = File(hostHome, "agynt"),
+                agentFile = File(hostHome, ".gemini/config/agents/agynt.md"),
+            )
+            mgr.seedIfMissing()
+            mgr.syncAllPersonas(BuiltinPersonas.defaults("2026-12-30T00:00:00Z"))
+            mgr.writeFile("SOUL.md", "# Updated Soul\n\nShould not escape ancestor symlink.\n")
+            mgr.deletePersonaFiles("custom")
+
+            assertFalse(File(outsideAgentsDir, "agynt.md").exists())
+            assertFalse(File(outsideAgentsDir, "coder.md").exists())
+            assertTrue(outsideCustom.isFile)
+            assertEquals("KEEP_ANCESTOR_CUSTOM", outsideCustom.readText())
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsTargetFileSymlinkAcrossAgentOperations() {
+        val sandbox = Files.createTempDirectory("agynt-target-file-sym").toFile()
+        try {
+            val hostHome = File(sandbox, "home").apply { mkdirs() }
+            val outsideDir = File(sandbox, "outside_files").apply { mkdirs() }
+            val outsideAgynt = File(outsideDir, "secret_agynt.md").apply { writeText("OUTSIDE_AGYNT_SECRET") }
+            val outsideCustom = File(outsideDir, "secret_custom.md").apply { writeText("OUTSIDE_CUSTOM_SECRET") }
+
+            val agentsDir = File(hostHome, ".gemini/config/agents").apply { mkdirs() }
+            val agyntLink = File(agentsDir, "agynt.md").toPath()
+            val customLink = File(agentsDir, "custom.md").toPath()
+            Files.createSymbolicLink(agyntLink, outsideAgynt.toPath())
+            Files.createSymbolicLink(customLink, outsideCustom.toPath())
+
+            val mgr = AssistantWorkspaceManager(
+                workspaceDir = File(hostHome, "agynt"),
+                agentFile = File(agentsDir, "agynt.md"),
+            )
+            mgr.seedIfMissing()
+            mgr.syncAllPersonas(BuiltinPersonas.defaults("2026-12-30T00:00:00Z"))
+            mgr.writeFile("SOUL.md", "# Updated Soul\n\nMust not overwrite symlink target.\n")
+            mgr.deletePersonaFiles("custom")
+
+            assertEquals("OUTSIDE_AGYNT_SECRET", outsideAgynt.readText())
+            assertTrue(outsideCustom.isFile)
+            assertEquals("OUTSIDE_CUSTOM_SECRET", outsideCustom.readText())
+            assertTrue(Files.isSymbolicLink(agyntLink))
+            assertTrue(Files.isSymbolicLink(customLink))
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun handlesExactGuestRootSymlinkAndRejectsChainedSymlinksInsideHostHome() {
+        val sandbox = Files.createTempDirectory("agynt-root-edge").toFile()
+        try {
+            // Case A: Exact /root symlink without subpath stays strictly inside hostHome.
+            val exactHome = File(sandbox, "exact_home").apply { mkdirs() }
+            val exactCliDir = File(exactHome, ".gemini/antigravity-cli").apply { mkdirs() }
+            Files.createSymbolicLink(File(exactCliDir, "agents").toPath(), Paths.get("/root"))
+
+            val exactMgr = AssistantWorkspaceManager(
+                workspaceDir = File(exactHome, "agynt"),
+                agentFile = File(exactCliDir, "agents/agynt.md"),
+            )
+            exactMgr.seedIfMissing()
+            val mappedAtHome = File(exactHome, "agynt.md")
+            assertTrue(mappedAtHome.isFile)
+            assertTrue(mappedAtHome.readText().contains("name: agynt"))
+
+            // Case B: Chained symlink inside hostHome is rejected.
+            val chainedHome = File(sandbox, "chained_home").apply { mkdirs() }
+            val outsideTarget = File(sandbox, "chained_outside").apply { mkdirs() }
+            val chainedCliDir = File(chainedHome, ".gemini/antigravity-cli").apply { mkdirs() }
+            val chainedConfigDir = File(chainedHome, ".gemini/config").apply { mkdirs() }
+            Files.createSymbolicLink(
+                File(chainedCliDir, "agents").toPath(),
+                Paths.get("/root/.gemini/config/agents"),
+            )
+            Files.createSymbolicLink(
+                File(chainedConfigDir, "agents").toPath(),
+                outsideTarget.toPath(),
+            )
+
+            val chainedMgr = AssistantWorkspaceManager(
+                workspaceDir = File(chainedHome, "agynt"),
+                agentFile = File(chainedCliDir, "agents/agynt.md"),
+            )
+            chainedMgr.seedIfMissing()
+            chainedMgr.syncAllPersonas(BuiltinPersonas.defaults("2026-12-30T00:00:00Z"))
+
+            assertFalse(File(outsideTarget, "agynt.md").exists())
+            assertFalse(File(outsideTarget, "coder.md").exists())
+        } finally {
+            sandbox.deleteRecursively()
         }
     }
 
