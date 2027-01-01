@@ -31,6 +31,7 @@ class ComposeScopingRegressionTest {
     fun markdownContentSkipsInlineSpanBuildForUnchangedPrefixBlocksOnStreamingAppend() {
         val builtTexts = mutableListOf<String>()
         onInlineSpanBuiltForTest = { builtTexts.add(it) }
+        var activityController: org.robolectric.android.controller.ActivityController<ComponentActivity>? = null
         try {
             val markdownState = mutableStateOf(
                 """
@@ -49,6 +50,7 @@ class ComposeScopingRegressionTest {
             val themeState = mutableStateOf(AgyntThemePreset.OBSIDIAN)
 
             val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            activityController = controller
             controller.get().setContent {
                 AgyntTheme(preset = themeState.value) {
                     MarkdownContent(markdown = markdownState.value)
@@ -98,6 +100,8 @@ class ComposeScopingRegressionTest {
             )
         } finally {
             onInlineSpanBuiltForTest = null
+            activityController?.pause()?.stop()?.destroy()
+            ShadowLooper.idleMainLooper()
         }
     }
 
@@ -133,48 +137,53 @@ class ComposeScopingRegressionTest {
         var composerCompositions = 0
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent {
-            rootCompositions++
-            val themePreset by themeFlow.collectAsState()
+        try {
+            controller.get().setContent {
+                rootCompositions++
+                val themePreset by themeFlow.collectAsState()
 
-            LaunchedEffect(themePreset.isLight) {
-                edgeToEdgeCalls++
-            }
+                LaunchedEffect(themePreset.isLight) {
+                    edgeToEdgeCalls++
+                }
 
-            AgyntTheme(preset = themePreset) {
-                Column {
-                    ScopedTimeline(streamTokenFlow) { timelineCompositions++ }
-                    ScopedComposer(draftFlow) { composerCompositions++ }
+                AgyntTheme(preset = themePreset) {
+                    Column {
+                        ScopedTimeline(streamTokenFlow) { timelineCompositions++ }
+                        ScopedComposer(draftFlow) { composerCompositions++ }
+                    }
                 }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            ShadowLooper.idleMainLooper()
 
-        assertEquals(1, edgeToEdgeCalls)
-        assertEquals(1, rootCompositions)
-        val initialTimelineCompositions = timelineCompositions
+            assertEquals(1, edgeToEdgeCalls)
+            assertEquals(1, rootCompositions)
+            val initialTimelineCompositions = timelineCompositions
 
-        // 50 draft keystrokes: 0 edge-to-edge calls, 0 root recompositions, 0 timeline recompositions
-        for (i in 1..50) {
-            draftFlow.value += "a"
+            // 50 draft keystrokes: 0 edge-to-edge calls, 0 root recompositions, 0 timeline recompositions
+            for (i in 1..50) {
+                draftFlow.value += "a"
+                ShadowLooper.idleMainLooper()
+            }
+            assertEquals(1, edgeToEdgeCalls)
+            assertEquals(1, rootCompositions)
+            assertEquals(initialTimelineCompositions, timelineCompositions)
+            assertTrue(composerCompositions > 1)
+
+            // 100 streaming tokens: 0 edge-to-edge calls, 0 root recompositions
+            for (i in 1..100) {
+                streamTokenFlow.value += " tok$i"
+                ShadowLooper.idleMainLooper()
+            }
+            assertEquals(1, edgeToEdgeCalls)
+            assertEquals(1, rootCompositions)
+
+            // Switching light/dark polarity triggers edge-to-edge once
+            themeFlow.value = AgyntThemePreset.WARM_DAYLIGHT
+            ShadowLooper.idleMainLooper()
+            assertEquals(2, edgeToEdgeCalls)
+        } finally {
+            controller.pause().stop().destroy()
             ShadowLooper.idleMainLooper()
         }
-        assertEquals(1, edgeToEdgeCalls)
-        assertEquals(1, rootCompositions)
-        assertEquals(initialTimelineCompositions, timelineCompositions)
-        assertTrue(composerCompositions > 1)
-
-        // 100 streaming tokens: 0 edge-to-edge calls, 0 root recompositions
-        for (i in 1..100) {
-            streamTokenFlow.value += " tok$i"
-            ShadowLooper.idleMainLooper()
-        }
-        assertEquals(1, edgeToEdgeCalls)
-        assertEquals(1, rootCompositions)
-
-        // Switching light/dark polarity triggers edge-to-edge once
-        themeFlow.value = AgyntThemePreset.WARM_DAYLIGHT
-        ShadowLooper.idleMainLooper()
-        assertEquals(2, edgeToEdgeCalls)
     }
 }

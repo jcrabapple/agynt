@@ -430,6 +430,7 @@ class AlarmQueueDrainAndMindRecoveryTest {
     @Config(application = Application::class)
     fun `MindScreen renders running failed and pending queue cards and updates countdown via ticker`() {
         ShadowChoreographer.setPostFrameCallbackDelay(16)
+        var activityController: org.robolectric.android.controller.ActivityController<ComponentActivity>? = null
         try {
         val fakeNowMs = AtomicLong(1_800_000_000_000L)
         // Reset is 58 seconds away -> sub-minute ticker (1s interval) and transitions to "Resetting soon" after 60s.
@@ -525,6 +526,7 @@ class AlarmQueueDrainAndMindRecoveryTest {
         )
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        activityController = controller
         controller.get().setContent {
             AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
                 MindScreen(
@@ -697,6 +699,8 @@ class AlarmQueueDrainAndMindRecoveryTest {
         }
         assertTrue("Expected live ticker to update countdown to Resetting soon", updatedTexts.any { it.contains("Resetting soon") })
         } finally {
+            activityController?.pause()?.stop()?.destroy()
+            ShadowLooper.idleMainLooper()
             ShadowChoreographer.reset()
         }
     }
