@@ -184,6 +184,9 @@ class ActionGuardBroker(
             "screen_tap",
             "screen_type",
             "screen_scroll",
+            "app_launch",
+            "ui_recipe_run",
+            "screen_execute_batch",
         )
 
         fun isMandatoryOneTimeTool(toolName: String): Boolean =

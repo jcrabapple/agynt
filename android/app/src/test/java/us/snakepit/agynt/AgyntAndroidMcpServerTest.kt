@@ -12,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -27,7 +28,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.snakepit.agynt.accessibility.ScrollDirection
+import us.snakepit.agynt.accessibility.SemanticNodeLocator
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.accessibility.UiRecipe
+import us.snakepit.agynt.accessibility.UiRecipeActionType
+import us.snakepit.agynt.accessibility.UiRecipeStep
 import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.ActionGuardDecision
@@ -64,12 +69,18 @@ class AgyntAndroidMcpServerTest {
         override fun remoteHostsList(): String = "workstation"
         override fun dispatchRemoteTask(hostId: String, workspacePath: String, prompt: String, background: Boolean): String = "dispatched:$hostId:$workspacePath"
         var nodes: Map<String, UiNodeSummary> = emptyMap()
+        var recipes: Map<String, UiRecipe> = emptyMap()
         override fun screenReadTree(maxNodes: Int): String { calls.add("screen_read_tree:$maxNodes"); return "window_package: com.example.app" }
         override fun screenDescribeNode(nodeId: String): UiNodeSummary? = nodes[nodeId]
         override fun screenTap(nodeId: String): String { calls.add("screen_tap:$nodeId"); return "tapped:$nodeId" }
         override fun screenType(nodeId: String, text: String): String { calls.add("screen_type:$nodeId"); return "typed:$nodeId" }
         override fun screenScroll(direction: ScrollDirection): String { calls.add("screen_scroll:${direction.name}"); return "scrolled:${direction.name}" }
         override fun appLaunch(packageName: String): String { calls.add("app_launch:$packageName"); return "launched:$packageName" }
+        override fun getUiRecipe(idOrName: String): UiRecipe? = recipes[idOrName]
+        override fun screenTapSemanticNode(locator: SemanticNodeLocator): String {
+            calls.add("screen_tap_semantic:${locator.packageName}:${locator.text}")
+            return "tapped_semantic:${locator.text}"
+        }
     }
 
     @Test
@@ -793,5 +804,266 @@ class AgyntAndroidMcpServerTest {
             server.stop()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun deniesHeadlessBatchUiRecipesAndAppLaunchWithoutExecutingOrStaging() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val stagedTools = mutableListOf<String>()
+        val backend = FakeBackend().apply {
+            nodes = mapOf(
+                "n1" to UiNodeSummary(
+                    nodeId = "n1",
+                    className = "android.widget.Button",
+                    text = "Continue",
+                    contentDescription = "",
+                    packageName = "com.example.demo",
+                    clickable = true,
+                    editable = false,
+                    scrollable = false,
+                    password = false,
+                    bounds = "[0,0][100,100]",
+                ),
+            )
+            recipes = mapOf(
+                "demo_recipe" to UiRecipe(
+                    recipeId = "demo_recipe",
+                    name = "Demo Recipe",
+                    targetPackage = "com.example.demo",
+                    targetAppLabel = "Demo",
+                    steps = listOf(
+                        UiRecipeStep(
+                            stepId = "s1",
+                            action = UiRecipeActionType.APP_LAUNCH,
+                            label = "Open Demo",
+                            targetPackage = "com.example.demo",
+                        ),
+                        UiRecipeStep(
+                            stepId = "s2",
+                            action = UiRecipeActionType.TAP,
+                            label = "Continue",
+                            targetPackage = "com.example.demo",
+                            locator = SemanticNodeLocator(
+                                packageName = "com.example.demo",
+                                text = "Continue",
+                            ),
+                        ),
+                    ),
+                    parameters = emptyList(),
+                    createdAt = "2027-01-01T00:00:00Z",
+                    updatedAt = "2027-01-01T00:00:00Z",
+                ),
+            )
+        }
+        val broker = ActionGuardBroker(
+            hasAllowRuleForCall = { _, _ -> false },
+            saveAllowRuleForCall = { _, _ -> },
+            isInteractiveUiAvailable = { false },
+            onStageAction = { proposal ->
+                stagedTools.add(proposal.toolName)
+                true
+            },
+        )
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.ACCESSIBILITY) },
+            actionGuardBroker = broker,
+            batchStepDelayMs = 0L,
+        )
+        val server = AgyntAndroidMcpServer(registry, serverVersion = "0.1.0", scope = scope)
+        val client = OkHttpClient()
+        val json = Json { ignoreUnknownKeys = true }
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+
+        server.start()
+        try {
+            fun callTool(id: Int, name: String, arguments: JsonObject): JsonObject {
+                val payload = buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("method", "tools/call")
+                    put(
+                        "params",
+                        buildJsonObject {
+                            put("name", name)
+                            put("arguments", arguments)
+                        },
+                    )
+                }.toString()
+                return client.newCall(
+                    Request.Builder()
+                        .url(server.serverUrl)
+                        .header("Authorization", "Bearer ${server.bearerToken}")
+                        .post(payload.toRequestBody(mediaType))
+                        .build(),
+                ).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    json.parseToJsonElement(resp.body.string()).jsonObject["result"]!!.jsonObject
+                }
+            }
+
+            // 1) Normal screen_execute_batch (app_launch + screen_tap)
+            val normalBatchRes = callTool(
+                1,
+                "screen_execute_batch",
+                buildJsonObject {
+                    put("name", "Open and tap")
+                    put("target_package", "com.example.demo")
+                    put(
+                        "steps",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("action", "app_launch")
+                                    put("package_name", "com.example.demo")
+                                },
+                            )
+                            add(
+                                buildJsonObject {
+                                    put("action", "tap")
+                                    put("node_id", "n1")
+                                    put("label", "Continue")
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+            assertTrue("Expected normal batch to be denied", normalBatchRes["isError"]!!.jsonPrimitive.boolean)
+
+            // 2) Sensitive screen_execute_batch (app_launch com.example.bank)
+            val sensitiveBatchRes = callTool(
+                2,
+                "screen_execute_batch",
+                buildJsonObject {
+                    put("name", "Open bank")
+                    put("target_package", "com.example.bank")
+                    put(
+                        "steps",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("action", "app_launch")
+                                    put("package_name", "com.example.bank")
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+            assertTrue("Expected sensitive batch to be denied", sensitiveBatchRes["isError"]!!.jsonPrimitive.boolean)
+
+            // 3) ui_recipe_run
+            val recipeRes = callTool(
+                3,
+                "ui_recipe_run",
+                buildJsonObject {
+                    put("recipe_id", "demo_recipe")
+                },
+            )
+            assertTrue("Expected ui_recipe_run to be denied", recipeRes["isError"]!!.jsonPrimitive.boolean)
+
+            // 4) Direct app_launch
+            val launchRes = callTool(
+                4,
+                "app_launch",
+                buildJsonObject {
+                    put("package_name", "com.example.demo")
+                },
+            )
+            assertTrue("Expected app_launch to be denied", launchRes["isError"]!!.jsonPrimitive.boolean)
+
+            assertTrue("Expected zero backend UI calls, got: ${backend.calls}", backend.calls.isEmpty())
+            assertTrue("Expected zero staged UI tools, got: $stagedTools", stagedTools.isEmpty())
+        } finally {
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun batchExecutionAndCheckpointsFailClosedOnStagedDecision() = runBlocking {
+        val backend = FakeBackend()
+        val broker = ActionGuardBroker(
+            hasAllowRule = { false },
+            saveAllowRule = {},
+            isInteractiveUiAvailable = { true },
+        )
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.ACCESSIBILITY) },
+            actionGuardBroker = broker,
+            batchStepDelayMs = 0L,
+        )
+
+        // Upfront STAGED decision on screen_execute_batch must return staged without executing any step
+        val upfrontStagedJob = async(Dispatchers.IO) {
+            registry.callTool(
+                "screen_execute_batch",
+                buildJsonObject {
+                    put("name", "Staged batch test")
+                    put("target_package", "com.example.demo")
+                    put(
+                        "steps",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("action", "app_launch")
+                                    put("package_name", "com.example.demo")
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val upfrontGuard = waitForPending(broker)
+        broker.resolve(upfrontGuard.requestId, ActionGuardDecision.STAGED)
+        val upfrontResult = upfrontStagedJob.await()
+        assertFalse(upfrontResult.isError)
+        assertTrue("Expected staged message, got: ${upfrontResult.text}", upfrontResult.text.contains("staged", ignoreCase = true))
+        assertTrue("Expected zero backend calls on staged batch, got: ${backend.calls}", backend.calls.isEmpty())
+
+        // Mid-batch sensitive checkpoint receiving STAGED must pause the batch without executing the sensitive step
+        val checkpointStagedJob = async(Dispatchers.IO) {
+            registry.callTool(
+                "screen_execute_batch",
+                buildJsonObject {
+                    put("name", "Sensitive checkpoint test")
+                    put("target_package", "com.example.bank")
+                    put(
+                        "steps",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("action", "app_launch")
+                                    put("package_name", "com.example.bank")
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val batchGuard = waitForPending(broker)
+        broker.resolve(batchGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+
+        // Wait for the sensitive app_launch checkpoint guard
+        var checkpointGuard = broker.pendingGuard.value
+        repeat(50) {
+            val current = broker.pendingGuard.value
+            if (current != null && current.requestId != batchGuard.requestId) {
+                checkpointGuard = current
+                return@repeat
+            }
+            delay(20)
+        }
+        assertNotNull("Expected sensitive checkpoint guard", checkpointGuard)
+        broker.resolve(checkpointGuard!!.requestId, ActionGuardDecision.STAGED)
+
+        val checkpointResult = checkpointStagedJob.await()
+        assertTrue("Expected paused batch error on STAGED checkpoint", checkpointResult.isError)
+        assertTrue("Expected batch paused message, got: ${checkpointResult.text}", checkpointResult.text.contains("Batch paused"))
+        assertTrue("Expected zero backend calls on staged checkpoint, got: ${backend.calls}", backend.calls.isEmpty())
     }
 }
