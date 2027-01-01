@@ -51,6 +51,7 @@ import us.snakepit.agynt.backup.BackupSecurityDiff
 import us.snakepit.agynt.backup.BackupSyncScheduler
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
+import us.snakepit.agynt.data.ActiveTurnContext
 import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ChatModeFilter
@@ -70,6 +71,9 @@ import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.RollbackItemStatus
+import us.snakepit.agynt.data.SideEffectReceipt
+import us.snakepit.agynt.data.WorkspaceCheckpoint
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
@@ -208,6 +212,11 @@ class AgyntViewModel internal constructor(
     private val reminderStore = app.reminderStore
     private val shareInboxStore = app.shareInboxStore
     private val mcpServerStore = app.mcpServerStore
+    private val turnActionLedgerStore = app.turnActionLedgerStore
+    private val _activeConversationReceipts = MutableStateFlow<List<SideEffectReceipt>>(emptyList())
+    val activeConversationReceipts: StateFlow<List<SideEffectReceipt>> = _activeConversationReceipts.asStateFlow()
+    private val _activeConversationCheckpoints = MutableStateFlow<List<WorkspaceCheckpoint>>(emptyList())
+    val activeConversationCheckpoints: StateFlow<List<WorkspaceCheckpoint>> = _activeConversationCheckpoints.asStateFlow()
     private val sshKeyVaultProvider: () -> us.snakepit.agynt.security.SshKeyVault = {
         sshKeyVaultOverride ?: app.sshKeyVault
     }
@@ -992,6 +1001,27 @@ class AgyntViewModel internal constructor(
         savedStateHandle[STATE_ACTIVE_HOST_LABEL] = hostLabel
         savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = workspacePath
         savedStateHandle[STATE_ACTIVE_ATTACH_MODE] = attachMode.storageValue
+        refreshActiveTurnLedger(conversationId)
+    }
+
+    private fun refreshActiveTurnLedger(conversationId: String? = _activeConversationId.value) {
+        if (conversationId.isNullOrBlank()) {
+            _activeConversationReceipts.value = emptyList()
+            _activeConversationCheckpoints.value = emptyList()
+            return
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val receipts = runCatching {
+                turnActionLedgerStore.listReceiptsForConversation(conversationId)
+            }.getOrDefault(emptyList())
+            val checkpoints = runCatching {
+                turnActionLedgerStore.listCheckpointsForConversation(conversationId)
+            }.getOrDefault(emptyList())
+            if (_activeConversationId.value == conversationId) {
+                _activeConversationReceipts.value = receipts
+                _activeConversationCheckpoints.value = checkpoints
+            }
+        }
     }
 
     private fun setActiveDraftState(text: String) {
@@ -1033,6 +1063,11 @@ class AgyntViewModel internal constructor(
         }
         app.onBackupSyncFinished = {
             viewModelScope.launch(ioDispatcher) { backupCoordinator.refreshBackupState() }
+        }
+        app.onSideEffectRecorded = { convId ->
+            if (convId == _activeConversationId.value) {
+                refreshActiveTurnLedger(convId)
+            }
         }
         app.onStopActiveSession = {
             cancelTurn()
@@ -3161,12 +3196,25 @@ class AgyntViewModel internal constructor(
                         }
                     }
                 }
-                ctrl.sendPrompt(
-                    text = displayPrompt,
-                    wirePromptText = wirePrompt,
-                    attachments = attachments,
-                    onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments, selectedSkills) },
-                )
+                var turnMessageId: String? = null
+                try {
+                    ctrl.sendPrompt(
+                        text = displayPrompt,
+                        wirePromptText = wirePrompt,
+                        attachments = attachments,
+                        onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments, selectedSkills) },
+                        onUserMessageCreated = { userItemId ->
+                            turnMessageId = userItemId
+                            app.activeTurnContext = ActiveTurnContext(activeId, userItemId)
+                        },
+                    )
+                } finally {
+                    val createdId = turnMessageId
+                    if (createdId != null && app.activeTurnContext?.turnMessageId == createdId) {
+                        app.activeTurnContext = null
+                    }
+                    refreshActiveTurnLedger(activeId)
+                }
                 if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == activeId) {
                     distillActiveSessionToDailyLog(silent = true)
                 }
@@ -3247,22 +3295,29 @@ class AgyntViewModel internal constructor(
         noticeChannel.emit(NoticeScope.CHAT, "Message deleted.", NoticeSeverity.SUCCESS)
     }
 
-    fun editAndResendMessage(messageId: String, newText: String) {
+    fun editAndResendMessage(
+        messageId: String,
+        newText: String,
+        revertSideEffects: Boolean = true,
+    ) {
         if (isTurnBusy()) return
         val plan = MessageActionsHelper.computeEditRewind(_sessionState.value.items, messageId, newText)
             ?: return
         if (plan.promptToSend.isBlank()) return
-        executeRewindAndSend(plan)
+        executeRewindAndSend(plan, revertSideEffects = revertSideEffects)
     }
 
-    fun regenerateAssistantMessage(messageId: String) {
+    fun regenerateAssistantMessage(
+        messageId: String,
+        revertSideEffects: Boolean = true,
+    ) {
         if (isTurnBusy()) return
         val plan = MessageActionsHelper.computeRegenerateRewind(_sessionState.value.items, messageId)
             ?: run {
                 noticeChannel.emit(NoticeScope.CHAT, "No preceding prompt found to regenerate.", NoticeSeverity.WARNING)
                 return
             }
-        executeRewindAndSend(plan)
+        executeRewindAndSend(plan, revertSideEffects = revertSideEffects)
     }
 
     fun switchAssistantVersion(messageId: String, targetVersionIndex: Int) {
@@ -3339,7 +3394,26 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun executeRewindAndSend(plan: RewindPlan) {
+    fun undoToolReceipt(receiptId: String) {
+        val activeId = _activeConversationId.value
+        viewModelScope.launch {
+            val outcome = withContext(ioDispatcher) {
+                app.turnRollbackExecutor.undoReceipt(receiptId)
+            }
+            refreshActiveTurnLedger(activeId)
+            val severity = when (outcome.status) {
+                RollbackItemStatus.REVERTED -> NoticeSeverity.SUCCESS
+                RollbackItemStatus.SKIPPED -> NoticeSeverity.WARNING
+                RollbackItemStatus.FAILED -> NoticeSeverity.ERROR
+            }
+            noticeChannel.emit(NoticeScope.CHAT, outcome.detail, severity)
+        }
+    }
+
+    private fun executeRewindAndSend(
+        plan: RewindPlan,
+        revertSideEffects: Boolean = true,
+    ) {
         val activeId = _activeConversationId.value ?: return
         voiceEngine.stopStandaloneSpeech()
         persistenceScheduler.cancel(activeId)
@@ -3475,6 +3549,22 @@ class AgyntViewModel internal constructor(
         }
 
         viewModelScope.launch {
+            if (revertSideEffects && plan.discardedTurnMessageIds.isNotEmpty()) {
+                val report = withContext(ioDispatcher) {
+                    app.turnRollbackExecutor.rollbackTurns(
+                        conversationId = activeId,
+                        discardedTurnMessageIds = plan.discardedTurnMessageIds,
+                    )
+                }
+                report.formatUserNotice()?.let { notice ->
+                    noticeChannel.emit(
+                        NoticeScope.CHAT,
+                        notice,
+                        if (report.hasIssues) NoticeSeverity.WARNING else NoticeSeverity.SUCCESS,
+                    )
+                }
+                refreshActiveTurnLedger(activeId)
+            }
             localController.replaceTimelineItems(plan.retainedItems)
             val versionMeta = prepareRewindStorage()
             try {
@@ -3497,12 +3587,25 @@ class AgyntViewModel internal constructor(
                         )
                     }
                 }
-                ctrl.sendPrompt(
-                    text = plan.promptToSend,
-                    wirePromptText = wirePrompt,
-                    attachments = plan.attachments,
-                    assistantVersionMeta = versionMeta,
-                )
+                var turnMessageId: String? = null
+                try {
+                    ctrl.sendPrompt(
+                        text = plan.promptToSend,
+                        wirePromptText = wirePrompt,
+                        attachments = plan.attachments,
+                        assistantVersionMeta = versionMeta,
+                        onUserMessageCreated = { userItemId ->
+                            turnMessageId = userItemId
+                            app.activeTurnContext = ActiveTurnContext(activeId, userItemId)
+                        },
+                    )
+                } finally {
+                    val createdId = turnMessageId
+                    if (createdId != null && app.activeTurnContext?.turnMessageId == createdId) {
+                        app.activeTurnContext = null
+                    }
+                    refreshActiveTurnLedger(activeId)
+                }
             } catch (t: Throwable) {
                 noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Failed to re-seed local agy session.", NoticeSeverity.ERROR)
             }

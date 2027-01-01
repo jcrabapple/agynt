@@ -413,6 +413,7 @@ class AcpSessionController(
         },
         appendUserMessage: Boolean = true,
         onDispatched: (() -> Unit)? = null,
+        onUserMessageCreated: ((String) -> Unit)? = null,
     ) {
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
@@ -431,6 +432,7 @@ class AcpSessionController(
             val userItemId = if (appendUserMessage) {
                 nextItemId("u").also { id ->
                     appendItem(TimelineItem.UserMessage(id, trimmed, attachments))
+                    onUserMessageCreated?.invoke(id)
                 }
             } else {
                 null

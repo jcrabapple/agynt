@@ -723,6 +723,72 @@ class AgyntDbHelper(
                 ON message_response_versions(conversation_id, turn_group_id, version_index ASC)
             """.trimIndent(),
         )
+        // PR #58: turn-scoped side-effect ledger & workspace checkpoints
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS side_effect_ledger (
+                receipt_id           TEXT PRIMARY KEY,
+                conversation_id      TEXT NOT NULL,
+                turn_message_id      TEXT NOT NULL,
+                tool_call_id         TEXT,
+                tool_name            TEXT NOT NULL,
+                action_kind          TEXT NOT NULL,
+                reversible           INTEGER NOT NULL DEFAULT 1,
+                status               TEXT NOT NULL DEFAULT 'pending',
+                title                TEXT NOT NULL,
+                summary              TEXT NOT NULL DEFAULT '',
+                inverse_payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at_ms        INTEGER NOT NULL,
+                reverted_at_ms       INTEGER,
+                status_detail        TEXT
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_side_effect_ledger_conv_turn
+                ON side_effect_ledger(conversation_id, turn_message_id, created_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_side_effect_ledger_conv_created
+                ON side_effect_ledger(conversation_id, created_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS workspace_checkpoints (
+                checkpoint_id        TEXT PRIMARY KEY,
+                conversation_id      TEXT NOT NULL,
+                turn_message_id      TEXT NOT NULL,
+                relative_path        TEXT NOT NULL,
+                existed_before       INTEGER NOT NULL,
+                snapshot_file_path   TEXT,
+                snapshot_bytes       INTEGER NOT NULL DEFAULT 0,
+                pre_sha256           TEXT,
+                post_sha256          TEXT,
+                post_modified_ms     INTEGER,
+                status               TEXT NOT NULL DEFAULT 'pending',
+                created_at_ms        INTEGER NOT NULL,
+                reverted_at_ms       INTEGER,
+                status_detail        TEXT,
+                UNIQUE(conversation_id, turn_message_id, relative_path)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_workspace_checkpoints_conv_turn
+                ON workspace_checkpoints(conversation_id, turn_message_id, created_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_workspace_checkpoints_created
+                ON workspace_checkpoints(created_at_ms ASC)
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

@@ -576,6 +576,8 @@ private fun ChatConsoleRoute(
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
+    val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
+    val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -668,6 +670,9 @@ private fun ChatConsoleRoute(
         onEditAndResend = vm::editAndResendMessage,
         onRegenerateMessage = vm::regenerateAssistantMessage,
         onSwitchAssistantVersion = vm::switchAssistantVersion,
+        conversationReceipts = activeConversationReceipts,
+        conversationCheckpoints = activeConversationCheckpoints,
+        onUndoToolReceipt = vm::undoToolReceipt,
         onForkAtMessage = vm::forkConversationAtMessage,
         onDeleteMessage = vm::deleteMessage,
         onSaveToMemory = vm::saveMessageToMemory,

@@ -1,7 +1,17 @@
 package us.snakepit.agynt.ui
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.data.ReversibleChangeItem
+import us.snakepit.agynt.data.SideEffectActionKind
+import us.snakepit.agynt.data.SideEffectReceipt
+import us.snakepit.agynt.data.SideEffectStatus
+import us.snakepit.agynt.data.WorkspaceCheckpoint
+import java.util.Locale
 
 data class RewindPlan(
     val retainedItems: List<TimelineItem>,
@@ -10,9 +20,18 @@ data class RewindPlan(
     val attachments: List<ComposerAttachment> = emptyList(),
     val archivedAssistantMessage: TimelineItem.AssistantMessage? = null,
     val versionGroupId: String? = null,
+    val discardedTurnMessageIds: List<String> = emptyList(),
+    val reversibleChanges: List<ReversibleChangeItem> = emptyList(),
+    val irreversibleChanges: List<ReversibleChangeItem> = emptyList(),
 ) {
     val truncatesLaterTurns: Boolean
         get() = truncatedMessageCount > 0
+
+    val hasReversibleChanges: Boolean
+        get() = reversibleChanges.isNotEmpty()
+
+    val requiresConfirmation: Boolean
+        get() = truncatesLaterTurns || hasReversibleChanges
 }
 
 /**
@@ -83,6 +102,9 @@ object MessageActionsHelper {
         if (idx < 0) return null
         val targetMsg = items[idx] as TimelineItem.UserMessage
         val retained = items.subList(0, idx).toList()
+        val discardedTurnIds = items.subList(idx, items.size)
+            .filterIsInstance<TimelineItem.UserMessage>()
+            .map { it.id }
         val trailingTurns = items.subList(idx + 1, items.size).count {
             it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
         }
@@ -91,6 +113,7 @@ object MessageActionsHelper {
             promptToSend = editedText.trim(),
             truncatedMessageCount = trailingTurns,
             attachments = targetMsg.attachments,
+            discardedTurnMessageIds = discardedTurnIds,
         )
     }
 
@@ -116,6 +139,9 @@ object MessageActionsHelper {
         val userMsg = items[userIdx] as TimelineItem.UserMessage
 
         val retained = items.subList(0, userIdx).toList()
+        val discardedTurnIds = items.subList(userIdx, items.size)
+            .filterIsInstance<TimelineItem.UserMessage>()
+            .map { it.id }
         val trailingTurns = items.subList(assistantIdx + 1, items.size).count {
             it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
         }
@@ -128,8 +154,166 @@ object MessageActionsHelper {
             attachments = userMsg.attachments,
             archivedAssistantMessage = targetAssistant,
             versionGroupId = groupId,
+            discardedTurnMessageIds = discardedTurnIds,
         )
     }
+
+    private val ledgerJson = Json { ignoreUnknownKeys = true }
+
+    /**
+     * Populates [RewindPlan.reversibleChanges] and [RewindPlan.irreversibleChanges] from
+     * ledger receipts and workspace checkpoints belonging to [RewindPlan.discardedTurnMessageIds].
+     * Deduplicates `notes_append` receipts against matching pending workspace checkpoints so each
+     * file mutation appears once.
+     */
+    fun populateRewindChanges(
+        plan: RewindPlan,
+        receipts: List<SideEffectReceipt>,
+        checkpoints: List<WorkspaceCheckpoint>,
+    ): RewindPlan {
+        if (plan.discardedTurnMessageIds.isEmpty()) return plan
+        val turnSet = plan.discardedTurnMessageIds.toSet()
+
+        val pendingCheckpoints = checkpoints.filter {
+            it.turnMessageId in turnSet && it.status == SideEffectStatus.PENDING
+        }
+        val checkpointKeySet = pendingCheckpoints.map { it.turnMessageId to it.relativePath }.toSet()
+
+        val reversible = mutableListOf<ReversibleChangeItem>()
+        val irreversible = mutableListOf<ReversibleChangeItem>()
+
+        for (cp in pendingCheckpoints) {
+            reversible.add(
+                ReversibleChangeItem(
+                    id = cp.checkpointId,
+                    categoryLabel = "Workspace file",
+                    title = cp.relativePath,
+                    actionLabel = if (cp.existedBefore) "Restore prior version" else "Delete created file",
+                    isMonospaceTitle = true,
+                    createdAtMs = cp.createdAtMs,
+                    reversible = true,
+                    checkpointId = cp.checkpointId,
+                ),
+            )
+        }
+
+        for (receipt in receipts) {
+            if (receipt.turnMessageId !in turnSet) continue
+            if (!receipt.reversible || receipt.status == SideEffectStatus.IRREVERSIBLE) {
+                irreversible.add(
+                    ReversibleChangeItem(
+                        id = receipt.receiptId,
+                        categoryLabel = "Device action",
+                        title = receipt.title,
+                        actionLabel = "Cannot be undone",
+                        isMonospaceTitle = false,
+                        createdAtMs = receipt.createdAtMs,
+                        reversible = false,
+                        receiptId = receipt.receiptId,
+                    ),
+                )
+                continue
+            }
+            if (receipt.status != SideEffectStatus.PENDING) continue
+            if (receipt.actionKind == SideEffectActionKind.NOTES_APPEND) {
+                val relPath = runCatching {
+                    ledgerJson.parseToJsonElement(receipt.inversePayloadJson)
+                        .jsonObject["relativePath"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                if (relPath != null && (receipt.turnMessageId to relPath) in checkpointKeySet) {
+                    continue
+                }
+            }
+            val (category, isMono) = when (receipt.actionKind) {
+                SideEffectActionKind.CALENDAR_CREATE_EVENT -> "Calendar event" to false
+                SideEffectActionKind.REMINDER_CREATE -> "Reminder" to false
+                SideEffectActionKind.CLIPBOARD_WRITE -> "Clipboard" to false
+                SideEffectActionKind.NOTES_APPEND -> "Workspace file" to true
+                else -> "Action" to false
+            }
+            reversible.add(
+                ReversibleChangeItem(
+                    id = receipt.receiptId,
+                    categoryLabel = category,
+                    title = receipt.title,
+                    actionLabel = receipt.summary.ifBlank { "Undo" },
+                    isMonospaceTitle = isMono,
+                    createdAtMs = receipt.createdAtMs,
+                    reversible = true,
+                    receiptId = receipt.receiptId,
+                ),
+            )
+        }
+
+        reversible.sortByDescending { it.createdAtMs }
+        irreversible.sortByDescending { it.createdAtMs }
+        return plan.copy(
+            reversibleChanges = reversible,
+            irreversibleChanges = irreversible,
+        )
+    }
+
+    /**
+     * Matches a completed [TimelineItem.ToolCallBlock] to its [SideEffectReceipt], first by
+     * exact [TimelineItem.ToolCallBlock.toolCallId], then by turn message ID + normalized tool name
+     * and occurrence order within that turn.
+     */
+    fun matchReceiptForToolBlock(
+        items: List<TimelineItem>,
+        toolBlock: TimelineItem.ToolCallBlock,
+        receipts: List<SideEffectReceipt>,
+    ): SideEffectReceipt? {
+        if (receipts.isEmpty()) return null
+        receipts.firstOrNull { !it.toolCallId.isNullOrBlank() && it.toolCallId == toolBlock.toolCallId }
+            ?.let { return it }
+
+        val blockIndex = items.indexOfFirst { it.id == toolBlock.id }
+        if (blockIndex < 0) return null
+        val turnUserId = (blockIndex - 1 downTo 0)
+            .firstOrNull { items[it] is TimelineItem.UserMessage }
+            ?.let { items[it].id }
+            ?: return null
+
+        val matchedToolName = inferKnownToolName(toolBlock) ?: return null
+        val turnReceipts = receipts
+            .filter { it.turnMessageId == turnUserId && it.toolName == matchedToolName }
+            .sortedBy { it.createdAtMs }
+        if (turnReceipts.isEmpty()) return null
+
+        val turnStartIdx = items.indexOfFirst { it.id == turnUserId }
+        val sameToolBlocksBefore = items.subList(turnStartIdx + 1, blockIndex + 1)
+            .filterIsInstance<TimelineItem.ToolCallBlock>()
+            .filter { inferKnownToolName(it) == matchedToolName }
+        val occurrenceIdx = sameToolBlocksBefore.indexOfFirst { it.id == toolBlock.id }
+        return turnReceipts.getOrNull(occurrenceIdx) ?: turnReceipts.lastOrNull()
+    }
+
+    internal fun inferKnownToolName(toolBlock: TimelineItem.ToolCallBlock): String? {
+        val hay = "${toolBlock.title} ${toolBlock.kind} ${toolBlock.detail}".lowercase(Locale.US)
+        return KNOWN_LEDGER_TOOLS.firstOrNull { toolName -> hay.contains(toolName) }
+            ?: when {
+                hay.contains("calendar") && (hay.contains("create") || hay.contains("event")) -> "calendar_create_event"
+                hay.contains("reminder") && hay.contains("create") -> "reminders_create"
+                hay.contains("clipboard") && hay.contains("write") -> "clipboard_write"
+                hay.contains("notes") && hay.contains("append") -> "notes_append"
+                else -> null
+            }
+    }
+
+    private val KNOWN_LEDGER_TOOLS = listOf(
+        "reminders_create",
+        "calendar_create_event",
+        "clipboard_write",
+        "notes_append",
+        "intent_open_url",
+        "intent_compose_email",
+        "intent_compose_sms",
+        "notification_post",
+        "screen_tap",
+        "screen_type",
+        "screen_scroll",
+        "app_launch",
+    )
 
     /**
      * Projects a switched sibling response version onto [items] in place of [targetMessageId].
