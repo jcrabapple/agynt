@@ -7,12 +7,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -22,10 +25,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
@@ -36,16 +42,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import us.snakepit.agynt.R
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonElement
@@ -244,9 +257,14 @@ fun ExportChatRoute(
 
 internal val TABLET_RAIL_MIN_WIDTH_DP = 600.dp
 internal val TABLET_CONTENT_MAX_WIDTH_DP = 840.dp
+internal val TABLET_LIST_PANE_MIN_WIDTH_DP = 300.dp
+internal val TABLET_LIST_PANE_MAX_WIDTH_DP = 360.dp
 
 internal fun shouldUseNavigationRail(maxWidthDp: Float): Boolean =
     maxWidthDp >= TABLET_RAIL_MIN_WIDTH_DP.value
+
+internal fun computeTabletListPaneWidth(availableWidthDp: Float): Dp =
+    (availableWidthDp * 0.38f).dp.coerceIn(TABLET_LIST_PANE_MIN_WIDTH_DP, TABLET_LIST_PANE_MAX_WIDTH_DP)
 
 @Composable
 fun AgyntShellRoute(
@@ -262,82 +280,229 @@ fun AgyntShellRoute(
 ) {
     val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
-    val resolvedConversationId = activeConversationId
-
-    BackHandler(enabled = resolvedConversationId != null) {
-        vm.backToHub()
-    }
-
-    if (resolvedConversationId != null) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.chassisVoid),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            val contentModifier = if (shouldUseNavigationRail(maxWidth.value)) {
-                Modifier.fillMaxHeight().widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP)
-            } else {
-                Modifier.fillMaxSize()
-            }
-            Box(modifier = contentModifier) {
-                ChatConsoleRoute(
-                    bootstrapState = bootstrapState,
-                    activeConversationId = resolvedConversationId,
-                    vm = vm,
-                    onStartVoiceMode = onStartVoiceMode,
-                    onStartDictation = onStartDictation,
-                    onVoiceRecoveryAction = onVoiceRecoveryAction,
-                )
-            }
-        }
-        return
-    }
-
-    AgyntTabsRoute(
-        bootstrapState = bootstrapState,
-        vm = vm,
-        onStartVoiceMode = onStartVoiceMode,
-        onVoiceRecoveryAction = onVoiceRecoveryAction,
-        onPlayBriefings = onPlayBriefings,
-        onPlayBriefingItem = onPlayBriefingItem,
-    )
-}
-
-@Composable
-private fun AgyntTabsRoute(
-    bootstrapState: BootstrapState.Ready,
-    vm: AgyntViewModel,
-    onStartVoiceMode: () -> Unit,
-    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
-    onPlayBriefings: () -> Unit,
-    onPlayBriefingItem: (InboxItemRecord) -> Unit,
-) {
     val currentTab by vm.currentTab.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
+    val resolvedConversationId = activeConversationId
+    val tabStateHolder = rememberSaveableStateHolder()
 
-    BackHandler(enabled = currentTab != AgyntTab.CHAT) {
-        vm.selectTab(AgyntTab.CHAT)
-    }
-
-    AgyntAdaptiveTabsScaffold(
-        currentTab = currentTab,
-        unreadInboxCount = unreadInboxCount,
-        onSelectTab = vm::selectTab,
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid),
     ) {
-        when (currentTab) {
-            AgyntTab.CHAT -> ChatsHubRoute(
+        val useRail = shouldUseNavigationRail(maxWidth.value)
+
+        if (!useRail) {
+            // Phone (< 600.dp): preserve full-screen chat push and 3-tab floating pill bottom bar
+            BackHandler(enabled = currentTab == AgyntTab.CHAT && resolvedConversationId != null) {
+                vm.backToHub()
+            }
+            BackHandler(enabled = currentTab != AgyntTab.CHAT) {
+                vm.selectTab(AgyntTab.CHAT)
+            }
+
+            if (currentTab == AgyntTab.CHAT && resolvedConversationId != null) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    ChatConsoleRoute(
+                        bootstrapState = bootstrapState,
+                        activeConversationId = resolvedConversationId,
+                        vm = vm,
+                        showBackButton = true,
+                        onStartVoiceMode = onStartVoiceMode,
+                        onStartDictation = onStartDictation,
+                        onVoiceRecoveryAction = onVoiceRecoveryAction,
+                    )
+                }
+            } else {
+                AgyntAdaptiveTabsScaffold(
+                    currentTab = currentTab,
+                    unreadInboxCount = unreadInboxCount,
+                    onSelectTab = vm::selectTab,
+                ) {
+                    when (currentTab) {
+                        AgyntTab.CHAT -> ChatsHubRoute(
+                            vm = vm,
+                            onStartVoiceMode = onStartVoiceMode,
+                            onVoiceRecoveryAction = onVoiceRecoveryAction,
+                        )
+                        AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
+                        AgyntTab.MIND -> MindRoute(
+                            bootstrapState = bootstrapState,
+                            vm = vm,
+                            onPlayBriefings = onPlayBriefings,
+                            onPlayBriefingItem = onPlayBriefingItem,
+                        )
+                    }
+                }
+            }
+        } else {
+            // Tablet / Foldable (>= 600.dp): keep NavigationRail persistent across tabs and active chats
+            BackHandler(enabled = currentTab == AgyntTab.CHAT && resolvedConversationId != null) {
+                vm.backToHub()
+            }
+            BackHandler(enabled = currentTab != AgyntTab.CHAT) {
+                vm.selectTab(AgyntTab.CHAT)
+            }
+
+            AgyntAdaptiveTabsScaffold(
+                currentTab = currentTab,
+                unreadInboxCount = unreadInboxCount,
+                onSelectTab = vm::selectTab,
+                constrainContentWidth = currentTab != AgyntTab.CHAT,
+            ) {
+                tabStateHolder.SaveableStateProvider(currentTab) {
+                    when (currentTab) {
+                        AgyntTab.CHAT -> TabletChatTwoPaneContent(
+                            bootstrapState = bootstrapState,
+                            activeConversationId = resolvedConversationId,
+                            listPaneWidth = computeTabletListPaneWidth(maxWidth.value - TABLET_RAIL_WIDTH_ESTIMATE_DP),
+                            vm = vm,
+                            onStartVoiceMode = onStartVoiceMode,
+                            onStartDictation = onStartDictation,
+                            onVoiceRecoveryAction = onVoiceRecoveryAction,
+                        )
+                        AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
+                        AgyntTab.MIND -> MindRoute(
+                            bootstrapState = bootstrapState,
+                            vm = vm,
+                            onPlayBriefings = onPlayBriefings,
+                            onPlayBriefingItem = onPlayBriefingItem,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val TABLET_RAIL_WIDTH_ESTIMATE_DP = 81f
+
+@Composable
+private fun TabletChatTwoPaneContent(
+    bootstrapState: BootstrapState.Ready,
+    activeConversationId: String?,
+    listPaneWidth: Dp,
+    vm: AgyntViewModel,
+    onStartVoiceMode: () -> Unit,
+    onStartDictation: () -> Unit,
+    onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val onNewChat = remember(vm) { { vm.startNewConversation() } }
+    val onStartWithPrompt: (String) -> Unit = remember(vm) { { prompt -> vm.startNewConversation(prompt) } }
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("tablet_chat_two_pane"),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(listPaneWidth)
+                .fillMaxHeight()
+                .testTag("tablet_chat_list_pane"),
+        ) {
+            ChatsHubRoute(
                 vm = vm,
+                selectedConversationId = activeConversationId,
+                isTwoPane = true,
                 onStartVoiceMode = onStartVoiceMode,
                 onVoiceRecoveryAction = onVoiceRecoveryAction,
             )
-            AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
-            AgyntTab.MIND -> MindRoute(
-                bootstrapState = bootstrapState,
-                vm = vm,
-                onPlayBriefings = onPlayBriefings,
-                onPlayBriefingItem = onPlayBriefingItem,
+        }
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(colors.hairline),
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .testTag("tablet_chat_detail_pane"),
+        ) {
+            if (activeConversationId != null) {
+                key(activeConversationId) {
+                    ChatConsoleRoute(
+                        bootstrapState = bootstrapState,
+                        activeConversationId = activeConversationId,
+                        vm = vm,
+                        showBackButton = false,
+                        onStartVoiceMode = onStartVoiceMode,
+                        onStartDictation = onStartDictation,
+                        onVoiceRecoveryAction = onVoiceRecoveryAction,
+                    )
+                }
+            } else {
+                TabletChatEmptyDetailPane(
+                    onStartWithPrompt = onStartWithPrompt,
+                    onNewChat = onNewChat,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabletChatEmptyDetailPane(
+    onStartWithPrompt: (String) -> Unit,
+    onNewChat: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.chassisVoid)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 32.dp, vertical = 24.dp)
+            .testTag("tablet_chat_empty_detail"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 520.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = stringResource(R.string.chat_welcome_title),
+                style = MaterialTheme.typography.displaySmall,
+                color = colors.inkPrimary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() },
             )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = stringResource(R.string.chat_welcome_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.inkMuted,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(24.dp))
+            StarterPromptChips(onSelectPrompt = onStartWithPrompt)
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = onNewChat,
+                shape = AgyntShapes.pill,
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalSky,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "New Chat",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }
@@ -348,6 +513,7 @@ internal fun AgyntAdaptiveTabsScaffold(
     unreadInboxCount: Int,
     onSelectTab: (AgyntTab) -> Unit,
     modifier: Modifier = Modifier,
+    constrainContentWidth: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val colors = AgyntTheme.colors
@@ -401,9 +567,13 @@ internal fun AgyntAdaptiveTabsScaffold(
                     contentAlignment = Alignment.TopCenter,
                 ) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP),
+                        modifier = if (constrainContentWidth) {
+                            Modifier
+                                .fillMaxHeight()
+                                .widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP)
+                        } else {
+                            Modifier.fillMaxSize()
+                        },
                     ) {
                         content()
                     }
@@ -528,6 +698,7 @@ private fun ChatConsoleRoute(
     bootstrapState: BootstrapState.Ready,
     activeConversationId: String,
     vm: AgyntViewModel,
+    showBackButton: Boolean = true,
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
@@ -586,13 +757,11 @@ private fun ChatConsoleRoute(
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
         {
-            vm.backToHub()
             vm.selectTab(AgyntTab.MIND)
         }
     }
     val onOpenProjects = remember(vm) {
         {
-            vm.backToHub()
             vm.selectTab(AgyntTab.PROJECTS)
         }
     }
@@ -675,6 +844,7 @@ private fun ChatConsoleRoute(
         pendingInitialFindQuery = pendingInitialFindQuery,
         onConsumePendingScrollTarget = vm::consumePendingScrollTarget,
         onExportChat = onExportChat,
+        showBackButton = showBackButton,
         onBack = vm::backToHub,
         onGetCurrentDraft = remember(vm) { { vm.activeDraft.value } },
         onDraftChange = vm::onDraftChange,
@@ -860,6 +1030,8 @@ internal var onChatsHubRouteComposedForTest: (() -> Unit)? = null
 @Composable
 internal fun ChatsHubRoute(
     vm: AgyntViewModel,
+    selectedConversationId: String? = null,
+    isTwoPane: Boolean = false,
     onStartVoiceMode: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
 ) {
@@ -898,6 +1070,8 @@ internal fun ChatsHubRoute(
         conversations = conversations,
         projectConversations = projectConversations,
         personas = personas,
+        selectedConversationId = selectedConversationId,
+        isTwoPane = isTwoPane,
         modeFilter = chatModeFilter,
         searchQuery = chatSearchQuery,
         searchResults = chatSearchResults,
@@ -949,10 +1123,34 @@ private fun ProjectsRoute(
     val hostLatenciesMs by vm.hostLatenciesMs.collectAsState()
 
     val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode) -> Unit = remember(vm) {
-        { h, p, m -> vm.startHostChat(h, p, m) }
+        { h, p, m ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.startHostChat(h, p, m)
+        }
     }
     val onStartCloudChat: (String?) -> Unit = remember(vm) {
-        { project -> vm.startCloudProjectChat(project) }
+        { project ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.startCloudProjectChat(project)
+        }
+    }
+    val onOpenPinnedProject: (PinnedProjectRecord) -> Unit = remember(vm) {
+        { project ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.openPinnedProject(project)
+        }
+    }
+    val onOpenConversation: (String) -> Unit = remember(vm) {
+        { id ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.openConversation(id)
+        }
+    }
+    val onPinAndOpenFolder: (RemoteHostRecord, String, String) -> Unit = remember(vm) {
+        { host, label, path ->
+            vm.selectTab(AgyntTab.CHAT)
+            vm.pinAndOpenFolder(host, label, path)
+        }
     }
 
     ProjectsScreen(
@@ -982,13 +1180,13 @@ private fun ProjectsRoute(
         onStartHostChat = onStartHostChat,
         onStartCloudChat = onStartCloudChat,
         onPinCloudProject = vm::pinCloudProject,
-        onOpenPinnedProject = vm::openPinnedProject,
+        onOpenPinnedProject = onOpenPinnedProject,
         onDeletePinnedProject = vm::deletePinnedProject,
-        onOpenConversation = remember(vm) { { id: String -> vm.openConversation(id) } },
+        onOpenConversation = onOpenConversation,
         onOpenFolderBrowser = vm::openFolderBrowser,
         onNavigateFolder = vm::navigateFolder,
         onCloseFolderBrowser = vm::closeFolderBrowser,
-        onPinAndOpenFolder = vm::pinAndOpenFolder,
+        onPinAndOpenFolder = onPinAndOpenFolder,
         onClearStatusMessage = vm::clearProjectsNotice,
         cloudShareMemoryByDefault = cloudShareMemoryByDefault,
         onSetHostShareMemoryDefault = vm::setHostShareMemoryDefault,

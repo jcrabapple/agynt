@@ -2880,11 +2880,9 @@ class AgyntViewModel internal constructor(
                 noticeChannel.emit(NoticeScope.CHAT, "Switched to Background (agy server) mode.", NoticeSeverity.SUCCESS)
             }
             ChatRecoveryAction.OPEN_PROJECTS -> {
-                backToHub()
                 selectTab(AgyntTab.PROJECTS)
             }
             ChatRecoveryAction.OPEN_MIND -> {
-                backToHub()
                 selectTab(AgyntTab.MIND)
             }
             ChatRecoveryAction.DISMISS -> _chatRecoveryState.value = null

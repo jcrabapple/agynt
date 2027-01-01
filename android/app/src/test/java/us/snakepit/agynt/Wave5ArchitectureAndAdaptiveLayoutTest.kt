@@ -87,6 +87,7 @@ import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.AgyntAdaptiveTabsScaffold
+import us.snakepit.agynt.ui.AgyntShellRoute
 import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.ChatConsoleScreenContent
@@ -99,6 +100,9 @@ import us.snakepit.agynt.ui.ProjectsScreen
 import us.snakepit.agynt.ui.RoutineDraft
 import us.snakepit.agynt.ui.SwitchWorkspaceSheet
 import us.snakepit.agynt.ui.TABLET_CONTENT_MAX_WIDTH_DP
+import us.snakepit.agynt.ui.TABLET_LIST_PANE_MAX_WIDTH_DP
+import us.snakepit.agynt.ui.TABLET_LIST_PANE_MIN_WIDTH_DP
+import us.snakepit.agynt.ui.computeTabletListPaneWidth
 import us.snakepit.agynt.ui.controllers.DetachedSshTurnCoordinator
 import us.snakepit.agynt.ui.controllers.HostProjectsCoordinator
 import us.snakepit.agynt.ui.controllers.McpAndDiagnosticsCoordinator
@@ -756,6 +760,270 @@ class Wave5ArchitectureAndAdaptiveLayoutTest {
         clickNodeWithTextOrDesc(activity840, "Mind, 3 unread alerts")
         assertEquals(AgyntTab.MIND, selected840)
         assertTrue(TABLET_CONTENT_MAX_WIDTH_DP == 840.dp)
+    }
+
+    private fun seedTwoConversations(prefix: String): Pair<String, String> {
+        val conv1 = "${prefix}_conv_1"
+        val conv2 = "${prefix}_conv_2"
+        app.conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = conv1,
+                mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                workspacePath = "/workspace",
+                title = "Weekly planning & notes",
+                preview = "Agenda for Tuesday",
+                isPinned = true,
+                updatedAt = "2026-12-30T10:00:00Z",
+                createdAt = "2026-12-30T09:00:00Z",
+            ),
+        )
+        app.conversationStore.replaceMessages(
+            conv1,
+            listOf(
+                TimelineItem.UserMessage("u1_$prefix", "Summarize my Tuesday schedule"),
+                TimelineItem.AssistantMessage("a1_$prefix", "Tuesday is light in the morning."),
+            ),
+        )
+        app.conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = conv2,
+                mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                workspacePath = "/workspace",
+                title = "Refactor adaptive tablet shell",
+                preview = "Keep navigation rail persistent",
+                updatedAt = "2026-12-30T09:30:00Z",
+                createdAt = "2026-12-30T08:30:00Z",
+            ),
+        )
+        app.conversationStore.replaceMessages(
+            conv2,
+            listOf(
+                TimelineItem.UserMessage("u2_$prefix", "Review two-pane layout"),
+                TimelineItem.AssistantMessage("a2_$prefix", "Rail stays visible at 600dp and 840dp."),
+            ),
+        )
+        return conv1 to conv2
+    }
+
+    private fun collectTestTags(activity: ComponentActivity): Set<String> =
+        collectAllWindowSemanticsNodes(activity)
+            .mapNotNull {
+                if (it.config.contains(SemanticsProperties.TestTag)) it.config[SemanticsProperties.TestTag] else null
+            }
+            .toSet()
+
+    private fun pumpComposeUntil(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+            if (predicate()) return
+            Thread.sleep(10)
+        }
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34], qualifiers = "w360dp-h800dp")
+    fun shellRouteAt360dpPreservesPhoneBottomBarAndFullScreenChat() {
+        val (conv1, _) = seedTwoConversations("phone360")
+        val (vm, store) = newViewModel()
+        try {
+            waitUntil { vm.conversations.value.any { it.conversationId == conv1 } }
+            val ready = BootstrapState.Ready("1.7.0", bootstrapElapsedMs = 1L)
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    AgyntShellRoute(
+                        bootstrapState = ready,
+                        vm = vm,
+                        onStartVoiceMode = {},
+                        onVoiceRecoveryAction = {},
+                    )
+                }
+            }
+            pumpComposeFrames()
+
+            val hubTags = collectTestTags(activity)
+            assertTrue("360dp hub must render phone_bottom_nav_bar", "phone_bottom_nav_bar" in hubTags)
+            assertFalse("360dp hub must NOT render tablet_navigation_rail", "tablet_navigation_rail" in hubTags)
+            assertFalse("360dp hub must NOT render tablet_chat_two_pane", "tablet_chat_two_pane" in hubTags)
+
+            vm.openConversation(conv1)
+            waitUntil { vm.activeConversationId.value == conv1 }
+            pumpComposeUntil { "phone_bottom_nav_bar" !in collectTestTags(activity) }
+
+            val chatTags = collectTestTags(activity)
+            assertFalse("360dp active chat must NOT render tablet_navigation_rail", "tablet_navigation_rail" in chatTags)
+            assertFalse("360dp active chat must NOT render phone_bottom_nav_bar", "phone_bottom_nav_bar" in chatTags)
+            assertFalse("360dp active chat must NOT render tablet_chat_two_pane", "tablet_chat_two_pane" in chatTags)
+            val chatTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+            assertTrue("360dp active chat must keep Back button", "Back" in chatTexts)
+            assertTrue("360dp active chat must display conversation title", "Weekly planning & notes" in chatTexts)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34], qualifiers = "w600dp-h800dp")
+    fun shellRouteAt600dpKeepsNavigationRailAndTwoPaneChatAndPreservesStateAcrossTabs() {
+        val (conv1, conv2) = seedTwoConversations("tablet600")
+        val (vm, store) = newViewModel()
+        try {
+            waitUntil {
+                vm.conversations.value.any { it.conversationId == conv1 } &&
+                    vm.conversations.value.any { it.conversationId == conv2 }
+            }
+            vm.openConversation(conv1)
+            waitUntil { vm.activeConversationId.value == conv1 }
+
+            val ready = BootstrapState.Ready("1.7.0", bootstrapElapsedMs = 1L)
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    AgyntShellRoute(
+                        bootstrapState = ready,
+                        vm = vm,
+                        onStartVoiceMode = {},
+                        onVoiceRecoveryAction = {},
+                    )
+                }
+            }
+            pumpComposeFrames()
+
+            val initialTags = collectTestTags(activity)
+            assertTrue("600dp active chat must keep tablet_navigation_rail", "tablet_navigation_rail" in initialTags)
+            assertTrue("600dp active chat must render tablet_chat_two_pane", "tablet_chat_two_pane" in initialTags)
+            assertTrue("600dp active chat must render tablet_chat_list_pane", "tablet_chat_list_pane" in initialTags)
+            assertTrue("600dp active chat must render tablet_chat_detail_pane", "tablet_chat_detail_pane" in initialTags)
+            assertFalse("600dp active chat must NOT render phone_bottom_nav_bar", "phone_bottom_nav_bar" in initialTags)
+
+            val initialNodes = collectAllWindowSemanticsNodes(activity)
+            val initialTexts = initialNodes.flatMap { it.textsAndDescs() }
+            assertFalse("Two-pane detail header should hide redundant Back button", "Back" in initialTexts)
+            val conv1Card = initialNodes.firstOrNull {
+                it.config.contains(SemanticsProperties.TestTag) &&
+                    it.config[SemanticsProperties.TestTag] == "conversation_card_$conv1"
+            }
+            assertNotNull("Expected conversation card for active conversation $conv1", conv1Card)
+            assertTrue(
+                "Active conversation card should be marked selected",
+                conv1Card!!.config.contains(SemanticsProperties.Selected) &&
+                    conv1Card.config[SemanticsProperties.Selected],
+            )
+
+            // Switch to the second conversation directly from the left list pane
+            clickNodeWithTextOrDesc(activity, "Refactor adaptive tablet shell")
+            waitUntil { vm.activeConversationId.value == conv2 }
+            pumpComposeUntil {
+                collectAllWindowSemanticsNodes(activity).any {
+                    it.config.contains(SemanticsProperties.TestTag) &&
+                        it.config[SemanticsProperties.TestTag] == "conversation_card_$conv2" &&
+                        it.config.contains(SemanticsProperties.Selected) &&
+                        it.config[SemanticsProperties.Selected]
+                }
+            }
+
+            val switchedTags = collectTestTags(activity)
+            assertTrue("Switching thread must keep tablet_navigation_rail", "tablet_navigation_rail" in switchedTags)
+            assertTrue("Switching thread must stay in tablet_chat_two_pane", "tablet_chat_two_pane" in switchedTags)
+            val switchedNodes = collectAllWindowSemanticsNodes(activity)
+            val conv2Card = switchedNodes.firstOrNull {
+                it.config.contains(SemanticsProperties.TestTag) &&
+                    it.config[SemanticsProperties.TestTag] == "conversation_card_$conv2"
+            }
+            assertNotNull("Expected conversation card for $conv2", conv2Card)
+            assertTrue(
+                "Newly selected conversation card should be marked selected",
+                conv2Card!!.config.contains(SemanticsProperties.Selected) &&
+                    conv2Card.config[SemanticsProperties.Selected],
+            )
+
+            // Set draft text and switch to Projects and Mind via the persistent rail without losing activeConversationId
+            vm.onDraftChange("Draft preserved across tablet tabs")
+            clickNodeWithTextOrDesc(activity, "Projects")
+            pumpComposeFrames()
+            assertEquals(AgyntTab.PROJECTS, vm.currentTab.value)
+            assertEquals(conv2, vm.activeConversationId.value)
+            assertTrue("Projects tab must keep tablet_navigation_rail", "tablet_navigation_rail" in collectTestTags(activity))
+
+            clickNodeWithTextOrDesc(activity, "Mind")
+            pumpComposeFrames()
+            assertEquals(AgyntTab.MIND, vm.currentTab.value)
+            assertEquals(conv2, vm.activeConversationId.value)
+            assertTrue("Mind tab must keep tablet_navigation_rail", "tablet_navigation_rail" in collectTestTags(activity))
+
+            clickNodeWithTextOrDesc(activity, "Chat")
+            pumpComposeFrames()
+            assertEquals(AgyntTab.CHAT, vm.currentTab.value)
+            assertEquals(conv2, vm.activeConversationId.value)
+            assertEquals("Draft preserved across tablet tabs", vm.activeDraft.value)
+            val restoredTags = collectTestTags(activity)
+            assertTrue("Returning to Chat must restore tablet_navigation_rail, got=$restoredTags", "tablet_navigation_rail" in restoredTags)
+            assertTrue("Returning to Chat must restore tablet_chat_two_pane, got=$restoredTags", "tablet_chat_two_pane" in restoredTags)
+            assertTrue("Returning to Chat must restore tablet_chat_detail_pane, got=$restoredTags", "tablet_chat_detail_pane" in restoredTags)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34], qualifiers = "w840dp-h600dp")
+    fun shellRouteAt840dpShowsEmptyDetailAndTwoPaneActiveChat() {
+        assertEquals(TABLET_LIST_PANE_MIN_WIDTH_DP, computeTabletListPaneWidth(520f))
+        assertEquals(TABLET_LIST_PANE_MAX_WIDTH_DP, computeTabletListPaneWidth(1200f))
+        assertTrue(computeTabletListPaneWidth(860f) in TABLET_LIST_PANE_MIN_WIDTH_DP..TABLET_LIST_PANE_MAX_WIDTH_DP)
+
+        val (conv1, _) = seedTwoConversations("tablet840")
+        val (vm, store) = newViewModel()
+        try {
+            waitUntil { vm.conversations.value.any { it.conversationId == conv1 } }
+            val ready = BootstrapState.Ready("1.7.0", bootstrapElapsedMs = 1L)
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    AgyntShellRoute(
+                        bootstrapState = ready,
+                        vm = vm,
+                        onStartVoiceMode = {},
+                        onVoiceRecoveryAction = {},
+                    )
+                }
+            }
+            pumpComposeFrames()
+
+            // No active conversation -> left list pane + calm empty detail canvas in right pane
+            val emptyTags = collectTestTags(activity)
+            assertTrue("840dp must render tablet_navigation_rail", "tablet_navigation_rail" in emptyTags)
+            assertTrue("840dp must render tablet_chat_two_pane", "tablet_chat_two_pane" in emptyTags)
+            assertTrue("840dp must render tablet_chat_list_pane", "tablet_chat_list_pane" in emptyTags)
+            assertTrue("840dp must render tablet_chat_detail_pane", "tablet_chat_detail_pane" in emptyTags)
+            assertTrue("840dp with no active chat must render tablet_chat_empty_detail", "tablet_chat_empty_detail" in emptyTags)
+            val emptyTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+            assertTrue("Empty detail canvas must show welcome title", "How can I help?" in emptyTexts)
+
+            // Open conversation -> detail pane renders active chat alongside rail and list
+            vm.openConversation(conv1)
+            waitUntil { vm.activeConversationId.value == conv1 && vm.sessionState.value.items.size == 2 }
+            pumpComposeUntil { "tablet_chat_empty_detail" !in collectTestTags(activity) }
+
+            val activeTags = collectTestTags(activity)
+            assertTrue("840dp active chat must keep tablet_navigation_rail", "tablet_navigation_rail" in activeTags)
+            assertTrue("840dp active chat must keep tablet_chat_two_pane", "tablet_chat_two_pane" in activeTags)
+            assertTrue("840dp active chat must keep tablet_chat_list_pane", "tablet_chat_list_pane" in activeTags)
+            assertTrue("840dp active chat must keep tablet_chat_detail_pane", "tablet_chat_detail_pane" in activeTags)
+            assertFalse("840dp active chat must hide tablet_chat_empty_detail", "tablet_chat_empty_detail" in activeTags)
+            val activeTexts = collectAllWindowSemanticsNodes(activity).flatMap { it.textsAndDescs() }
+            assertFalse("840dp two-pane detail must hide redundant Back button", "Back" in activeTexts)
+            assertTrue(
+                "840dp detail must display active conversation header and menu, got=$activeTexts",
+                activeTexts.count { it == "Weekly planning & notes" } >= 2 && "Menu" in activeTexts,
+            )
+        } finally {
+            store.clear()
+        }
     }
 
     // ── ARCH-14: Latency badge, Hand off to Project, Switch Workspace, Honest copy ──
