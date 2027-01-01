@@ -212,4 +212,85 @@ class RoutineStoreTest {
             helper.close()
         }
     }
+
+    @Test
+    fun migratesV8DatabaseToV9PreservingRoutinesWithSafeDefaults() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbFile = context.getDatabasePath(AgyntDbHelper.DB_NAME)
+        if (dbFile.exists()) dbFile.delete()
+        dbFile.parentFile?.mkdirs()
+
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            rawDb.execSQL(
+                """
+                CREATE TABLE routines (
+                    routine_id            TEXT PRIMARY KEY,
+                    title                 TEXT NOT NULL,
+                    prompt                TEXT NOT NULL,
+                    target_mode           TEXT NOT NULL DEFAULT 'assistant_local',
+                    project_id            TEXT,
+                    cron_or_schedule      TEXT NOT NULL,
+                    enabled               INTEGER NOT NULL DEFAULT 1,
+                    require_wifi          INTEGER NOT NULL DEFAULT 0,
+                    require_charging      INTEGER NOT NULL DEFAULT 0,
+                    silent_unless_notable INTEGER NOT NULL DEFAULT 0,
+                    quota_policy          TEXT NOT NULL DEFAULT 'protect',
+                    deferred_until_iso    TEXT,
+                    last_run_at           TEXT,
+                    last_status           TEXT,
+                    last_summary          TEXT,
+                    last_conversation_id  TEXT,
+                    created_at            TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO routines (routine_id, title, prompt, cron_or_schedule, enabled, created_at)
+                VALUES ('rt_v8', 'Legacy Daily', 'Check agenda', 'daily@08:00', 1, '2026-12-01T00:00:00Z')
+                """.trimIndent(),
+            )
+            rawDb.version = 8
+        } finally {
+            rawDb.close()
+        }
+
+        val helper = AgyntDbHelper(context)
+        val store = RoutineStore(helper)
+        try {
+            val migrated = store.getRoutine("rt_v8")!!
+            assertEquals("Legacy Daily", migrated.title)
+            assertEquals("daily@08:00", migrated.cronOrSchedule)
+            assertNull(migrated.timezoneId)
+            assertNull(migrated.maxRuns)
+            assertEquals(0, migrated.completedRuns)
+            assertEquals(RoutineRecord.DELIVERY_INBOX_NOTIFY, migrated.deliveryTarget)
+            assertNull(migrated.deliveryConversationId)
+
+            // Verify new columns persist and incrementCompletedRuns updates atomically.
+            store.upsertRoutine(
+                migrated.copy(
+                    cronOrSchedule = "cron:0 9 * * 1-5",
+                    timezoneId = "America/New_York",
+                    maxRuns = 5,
+                    deliveryTarget = RoutineRecord.DELIVERY_CONVERSATION,
+                    deliveryConversationId = "conv_target_1",
+                ),
+            )
+            val updated = store.getRoutine("rt_v8")!!
+            assertEquals("cron:0 9 * * 1-5", updated.cronOrSchedule)
+            assertEquals("America/New_York", updated.timezoneId)
+            assertEquals(5, updated.maxRuns)
+            assertEquals(0, updated.completedRuns)
+            assertEquals(RoutineRecord.DELIVERY_CONVERSATION, updated.deliveryTarget)
+            assertEquals("conv_target_1", updated.deliveryConversationId)
+
+            assertEquals(1, store.incrementCompletedRuns("rt_v8"))
+            assertEquals(2, store.incrementCompletedRuns("rt_v8"))
+            assertEquals(2, store.getRoutine("rt_v8")!!.completedRuns)
+        } finally {
+            helper.close()
+        }
+    }
 }

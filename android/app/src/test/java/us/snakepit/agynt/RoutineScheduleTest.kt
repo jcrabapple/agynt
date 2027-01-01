@@ -261,4 +261,143 @@ class RoutineScheduleTest {
             RoutineScheduler.computeNextTriggerMs("every:6h", beforeSpringGap, ny),
         )
     }
+
+    @Test
+    fun parsesAndEvaluatesFiveFieldCronExpressions() {
+        val utc = ZoneId.of("UTC")
+        // Friday 2026-12-25 10:07 UTC
+        val friMorning = ZonedDateTime.of(2026, 12, 25, 10, 7, 0, 0, utc).toInstant().toEpochMilli()
+
+        // Step expression: every 15 minutes
+        val next15 = RoutineSchedule.computeNextTriggerMs("cron:*/15 * * * *", friMorning, utc)
+        assertEquals(
+            ZonedDateTime.of(2026, 12, 25, 10, 15, 0, 0, utc).toInstant().toEpochMilli(),
+            next15,
+        )
+
+        // Weekday named range + hour: 09:00 Mon-Fri -> Monday Dec 28 09:00 UTC
+        val nextWeekday = RoutineSchedule.computeNextTriggerMs("cron:0 9 * * mon-fri", friMorning, utc)
+        assertEquals(
+            ZonedDateTime.of(2026, 12, 28, 9, 0, 0, 0, utc).toInstant().toEpochMilli(),
+            nextWeekday,
+        )
+
+        // Sunday as 0 and 7 both match Sunday Dec 27 2026
+        val nextSun0 = RoutineSchedule.computeNextTriggerMs("cron:30 8 * * 0", friMorning, utc)
+        val nextSun7 = RoutineSchedule.computeNextTriggerMs("cron:30 8 * * 7", friMorning, utc)
+        val expectedSun = ZonedDateTime.of(2026, 12, 27, 8, 30, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals(expectedSun, nextSun0)
+        assertEquals(expectedSun, nextSun7)
+
+        // Named months + list + range-with-step
+        val namedMonth = RoutineSchedule.computeNextTriggerMs("cron:0 8 1 jan,jun,dec *", friMorning, utc)
+        assertEquals(
+            ZonedDateTime.of(2027, 1, 1, 8, 0, 0, 0, utc).toInstant().toEpochMilli(),
+            namedMonth,
+        )
+
+        // Vixie DOM/DOW OR semantics: 15th of month OR every Monday.
+        // Starting Fri Dec 25 10:07 -> next match is Mon Dec 28 (via DOW) before Jan 15 (via DOM).
+        val orMatch = RoutineSchedule.computeNextTriggerMs("cron:0 9 15 * mon", friMorning, utc)
+        assertEquals(
+            ZonedDateTime.of(2026, 12, 28, 9, 0, 0, 0, utc).toInstant().toEpochMilli(),
+            orMatch,
+        )
+
+        // Formatting label
+        assertEquals("0 9 * * 1-5", RoutineSchedule.formatScheduleLabel("cron:0 9 * * 1-5"))
+
+        // Invalid cron expressions
+        val badCrons = listOf(
+            "cron:",
+            "cron:* * * *",
+            "cron:* * * * * *",
+            "cron:60 * * * *",
+            "cron:* 24 * * *",
+            "cron:* * 0 * *",
+            "cron:* * 32 * *",
+            "cron:* * * 13 *",
+            "cron:* * * * 8",
+            "cron:*/0 * * * *",
+            "cron:10-5 * * * *",
+            "cron:0 0 * foo *",
+            "cron:0 0 * * funday",
+            "cron:0 0 30 2 *",
+        )
+        for (bad in badCrons) {
+            assertFalse("Expected invalid cron: $bad", RoutineSchedule.isValid(bad))
+            assertNotNull("Expected error for bad cron: $bad", RoutineSchedule.validate(bad))
+            assertNull("Expected null trigger for bad cron: $bad", RoutineSchedule.computeNextTriggerMsOrNull(bad, friMorning, utc))
+        }
+    }
+
+    @Test
+    fun parsesAndEvaluatesOneShotSchedules() {
+        val utc = ZoneId.of("UTC")
+        val nowMs = ZonedDateTime.of(2026, 12, 25, 10, 0, 0, 0, utc).toInstant().toEpochMilli()
+
+        // Future ISO Z timestamp
+        val futureSpec = RoutineSchedule.parseOrNull("once:2026-12-25T15:30:00Z")
+        assertTrue(futureSpec is RoutineScheduleSpec.OneShot)
+        val expectedFuture = ZonedDateTime.of(2026, 12, 25, 15, 30, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals(expectedFuture, RoutineSchedule.computeNextTriggerMsOrNull("once:2026-12-25T15:30:00Z", nowMs, utc))
+
+        // Future ISO timestamp with offset (+09:00)
+        val offsetTrigger = RoutineSchedule.computeNextTriggerMsOrNull("once:2026-12-26T00:30:00+09:00", nowMs, utc)
+        assertEquals(expectedFuture, offsetTrigger)
+
+        // Past one-shot returns null next trigger (won't re-arm)
+        assertNull(RoutineSchedule.computeNextTriggerMsOrNull("once:2026-12-25T09:59:00Z", nowMs, utc))
+        assertNull(RoutineSchedule.computeNextTriggerMsOrNull("once:2026-12-25T10:00:00Z", nowMs, utc))
+
+        // Invalid one-shot syntax
+        assertFalse(RoutineSchedule.isValid("once:"))
+        assertFalse(RoutineSchedule.isValid("once:not-a-timestamp"))
+        assertNotNull(RoutineSchedule.validate("once:2026-99-99"))
+
+        // Formatted label respects timezone
+        val tokyoLabel = RoutineSchedule.formatScheduleLabel("once:2026-12-25T15:30:00Z", ZoneId.of("Asia/Tokyo"))
+        assertTrue("Expected Tokyo time 00:30 in label, saw: $tokyoLabel", tokyoLabel.contains("00:30"))
+    }
+
+    @Test
+    fun evaluatesCronExpressionsAcrossIanaTimezonesAndDstTransitions() {
+        val ny = ZoneId.of("America/New_York")
+        val tokyo = ZoneId.of("Asia/Tokyo")
+
+        // Same instant evaluated in Tokyo vs New York produces different wall-clock trigger times.
+        val baseUtc = ZonedDateTime.of(2026, 12, 25, 12, 0, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli()
+        val nyTrigger = RoutineScheduler.computeNextTriggerMs("cron:0 9 * * *", baseUtc, ny)
+        val tokyoTrigger = RoutineScheduler.computeNextTriggerMs("cron:0 9 * * *", baseUtc, tokyo)
+        // At 12:00 UTC: NY is 07:00 EST (same day 09:00 EST = 14:00 UTC); Tokyo is 21:00 JST (next day 09:00 JST = 00:00 UTC Dec 26)
+        assertEquals(ZonedDateTime.of(2026, 12, 25, 9, 0, 0, 0, ny).toInstant().toEpochMilli(), nyTrigger)
+        assertEquals(ZonedDateTime.of(2026, 12, 26, 9, 0, 0, 0, tokyo).toInstant().toEpochMilli(), tokyoTrigger)
+
+        // Spring-forward: 2026-03-08 02:00 EST -> 03:00 EDT.
+        val beforeSpringGap = ZonedDateTime.of(2026, 3, 8, 1, 0, 0, 0, ny).toInstant().toEpochMilli()
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 8, 3, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("cron:30 2 * * *", beforeSpringGap, ny),
+        )
+        val afterSpringFire = ZonedDateTime.of(2026, 3, 8, 3, 30, 1, 0, ny).toInstant().toEpochMilli()
+        assertEquals(
+            ZonedDateTime.of(2026, 3, 9, 2, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("cron:30 2 * * *", afterSpringFire, ny),
+        )
+
+        // Fall-back: 2026-11-01 01:59:59 EDT (-04:00) -> 01:00:00 EST (-05:00).
+        val beforeFallBack = ZonedDateTime.of(2026, 11, 1, 0, 30, 0, 0, ny).toInstant().toEpochMilli()
+        assertEquals(
+            java.time.OffsetDateTime.of(2026, 11, 1, 1, 30, 0, 0, java.time.ZoneOffset.ofHours(-4)).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("cron:30 1 * * *", beforeFallBack, ny),
+        )
+        val duringSecondOverlapHour = java.time.OffsetDateTime
+            .of(2026, 11, 1, 1, 15, 0, 0, java.time.ZoneOffset.ofHours(-5))
+            .toInstant()
+            .toEpochMilli()
+        assertEquals(
+            ZonedDateTime.of(2026, 11, 2, 1, 30, 0, 0, ny).toInstant().toEpochMilli(),
+            RoutineScheduler.computeNextTriggerMs("cron:30 1 * * *", duringSecondOverlapHour, ny),
+        )
+    }
 }

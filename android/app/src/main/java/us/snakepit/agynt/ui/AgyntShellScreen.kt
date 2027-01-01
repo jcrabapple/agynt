@@ -1012,6 +1012,7 @@ private fun MindRoute(
     val activeRoutineRuns by vm.activeRoutineRuns.collectAsState()
     val runningRoutineIds by vm.runningRoutineIds.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
+    val conversations by vm.conversations.collectAsState()
     val inboxItems by vm.inboxItems.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val quotaSnapshot by vm.quotaSnapshot.collectAsState()
@@ -1074,6 +1075,7 @@ private fun MindRoute(
         activeRoutineRuns = activeRoutineRuns,
         runningRoutineIds = runningRoutineIds,
         pinnedProjects = pinnedProjects,
+        conversations = conversations,
         inboxItems = inboxItems,
         unreadInboxCount = unreadInboxCount,
         quotaSnapshot = quotaSnapshot,
@@ -1151,6 +1153,7 @@ private fun MindRoute(
         onToggleRoutineEnabled = vm::toggleRoutineEnabled,
         onDeleteRoutine = vm::deleteRoutine,
         onRunRoutineNow = vm::runRoutineNow,
+        onStopRoutine = vm::stopRoutine,
         onOpenConversation = remember(vm) {
             { convId: String ->
                 vm.selectTab(AgyntTab.CHAT)

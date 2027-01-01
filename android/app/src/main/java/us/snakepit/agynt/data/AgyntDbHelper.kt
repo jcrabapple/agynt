@@ -204,6 +204,7 @@ class AgyntDbHelper(
         upgradeToV6(db)
         upgradeToV7(db)
         upgradeToV8(db)
+        upgradeToV9(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -610,6 +611,26 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV9(db: SQLiteDatabase) {
+        if (tableExists(db, "routines")) {
+            if (!hasColumn(db, "routines", "timezone_id")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN timezone_id TEXT")
+            }
+            if (!hasColumn(db, "routines", "max_runs")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN max_runs INTEGER")
+            }
+            if (!hasColumn(db, "routines", "completed_runs")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN completed_runs INTEGER DEFAULT 0")
+            }
+            if (!hasColumn(db, "routines", "delivery_target")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN delivery_target TEXT")
+            }
+            if (!hasColumn(db, "routines", "delivery_conversation_id")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN delivery_conversation_id TEXT")
+            }
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -632,6 +653,9 @@ class AgyntDbHelper(
         if (oldVersion < 8) {
             upgradeToV8(db)
         }
+        if (oldVersion < 9) {
+            upgradeToV9(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -641,6 +665,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
     }
 }

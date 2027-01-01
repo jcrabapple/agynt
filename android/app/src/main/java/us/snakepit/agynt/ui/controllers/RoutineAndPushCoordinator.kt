@@ -31,6 +31,7 @@ import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ui.PendingUndoAction
 import us.snakepit.agynt.ui.RoutineDraft
 import us.snakepit.agynt.widget.AgyntWidgets
+import java.time.ZoneId
 import java.util.UUID
 
 /**
@@ -53,6 +54,7 @@ class RoutineAndPushCoordinator(
         if (enabled) RoutineScheduler.scheduleRoutine(app, rec) else RoutineScheduler.cancelRoutine(app, rec.routineId)
     },
     private val onRoutineTriggerNow: (String) -> Unit = { routineId -> RoutineRunnerService.triggerNow(app, routineId) },
+    private val onRoutineStop: (String) -> Unit = { routineId -> RoutineRunnerService.stopRoutine(app, routineId) },
     private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
 ) {
@@ -141,6 +143,32 @@ class RoutineAndPushCoordinator(
         } else {
             null
         }
+        val cleanTimezoneId = draft.timezoneId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanTimezoneId != null && runCatching { ZoneId.of(cleanTimezoneId) }.isFailure) {
+            emitNotice(NoticeScope.MIND, "Invalid IANA timezone \"$cleanTimezoneId\".", NoticeSeverity.ERROR)
+            return
+        }
+        val cleanMaxRuns = draft.maxRuns
+        if (cleanMaxRuns != null && cleanMaxRuns < 1) {
+            emitNotice(NoticeScope.MIND, "Repeat limit must be at least 1.", NoticeSeverity.ERROR)
+            return
+        }
+        val cleanDeliveryTarget = when (draft.deliveryTarget) {
+            RoutineRecord.DELIVERY_INBOX_NOTIFY,
+            RoutineRecord.DELIVERY_INBOX_SILENT,
+            RoutineRecord.DELIVERY_CONVERSATION,
+            RoutineRecord.DELIVERY_HISTORY_ONLY,
+            -> draft.deliveryTarget
+            else -> RoutineRecord.DELIVERY_INBOX_NOTIFY
+        }
+        val cleanDeliveryConversationId = if (cleanDeliveryTarget == RoutineRecord.DELIVERY_CONVERSATION) {
+            draft.deliveryConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+                emitNotice(NoticeScope.MIND, "Select a target chat for \"Append to chat\" delivery.", NoticeSeverity.ERROR)
+                return
+            }
+        } else {
+            null
+        }
         scope.launch(ioDispatcher) {
             runCatching {
                 val existing = draft.routineId?.let { routineStore.getRoutine(it) }
@@ -166,6 +194,11 @@ class RoutineAndPushCoordinator(
                     lastSummary = existing?.lastSummary,
                     lastConversationId = existing?.lastConversationId,
                     createdAt = existing?.createdAt ?: ConversationStore.nowIso(),
+                    timezoneId = cleanTimezoneId,
+                    maxRuns = cleanMaxRuns,
+                    completedRuns = existing?.completedRuns ?: 0,
+                    deliveryTarget = cleanDeliveryTarget,
+                    deliveryConversationId = cleanDeliveryConversationId,
                 )
                 routineStore.upsertRoutine(rec)
                 onRoutineScheduleSync(rec, rec.enabled)
@@ -210,6 +243,8 @@ class RoutineAndPushCoordinator(
     fun deleteRoutine(routineId: String) {
         scope.launch(ioDispatcher) {
             val existing = routineStore.getRoutine(routineId)
+            onRoutineStop(routineId)
+            _runningRoutineIds.value = _runningRoutineIds.value - routineId
             RoutineScheduler.cancelRoutine(app, routineId)
             val deleted = routineStore.deleteRoutine(routineId)
             refreshRoutineDataSync()
@@ -233,6 +268,13 @@ class RoutineAndPushCoordinator(
         val title = _routines.value.firstOrNull { it.routineId == routineId }?.title ?: "Routine"
         onRoutineTriggerNow(routineId)
         emitNotice(NoticeScope.MIND, "Running \"$title\" in background...", NoticeSeverity.INFO)
+    }
+
+    fun stopRoutine(routineId: String) {
+        val title = _routines.value.firstOrNull { it.routineId == routineId }?.title ?: "Routine"
+        _runningRoutineIds.value = _runningRoutineIds.value - routineId
+        onRoutineStop(routineId)
+        emitNotice(NoticeScope.MIND, "Stopping \"$title\"...", NoticeSeverity.INFO)
     }
 
     fun markInboxRead(itemId: String) {

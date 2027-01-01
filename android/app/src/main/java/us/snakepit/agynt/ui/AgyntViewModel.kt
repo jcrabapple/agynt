@@ -879,20 +879,21 @@ class AgyntViewModel internal constructor(
                 refreshRemoteData()
             }
             val msg = when (status) {
-                "ok" -> "$title finished — saved to Inbox."
+                "ok" -> "$title finished."
                 "silent" -> "$title ran: nothing urgent ([SILENT])."
+                "cancelled" -> "$title stopped."
                 "skipped_constraints" -> "$title skipped (Wi-Fi/charging required)."
                 "deferred_quota" -> "$title deferred until quota resets."
                 else -> "$title failed: ${summary.take(120)}"
             }
             val sev = when (status) {
                 "ok", "silent" -> NoticeSeverity.SUCCESS
-                "deferred_quota", "skipped_constraints" -> NoticeSeverity.INFO
+                "cancelled", "deferred_quota", "skipped_constraints" -> NoticeSeverity.INFO
                 else -> NoticeSeverity.ERROR
             }
             if (_currentTab.value == AgyntTab.MIND) {
                 noticeChannel.emit(NoticeScope.MIND, msg, sev)
-            } else if (status != "ok" && status != "silent") {
+            } else if (status != "ok" && status != "silent" && status != "cancelled") {
                 noticeChannel.emit(NoticeScope.MIND, msg, sev)
             }
         }
@@ -5392,6 +5393,7 @@ class AgyntViewModel internal constructor(
     fun toggleRoutineEnabled(routineId: String, enabled: Boolean) = routinePushCoordinator.toggleRoutineEnabled(routineId, enabled)
     fun deleteRoutine(routineId: String) = routinePushCoordinator.deleteRoutine(routineId)
     fun runRoutineNow(routineId: String) = routinePushCoordinator.runRoutineNow(routineId)
+    fun stopRoutine(routineId: String) = routinePushCoordinator.stopRoutine(routineId)
     fun markInboxRead(itemId: String) = routinePushCoordinator.markInboxRead(itemId)
     fun markAllInboxRead() = routinePushCoordinator.markAllInboxRead()
     fun deleteInboxItem(itemId: String) = routinePushCoordinator.deleteInboxItem(itemId)

@@ -1,5 +1,6 @@
 package us.snakepit.agynt.service
 
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -130,6 +131,7 @@ class RoutineRunnerService : Service() {
     private val activeRuns = LinkedHashMap<Int, String>()
     private val activeRoutineIds = LinkedHashMap<Int, String>()
     private val activeJobs = LinkedHashMap<Int, Job>()
+    private val cancelledStartIds = HashSet<Int>()
     private var latestStartId: Int = 0
     private val timedOut = AtomicBoolean(false)
 
@@ -141,6 +143,11 @@ class RoutineRunnerService : Service() {
         val queuedPromptId = intent?.getStringExtra(EXTRA_QUEUED_PROMPT_ID)
         val forceRun = intent?.getBooleanExtra(EXTRA_FORCE_RUN, false) ?: false
 
+        if (action == ACTION_STOP_ROUTINE) {
+            handleStopRoutineIntent(routineId, startId)
+            return START_NOT_STICKY
+        }
+
         val initialTitle = when {
             action == ACTION_QUOTA_RESET_DRAIN -> "Quota Reset Sync"
             !queuedPromptId.isNullOrBlank() -> "Queued Prompt"
@@ -148,6 +155,7 @@ class RoutineRunnerService : Service() {
         }
 
         val titlesSnapshot: List<String>
+        val routineIdsSnapshot: List<String>
         synchronized(stateLock) {
             if (activeRuns.isEmpty()) {
                 timedOut.set(false)
@@ -158,9 +166,10 @@ class RoutineRunnerService : Service() {
                 activeRoutineIds[startId] = routineId
             }
             titlesSnapshot = activeRuns.values.toList()
+            routineIdsSnapshot = activeRoutineIds.values.toList()
         }
 
-        val notif = buildForegroundNotification(titlesSnapshot)
+        val notif = buildForegroundNotification(titlesSnapshot, routineIdsSnapshot)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
@@ -250,7 +259,10 @@ class RoutineRunnerService : Service() {
                 synchronized(stateLock) {
                     if (activeRuns.containsKey(startId) && !timedOut.get()) {
                         activeRuns[startId] = routine.title.ifBlank { "Agynt Routine" }
-                        updateForegroundNotificationLocked(activeRuns.values.toList())
+                        updateForegroundNotificationLocked(
+                            activeRuns.values.toList(),
+                            activeRoutineIds.values.toList(),
+                        )
                     }
                 }
 
@@ -282,18 +294,38 @@ class RoutineRunnerService : Service() {
                 resultRecorded = true
                 runCatching { QuotaSyncCoordinator.refreshIfEligible(app, force = false) }
             } catch (ce: CancellationException) {
-                if (timedOut.get() && app != null && !resultRecorded) {
+                val wasUserCancelled = synchronized(stateLock) { cancelledStartIds.remove(startId) }
+                if (wasUserCancelled && app != null && !resultRecorded) {
+                    val title = loadedRoutine?.title ?: "Routine"
+                    val summary = "Cancelled by user."
+                    withContext(NonCancellable) {
+                        runCatching {
+                            app.routineStore.recordRunResult(
+                                routineId = routineId,
+                                runAtIso = ConversationStore.nowIso(),
+                                status = "cancelled",
+                                summary = summary,
+                                conversationId = null,
+                            )
+                        }
+                    }
+                    resultRecorded = true
+                    app.onRoutineFinished?.invoke(routineId, title, "cancelled", summary)
+                } else if (timedOut.get() && app != null && !resultRecorded) {
                     val title = loadedRoutine?.title ?: "Routine"
                     val summary = "Routine stopped: foreground service time limit reached."
-                    runCatching {
-                        app.routineStore.recordRunResult(
-                            routineId = routineId,
-                            runAtIso = ConversationStore.nowIso(),
-                            status = "timeout",
-                            summary = summary,
-                            conversationId = null,
-                        )
+                    withContext(NonCancellable) {
+                        runCatching {
+                            app.routineStore.recordRunResult(
+                                routineId = routineId,
+                                runAtIso = ConversationStore.nowIso(),
+                                status = "timeout",
+                                summary = summary,
+                                conversationId = null,
+                            )
+                        }
                     }
+                    resultRecorded = true
                     app.onRoutineFinished?.invoke(routineId, title, "timeout", summary)
                 }
                 throw ce
@@ -377,6 +409,7 @@ class RoutineRunnerService : Service() {
                     summary = terminalSummary,
                     conversationId = null,
                 )
+                handlePostExecutionRepeatState(app, routine)
             }
             parsed.isEmpty || parsed.text.isBlank() -> {
                 terminalStatus = "error"
@@ -389,30 +422,76 @@ class RoutineRunnerService : Service() {
             else -> {
                 terminalStatus = "ok"
                 terminalSummary = AgyntMarkdownParser.toPlainPreview(parsed.text, 180)
-                val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
-                app.conversationStore.upsertConversation(
-                    ConversationRecord(
-                        conversationId = convId,
-                        mode = execOutput.conversationMode,
-                        hostId = execOutput.hostId,
-                        projectId = execOutput.projectId,
-                        acpSessionId = parsed.conversationId,
-                        workspacePath = execOutput.workspacePath,
-                        title = routine.title,
-                        preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
-                        status = "idle",
-                        agentId = execOutput.agentId,
-                        updatedAt = doneIso,
-                        createdAt = doneIso,
-                    ),
+                deliverRoutineOutput(
+                    app = app,
+                    routine = routine,
+                    execOutput = execOutput,
+                    parsed = parsed,
+                    doneIso = doneIso,
+                    terminalSummary = terminalSummary,
                 )
-                app.conversationStore.replaceMessages(
-                    convId,
-                    listOf(
-                        TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
-                        TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
-                    ),
+                handlePostExecutionRepeatState(app, routine)
+            }
+        }
+        app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
+    }
+
+    private fun handlePostExecutionRepeatState(app: AgyntApp, routine: RoutineRecord) {
+        val updatedCount = app.routineStore.incrementCompletedRuns(routine.routineId)
+        val refreshed = routine.copy(completedRuns = updatedCount)
+        RoutineScheduler.disableIfExhausted(app, app.routineStore, refreshed)
+    }
+
+    private fun deliverRoutineOutput(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        execOutput: RoutineExecOutput,
+        parsed: ParsedRoutineOutput,
+        doneIso: String,
+        terminalSummary: String,
+    ) {
+        when (routine.deliveryTarget) {
+            RoutineRecord.DELIVERY_HISTORY_ONLY -> {
+                app.routineStore.recordRunResult(
+                    routineId = routine.routineId,
+                    runAtIso = doneIso,
+                    status = "ok",
+                    summary = terminalSummary,
+                    conversationId = null,
                 )
+            }
+            RoutineRecord.DELIVERY_CONVERSATION -> {
+                val targetConvId = routine.deliveryConversationId?.trim()?.takeIf { it.isNotEmpty() }
+                val existingConv = targetConvId?.let { app.conversationStore.getConversation(it) }
+                val deliveredConvId = if (existingConv != null) {
+                    val existingMessages = app.conversationStore.loadMessages(existingConv.conversationId)
+                    val updatedMessages = existingMessages + TimelineItem.AssistantMessage(
+                        "a_${UUID.randomUUID().toString().take(6)}",
+                        parsed.text,
+                    )
+                    app.conversationStore.upsertConversation(
+                        existingConv.copy(
+                            preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
+                            status = "idle",
+                            acpSessionId = parsed.conversationId ?: existingConv.acpSessionId,
+                            updatedAt = doneIso,
+                        ),
+                    )
+                    app.conversationStore.replaceMessages(existingConv.conversationId, updatedMessages)
+                    existingConv.conversationId
+                } else {
+                    createRoutineConversation(app, routine, execOutput, parsed, doneIso)
+                }
+                app.routineStore.recordRunResult(
+                    routineId = routine.routineId,
+                    runAtIso = doneIso,
+                    status = "ok",
+                    summary = terminalSummary,
+                    conversationId = deliveredConvId,
+                )
+            }
+            RoutineRecord.DELIVERY_INBOX_SILENT -> {
+                val convId = createRoutineConversation(app, routine, execOutput, parsed, doneIso)
                 val itemId = "inbox_${UUID.randomUUID().toString().take(10)}"
                 app.routineStore.addInboxItem(
                     InboxItemRecord(
@@ -428,7 +507,32 @@ class RoutineRunnerService : Service() {
                 app.routineStore.recordRunResult(
                     routineId = routine.routineId,
                     runAtIso = doneIso,
-                    status = terminalStatus,
+                    status = "ok",
+                    summary = terminalSummary,
+                    conversationId = convId,
+                )
+                AgyntWidgets.refreshAll(app)
+                app.onInboxChanged?.invoke()
+            }
+            else -> {
+                // Default: RoutineRecord.DELIVERY_INBOX_NOTIFY
+                val convId = createRoutineConversation(app, routine, execOutput, parsed, doneIso)
+                val itemId = "inbox_${UUID.randomUUID().toString().take(10)}"
+                app.routineStore.addInboxItem(
+                    InboxItemRecord(
+                        itemId = itemId,
+                        source = InboxItemRecord.SOURCE_ROUTINE,
+                        title = routine.title,
+                        summaryMarkdown = parsed.text,
+                        conversationId = convId,
+                        isRead = false,
+                        createdAt = doneIso,
+                    ),
+                )
+                app.routineStore.recordRunResult(
+                    routineId = routine.routineId,
+                    runAtIso = doneIso,
+                    status = "ok",
                     summary = terminalSummary,
                     conversationId = convId,
                 )
@@ -449,7 +553,40 @@ class RoutineRunnerService : Service() {
                 app.onInboxChanged?.invoke()
             }
         }
-        app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
+    }
+
+    private fun createRoutineConversation(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        execOutput: RoutineExecOutput,
+        parsed: ParsedRoutineOutput,
+        doneIso: String,
+    ): String {
+        val convId = "rconv_${UUID.randomUUID().toString().take(12)}"
+        app.conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = convId,
+                mode = execOutput.conversationMode,
+                hostId = execOutput.hostId,
+                projectId = execOutput.projectId,
+                acpSessionId = parsed.conversationId,
+                workspacePath = execOutput.workspacePath,
+                title = routine.title,
+                preview = AgyntMarkdownParser.toPlainPreview(parsed.text, 140),
+                status = "idle",
+                agentId = execOutput.agentId,
+                updatedAt = doneIso,
+                createdAt = doneIso,
+            ),
+        )
+        app.conversationStore.replaceMessages(
+            convId,
+            listOf(
+                TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", routine.prompt),
+                TimelineItem.AssistantMessage("a_${UUID.randomUUID().toString().take(6)}", parsed.text),
+            ),
+        )
+        return convId
     }
 
     private fun resolveRoutineModelId(app: AgyntApp, routine: RoutineRecord): String? {
@@ -784,24 +921,71 @@ class RoutineRunnerService : Service() {
         }
     }
 
-    private fun buildForegroundNotification(activeTitles: List<String>) =
+    private fun handleStopRoutineIntent(routineId: String?, startId: Int) {
+        val jobsToCancel = mutableListOf<Job>()
+        val noActiveRuns: Boolean
+        synchronized(stateLock) {
+            val matchingStartIds = if (routineId.isNullOrBlank()) {
+                activeRoutineIds.keys.toList()
+            } else {
+                activeRoutineIds.entries.filter { it.value == routineId }.map { it.key }
+            }
+            for (id in matchingStartIds) {
+                cancelledStartIds.add(id)
+                activeJobs[id]?.let { jobsToCancel.add(it) }
+            }
+            noActiveRuns = activeRuns.isEmpty()
+        }
+        jobsToCancel.forEach { it.cancel(CancellationException("Cancelled by user")) }
+        if (noActiveRuns) {
+            stopSelf(startId)
+        }
+    }
+
+    private fun buildStopPendingIntent(activeRoutineIds: List<String>): PendingIntent? {
+        if (activeRoutineIds.isEmpty()) return null
+        val targetRoutineId = if (activeRoutineIds.size == 1) activeRoutineIds.first() else null
+        val stopIntent = Intent(this, RoutineRunnerService::class.java).apply {
+            action = ACTION_STOP_ROUTINE
+            if (targetRoutineId != null) {
+                putExtra(EXTRA_ROUTINE_ID, targetRoutineId)
+            }
+        }
+        val reqCode = stopRequestCodeForRoutine(targetRoutineId)
+        return PendingIntent.getService(
+            this,
+            reqCode,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun buildForegroundNotification(
+        activeTitles: List<String>,
+        activeRoutineIds: List<String> = emptyList(),
+    ) =
         if (activeTitles.size <= 1) {
             val title = activeTitles.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Agynt Routine"
             AgyntNotifications.buildOngoingNotification(
                 context = this,
                 title = title,
                 subtitle = "Running scheduled check-in...",
+                stopPendingIntent = buildStopPendingIntent(activeRoutineIds),
             )
         } else {
             AgyntNotifications.buildOngoingNotification(
                 context = this,
                 title = "Agynt Routines (${activeTitles.size} running)",
                 subtitle = activeTitles.joinToString(", ").take(120),
+                stopPendingIntent = buildStopPendingIntent(activeRoutineIds),
             )
         }
 
-    private fun updateForegroundNotificationLocked(activeTitles: List<String>) {
-        val updatedNotif = buildForegroundNotification(activeTitles)
+    private fun updateForegroundNotificationLocked(
+        activeTitles: List<String>,
+        activeRoutineIds: List<String>,
+    ) {
+        val updatedNotif = buildForegroundNotification(activeTitles, activeRoutineIds)
         runCatching {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -822,13 +1006,17 @@ class RoutineRunnerService : Service() {
             activeRuns.remove(startId)
             activeRoutineIds.remove(startId)
             activeJobs.remove(startId)
+            cancelledStartIds.remove(startId)
             if (timedOut.get()) return
             if (activeRuns.isEmpty()) {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf(latestStartId)
             } else {
                 // Keep foreground protection alive while other concurrent routines finish.
-                updateForegroundNotificationLocked(activeRuns.values.toList())
+                updateForegroundNotificationLocked(
+                    activeRuns.values.toList(),
+                    activeRoutineIds.values.toList(),
+                )
             }
         }
     }
@@ -962,6 +1150,7 @@ class RoutineRunnerService : Service() {
             activeJobs.clear()
             activeRuns.clear()
             activeRoutineIds.clear()
+            cancelledStartIds.clear()
         }
         serviceScope.cancel()
         super.onDestroy()
@@ -971,6 +1160,7 @@ class RoutineRunnerService : Service() {
         private const val TAG = "RoutineRunnerService"
         const val ACTION_QUOTA_RESET_DRAIN = "us.snakepit.agynt.action.QUOTA_RESET_DRAIN"
         const val ACTION_RUN_QUEUED_PROMPT = "us.snakepit.agynt.action.RUN_QUEUED_PROMPT"
+        const val ACTION_STOP_ROUTINE = "us.snakepit.agynt.action.STOP_ROUTINE"
         const val EXTRA_ROUTINE_ID = "routine_id"
         const val EXTRA_QUEUED_PROMPT_ID = "queued_prompt_id"
         const val EXTRA_FORCE_RUN = "force_run"
@@ -978,6 +1168,11 @@ class RoutineRunnerService : Service() {
         @Volatile
         internal var serviceStarter: (Context, Intent) -> Unit = { ctx, intent ->
             ContextCompat.startForegroundService(ctx, intent)
+        }
+
+        @Volatile
+        internal var stopServiceStarter: (Context, Intent) -> Unit = { ctx, intent ->
+            ctx.startService(intent)
         }
 
         @Volatile
@@ -989,6 +1184,12 @@ class RoutineRunnerService : Service() {
         internal fun failureNotificationId(routineId: String): Int =
             AgyntNotifications.routineFailureNotificationId(routineId)
 
+        internal fun stopRequestCodeForRoutine(routineId: String?): Int {
+            if (routineId.isNullOrBlank()) return 1_900_000
+            val hash = "agynt_routine_stop|$routineId".hashCode()
+            return 1_900_001 + ((hash and 0x7fffffff) % 99_000)
+        }
+
         fun start(
             context: Context,
             routineId: String,
@@ -999,6 +1200,25 @@ class RoutineRunnerService : Service() {
                 putExtra(EXTRA_FORCE_RUN, forceRun)
             }
             return startServiceSafely(context, intent, "routine $routineId")
+        }
+
+        fun stopRoutine(
+            context: Context,
+            routineId: String,
+        ): Throwable? {
+            val intent = Intent(context, RoutineRunnerService::class.java).apply {
+                action = ACTION_STOP_ROUTINE
+                putExtra(EXTRA_ROUTINE_ID, routineId)
+            }
+            return try {
+                stopServiceStarter(context, intent)
+                null
+            } catch (t: Throwable) {
+                runCatching {
+                    Log.w(TAG, "Failed to send stop intent for routine $routineId (${t::class.java.simpleName})", t)
+                }
+                t
+            }
         }
 
         fun startQuotaResetDrain(context: Context): Throwable? {
