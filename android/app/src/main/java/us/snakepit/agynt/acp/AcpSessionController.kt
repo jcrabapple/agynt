@@ -401,6 +401,7 @@ class AcpSessionController(
             AttachmentStagingManager.encodeImageToBase64(att.localPath)
         },
         onDispatched: (() -> Unit)? = null,
+        onUserMessageCreated: ((String) -> Unit)? = null,
     ) {
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
@@ -415,6 +416,7 @@ class AcpSessionController(
 
             val userItemId = nextItemId("u")
             appendItem(TimelineItem.UserMessage(userItemId, trimmed, attachments))
+            onUserMessageCreated?.invoke(userItemId)
             _state.update { it.copy(status = "streaming", errorMessage = null) }
 
             val structuredBlocks = if (attachments.isEmpty()) {

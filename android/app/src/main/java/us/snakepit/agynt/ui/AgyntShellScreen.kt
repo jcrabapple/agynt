@@ -575,6 +575,8 @@ private fun ChatConsoleRoute(
     val preFlightQuotaGuard by vm.preFlightQuotaGuard.collectAsState()
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
+    val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
+    val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -665,6 +667,9 @@ private fun ChatConsoleRoute(
         onAppendFileMention = onAppendFileMention,
         onEditAndResend = vm::editAndResendMessage,
         onRegenerateMessage = vm::regenerateAssistantMessage,
+        conversationReceipts = activeConversationReceipts,
+        conversationCheckpoints = activeConversationCheckpoints,
+        onUndoToolReceipt = vm::undoToolReceipt,
         onForkAtMessage = vm::forkConversationAtMessage,
         onDeleteMessage = vm::deleteMessage,
         onSaveToMemory = vm::saveMessageToMemory,

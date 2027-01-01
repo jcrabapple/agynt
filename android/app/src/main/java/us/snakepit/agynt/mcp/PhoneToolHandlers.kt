@@ -14,12 +14,39 @@ import us.snakepit.agynt.accessibility.ScreenBounds
 import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.SensitiveUiActionDetector
 import us.snakepit.agynt.accessibility.UiNodeSummary
+import us.snakepit.agynt.data.ActiveTurnContext
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.SideEffectActionKind
 import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+data class PhoneToolReceiptData(
+    val actionKind: String,
+    val title: String,
+    val summary: String,
+    val inversePayloadJson: String,
+    val reversible: Boolean = true,
+)
+
+data class PhoneToolExecutionResult(
+    val text: String,
+    val receipt: PhoneToolReceiptData? = null,
+)
+
+data class SideEffectRecordInput(
+    val conversationId: String,
+    val turnMessageId: String,
+    val toolName: String,
+    val actionKind: String,
+    val reversible: Boolean,
+    val title: String,
+    val summary: String,
+    val inversePayloadJson: String = "{}",
+    val toolCallId: String? = null,
+)
 
 data class PhoneToolResult(
     val text: String,
@@ -42,14 +69,26 @@ interface PhoneToolBackend {
     fun deviceStatus(): String
     fun notesSearch(query: String): String
     fun notesAppend(relativePath: String, content: String): String
+    fun notesAppendWithReceipt(relativePath: String, content: String): PhoneToolExecutionResult =
+        PhoneToolExecutionResult(notesAppend(relativePath, content))
     fun remindersList(includeFired: Boolean): String
     fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String
+    fun remindersCreateWithReceipt(title: String, notes: String, triggerAtMs: Long): PhoneToolExecutionResult =
+        PhoneToolExecutionResult(remindersCreate(title, notes, triggerAtMs))
     fun shareInboxList(limit: Int): String
     fun shareInboxList(limit: Int, unconsumedOnly: Boolean): String = shareInboxList(limit)
     fun clipboardRead(): String
     fun clipboardWrite(text: String): String
+    fun clipboardWriteWithReceipt(text: String): PhoneToolExecutionResult =
+        PhoneToolExecutionResult(clipboardWrite(text))
     fun calendarListEvents(daysAhead: Int): String
     fun calendarCreateEvent(title: String, startMs: Long, endMs: Long, description: String): String
+    fun calendarCreateEventWithReceipt(
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        description: String,
+    ): PhoneToolExecutionResult = PhoneToolExecutionResult(calendarCreateEvent(title, startMs, endMs, description))
     fun openUrl(url: String): String
     fun composeEmail(to: String, subject: String, body: String): String
     fun composeSms(to: String, body: String): String
@@ -92,6 +131,8 @@ class PhoneToolRegistry(
     private val enabledGroupsProvider: () -> Set<PhoneToolGroup>,
     private val actionGuardBroker: ActionGuardBroker,
     private val zoneIdProvider: () -> ZoneId = { ZoneId.systemDefault() },
+    private val activeTurnContextProvider: (() -> ActiveTurnContext?)? = null,
+    private val ledgerRecorder: ((SideEffectRecordInput) -> Unit)? = null,
 ) {
     val definitions: List<PhoneToolDefinition> = listOf(
         // Tier 1: Device, Notes & Reminders
@@ -417,7 +458,9 @@ class PhoneToolRegistry(
                             return denied()
                         }
                     }
-                    PhoneToolResult(backend.notesAppend(normalizedPath, content))
+                    val execResult = backend.notesAppendWithReceipt(normalizedPath, content)
+                    recordReceiptIfAvailable("notes_append", execResult.receipt)
+                    PhoneToolResult(execResult.text)
                 }
                 "reminders_list" -> PhoneToolResult(backend.remindersList(args["include_fired"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false))
                 "reminders_create" -> {
@@ -431,7 +474,9 @@ class PhoneToolRegistry(
                     if (!approve("reminders_create", "Create reminder", summary, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.remindersCreate(title, notes, triggerAtMs))
+                    val execResult = backend.remindersCreateWithReceipt(title, notes, triggerAtMs)
+                    recordReceiptIfAvailable("reminders_create", execResult.receipt)
+                    PhoneToolResult(execResult.text)
                 }
                 "share_inbox_list" -> {
                     val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 10
@@ -456,7 +501,9 @@ class PhoneToolRegistry(
                     if (!approve("clipboard_write", "Copy text to clipboard", text.take(220), args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.clipboardWrite(text))
+                    val execResult = backend.clipboardWriteWithReceipt(text)
+                    recordReceiptIfAvailable("clipboard_write", execResult.receipt)
+                    PhoneToolResult(execResult.text)
                 }
                 "calendar_list_events" -> {
                     val days = (args["days_ahead"]?.jsonPrimitive?.intOrNull ?: 7).coerceIn(1, 60)
@@ -475,7 +522,9 @@ class PhoneToolRegistry(
                     if (!approve("calendar_create_event", "Create calendar event", summary, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.calendarCreateEvent(title, startMs, endMs, description))
+                    val execResult = backend.calendarCreateEventWithReceipt(title, startMs, endMs, description)
+                    recordReceiptIfAvailable("calendar_create_event", execResult.receipt)
+                    PhoneToolResult(execResult.text)
                 }
                 "intent_open_url" -> {
                     val url = args.reqString("url").trim()
@@ -486,7 +535,9 @@ class PhoneToolRegistry(
                     if (!approve("intent_open_url", "Open link in browser", url, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.openUrl(url))
+                    val out = backend.openUrl(url)
+                    recordIrreversibleIfAvailable("intent_open_url", "Opened URL · ${url.take(48)}")
+                    PhoneToolResult(out)
                 }
                 "intent_compose_email" -> {
                     val to = args.reqString("to")
@@ -498,7 +549,9 @@ class PhoneToolRegistry(
                     if (!approve("intent_compose_email", "Draft email (won't auto-send)", summary, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.composeEmail(to, subject, body))
+                    val out = backend.composeEmail(to, subject, body)
+                    recordIrreversibleIfAvailable("intent_compose_email", "Email draft to $to")
+                    PhoneToolResult(out)
                 }
                 "intent_compose_sms" -> {
                     val to = args.reqString("to")
@@ -507,7 +560,9 @@ class PhoneToolRegistry(
                     if (!approve("intent_compose_sms", "Draft SMS (won't auto-send)", summary, args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.composeSms(to, body))
+                    val out = backend.composeSms(to, body)
+                    recordIrreversibleIfAvailable("intent_compose_sms", "SMS draft to $to")
+                    PhoneToolResult(out)
                 }
                 "notification_post" -> {
                     val title = args.reqString("title")
@@ -515,7 +570,9 @@ class PhoneToolRegistry(
                     if (!approve("notification_post", "Post notification", "$title\n$body", args)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.postNotification(title, body))
+                    val out = backend.postNotification(title, body)
+                    recordIrreversibleIfAvailable("notification_post", "Notification · ${title.take(48)}")
+                    PhoneToolResult(out)
                 }
                 "remote_hosts_list" -> PhoneToolResult(backend.remoteHostsList())
                 "dispatch_remote_task" -> {
@@ -612,7 +669,9 @@ class PhoneToolRegistry(
                             isError = true,
                         )
                     }
-                    PhoneToolResult(backend.screenTap(nodeId))
+                    val out = backend.screenTap(nodeId)
+                    recordIrreversibleIfAvailable("screen_tap", "Screen tap · $targetDescription")
+                    PhoneToolResult(out)
                 }
                 "screen_type" -> {
                     val nodeId = args.reqString("node_id")
@@ -669,7 +728,9 @@ class PhoneToolRegistry(
                             isError = true,
                         )
                     }
-                    PhoneToolResult(backend.screenType(nodeId, text))
+                    val out = backend.screenType(nodeId, text)
+                    recordIrreversibleIfAvailable("screen_type", "Typed into $targetField")
+                    PhoneToolResult(out)
                 }
                 "screen_scroll" -> {
                     val rawDir = args.reqString("direction")
@@ -678,7 +739,9 @@ class PhoneToolRegistry(
                     if (!approve("screen_scroll", "Scroll screen", "Direction: ${dir.name.lowercase()}", args, allowSavedRule = false)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.screenScroll(dir))
+                    val out = backend.screenScroll(dir)
+                    recordIrreversibleIfAvailable("screen_scroll", "Scrolled ${dir.name.lowercase()}")
+                    PhoneToolResult(out)
                 }
                 "app_launch" -> {
                     val pkg = args.reqString("package_name").trim()
@@ -695,12 +758,53 @@ class PhoneToolRegistry(
                     if (!approve("app_launch", "Open app", summary, args, allowSavedRule = false)) {
                         return denied()
                     }
-                    PhoneToolResult(backend.appLaunch(pkg))
+                    val out = backend.appLaunch(pkg)
+                    recordIrreversibleIfAvailable("app_launch", "Opened ${formatAppLabel(pkg)}")
+                    PhoneToolResult(out)
                 }
                 else -> PhoneToolResult("Unhandled tool: $name", isError = true)
             }
         } catch (t: Throwable) {
             PhoneToolResult(t.message ?: t::class.java.simpleName, isError = true)
+        }
+    }
+
+    private fun recordReceiptIfAvailable(toolName: String, receipt: PhoneToolReceiptData?) {
+        val rec = receipt ?: return
+        val turn = activeTurnContextProvider?.invoke() ?: return
+        val recorder = ledgerRecorder ?: return
+        runCatching {
+            recorder(
+                SideEffectRecordInput(
+                    conversationId = turn.conversationId,
+                    turnMessageId = turn.turnMessageId,
+                    toolName = toolName,
+                    actionKind = rec.actionKind,
+                    reversible = rec.reversible,
+                    title = rec.title,
+                    summary = rec.summary,
+                    inversePayloadJson = rec.inversePayloadJson,
+                ),
+            )
+        }
+    }
+
+    private fun recordIrreversibleIfAvailable(toolName: String, title: String) {
+        val turn = activeTurnContextProvider?.invoke() ?: return
+        val recorder = ledgerRecorder ?: return
+        runCatching {
+            recorder(
+                SideEffectRecordInput(
+                    conversationId = turn.conversationId,
+                    turnMessageId = turn.turnMessageId,
+                    toolName = toolName,
+                    actionKind = SideEffectActionKind.IRREVERSIBLE,
+                    reversible = false,
+                    title = title,
+                    summary = "Cannot be undone",
+                    inversePayloadJson = "{}",
+                ),
+            )
         }
     }
 

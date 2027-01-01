@@ -14,9 +14,16 @@ import us.snakepit.agynt.backup.BackupSyncService
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WorkspaceBackupManager
 import us.snakepit.agynt.network.NetworkConnectivityMonitor
+import us.snakepit.agynt.data.ActiveTurnContext
 import us.snakepit.agynt.data.AgyntDbHelper
 import us.snakepit.agynt.data.AgyntPreferences
+import us.snakepit.agynt.data.AndroidRollbackCalendarAdapter
+import us.snakepit.agynt.data.AndroidRollbackClipboardAdapter
+import us.snakepit.agynt.data.AndroidRollbackReminderAdapter
 import us.snakepit.agynt.data.SharedClients
+import us.snakepit.agynt.data.TurnActionLedgerStore
+import us.snakepit.agynt.data.TurnRollbackExecutor
+import us.snakepit.agynt.data.WorkspaceManagerRollbackAdapter
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
@@ -40,6 +47,7 @@ import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.mcp.WebResearchEngine
 import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
+import us.snakepit.agynt.memory.WorkspaceCheckpointRecorder
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.runtime.SecretRedactor
@@ -84,6 +92,21 @@ class AgyntApp : Application() {
         private set
     lateinit var mcpServerStore: McpServerStore
         private set
+    lateinit var turnActionLedgerStore: TurnActionLedgerStore
+        private set
+    val turnRollbackExecutor: TurnRollbackExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        TurnRollbackExecutor(
+            ledgerStore = turnActionLedgerStore,
+            reminderAdapter = AndroidRollbackReminderAdapter(this, reminderStore),
+            calendarAdapter = AndroidRollbackCalendarAdapter(this),
+            clipboardAdapter = AndroidRollbackClipboardAdapter(this),
+            workspaceAdapter = WorkspaceManagerRollbackAdapter(workspaceManager),
+        )
+    }
+    @Volatile
+    var activeTurnContext: ActiveTurnContext? = null
+    @Volatile
+    var onSideEffectRecorded: ((String) -> Unit)? = null
     val sshKeyVault: SshKeyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
     }
@@ -93,7 +116,34 @@ class AgyntApp : Application() {
     lateinit var sshClientManager: SshClientManager
         private set
     val workspaceManager: AssistantWorkspaceManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        runtimeManager.workspaceManager
+        runtimeManager.workspaceManager.apply {
+            checkpointRecorder = object : WorkspaceCheckpointRecorder {
+                override fun capturePreMutation(relativePath: String, targetFile: File) {
+                    val turn = activeTurnContext ?: return
+                    runCatching {
+                        turnActionLedgerStore.capturePreMutation(
+                            conversationId = turn.conversationId,
+                            turnMessageId = turn.turnMessageId,
+                            relativePath = relativePath,
+                            targetFile = targetFile,
+                        )
+                    }
+                }
+
+                override fun recordPostMutation(relativePath: String, targetFile: File) {
+                    val turn = activeTurnContext ?: return
+                    runCatching {
+                        turnActionLedgerStore.recordPostMutation(
+                            conversationId = turn.conversationId,
+                            turnMessageId = turn.turnMessageId,
+                            relativePath = relativePath,
+                            targetFile = targetFile,
+                        )
+                        onSideEffectRecorded?.invoke(turn.conversationId)
+                    }
+                }
+            }
+        }
     }
     val preferences: AgyntPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val current = Thread.currentThread()
@@ -177,6 +227,21 @@ class AgyntApp : Application() {
                 )
             },
             actionGuardBroker = actionGuardBroker,
+            activeTurnContextProvider = { activeTurnContext },
+            ledgerRecorder = { input ->
+                turnActionLedgerStore.recordSideEffect(
+                    conversationId = input.conversationId,
+                    turnMessageId = input.turnMessageId,
+                    toolName = input.toolName,
+                    actionKind = input.actionKind,
+                    reversible = input.reversible,
+                    title = input.title,
+                    summary = input.summary,
+                    inversePayloadJson = input.inversePayloadJson,
+                    toolCallId = input.toolCallId,
+                )
+                onSideEffectRecorded?.invoke(input.conversationId)
+            },
         )
     }
 
@@ -206,6 +271,21 @@ class AgyntApp : Application() {
             backend = createPhoneToolBackend(),
             enabledGroupsProvider = { effectiveToolGroupsForPersona(personaSlug) },
             actionGuardBroker = scopedBroker,
+            activeTurnContextProvider = { activeTurnContext },
+            ledgerRecorder = { input ->
+                turnActionLedgerStore.recordSideEffect(
+                    conversationId = input.conversationId,
+                    turnMessageId = input.turnMessageId,
+                    toolName = input.toolName,
+                    actionKind = input.actionKind,
+                    reversible = input.reversible,
+                    title = input.title,
+                    summary = input.summary,
+                    inversePayloadJson = input.inversePayloadJson,
+                    toolCallId = input.toolCallId,
+                )
+                onSideEffectRecorded?.invoke(input.conversationId)
+            },
         )
         return AgyntAndroidMcpServer(
             toolRegistry = scopedRegistry,
@@ -333,6 +413,10 @@ class AgyntApp : Application() {
         queuedPromptStore = QueuedPromptStore(dbHelper)
         shareInboxStore = ShareInboxStore(dbHelper)
         mcpServerStore = McpServerStore(dbHelper)
+        turnActionLedgerStore = TurnActionLedgerStore(
+            dbHelper = dbHelper,
+            checkpointsDir = File(filesDir, "workspace_checkpoints"),
+        )
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
         networkMonitor = NetworkConnectivityMonitor(this, networkMonitorScope)

@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.ScrollDirection
 import us.snakepit.agynt.accessibility.UiNodeSummary
@@ -22,12 +24,17 @@ import us.snakepit.agynt.data.ReminderStore
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.ShareInboxRecord
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.data.SideEffectActionKind
+import us.snakepit.agynt.data.TurnActionLedgerStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.TimeZone
 
 class AndroidPhoneToolBackend(
@@ -101,15 +108,39 @@ class AndroidPhoneToolBackend(
         return hits.joinToString("\n") { "${it.relativePath}:${it.lineNumber}: ${it.snippet}" }
     }
 
-    override fun notesAppend(relativePath: String, content: String): String {
-        val existing = runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("")
+    override fun notesAppend(relativePath: String, content: String): String =
+        notesAppendWithReceipt(relativePath, content).text
+
+    override fun notesAppendWithReceipt(relativePath: String, content: String): PhoneToolExecutionResult {
+        val targetFile = runCatching { workspaceManager.resolveSafeWorkspaceFile(relativePath) }.getOrNull()
+        val existedBefore = targetFile?.isFile == true
+        val existing = if (existedBefore) runCatching { workspaceManager.readFile(relativePath) }.getOrDefault("") else ""
         val updated = if (existing.isEmpty()) {
             content.trimEnd() + "\n"
         } else {
             existing.trimEnd() + "\n\n" + content.trimEnd() + "\n"
         }
         workspaceManager.writeFile(relativePath, updated)
-        return "Appended to $relativePath."
+        val postSha = TurnActionLedgerStore.sha256Hex(updated)
+        val payload = buildJsonObject {
+            put("relativePath", relativePath)
+            put("existedBefore", existedBefore)
+            put("postSha256", postSha)
+            if (existedBefore && existing.length <= 65_536) {
+                put("priorContent", existing)
+            }
+        }.toString()
+        val receipt = PhoneToolReceiptData(
+            actionKind = SideEffectActionKind.NOTES_APPEND,
+            title = relativePath,
+            summary = if (existedBefore) "Restore prior version" else "Delete created file",
+            inversePayloadJson = payload,
+            reversible = true,
+        )
+        return PhoneToolExecutionResult(
+            text = "Appended to $relativePath.",
+            receipt = receipt,
+        )
     }
 
     override fun remindersList(includeFired: Boolean): String {
@@ -122,7 +153,14 @@ class AndroidPhoneToolBackend(
         }
     }
 
-    override fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String {
+    override fun remindersCreate(title: String, notes: String, triggerAtMs: Long): String =
+        remindersCreateWithReceipt(title, notes, triggerAtMs).text
+
+    override fun remindersCreateWithReceipt(
+        title: String,
+        notes: String,
+        triggerAtMs: Long,
+    ): PhoneToolExecutionResult {
         val rec = reminderStore.createReminder(title, notes, triggerAtMs)
         val outcome = ReminderScheduler.scheduleReminderWithOutcome(context, rec)
         val notifOk = AgyntNotifications.hasNotificationPermission(context)
@@ -136,7 +174,25 @@ class AndroidPhoneToolBackend(
             warnings.add("POST_NOTIFICATIONS permission is disabled — ask the user to enable notifications in Mind → Appearance & Behavior so they see this reminder")
         }
         val suffix = if (warnings.isEmpty()) "." else " (warning: ${warnings.joinToString("; ")})."
-        return "Created reminder '${rec.title}' (${rec.reminderId}) for ${Instant.ofEpochMilli(triggerAtMs)}$suffix"
+        val formattedTime = Instant.ofEpochMilli(triggerAtMs)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("EEE h:mm a", Locale.getDefault()))
+        val payload = buildJsonObject {
+            put("reminderId", rec.reminderId)
+            put("title", rec.title)
+            put("triggerAtMs", rec.triggerAtMs)
+        }.toString()
+        val receipt = PhoneToolReceiptData(
+            actionKind = SideEffectActionKind.REMINDER_CREATE,
+            title = "${rec.title} · $formattedTime",
+            summary = "Cancel reminder",
+            inversePayloadJson = payload,
+            reversible = true,
+        )
+        return PhoneToolExecutionResult(
+            text = "Created reminder '${rec.title}' (${rec.reminderId}) for ${Instant.ofEpochMilli(triggerAtMs)}$suffix",
+            receipt = receipt,
+        )
     }
 
     override fun shareInboxList(limit: Int): String =
@@ -153,11 +209,39 @@ class AndroidPhoneToolBackend(
         return clip.getItemAt(0).coerceToText(context)?.toString().orEmpty().ifEmpty { "(clipboard empty)" }
     }
 
-    override fun clipboardWrite(text: String): String {
+    override fun clipboardWrite(text: String): String =
+        clipboardWriteWithReceipt(text).text
+
+    override fun clipboardWriteWithReceipt(text: String): PhoneToolExecutionResult {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            ?: return "Clipboard unavailable."
+            ?: return PhoneToolExecutionResult("Clipboard unavailable.")
+        val priorClip = cm.primaryClip
+        val priorText = if (priorClip != null && priorClip.itemCount > 0) {
+            priorClip.getItemAt(0).coerceToText(context)?.toString()
+        } else {
+            null
+        }
+        val hadPriorClip = priorText != null
         cm.setPrimaryClip(ClipData.newPlainText("Agynt", text))
-        return "Copied ${text.length} character(s) to clipboard."
+        val payload = buildJsonObject {
+            put("writtenText", text)
+            put("hadPriorClip", hadPriorClip)
+            if (priorText != null) {
+                put("priorText", priorText)
+            }
+        }.toString()
+        val preview = text.trim().replace("\n", " ").take(36)
+        val receipt = PhoneToolReceiptData(
+            actionKind = SideEffectActionKind.CLIPBOARD_WRITE,
+            title = if (preview.isNotBlank()) "Clipboard · $preview" else "Clipboard",
+            summary = if (hadPriorClip) "Restore prior clipboard" else "Clear clipboard",
+            inversePayloadJson = payload,
+            reversible = true,
+        )
+        return PhoneToolExecutionResult(
+            text = "Copied ${text.length} character(s) to clipboard.",
+            receipt = receipt,
+        )
     }
 
     override fun calendarListEvents(daysAhead: Int): String {
@@ -193,23 +277,58 @@ class AndroidPhoneToolBackend(
         startMs: Long,
         endMs: Long,
         description: String,
-    ): String {
+    ): String = calendarCreateEventWithReceipt(title, startMs, endMs, description).text
+
+    override fun calendarCreateEventWithReceipt(
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        description: String,
+    ): PhoneToolExecutionResult {
         if (!hasPermission(Manifest.permission.WRITE_CALENDAR)) {
             throw SecurityException("WRITE_CALENDAR permission not granted.")
         }
         val calId = findPrimaryCalendarId()
             ?: throw IllegalStateException("No writable calendar found on device.")
+        val effectiveEndMs = endMs.coerceAtLeast(startMs + 60_000L)
         val values = ContentValues().apply {
             put(CalendarContract.Events.CALENDAR_ID, calId)
             put(CalendarContract.Events.TITLE, title)
             put(CalendarContract.Events.DESCRIPTION, description)
             put(CalendarContract.Events.DTSTART, startMs)
-            put(CalendarContract.Events.DTEND, endMs.coerceAtLeast(startMs + 60_000L))
+            put(CalendarContract.Events.DTEND, effectiveEndMs)
             put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
         }
         val inserted = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
             ?: throw IllegalStateException("Failed to insert calendar event.")
-        return "Created calendar event '$title' (${inserted.lastPathSegment})."
+        val eventId = inserted.lastPathSegment
+        val formattedTime = Instant.ofEpochMilli(startMs)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("EEE h:mm a", Locale.getDefault()))
+        val fingerprint = TurnActionLedgerStore.sha256Hex("$title|$startMs|$effectiveEndMs|$description")
+        val payload = buildJsonObject {
+            if (eventId != null) put("eventId", eventId)
+            put("title", title)
+            put("startMs", startMs)
+            put("endMs", effectiveEndMs)
+            put("description", description)
+            put("fingerprint", fingerprint)
+        }.toString()
+        val receipt = if (!eventId.isNullOrBlank()) {
+            PhoneToolReceiptData(
+                actionKind = SideEffectActionKind.CALENDAR_CREATE_EVENT,
+                title = "$title · $formattedTime",
+                summary = "Delete event",
+                inversePayloadJson = payload,
+                reversible = true,
+            )
+        } else {
+            null
+        }
+        return PhoneToolExecutionResult(
+            text = "Created calendar event '$title' (${inserted.lastPathSegment}).",
+            receipt = receipt,
+        )
     }
 
     override fun openUrl(url: String): String {

@@ -111,6 +111,11 @@ object PersonalizationRules {
     ): Boolean = backupSoulRestoreCount > 0 && !hasEditedPersonaAfterRestore
 }
 
+interface WorkspaceCheckpointRecorder {
+    fun capturePreMutation(relativePath: String, targetFile: File)
+    fun recordPostMutation(relativePath: String, targetFile: File)
+}
+
 /**
  * Pure File-based manager for the Hermes-inspired Markdown assistant workspace
  * (`/root/agynt/`) and built-in `agynt` agent profile.
@@ -119,6 +124,8 @@ class AssistantWorkspaceManager(
     val workspaceDir: File,
     val agentFile: File,
 ) {
+    @Volatile
+    var checkpointRecorder: WorkspaceCheckpointRecorder? = null
     fun seedIfMissing() {
         workspaceDir.mkdirs()
         File(workspaceDir, "daily").mkdirs()
@@ -381,14 +388,22 @@ class AssistantWorkspaceManager(
         }
     }
 
-    private fun writeRawWorkspaceFile(relativePath: String, content: String) {
+    private fun writeRawWorkspaceFile(
+        relativePath: String,
+        content: String,
+        recordCheckpoint: Boolean = true,
+    ) {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_FILE_BYTES) {
             throw IOException("File content exceeds 2 MiB limit.")
         }
-        val target = resolveSafeFile(relativePath)
+        val normalized = normalizeRelativePath(relativePath)
+        val target = resolveSafeFile(normalized)
         val parent = target.parentFile ?: throw IOException("Invalid target path.")
         parent.mkdirs()
+
+        val recorder = if (recordCheckpoint) checkpointRecorder else null
+        recorder?.capturePreMutation(normalized, target)
 
         val temp = File.createTempFile(".agynt_tmp_", ".md", parent)
         try {
@@ -401,6 +416,46 @@ class AssistantWorkspaceManager(
             temp.delete()
             throw t
         }
+        recorder?.recordPostMutation(normalized, target)
+    }
+
+    internal fun resolveSafeWorkspaceFile(relativePath: String): File =
+        resolveSafeFile(normalizeRelativePath(relativePath))
+
+    /**
+     * Restores raw file bytes from a saved workspace checkpoint without recording a new checkpoint.
+     */
+    fun restoreFileFromCheckpoint(relativePath: String, bytes: ByteArray) {
+        if (bytes.size > MAX_FILE_BYTES) {
+            throw IOException("Restored file content exceeds 2 MiB limit.")
+        }
+        val normalized = normalizeRelativePath(relativePath)
+        val target = resolveSafeFile(normalized)
+        val parent = target.parentFile ?: throw IOException("Invalid target path.")
+        parent.mkdirs()
+        val temp = File.createTempFile(".agynt_restore_", ".md", parent)
+        try {
+            temp.writeBytes(bytes)
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+        } catch (t: Throwable) {
+            temp.delete()
+            throw t
+        }
+    }
+
+    /**
+     * Deletes a workspace file created during a rolled-back turn without recording a new checkpoint.
+     */
+    fun deleteFileFromCheckpoint(relativePath: String): Boolean {
+        val normalized = normalizeRelativePath(relativePath)
+        if (normalized in CORE_FILES) {
+            throw SecurityException("Core memory file cannot be deleted: $normalized")
+        }
+        val target = resolveSafeFile(normalized)
+        return target.isFile && target.delete()
     }
 
     fun createNote(title: String, content: String): MemoryFileEntry {
@@ -440,7 +495,14 @@ class AssistantWorkspaceManager(
             throw SecurityException("Core memory file cannot be deleted: $normalized")
         }
         val target = resolveSafeFile(normalized)
-        return target.isFile && target.delete()
+        if (!target.isFile) return false
+        val recorder = checkpointRecorder
+        recorder?.capturePreMutation(normalized, target)
+        val deleted = target.delete()
+        if (deleted) {
+            recorder?.recordPostMutation(normalized, target)
+        }
+        return deleted
     }
 
     // ── Project Mode Memory Brief & Daily Log Writer ─────────────────────────

@@ -57,8 +57,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.alpha
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
@@ -87,6 +89,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.ForkRight
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -108,6 +111,9 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -674,8 +680,11 @@ internal fun ChatConsoleScreenContent(
     onGetCurrentDraft: () -> String = { "" },
     onDraftChange: (String) -> Unit = {},
     onSendPrompt: (String) -> Unit = {},
-    onEditAndResend: (String, String) -> Unit = { _, _ -> },
-    onRegenerateMessage: (String) -> Unit = {},
+    onEditAndResend: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onRegenerateMessage: (String, Boolean) -> Unit = { _, _ -> },
+    conversationReceipts: List<us.snakepit.agynt.data.SideEffectReceipt> = emptyList(),
+    conversationCheckpoints: List<us.snakepit.agynt.data.WorkspaceCheckpoint> = emptyList(),
+    onUndoToolReceipt: (String) -> Unit = {},
     onForkAtMessage: (String) -> Unit = {},
     onDeleteMessage: (String) -> Unit = {},
     onSaveToMemory: (String) -> Unit = {},
@@ -996,14 +1005,23 @@ internal fun ChatConsoleScreenContent(
     }
 
     val triggerRegenerate: (TimelineItem.AssistantMessage) -> Unit = { assistantMsg ->
-        val plan = MessageActionsHelper.computeRegenerateRewind(sessionState.items, assistantMsg.id)
-        if (plan != null && plan.truncatesLaterTurns) {
+        val rawPlan = MessageActionsHelper.computeRegenerateRewind(sessionState.items, assistantMsg.id)
+        val plan = rawPlan?.let {
+            MessageActionsHelper.populateRewindChanges(
+                plan = it,
+                receipts = conversationReceipts,
+                checkpoints = conversationCheckpoints,
+            )
+        }
+        if (plan != null && plan.requiresConfirmation) {
             pendingTruncateAction = PendingTruncateAction.Regenerate(
                 messageId = assistantMsg.id,
                 truncatedCount = plan.truncatedMessageCount,
+                reversibleChanges = plan.reversibleChanges,
+                irreversibleChanges = plan.irreversibleChanges,
             )
         } else {
-            onRegenerateMessage(assistantMsg.id)
+            onRegenerateMessage(assistantMsg.id, true)
         }
     }
 
@@ -1524,16 +1542,47 @@ internal fun ChatConsoleScreenContent(
                                             val isToolRunning = normalizedStatus in setOf("running", "active", "pending", "in_progress")
                                             val isToolDone = normalizedStatus in setOf("completed", "done")
                                             val isToolFailed = normalizedStatus in setOf("failed", "error", "cancelled")
+                                            val matchedReceipt = remember(sessionState.items, item.id, conversationReceipts) {
+                                                MessageActionsHelper.matchReceiptForToolBlock(
+                                                    items = sessionState.items,
+                                                    toolBlock = item,
+                                                    receipts = conversationReceipts,
+                                                )
+                                            }
+                                            val isReverted = matchedReceipt?.status == us.snakepit.agynt.data.SideEffectStatus.REVERTED
+                                            val isSkipped = matchedReceipt?.status == us.snakepit.agynt.data.SideEffectStatus.SKIPPED
+                                            val canUndo = isToolDone &&
+                                                matchedReceipt != null &&
+                                                matchedReceipt.reversible &&
+                                                matchedReceipt.status == us.snakepit.agynt.data.SideEffectStatus.PENDING &&
+                                                !isStreaming
                                             val statusDisplay = when {
+                                                isReverted -> "Reverted"
                                                 isToolRunning -> "Running"
                                                 isToolDone -> "Completed"
                                                 normalizedStatus == "cancelled" -> "Cancelled"
                                                 isToolFailed -> "Failed"
                                                 else -> item.status.replaceFirstChar { it.titlecase(Locale.US) }
                                             }
+                                            val detailBody = buildString {
+                                                append(item.detail.ifBlank { "kind: ${item.kind}" })
+                                                if (matchedReceipt != null) {
+                                                    if (!matchedReceipt.reversible) {
+                                                        append("\n\nNot reversible: this device action cannot be undone.")
+                                                    } else if (!matchedReceipt.statusDetail.isNullOrBlank()) {
+                                                        append("\n\nStatus: ${matchedReceipt.statusDetail}")
+                                                    }
+                                                }
+                                            }
                                             ChatExpandableChip(
                                                 icon = {
                                                     when {
+                                                        isReverted -> Icon(
+                                                            Icons.Rounded.History,
+                                                            contentDescription = "Reverted",
+                                                            tint = colors.signalAmber,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
                                                         isToolRunning -> CircularProgressIndicator(
                                                             modifier = Modifier.size(16.dp),
                                                             strokeWidth = 2.dp,
@@ -1561,10 +1610,58 @@ internal fun ChatConsoleScreenContent(
                                                     }
                                                 },
                                                 label = "${WebCitationExtractor.formatWebToolTitle(item.title)} · $statusDisplay",
-                                                body = item.detail.ifBlank { "kind: ${item.kind}" },
+                                                body = detailBody,
                                                 mono = true,
                                                 highlightTerms = activeHighlightTerms,
                                                 forceExpanded = isActiveMatch,
+                                                trailingAction = when {
+                                                    canUndo -> {
+                                                        {
+                                                            TextButton(
+                                                                onClick = { onUndoToolReceipt(matchedReceipt.receiptId) },
+                                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 36.dp),
+                                                            ) {
+                                                                Text(
+                                                                    text = "Undo",
+                                                                    style = MaterialTheme.typography.labelMedium,
+                                                                    color = colors.inkSecondary,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    isReverted -> {
+                                                        {
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = colors.signalAmber.copy(alpha = 0.16f),
+                                                            ) {
+                                                                Text(
+                                                                    text = "Reverted",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = colors.signalAmber,
+                                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    isSkipped -> {
+                                                        {
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = colors.stratumRaised,
+                                                            ) {
+                                                                Text(
+                                                                    text = "Skipped",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = colors.inkMuted,
+                                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    else -> null
+                                                },
                                             )
                                         }
                                         is TimelineItem.SystemNotice -> ChatNoticeBanner(
@@ -1885,22 +1982,31 @@ internal fun ChatConsoleScreenContent(
                         val editing = editingMessage
                         if (editing != null) {
                             if (text.isEmpty()) return@composer
-                            val plan = MessageActionsHelper.computeEditRewind(
+                            val rawPlan = MessageActionsHelper.computeEditRewind(
                                 sessionState.items,
                                 editing.id,
                                 text,
                             )
-                            if (plan != null && plan.truncatesLaterTurns) {
+                            val plan = rawPlan?.let {
+                                MessageActionsHelper.populateRewindChanges(
+                                    plan = it,
+                                    receipts = conversationReceipts,
+                                    checkpoints = conversationCheckpoints,
+                                )
+                            }
+                            if (plan != null && plan.requiresConfirmation) {
                                 pendingTruncateAction = PendingTruncateAction.EditAndResend(
                                     messageId = editing.id,
                                     editedText = text,
                                     truncatedCount = plan.truncatedMessageCount,
+                                    reversibleChanges = plan.reversibleChanges,
+                                    irreversibleChanges = plan.irreversibleChanges,
                                 )
                             } else {
                                 editingMessageId = null
                                 draftBeforeEdit = ""
                                 onDraftChange("")
-                                onEditAndResend(editing.id, text)
+                                onEditAndResend(editing.id, text, true)
                             }
                             return@composer
                         }
@@ -2376,6 +2482,11 @@ internal fun ChatConsoleScreenContent(
     pendingTruncateAction?.let { pending ->
         val isEdit = pending is PendingTruncateAction.EditAndResend
         val count = pending.truncatedCount
+        val reversibleChanges = pending.reversibleChanges
+        val irreversibleChanges = pending.irreversibleChanges
+        var undoChangesChecked by remember(pending) { mutableStateOf(true) }
+        var listExpanded by remember(pending) { mutableStateOf(reversibleChanges.size <= 5) }
+
         AlertDialog(
             onDismissRequest = { pendingTruncateAction = null },
             containerColor = colors.stratumRaised,
@@ -2387,24 +2498,138 @@ internal fun ChatConsoleScreenContent(
                 )
             },
             text = {
-                Text(
-                    text = "This will replace $count later message${if (count == 1) "" else "s"} in this conversation and start a fresh response from this turn.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkSecondary,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (count > 0) {
+                            "This will replace $count later message${if (count == 1) "" else "s"} in this conversation and start a fresh response from this turn."
+                        } else {
+                            "This will replace this turn and start a fresh response."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkSecondary,
+                    )
+                    if (reversibleChanges.isNotEmpty()) {
+                        val containerShape = RoundedCornerShape(12.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(containerShape)
+                                .background(colors.stratumBase)
+                                .border(1.dp, colors.controlOutline.copy(alpha = 0.5f), containerShape),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { undoChangesChecked = !undoChangesChecked }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = undoChangesChecked,
+                                    onCheckedChange = { undoChangesChecked = it },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = if (isEdit) colors.signalAmber else colors.signalSky,
+                                        checkmarkColor = colors.inkInverse,
+                                        uncheckedColor = colors.inkSecondary,
+                                    ),
+                                )
+                                Text(
+                                    text = "Undo ${reversibleChanges.size} change${if (reversibleChanges.size == 1) "" else "s"} from discarded turns",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.inkPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (reversibleChanges.size > 3) {
+                                    IconButton(
+                                        onClick = { listExpanded = !listExpanded },
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (listExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = if (listExpanded) "Hide changes" else "Show changes",
+                                            tint = colors.inkSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            AnimatedVisibility(visible = listExpanded) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alpha(if (undoChangesChecked) 1f else 0.4f)
+                                        .heightIn(max = 220.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    reversibleChanges.forEach { change ->
+                                        HorizontalDivider(
+                                            color = colors.controlOutline.copy(alpha = 0.35f),
+                                            thickness = 0.5.dp,
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = change.categoryLabel,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.inkSecondary,
+                                                )
+                                                Text(
+                                                    text = change.title,
+                                                    style = if (change.isMonospaceTitle) {
+                                                        AgyntTextStyles.monoCode
+                                                    } else {
+                                                        MaterialTheme.typography.bodyMedium
+                                                    },
+                                                    color = colors.inkPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Text(
+                                                text = change.actionLabel,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.inkSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Uncheck to rewind chat only.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    if (irreversibleChanges.isNotEmpty()) {
+                        Text(
+                            text = "${irreversibleChanges.size} action${if (irreversibleChanges.size == 1) "" else "s"} cannot be undone (${irreversibleChanges.first().title}).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
+                        val shouldRevert = reversibleChanges.isNotEmpty() && undoChangesChecked
                         when (pending) {
                             is PendingTruncateAction.EditAndResend -> {
                                 editingMessageId = null
                                 draftBeforeEdit = ""
                                 onDraftChange("")
-                                onEditAndResend(pending.messageId, pending.editedText)
+                                onEditAndResend(pending.messageId, pending.editedText, shouldRevert)
                             }
                             is PendingTruncateAction.Regenerate -> {
-                                onRegenerateMessage(pending.messageId)
+                                onRegenerateMessage(pending.messageId, shouldRevert)
                             }
                         }
                         pendingTruncateAction = null
@@ -2540,16 +2765,22 @@ internal fun ChatConsoleScreenContent(
 
 private sealed interface PendingTruncateAction {
     val truncatedCount: Int
+    val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem>
+    val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem>
 
     data class EditAndResend(
         val messageId: String,
         val editedText: String,
         override val truncatedCount: Int,
+        override val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
+        override val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
     ) : PendingTruncateAction
 
     data class Regenerate(
         val messageId: String,
         override val truncatedCount: Int,
+        override val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
+        override val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
     ) : PendingTruncateAction
 }
 
@@ -4263,6 +4494,7 @@ private fun ChatExpandableChip(
     mono: Boolean = false,
     highlightTerms: List<String> = emptyList(),
     forceExpanded: Boolean = false,
+    trailingAction: (@Composable () -> Unit)? = null,
 ) {
     val colors = AgyntTheme.colors
     var expanded by remember { mutableStateOf(false) }
@@ -4294,6 +4526,7 @@ private fun ChatExpandableChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            trailingAction?.invoke()
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                 contentDescription = null,
