@@ -153,6 +153,7 @@ fun OnboardingRoute(
     if (bootstrapState is BootstrapState.Ready) {
         val enabledToolGroups by vm.enabledToolGroups.collectAsState()
         val backupSoulRestoreCount by vm.backupSoulRestoreCount.collectAsState()
+        val backupUiState by vm.backupUiState.collectAsState()
         val remoteHosts by vm.remoteHosts.collectAsState()
         val statusMessage by vm.statusMessage.collectAsState()
         val probeInProgress by vm.probeInProgress.collectAsState()
@@ -196,6 +197,11 @@ fun OnboardingRoute(
             onClearProbeState = vm::clearProbeState,
             onApplyPersonalization = vm::applyPersonalization,
             onCompletePersonalization = vm::completePersonalization,
+            backupUiState = backupUiState,
+            onRestoreFromLocalUri = vm::restoreFromLocalUri,
+            onListRemoteBackupsForConfig = vm::listRemoteBackupsForConfig,
+            onRestoreFromRemoteConfig = vm::restoreFromRemoteConfig,
+            onDismissRestoredSshNotice = vm::dismissRestoredSshNotice,
         )
     } else {
         OnboardingScreen(
@@ -1453,6 +1459,8 @@ private fun MindRoute(
             onSleepRuntimeNow = vm::sleepRuntimeNow,
             onSaveWebDavConfig = vm::saveWebDavConfig,
             onTestWebDavConnection = vm::testWebDavConnection,
+            onSaveS3Config = vm::saveS3Config,
+            onTestS3Connection = vm::testS3Connection,
             onBackupNow = vm::backupNowToWebDav,
             onRefreshRemoteBackups = vm::refreshRemoteBackups,
             onRestoreFromWebDav = vm::restoreFromWebDav,

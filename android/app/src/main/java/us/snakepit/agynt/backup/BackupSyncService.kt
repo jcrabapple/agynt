@@ -85,7 +85,7 @@ class BackupSyncService : Service() {
             try {
                 if (app == null) return@launch
                 val prefs = app.preferences
-                if (!prefs.webdavAutoSyncEnabled.value || prefs.webdavServerUrl.value.isBlank()) {
+                if (!prefs.webdavAutoSyncEnabled.value || !prefs.hasConfiguredCloudBackupEndpoint()) {
                     BackupSyncScheduler.cancel(app)
                     return@launch
                 }
@@ -96,29 +96,54 @@ class BackupSyncService : Service() {
                 if (!isOnline) {
                     prefs.setPendingDeferredBackup(true)
                     runCatching {
-                        Log.i(TAG, "No validated network available; deferring scheduled WebDAV backup until online.")
+                        Log.i(TAG, "No validated network available; deferring scheduled cloud backup until online.")
                     }
                     return@launch
                 }
 
                 val json = SharedClients.json
                 val vault = vaultOverride ?: app.sshKeyVault
-                val credRaw = vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem
-                val creds = credRaw?.let { runCatching { json.decodeFromString<WebDavCredentials>(it) }.getOrNull() }
+                val provider: CloudBackupProvider? = when (prefs.backupProvider.value) {
+                    CloudBackupProviderType.WEBDAV -> {
+                        val credRaw = vault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem
+                        val creds = credRaw?.let { runCatching { json.decodeFromString<WebDavCredentials>(it) }.getOrNull() }
+                        creds?.let {
+                            WebDavBackupProvider(
+                                client = app.webDavClient,
+                                config = CloudBackupConfig.WebDav(
+                                    serverUrl = prefs.webdavServerUrl.value,
+                                    remotePath = prefs.webdavRemotePath.value,
+                                    username = it.username,
+                                    password = it.password,
+                                ),
+                            )
+                        }
+                    }
+                    CloudBackupProviderType.S3 -> {
+                        val credRaw = vault.loadKey(AgyntPreferences.S3_VAULT_KEY_REF)?.privateKeyPem
+                        val creds = credRaw?.let { runCatching { json.decodeFromString<S3Credentials>(it) }.getOrNull() }
+                        creds?.let {
+                            S3BackupProvider(
+                                client = app.s3BackupClient,
+                                config = CloudBackupConfig.S3(
+                                    endpointUrl = prefs.s3EndpointUrl.value,
+                                    bucket = prefs.s3Bucket.value,
+                                    region = prefs.s3Region.value,
+                                    prefix = prefs.s3Prefix.value,
+                                    accessKeyId = it.accessKeyId,
+                                    secretAccessKey = it.secretAccessKey,
+                                ),
+                            )
+                        }
+                    }
+                }
                 val passphrase = vault.loadKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)?.privateKeyPem
-                if (creds != null && !passphrase.isNullOrBlank()) {
+                if (provider != null && !passphrase.isNullOrBlank()) {
                     val (encrypted, _) = app.workspaceBackupManager.createEncryptedBackupBytes(passphrase)
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                     val nonce = UUID.randomUUID().toString().take(6)
                     val fileName = "agynt-backup-$stamp-$nonce${WebDavClient.BACKUP_EXTENSION}"
-                    app.webDavClient.uploadBackup(
-                        serverUrl = prefs.webdavServerUrl.value,
-                        remotePath = prefs.webdavRemotePath.value,
-                        fileName = fileName,
-                        data = encrypted,
-                        username = creds.username,
-                        password = creds.password,
-                    )
+                    provider.uploadBackup(fileName = fileName, data = encrypted)
                     prefs.markBackupSynced(System.currentTimeMillis())
                     app.onBackupSyncFinished?.invoke()
                 }
@@ -126,12 +151,13 @@ class BackupSyncService : Service() {
                 throw ce
             } catch (t: Throwable) {
                 val redacted = SecretRedactor.redact(t.message ?: t::class.java.simpleName).take(240)
+                val providerLabel = app?.preferences?.backupProvider?.value?.label ?: "Cloud"
                 runCatching {
-                    Log.w(TAG, "Scheduled WebDAV backup failed (${t::class.java.simpleName}): $redacted")
+                    Log.w(TAG, "Scheduled $providerLabel backup failed (${t::class.java.simpleName}): $redacted")
                 }
                 if (app != null) {
                     val title = "Scheduled backup failed"
-                    val body = "WebDAV backup error: $redacted"
+                    val body = "$providerLabel backup error: $redacted"
                     runCatching {
                         val itemId = "backup_fail_${UUID.randomUUID().toString().take(8)}"
                         app.routineStore.addInboxItem(
@@ -201,7 +227,7 @@ class BackupSyncService : Service() {
         jobsToCancel.forEach { it.cancel(CancellationException("FGS dataSync timeout")) }
 
         (applicationContext as? AgyntApp)?.let { app ->
-            if (app.preferences.webdavAutoSyncEnabled.value && app.preferences.webdavServerUrl.value.isNotBlank()) {
+            if (app.preferences.webdavAutoSyncEnabled.value && app.preferences.hasConfiguredCloudBackupEndpoint()) {
                 BackupSyncScheduler.syncSchedule(app, app.preferences)
             }
         }

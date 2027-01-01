@@ -220,6 +220,8 @@ data class MindSettingsActions(
     val onSleepRuntimeNow: () -> Unit = {},
     val onSaveWebDavConfig: (String, String, String, String?, String?, Boolean, Int) -> Unit = { _, _, _, _, _, _, _ -> },
     val onTestWebDavConnection: (String, String, String, String?) -> Unit = { _, _, _, _ -> },
+    val onSaveS3Config: (String, String, String, String, String?, String?, String?, Boolean, Int) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    val onTestS3Connection: (String, String, String, String, String?, String?) -> Unit = { _, _, _, _, _, _ -> },
     val onBackupNow: (String?) -> Unit = {},
     val onRefreshRemoteBackups: () -> Unit = {},
     val onRestoreFromWebDav: (RemoteBackupEntry, String, RestoreMode) -> Unit = { _, _, _ -> },

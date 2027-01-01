@@ -160,6 +160,14 @@
     <string name="backup_disconnect_webdav_title">Disconnect WebDAV?</string>
     <string name="backup_disconnect_webdav_body">Clears the saved WebDAV server URL, username, and password from Android KeyStore and stops scheduled sync. Local backups and snapshots are kept.</string>
     <string name="backup_disconnect_webdav_confirm">Disconnect &amp; forget</string>
+    <string name="backup_forget_s3_keys_action">Forget S3 access keys</string>
+    <string name="backup_forget_s3_keys_title">Forget S3 access keys?</string>
+    <string name="backup_forget_s3_keys_body">Removes your saved S3 access key and secret key from Android KeyStore and disables scheduled sync. Your bucket settings and local backups stay intact.</string>
+    <string name="backup_forget_s3_keys_confirm">Forget keys</string>
+    <string name="backup_disconnect_s3_action">Disconnect S3 &amp; forget credentials</string>
+    <string name="backup_disconnect_s3_title">Disconnect S3 storage?</string>
+    <string name="backup_disconnect_s3_body">Clears the saved S3 endpoint, bucket, and access keys from Android KeyStore and stops scheduled sync. Local backups and snapshots are kept.</string>
+    <string name="backup_disconnect_s3_confirm">Disconnect &amp; forget</string>
     <string name="backup_restore_mode_merge">Merge (keep newer)</string>
     <string name="backup_restore_mode_overwrite">Overwrite</string>
     <string name="backup_confirm_overwrite_title">Confirm Workspace Overwrite</string>

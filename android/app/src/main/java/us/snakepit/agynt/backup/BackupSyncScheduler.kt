@@ -19,7 +19,7 @@ object BackupSyncScheduler {
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val enabled = preferences.webdavAutoSyncEnabled.value &&
-            preferences.webdavServerUrl.value.isNotBlank()
+            preferences.hasConfiguredCloudBackupEndpoint()
         if (!enabled) {
             cancel(context)
             return false
@@ -36,7 +36,7 @@ object BackupSyncScheduler {
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val enabled = preferences.webdavAutoSyncEnabled.value &&
-            preferences.webdavServerUrl.value.isNotBlank()
+            preferences.hasConfiguredCloudBackupEndpoint()
         if (!enabled) {
             cancel(context)
             return false

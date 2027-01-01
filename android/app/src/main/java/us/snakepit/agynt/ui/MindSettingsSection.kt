@@ -410,6 +410,8 @@ internal fun MindSettingsSection(
                 state = state.backupUiState,
                 onSaveWebDavConfig = actions.onSaveWebDavConfig,
                 onTestWebDavConnection = actions.onTestWebDavConnection,
+                onSaveS3Config = actions.onSaveS3Config,
+                onTestS3Connection = actions.onTestS3Connection,
                 onBackupNow = actions.onBackupNow,
                 onRefreshRemoteBackups = actions.onRefreshRemoteBackups,
                 onRestoreFromWebDav = actions.onRestoreFromWebDav,

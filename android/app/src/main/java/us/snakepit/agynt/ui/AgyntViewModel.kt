@@ -55,6 +55,7 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.backup.BackupSecurityDiff
+import us.snakepit.agynt.backup.CloudBackupConfig
 import us.snakepit.agynt.backup.BackupSyncScheduler
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
@@ -293,6 +294,7 @@ class AgyntViewModel internal constructor(
     private val attachmentStagingManager = AttachmentStagingManager(workspaceManager.workspaceDir)
     private val backupManagerProvider = { app.workspaceBackupManager }
     private val webDavClient = app.webDavClient
+    private val s3BackupClient = app.s3BackupClient
     private val preferences = app.preferences
     private val foregroundTracker = app.foregroundTracker
     private val actionGuardBrokerDelegate = lazy { app.actionGuardBroker }
@@ -884,6 +886,7 @@ class AgyntViewModel internal constructor(
         ioDispatcher = ioDispatcher,
         preferences = preferences,
         webDavClient = webDavClient,
+        s3BackupClient = s3BackupClient,
         workspaceManager = workspaceManager,
         conversationStore = conversationStore,
         personaStore = personaStore,
@@ -5153,10 +5156,46 @@ class AgyntViewModel internal constructor(
     )
     fun testWebDavConnection(serverUrl: String, remotePath: String, username: String, password: String?) =
         backupCoordinator.testWebDavConnection(serverUrl, remotePath, username, password)
+    fun saveS3Config(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+        backupPassphrase: String?,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) = backupCoordinator.saveS3Config(
+        endpointUrl,
+        bucket,
+        region,
+        prefix,
+        accessKeyId,
+        secretAccessKey,
+        backupPassphrase,
+        autoSyncEnabled,
+        syncIntervalHours,
+    )
+    fun testS3Connection(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+    ) = backupCoordinator.testS3Connection(endpointUrl, bucket, region, prefix, accessKeyId, secretAccessKey)
     fun backupNowToWebDav(passphraseOverride: String? = null) = backupCoordinator.backupNowToWebDav(passphraseOverride)
     fun refreshRemoteBackups() = backupCoordinator.refreshRemoteBackups()
+    fun listRemoteBackupsForConfig(config: CloudBackupConfig) = backupCoordinator.listRemoteBackupsForConfig(config)
     fun restoreFromWebDav(entry: RemoteBackupEntry, passphrase: String, mode: RestoreMode) =
         backupCoordinator.restoreFromWebDav(entry, passphrase, mode)
+    fun restoreFromRemoteConfig(
+        config: CloudBackupConfig,
+        entry: RemoteBackupEntry,
+        passphrase: String,
+        mode: RestoreMode,
+    ) = backupCoordinator.restoreFromRemoteConfig(config, entry, passphrase, mode)
     fun exportEncryptedBackup(uri: Uri, passphrase: String) = backupCoordinator.exportEncryptedBackup(uri, passphrase)
     fun restoreFromLocalUri(uri: Uri, passphrase: String?, mode: RestoreMode) =
         backupCoordinator.restoreFromLocalUri(uri, passphrase, mode)

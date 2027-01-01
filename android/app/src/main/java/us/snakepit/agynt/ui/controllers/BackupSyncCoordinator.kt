@@ -14,9 +14,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import us.snakepit.agynt.backup.BackupSecurityDiff
+import us.snakepit.agynt.backup.CloudBackupConfig
+import us.snakepit.agynt.backup.CloudBackupProvider
+import us.snakepit.agynt.backup.CloudBackupProviderType
 import us.snakepit.agynt.backup.RemoteBackupEntry
 import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.backup.RestoreWithSecurityReport
+import us.snakepit.agynt.backup.S3BackupClient
+import us.snakepit.agynt.backup.S3BackupProvider
+import us.snakepit.agynt.backup.S3Credentials
+import us.snakepit.agynt.backup.WebDavBackupProvider
 import us.snakepit.agynt.backup.WebDavClient
 import us.snakepit.agynt.backup.WebDavCredentials
 import us.snakepit.agynt.backup.WorkspaceBackupManager
@@ -51,6 +58,7 @@ class BackupSyncCoordinator(
     sshKeyVault: SshKeyVault? = null,
     backupManager: WorkspaceBackupManager? = null,
     private val webDavClient: WebDavClient,
+    private val s3BackupClient: S3BackupClient = S3BackupClient(),
     private val workspaceManager: AssistantWorkspaceManager,
     private val conversationStore: ConversationStore,
     private val personaStore: PersonaStore,
@@ -296,15 +304,270 @@ class BackupSyncCoordinator(
         }
     }
 
+    fun saveS3Config(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+        backupPassphrase: String?,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) {
+        scope.launch(ioDispatcher) {
+            runCatching {
+                if (endpointUrl.isBlank()) {
+                    sshKeyVault.deleteKey(AgyntPreferences.S3_VAULT_KEY_REF)
+                    preferences.clearS3Config()
+                    if (backupPassphrase != null) {
+                        if (backupPassphrase.isBlank()) {
+                            sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
+                        } else {
+                            sshKeyVault.storeKey(
+                                keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
+                                privateKeyPem = backupPassphrase,
+                            )
+                        }
+                    }
+                    syncBackupSchedule()
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.UNCONFIGURED,
+                            webdavConnectionMessage = null,
+                            webdavLastVerifiedAtMs = 0L,
+                        )
+                    }
+                    refreshBackupState()
+                    _backupUiState.update {
+                        it.copy(
+                            configSaveSequence = it.configSaveSequence + 1L,
+                            configSaveError = null,
+                        )
+                    }
+                    emitNotice(NoticeScope.BACKUP, "Disconnected S3 storage and forgot saved credentials.", NoticeSeverity.SUCCESS)
+                    return@runCatching
+                }
+
+                val cleanUrl = S3BackupClient.normalizeEndpointUrl(endpointUrl)
+                val cleanBucket = S3BackupClient.validateBucketName(bucket)
+                val cleanRegion = S3BackupClient.normalizeRegion(region)
+                val existingPassphrase = loadSavedBackupPassphrase()
+                val forgetPassphrase = backupPassphrase != null && backupPassphrase.isBlank()
+                val effectivePassphrase = when {
+                    backupPassphrase == null -> existingPassphrase
+                    backupPassphrase.isBlank() -> null
+                    else -> backupPassphrase
+                }
+                if (autoSyncEnabled && effectivePassphrase.isNullOrBlank()) {
+                    throw IllegalArgumentException("Enter a backup passphrase to enable scheduled sync.")
+                }
+
+                val sameTarget = sameWebDavOrigin(cleanUrl, preferences.s3EndpointUrl.value) &&
+                    cleanBucket == preferences.s3Bucket.value.trim()
+                val existingCreds = if (sameTarget) loadS3Credentials() else null
+                val forgetKeys = secretAccessKey != null && secretAccessKey.isBlank()
+                val effectiveAccessKey = when {
+                    forgetKeys -> ""
+                    accessKeyId == null -> existingCreds?.accessKeyId.orEmpty()
+                    accessKeyId.isBlank() -> existingCreds?.accessKeyId.orEmpty()
+                    else -> accessKeyId.trim()
+                }
+                val effectiveSecretKey = when {
+                    forgetKeys -> ""
+                    secretAccessKey == null -> existingCreds?.secretAccessKey.orEmpty()
+                    else -> secretAccessKey.trim()
+                }
+                val effectiveAutoSync = if (forgetKeys || forgetPassphrase || effectiveAccessKey.isBlank() || effectiveSecretKey.isBlank()) {
+                    false
+                } else {
+                    autoSyncEnabled
+                }
+
+                preferences.setS3Config(
+                    endpointUrl = cleanUrl,
+                    bucket = cleanBucket,
+                    region = cleanRegion,
+                    prefix = prefix,
+                    autoSyncEnabled = effectiveAutoSync,
+                    syncIntervalHours = syncIntervalHours,
+                )
+
+                if (forgetKeys) {
+                    sshKeyVault.deleteKey(AgyntPreferences.S3_VAULT_KEY_REF)
+                } else if (effectiveAccessKey.isNotBlank() && effectiveSecretKey.isNotBlank()) {
+                    val encoded = backupJson.encodeToString(
+                        S3Credentials(accessKeyId = effectiveAccessKey, secretAccessKey = effectiveSecretKey),
+                    )
+                    sshKeyVault.storeKey(
+                        keyRef = AgyntPreferences.S3_VAULT_KEY_REF,
+                        privateKeyPem = encoded,
+                    )
+                } else if (!sameTarget) {
+                    sshKeyVault.deleteKey(AgyntPreferences.S3_VAULT_KEY_REF)
+                }
+
+                if (forgetPassphrase) {
+                    sshKeyVault.deleteKey(AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF)
+                } else if (!backupPassphrase.isNullOrBlank()) {
+                    sshKeyVault.storeKey(
+                        keyRef = AgyntPreferences.BACKUP_PASSPHRASE_VAULT_KEY_REF,
+                        privateKeyPem = backupPassphrase,
+                    )
+                }
+
+                syncBackupSchedule()
+                if (!sameTarget || forgetKeys || secretAccessKey != null || accessKeyId != null) {
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.CONFIGURED_UNTESTED,
+                            webdavConnectionMessage = null,
+                            webdavLastVerifiedAtMs = 0L,
+                        )
+                    }
+                }
+                refreshBackupState()
+                _backupUiState.update {
+                    it.copy(
+                        configSaveSequence = it.configSaveSequence + 1L,
+                        configSaveError = null,
+                    )
+                }
+                val msg = when {
+                    forgetPassphrase -> "Forgot saved backup passphrase."
+                    forgetKeys -> "Forgot saved S3 credentials."
+                    else -> "S3 backup settings saved."
+                }
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.SUCCESS)
+            }.onFailure { err ->
+                val msg = SecretRedactor.redact(err.message ?: "Could not save S3 settings.")
+                _backupUiState.update {
+                    it.copy(
+                        configSaveSequence = it.configSaveSequence + 1L,
+                        configSaveError = msg,
+                    )
+                }
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun testS3Connection(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        accessKeyId: String?,
+        secretAccessKey: String?,
+    ) {
+        scope.launch(ioDispatcher) {
+            _backupUiState.update {
+                it.copy(
+                    busy = true,
+                    busyLabel = "Testing S3...",
+                    webdavConnectionStatus = WebDavConnectionStatus.CHECKING,
+                    webdavConnectionMessage = null,
+                )
+            }
+            try {
+                val sameTarget = sameWebDavOrigin(endpointUrl, preferences.s3EndpointUrl.value) &&
+                    bucket.trim() == preferences.s3Bucket.value.trim()
+                val saved = if (sameTarget) loadS3Credentials() else null
+                val effectiveAccessKey = accessKeyId?.trim()?.takeIf { it.isNotBlank() }
+                    ?: saved?.accessKeyId
+                    ?: throw IllegalStateException("Enter your S3 Access Key ID to test connection.")
+                val effectiveSecretKey = secretAccessKey?.trim()?.takeIf { it.isNotBlank() }
+                    ?: saved?.secretAccessKey
+                    ?: throw IllegalStateException("Enter your S3 Secret Access Key to test connection.")
+                val res = s3BackupClient.testConnection(
+                    endpointUrl = endpointUrl,
+                    bucket = bucket,
+                    region = region,
+                    prefix = prefix,
+                    accessKeyId = effectiveAccessKey,
+                    secretAccessKey = effectiveSecretKey,
+                )
+                res.onSuccess {
+                    val now = System.currentTimeMillis()
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.VERIFIED,
+                            webdavConnectionMessage = "S3 connection succeeded.",
+                            webdavLastVerifiedAtMs = now,
+                        )
+                    }
+                    emitNotice(NoticeScope.BACKUP, "S3 connection succeeded.", NoticeSeverity.SUCCESS)
+                }.onFailure { err ->
+                    val msg = SecretRedactor.redact(err.message ?: "S3 connection failed.")
+                    _backupUiState.update {
+                        it.copy(
+                            webdavConnectionStatus = WebDavConnectionStatus.FAILED,
+                            webdavConnectionMessage = msg,
+                        )
+                    }
+                    emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+                }
+            } catch (t: Throwable) {
+                val msg = SecretRedactor.redact(t.message ?: "S3 connection failed.")
+                _backupUiState.update {
+                    it.copy(
+                        webdavConnectionStatus = WebDavConnectionStatus.FAILED,
+                        webdavConnectionMessage = msg,
+                    )
+                }
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            } finally {
+                _backupUiState.update { it.copy(busy = false, busyLabel = null) }
+            }
+        }
+    }
+
+    private fun buildProviderForConfig(config: CloudBackupConfig): CloudBackupProvider = when (config) {
+        is CloudBackupConfig.WebDav -> WebDavBackupProvider(webDavClient, config)
+        is CloudBackupConfig.S3 -> S3BackupProvider(s3BackupClient, config)
+    }
+
+    private fun buildActiveProvider(): CloudBackupProvider = when (preferences.backupProvider.value) {
+        CloudBackupProviderType.WEBDAV -> {
+            val serverUrl = preferences.webdavServerUrl.value
+            val remotePath = preferences.webdavRemotePath.value
+            val creds = loadWebDavCredentials()
+                ?: throw IllegalStateException("Configure WebDAV server credentials first.")
+            WebDavBackupProvider(
+                client = webDavClient,
+                config = CloudBackupConfig.WebDav(
+                    serverUrl = serverUrl,
+                    remotePath = remotePath,
+                    username = creds.username,
+                    password = creds.password,
+                ),
+            )
+        }
+        CloudBackupProviderType.S3 -> {
+            val endpointUrl = preferences.s3EndpointUrl.value
+            val bucket = preferences.s3Bucket.value
+            val creds = loadS3Credentials()
+                ?: throw IllegalStateException("Configure S3 storage credentials first.")
+            S3BackupProvider(
+                client = s3BackupClient,
+                config = CloudBackupConfig.S3(
+                    endpointUrl = endpointUrl,
+                    bucket = bucket,
+                    region = preferences.s3Region.value,
+                    prefix = preferences.s3Prefix.value,
+                    accessKeyId = creds.accessKeyId,
+                    secretAccessKey = creds.secretAccessKey,
+                ),
+            )
+        }
+    }
+
     fun backupNowToWebDav(passphraseOverride: String? = null) {
         if (_backupUiState.value.busy) return
         scope.launch(ioDispatcher) {
             _backupUiState.value = _backupUiState.value.copy(busy = true, busyLabel = "Encrypting & uploading...")
             try {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("Configure WebDAV server credentials first.")
+                val provider = buildActiveProvider()
                 val passphrase = passphraseOverride?.takeIf { it.isNotBlank() }
                     ?: loadSavedBackupPassphrase()
                     ?: throw IllegalStateException("Enter a backup passphrase.")
@@ -313,14 +576,7 @@ class BackupSyncCoordinator(
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 val nonce = UUID.randomUUID().toString().replace("-", "").take(6)
                 val fileName = "agynt-backup-$stamp-$nonce${WebDavClient.BACKUP_EXTENSION}"
-                webDavClient.uploadBackup(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    fileName = fileName,
-                    data = encrypted,
-                    username = creds.username,
-                    password = creds.password,
-                )
+                provider.uploadBackup(fileName = fileName, data = encrypted)
                 preferences.markBackupSynced(System.currentTimeMillis())
                 refreshBackupState()
                 emitNotice(
@@ -331,7 +587,7 @@ class BackupSyncCoordinator(
             } catch (t: Throwable) {
                 emitNotice(
                     NoticeScope.BACKUP,
-                    SecretRedactor.redact(t.message ?: "WebDAV backup failed."),
+                    SecretRedactor.redact(t.message ?: "Cloud backup failed."),
                     NoticeSeverity.ERROR,
                 )
             } finally {
@@ -347,16 +603,7 @@ class BackupSyncCoordinator(
                 remoteBackupsError = null,
             )
             runCatching {
-                val serverUrl = preferences.webdavServerUrl.value
-                val remotePath = preferences.webdavRemotePath.value
-                val creds = loadWebDavCredentials()
-                    ?: throw IllegalStateException("WebDAV credentials not configured.")
-                webDavClient.listBackups(
-                    serverUrl = serverUrl,
-                    remotePath = remotePath,
-                    username = creds.username,
-                    password = creds.password,
-                )
+                buildActiveProvider().listBackups()
             }.onSuccess { list ->
                 _backupUiState.value = _backupUiState.value.copy(
                     remoteBackups = list,
@@ -366,8 +613,38 @@ class BackupSyncCoordinator(
             }.onFailure { err ->
                 _backupUiState.value = _backupUiState.value.copy(
                     remoteBackupsLoading = false,
-                    remoteBackupsError = SecretRedactor.redact(err.message ?: "Could not list WebDAV backups."),
+                    remoteBackupsError = SecretRedactor.redact(err.message ?: "Could not list remote backups."),
                 )
+            }
+        }
+    }
+
+    fun listRemoteBackupsForConfig(config: CloudBackupConfig) {
+        scope.launch(ioDispatcher) {
+            _backupUiState.update {
+                it.copy(
+                    remoteBackupsLoading = true,
+                    remoteBackupsError = null,
+                )
+            }
+            runCatching {
+                buildProviderForConfig(config).listBackups()
+            }.onSuccess { list ->
+                _backupUiState.update {
+                    it.copy(
+                        remoteBackups = list,
+                        remoteBackupsLoading = false,
+                        remoteBackupsError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _backupUiState.update {
+                    it.copy(
+                        remoteBackups = emptyList(),
+                        remoteBackupsLoading = false,
+                        remoteBackupsError = SecretRedactor.redact(err.message ?: "Could not list remote backups."),
+                    )
+                }
             }
         }
     }
@@ -387,18 +664,9 @@ class BackupSyncCoordinator(
             )
             try {
                 val (bytes, effectivePass, diff) = withContext(ioDispatcher) {
-                    val serverUrl = preferences.webdavServerUrl.value
-                    val remotePath = preferences.webdavRemotePath.value
-                    val creds = loadWebDavCredentials()
-                        ?: throw IllegalStateException("WebDAV credentials not configured.")
+                    val provider = buildActiveProvider()
                     val pass = passphrase.ifBlank { loadSavedBackupPassphrase().orEmpty() }
-                    val downloaded = webDavClient.downloadBackup(
-                        serverUrl = serverUrl,
-                        remotePath = remotePath,
-                        fileName = entry.name,
-                        username = creds.username,
-                        password = creds.password,
-                    )
+                    val downloaded = provider.downloadBackup(fileName = entry.name)
                     val inspected = backupManager.inspectBackupSecurityDiff(downloaded, pass)
                     Triple(downloaded, pass, inspected)
                 }
@@ -421,7 +689,63 @@ class BackupSyncCoordinator(
                 }
                 emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
             } catch (t: Throwable) {
-                val msg = t.message ?: "Restore failed."
+                val msg = SecretRedactor.redact(t.message ?: "Restore failed.")
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun restoreFromRemoteConfig(
+        config: CloudBackupConfig,
+        entry: RemoteBackupEntry,
+        passphrase: String,
+        mode: RestoreMode,
+    ) {
+        if (_backupUiState.value.busy) return
+        scope.launch {
+            _backupUiState.update {
+                it.copy(
+                    busy = true,
+                    busyLabel = "Checking ${entry.name}...",
+                    pendingSecurityReview = null,
+                    lastSkippedSecurityNotice = null,
+                )
+            }
+            try {
+                val (bytes, diff) = withContext(ioDispatcher) {
+                    val provider = buildProviderForConfig(config)
+                    val downloaded = provider.downloadBackup(fileName = entry.name)
+                    val inspected = backupManager.inspectBackupSecurityDiff(downloaded, passphrase)
+                    downloaded to inspected
+                }
+                handleInspectedRestore(
+                    bytes = bytes,
+                    passphrase = passphrase,
+                    mode = mode,
+                    sourceLabel = entry.name,
+                    diff = diff,
+                )
+            } catch (e: WrongPassphraseException) {
+                val msg = e.message ?: "Incorrect backup passphrase."
+                _backupUiState.update {
+                    it.copy(
+                        busy = false,
+                        busyLabel = null,
+                        restoreSequence = it.restoreSequence + 1L,
+                        restoreError = msg,
+                    )
+                }
+                emitNotice(NoticeScope.BACKUP, msg, NoticeSeverity.ERROR)
+            } catch (t: Throwable) {
+                val msg = SecretRedactor.redact(t.message ?: "Restore failed.")
                 _backupUiState.update {
                     it.copy(
                         busy = false,
@@ -696,12 +1020,22 @@ class BackupSyncCoordinator(
     fun refreshBackupState() {
         val summary = runCatching { backupManager.computeSummary() }.getOrDefault(_backupUiState.value.summary)
         val snapshots = runCatching { backupManager.listSnapshots() }.getOrDefault(emptyList())
-        val creds = loadWebDavCredentials()
+        val provider = preferences.backupProvider.value
+        val webdavCreds = loadWebDavCredentials()
+        val s3Creds = loadS3Credentials()
         val hasPassphrase = !loadSavedBackupPassphrase().isNullOrBlank()
-        val url = preferences.webdavServerUrl.value
-        val username = creds?.username.orEmpty()
-        val hasPassword = !creds?.password.isNullOrBlank()
-        val configured = url.isNotBlank() && username.isNotBlank() && hasPassword
+        val webdavUrl = preferences.webdavServerUrl.value
+        val username = webdavCreds?.username.orEmpty()
+        val hasPassword = !webdavCreds?.password.isNullOrBlank()
+        val s3Endpoint = preferences.s3EndpointUrl.value
+        val s3Bucket = preferences.s3Bucket.value
+        val s3Region = preferences.s3Region.value
+        val s3Prefix = preferences.s3Prefix.value
+        val hasS3Creds = s3Creds != null && s3Creds.accessKeyId.isNotBlank() && s3Creds.secretAccessKey.isNotBlank()
+        val configured = when (provider) {
+            CloudBackupProviderType.WEBDAV -> webdavUrl.isNotBlank() && username.isNotBlank() && hasPassword
+            CloudBackupProviderType.S3 -> s3Endpoint.isNotBlank() && s3Bucket.isNotBlank() && hasS3Creds
+        }
         val prevStatus = _backupUiState.value.webdavConnectionStatus
         val nextStatus = when {
             !configured -> WebDavConnectionStatus.UNCONFIGURED
@@ -712,10 +1046,16 @@ class BackupSyncCoordinator(
         }
         _backupUiState.value = _backupUiState.value.copy(
             summary = summary,
-            webdavServerUrl = url,
+            backupProvider = provider,
+            webdavServerUrl = webdavUrl,
             webdavRemotePath = preferences.webdavRemotePath.value,
             webdavUsername = username,
             hasWebdavPassword = hasPassword,
+            s3EndpointUrl = s3Endpoint,
+            s3Bucket = s3Bucket,
+            s3Region = s3Region,
+            s3Prefix = s3Prefix,
+            hasS3Credentials = hasS3Creds,
             hasSavedPassphrase = hasPassphrase,
             webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
             webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
@@ -728,6 +1068,11 @@ class BackupSyncCoordinator(
     fun loadWebDavCredentials(): WebDavCredentials? = runCatching {
         val raw = sshKeyVault.loadKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF)?.privateKeyPem ?: return null
         backupJson.decodeFromString<WebDavCredentials>(raw)
+    }.getOrNull()
+
+    fun loadS3Credentials(): S3Credentials? = runCatching {
+        val raw = sshKeyVault.loadKey(AgyntPreferences.S3_VAULT_KEY_REF)?.privateKeyPem ?: return null
+        backupJson.decodeFromString<S3Credentials>(raw)
     }.getOrNull()
 
     fun loadSavedBackupPassphrase(): String? = runCatching {

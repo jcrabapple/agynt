@@ -6,6 +6,7 @@ import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import us.snakepit.agynt.backup.CloudBackupProviderType
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.UUID
@@ -89,13 +90,29 @@ interface PushPreferences {
 }
 
 interface BackupPreferences {
+    val backupProvider: StateFlow<CloudBackupProviderType>
     val webdavServerUrl: StateFlow<String>
     val webdavRemotePath: StateFlow<String>
     val webdavAutoSyncEnabled: StateFlow<Boolean>
     val webdavSyncIntervalHours: StateFlow<Int>
+    val s3EndpointUrl: StateFlow<String>
+    val s3Bucket: StateFlow<String>
+    val s3Region: StateFlow<String>
+    val s3Prefix: StateFlow<String>
     val lastBackupSyncedAtMs: StateFlow<Long>
+    fun setBackupProvider(provider: CloudBackupProviderType)
     fun setWebDavConfig(serverUrl: String, remotePath: String, autoSyncEnabled: Boolean, syncIntervalHours: Int)
     fun clearWebDavConfig()
+    fun setS3Config(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    )
+    fun clearS3Config()
+    fun hasConfiguredCloudBackupEndpoint(): Boolean
     fun markBackupSynced(timestampMs: Long)
 }
 
@@ -346,6 +363,14 @@ class AgyntPreferences private constructor(
             return hasCompletedPersonalizationFlow
         }
 
+    private val _backupProvider = MutableStateFlow(CloudBackupProviderType.WEBDAV)
+    private val backupProviderFlow: StateFlow<CloudBackupProviderType> = _backupProvider.asStateFlow()
+    override val backupProvider: StateFlow<CloudBackupProviderType>
+        get() {
+            ensureHydratedIfBackground()
+            return backupProviderFlow
+        }
+
     private val _webdavServerUrl = MutableStateFlow("")
     private val webdavServerUrlFlow: StateFlow<String> = _webdavServerUrl.asStateFlow()
     override val webdavServerUrl: StateFlow<String>
@@ -376,6 +401,38 @@ class AgyntPreferences private constructor(
         get() {
             ensureHydratedIfBackground()
             return webdavSyncIntervalHoursFlow
+        }
+
+    private val _s3EndpointUrl = MutableStateFlow("")
+    private val s3EndpointUrlFlow: StateFlow<String> = _s3EndpointUrl.asStateFlow()
+    override val s3EndpointUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return s3EndpointUrlFlow
+        }
+
+    private val _s3Bucket = MutableStateFlow("")
+    private val s3BucketFlow: StateFlow<String> = _s3Bucket.asStateFlow()
+    override val s3Bucket: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return s3BucketFlow
+        }
+
+    private val _s3Region = MutableStateFlow(PortablePreferences.DEFAULT_S3_REGION)
+    private val s3RegionFlow: StateFlow<String> = _s3Region.asStateFlow()
+    override val s3Region: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return s3RegionFlow
+        }
+
+    private val _s3Prefix = MutableStateFlow(PortablePreferences.DEFAULT_S3_PREFIX)
+    private val s3PrefixFlow: StateFlow<String> = _s3Prefix.asStateFlow()
+    override val s3Prefix: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return s3PrefixFlow
         }
 
     private val _lastBackupSyncedAtMs = MutableStateFlow(0L)
@@ -520,6 +577,9 @@ class AgyntPreferences private constructor(
                 if (KEY_PERSONALIZATION_COMPLETED !in dirtyKeysBeforeHydrate) {
                     _hasCompletedPersonalization.value = sp.getBoolean(KEY_PERSONALIZATION_COMPLETED, false)
                 }
+                if (KEY_BACKUP_PROVIDER !in dirtyKeysBeforeHydrate) {
+                    _backupProvider.value = CloudBackupProviderType.fromStorage(sp.getString(KEY_BACKUP_PROVIDER, null))
+                }
                 if (KEY_WEBDAV_SERVER_URL !in dirtyKeysBeforeHydrate) {
                     _webdavServerUrl.value = sp.getString(KEY_WEBDAV_SERVER_URL, "").orEmpty()
                 }
@@ -533,6 +593,21 @@ class AgyntPreferences private constructor(
                 if (KEY_WEBDAV_SYNC_INTERVAL_HOURS !in dirtyKeysBeforeHydrate) {
                     _webdavSyncIntervalHours.value = sp.getInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS)
                         .coerceAtLeast(1)
+                }
+                if (KEY_S3_ENDPOINT_URL !in dirtyKeysBeforeHydrate) {
+                    _s3EndpointUrl.value = sp.getString(KEY_S3_ENDPOINT_URL, "").orEmpty()
+                }
+                if (KEY_S3_BUCKET !in dirtyKeysBeforeHydrate) {
+                    _s3Bucket.value = sp.getString(KEY_S3_BUCKET, "").orEmpty()
+                }
+                if (KEY_S3_REGION !in dirtyKeysBeforeHydrate) {
+                    _s3Region.value = sp.getString(KEY_S3_REGION, PortablePreferences.DEFAULT_S3_REGION)
+                        ?.ifBlank { PortablePreferences.DEFAULT_S3_REGION }
+                        ?: PortablePreferences.DEFAULT_S3_REGION
+                }
+                if (KEY_S3_PREFIX !in dirtyKeysBeforeHydrate) {
+                    _s3Prefix.value = sp.getString(KEY_S3_PREFIX, PortablePreferences.DEFAULT_S3_PREFIX)
+                        ?: PortablePreferences.DEFAULT_S3_PREFIX
                 }
                 if (KEY_LAST_BACKUP_SYNCED_MS !in dirtyKeysBeforeHydrate) {
                     _lastBackupSyncedAtMs.value = sp.getLong(KEY_LAST_BACKUP_SYNCED_MS, 0L)
@@ -925,6 +1000,14 @@ class AgyntPreferences private constructor(
         )
     }
 
+    override fun setBackupProvider(provider: CloudBackupProviderType) {
+        editPrefs(
+            keys = listOf(KEY_BACKUP_PROVIDER),
+            inMemoryUpdate = { _backupProvider.value = provider },
+            diskWrite = { it.putString(KEY_BACKUP_PROVIDER, provider.storageKey) },
+        )
+    }
+
     override fun setWebDavConfig(
         serverUrl: String,
         remotePath: String,
@@ -936,19 +1019,22 @@ class AgyntPreferences private constructor(
         val cleanInterval = syncIntervalHours.coerceAtLeast(1)
         editPrefs(
             keys = listOf(
+                KEY_BACKUP_PROVIDER,
                 KEY_WEBDAV_SERVER_URL,
                 KEY_WEBDAV_REMOTE_PATH,
                 KEY_WEBDAV_AUTO_SYNC,
                 KEY_WEBDAV_SYNC_INTERVAL_HOURS,
             ),
             inMemoryUpdate = {
+                _backupProvider.value = CloudBackupProviderType.WEBDAV
                 _webdavServerUrl.value = cleanUrl
                 _webdavRemotePath.value = cleanPath
                 _webdavAutoSyncEnabled.value = autoSyncEnabled
                 _webdavSyncIntervalHours.value = cleanInterval
             },
             diskWrite = {
-                it.putString(KEY_WEBDAV_SERVER_URL, cleanUrl)
+                it.putString(KEY_BACKUP_PROVIDER, CloudBackupProviderType.WEBDAV.storageKey)
+                    .putString(KEY_WEBDAV_SERVER_URL, cleanUrl)
                     .putString(KEY_WEBDAV_REMOTE_PATH, cleanPath)
                     .putBoolean(KEY_WEBDAV_AUTO_SYNC, autoSyncEnabled)
                     .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, cleanInterval)
@@ -985,6 +1071,96 @@ class AgyntPreferences private constructor(
                     .remove(KEY_PENDING_DEFERRED_BACKUP)
             },
         )
+    }
+
+    override fun setS3Config(
+        endpointUrl: String,
+        bucket: String,
+        region: String,
+        prefix: String,
+        autoSyncEnabled: Boolean,
+        syncIntervalHours: Int,
+    ) {
+        val cleanUrl = endpointUrl.trim().trimEnd('/')
+        val cleanBucket = bucket.trim()
+        val cleanRegion = region.trim().ifEmpty { PortablePreferences.DEFAULT_S3_REGION }
+        val cleanPrefix = prefix.trim().trim('/')
+        val cleanInterval = syncIntervalHours.coerceAtLeast(1)
+        editPrefs(
+            keys = listOf(
+                KEY_BACKUP_PROVIDER,
+                KEY_S3_ENDPOINT_URL,
+                KEY_S3_BUCKET,
+                KEY_S3_REGION,
+                KEY_S3_PREFIX,
+                KEY_WEBDAV_AUTO_SYNC,
+                KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+            ),
+            inMemoryUpdate = {
+                _backupProvider.value = CloudBackupProviderType.S3
+                _s3EndpointUrl.value = cleanUrl
+                _s3Bucket.value = cleanBucket
+                _s3Region.value = cleanRegion
+                _s3Prefix.value = cleanPrefix
+                _webdavAutoSyncEnabled.value = autoSyncEnabled
+                _webdavSyncIntervalHours.value = cleanInterval
+            },
+            diskWrite = {
+                it.putString(KEY_BACKUP_PROVIDER, CloudBackupProviderType.S3.storageKey)
+                    .putString(KEY_S3_ENDPOINT_URL, cleanUrl)
+                    .putString(KEY_S3_BUCKET, cleanBucket)
+                    .putString(KEY_S3_REGION, cleanRegion)
+                    .putString(KEY_S3_PREFIX, cleanPrefix)
+                    .putBoolean(KEY_WEBDAV_AUTO_SYNC, autoSyncEnabled)
+                    .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, cleanInterval)
+            },
+        )
+    }
+
+    override fun clearS3Config() {
+        val defaultRegion = PortablePreferences.DEFAULT_S3_REGION
+        val defaultPrefix = PortablePreferences.DEFAULT_S3_PREFIX
+        val defaultInterval = PortablePreferences.DEFAULT_SYNC_INTERVAL_HOURS
+        editPrefs(
+            keys = listOf(
+                KEY_S3_ENDPOINT_URL,
+                KEY_S3_BUCKET,
+                KEY_S3_REGION,
+                KEY_S3_PREFIX,
+                KEY_WEBDAV_AUTO_SYNC,
+                KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+                KEY_LAST_BACKUP_SYNCED_MS,
+                KEY_PENDING_DEFERRED_BACKUP,
+            ),
+            inMemoryUpdate = {
+                _s3EndpointUrl.value = ""
+                _s3Bucket.value = ""
+                _s3Region.value = defaultRegion
+                _s3Prefix.value = defaultPrefix
+                _webdavAutoSyncEnabled.value = false
+                _webdavSyncIntervalHours.value = defaultInterval
+                _lastBackupSyncedAtMs.value = 0L
+                _pendingDeferredBackup.value = false
+            },
+            diskWrite = {
+                it.remove(KEY_S3_ENDPOINT_URL)
+                    .remove(KEY_S3_BUCKET)
+                    .remove(KEY_S3_REGION)
+                    .remove(KEY_S3_PREFIX)
+                    .putBoolean(KEY_WEBDAV_AUTO_SYNC, false)
+                    .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, defaultInterval)
+                    .remove(KEY_LAST_BACKUP_SYNCED_MS)
+                    .remove(KEY_PENDING_DEFERRED_BACKUP)
+            },
+        )
+    }
+
+    override fun hasConfiguredCloudBackupEndpoint(): Boolean {
+        ensureHydratedIfBackground()
+        return when (_backupProvider.value) {
+            CloudBackupProviderType.WEBDAV -> _webdavServerUrl.value.isNotBlank()
+            CloudBackupProviderType.S3 -> _s3EndpointUrl.value.isNotBlank() && _s3Bucket.value.isNotBlank()
+        }
     }
 
     override fun markBackupSynced(timestampMs: Long) {
@@ -1060,6 +1236,11 @@ class AgyntPreferences private constructor(
             webdavRemotePath = _webdavRemotePath.value,
             webdavAutoSyncEnabled = _webdavAutoSyncEnabled.value,
             webdavSyncIntervalHours = _webdavSyncIntervalHours.value,
+            backupProvider = _backupProvider.value.storageKey,
+            s3EndpointUrl = _s3EndpointUrl.value,
+            s3Bucket = _s3Bucket.value,
+            s3Region = _s3Region.value,
+            s3Prefix = _s3Prefix.value,
         )
     }
 
@@ -1080,6 +1261,11 @@ class AgyntPreferences private constructor(
         val cleanWebdavUrl = portable.webdavServerUrl.trim().trimEnd('/')
         val cleanWebdavPath = portable.webdavRemotePath.trim().trim('/').ifEmpty { PortablePreferences.DEFAULT_WEBDAV_REMOTE_PATH }
         val clampedSyncInterval = portable.webdavSyncIntervalHours.coerceAtLeast(1)
+        val restoredProvider = CloudBackupProviderType.fromStorage(portable.backupProvider)
+        val cleanS3Endpoint = portable.s3EndpointUrl.trim().trimEnd('/')
+        val cleanS3Bucket = portable.s3Bucket.trim()
+        val cleanS3Region = portable.s3Region.trim().ifEmpty { PortablePreferences.DEFAULT_S3_REGION }
+        val cleanS3Prefix = portable.s3Prefix.trim().trim('/')
 
         editPrefs(
             keys = listOf(
@@ -1092,10 +1278,15 @@ class AgyntPreferences private constructor(
                 KEY_NTFY_TOPIC,
                 KEY_VOICE_SPEED,
                 KEY_VOICE_ID,
+                KEY_BACKUP_PROVIDER,
                 KEY_WEBDAV_SERVER_URL,
                 KEY_WEBDAV_REMOTE_PATH,
                 KEY_WEBDAV_AUTO_SYNC,
                 KEY_WEBDAV_SYNC_INTERVAL_HOURS,
+                KEY_S3_ENDPOINT_URL,
+                KEY_S3_BUCKET,
+                KEY_S3_REGION,
+                KEY_S3_PREFIX,
             ),
             inMemoryUpdate = {
                 _themePreset.value = preset
@@ -1107,10 +1298,15 @@ class AgyntPreferences private constructor(
                 _ntfyTopic.value = cleanNtfyTopic
                 _voiceSpeed.value = clampedVoiceSpeed
                 _voiceId.value = portable.voiceId
+                _backupProvider.value = restoredProvider
                 _webdavServerUrl.value = cleanWebdavUrl
                 _webdavRemotePath.value = cleanWebdavPath
                 _webdavAutoSyncEnabled.value = portable.webdavAutoSyncEnabled
                 _webdavSyncIntervalHours.value = clampedSyncInterval
+                _s3EndpointUrl.value = cleanS3Endpoint
+                _s3Bucket.value = cleanS3Bucket
+                _s3Region.value = cleanS3Region
+                _s3Prefix.value = cleanS3Prefix
             },
             diskWrite = {
                 it.putString(KEY_THEME, preset.storageValue)
@@ -1122,10 +1318,15 @@ class AgyntPreferences private constructor(
                     .putString(KEY_NTFY_TOPIC, cleanNtfyTopic)
                     .putFloat(KEY_VOICE_SPEED, clampedVoiceSpeed)
                     .putString(KEY_VOICE_ID, portable.voiceId)
+                    .putString(KEY_BACKUP_PROVIDER, restoredProvider.storageKey)
                     .putString(KEY_WEBDAV_SERVER_URL, cleanWebdavUrl)
                     .putString(KEY_WEBDAV_REMOTE_PATH, cleanWebdavPath)
                     .putBoolean(KEY_WEBDAV_AUTO_SYNC, portable.webdavAutoSyncEnabled)
                     .putInt(KEY_WEBDAV_SYNC_INTERVAL_HOURS, clampedSyncInterval)
+                    .putString(KEY_S3_ENDPOINT_URL, cleanS3Endpoint)
+                    .putString(KEY_S3_BUCKET, cleanS3Bucket)
+                    .putString(KEY_S3_REGION, cleanS3Region)
+                    .putString(KEY_S3_PREFIX, cleanS3Prefix)
             },
         )
     }
@@ -1176,10 +1377,15 @@ class AgyntPreferences private constructor(
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_VOICE_SCREEN_OFF_COCKPIT = "voice_screen_off_cockpit"
+        private const val KEY_BACKUP_PROVIDER = "backup_provider"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"
         private const val KEY_WEBDAV_REMOTE_PATH = "webdav_remote_path"
         private const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync_enabled"
         private const val KEY_WEBDAV_SYNC_INTERVAL_HOURS = "webdav_sync_interval_hours"
+        private const val KEY_S3_ENDPOINT_URL = "s3_endpoint_url"
+        private const val KEY_S3_BUCKET = "s3_bucket"
+        private const val KEY_S3_REGION = "s3_region"
+        private const val KEY_S3_PREFIX = "s3_prefix"
         private const val KEY_LAST_BACKUP_SYNCED_MS = "last_backup_synced_ms"
         private const val KEY_PENDING_DEFERRED_BACKUP = "webdav_pending_deferred_backup"
         private const val KEY_CLOUD_SHARE_MEMORY = "cloud_share_memory_by_default"
@@ -1190,6 +1396,7 @@ class AgyntPreferences private constructor(
         const val DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh"
         const val NTFY_VAULT_KEY_REF = "ntfy_bearer_token"
         const val WEBDAV_VAULT_KEY_REF = "webdav_credentials"
+        const val S3_VAULT_KEY_REF = "s3_credentials"
         const val BACKUP_PASSPHRASE_VAULT_KEY_REF = "backup_passphrase"
         const val WEB_SEARCH_VAULT_KEY_REF_PREFIX = "web_search_api_key_"
 

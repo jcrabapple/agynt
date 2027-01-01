@@ -615,6 +615,11 @@ class WorkspaceBackupManager(
                     webdavRemotePath = preferences.webdavRemotePath.value,
                     webdavAutoSyncEnabled = preferences.webdavAutoSyncEnabled.value,
                     webdavSyncIntervalHours = preferences.webdavSyncIntervalHours.value,
+                    backupProvider = preferences.backupProvider.value.storageKey,
+                    s3EndpointUrl = preferences.s3EndpointUrl.value,
+                    s3Bucket = preferences.s3Bucket.value,
+                    s3Region = preferences.s3Region.value,
+                    s3Prefix = preferences.s3Prefix.value,
                 )
             }
             preferences.applyPortablePreferences(effectivePrefs)
@@ -627,6 +632,9 @@ class WorkspaceBackupManager(
                 }
                 if (computedDiff.webdavServerUrlChanged) {
                     runCatching { sshKeyVault.deleteKey(AgyntPreferences.WEBDAV_VAULT_KEY_REF) }
+                }
+                if (computedDiff.s3EndpointChanged) {
+                    runCatching { sshKeyVault.deleteKey(AgyntPreferences.S3_VAULT_KEY_REF) }
                 }
             }
 
@@ -1092,6 +1100,7 @@ class WorkspaceBackupManager(
         val flaggedMcpServerLowerNames: Set<String>,
         val ntfyServerUrlChanged: Boolean = false,
         val webdavServerUrlChanged: Boolean = false,
+        val s3EndpointChanged: Boolean = false,
     )
 
     private fun readAllLocalMcpServerRowsLocked(): List<LocalMcpServerSnapshot> {
@@ -1290,7 +1299,9 @@ class WorkspaceBackupManager(
         val backupWebdavUrl = normalizeEndpointUrl(portablePrefs.webdavServerUrl)
         val rawWebdavUrlChanged = backupWebdavUrl != localWebdavUrl
         val webdavUrlWidening = backupWebdavUrl.isNotEmpty() && rawWebdavUrlChanged
-        val webdavAutoSyncWidening = portablePrefs.webdavAutoSyncEnabled && !preferences.webdavAutoSyncEnabled.value
+        val backupProviderType = CloudBackupProviderType.fromStorage(portablePrefs.backupProvider)
+        val webdavAutoSyncWidening = backupProviderType == CloudBackupProviderType.WEBDAV &&
+            portablePrefs.webdavAutoSyncEnabled && !preferences.webdavAutoSyncEnabled.value
         if (webdavUrlWidening || webdavAutoSyncWidening) {
             val displayUrl = portablePrefs.webdavServerUrl.trim().trimEnd('/')
                 .ifEmpty { preferences.webdavServerUrl.value.trim().trimEnd('/') }
@@ -1299,6 +1310,28 @@ class WorkspaceBackupManager(
                 webdavUrlWidening -> "WebDAV server: $displayUrl"
                 displayUrl.isNotEmpty() -> "WebDAV auto-sync enabled ($displayUrl)"
                 else -> "WebDAV auto-sync enabled"
+            }
+            changedEndpoints.add(label)
+        }
+
+        val localS3Endpoint = normalizeEndpointUrl(preferences.s3EndpointUrl.value)
+        val backupS3Endpoint = normalizeEndpointUrl(portablePrefs.s3EndpointUrl)
+        val localS3Bucket = preferences.s3Bucket.value.trim()
+        val backupS3Bucket = portablePrefs.s3Bucket.trim()
+        val rawS3EndpointChanged = backupS3Endpoint != localS3Endpoint || backupS3Bucket != localS3Bucket
+        val s3UrlWidening = backupS3Endpoint.isNotEmpty() && rawS3EndpointChanged
+        val s3AutoSyncWidening = backupProviderType == CloudBackupProviderType.S3 &&
+            portablePrefs.webdavAutoSyncEnabled && !preferences.webdavAutoSyncEnabled.value
+        if (s3UrlWidening || s3AutoSyncWidening) {
+            val displayEndpoint = portablePrefs.s3EndpointUrl.trim().trimEnd('/')
+                .ifEmpty { preferences.s3EndpointUrl.value.trim().trimEnd('/') }
+            val displayBucket = backupS3Bucket.ifEmpty { localS3Bucket }
+            val targetDesc = if (displayBucket.isNotEmpty()) "$displayEndpoint/$displayBucket" else displayEndpoint
+            val label = when {
+                s3UrlWidening && s3AutoSyncWidening -> "S3 endpoint: $targetDesc (auto-sync enabled)"
+                s3UrlWidening -> "S3 endpoint: $targetDesc"
+                targetDesc.isNotEmpty() -> "S3 auto-sync enabled ($targetDesc)"
+                else -> "S3 auto-sync enabled"
             }
             changedEndpoints.add(label)
         }
@@ -1315,6 +1348,7 @@ class WorkspaceBackupManager(
             flaggedMcpServerLowerNames = flaggedMcpServerLowerNames,
             ntfyServerUrlChanged = rawNtfyUrlChanged,
             webdavServerUrlChanged = rawWebdavUrlChanged,
+            s3EndpointChanged = rawS3EndpointChanged,
         )
     }
 
