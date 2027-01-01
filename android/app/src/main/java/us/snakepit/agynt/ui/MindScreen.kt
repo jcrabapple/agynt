@@ -168,6 +168,7 @@ import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.microapp.MicroAppRecord
 import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
@@ -370,6 +371,11 @@ fun MindScreen(
     webSearchTestInProgress: Boolean = false,
     webSearchTestResult: WebSearchTestResult? = null,
     permissionRules: List<PermissionRuleRecord>,
+    pinnedMicroApps: List<MicroAppRecord> = emptyList(),
+    onOpenMicroApp: (String) -> Unit = {},
+    onRenameMicroApp: (String, String) -> Unit = { _, _ -> },
+    onDeleteMicroApp: (String) -> Unit = {},
+    onPinMicroAppToHomeScreen: (MicroAppRecord) -> Unit = {},
     mcpServers: List<McpServerRecord>,
     mcpConfigDirty: Boolean,
     mcpTestInProgress: Boolean,
@@ -2182,6 +2188,19 @@ fun MindScreen(
                     }
 
                     MindSection.TOOLS -> {
+                        // Pinned offline micro-apps shelf
+                        item(key = "pinned_micro_apps") {
+                            PinnedMicroAppsShelf(
+                                pinnedApps = pinnedMicroApps,
+                                permissionRules = permissionRules,
+                                onOpenApp = onOpenMicroApp,
+                                onRenameApp = onRenameMicroApp,
+                                onDeleteApp = onDeleteMicroApp,
+                                onPinToHomeScreen = onPinMicroAppToHomeScreen,
+                                onRevokePermissionRule = onRevokePermissionRule,
+                            )
+                        }
+
                         // Phone Tools (agynt-android-mcp)
                         item(key = "phone_tools") {
                             Column(

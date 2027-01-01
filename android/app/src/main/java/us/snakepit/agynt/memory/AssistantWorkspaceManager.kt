@@ -126,6 +126,10 @@ class AssistantWorkspaceManager(
 ) {
     @Volatile
     var checkpointRecorder: WorkspaceCheckpointRecorder? = null
+
+    val microAppsDir: File
+        get() = File(workspaceDir, MICROAPPS_DIR)
+
     fun seedIfMissing() {
         workspaceDir.mkdirs()
         File(workspaceDir, "daily").mkdirs()
@@ -133,6 +137,7 @@ class AssistantWorkspaceManager(
         val skillsDir = File(workspaceDir, SKILLS_DIR)
         skillsDir.mkdirs()
         File(workspaceDir, "personas").mkdirs()
+        File(workspaceDir, MICROAPPS_DIR).mkdirs()
 
         val soul = File(workspaceDir, "SOUL.md")
         if (!soul.exists()) {
@@ -1394,6 +1399,7 @@ class AssistantWorkspaceManager(
         private val DAILY_BRIEF_FILENAME_REGEX = Regex("""^\d{4}-\d{2}-\d{2}\.md$""")
         private val DAILY_BRIEF_PATH_REGEX = Regex("""^daily/\d{4}-\d{2}-\d{2}\.md$""")
         const val SKILLS_DIR = "skills"
+        const val MICROAPPS_DIR = "microapps"
         const val SKILL_FILENAME = "SKILL.md"
         const val STARTER_SKILL_SLUG = "skill-creator"
         const val MAX_FILE_BYTES = 2 * 1024 * 1024

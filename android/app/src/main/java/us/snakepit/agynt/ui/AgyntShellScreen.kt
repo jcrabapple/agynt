@@ -33,6 +33,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -262,46 +263,69 @@ fun AgyntShellRoute(
 ) {
     val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
+    val activeMicroApp by vm.activeMicroApp.collectAsState()
+    val pinnedMicroApps by vm.pinnedMicroApps.collectAsState()
     val resolvedConversationId = activeConversationId
+
+    val microAppActions = remember(vm, pinnedMicroApps) {
+        MicroAppCardActions(
+            onRunMicroApp = vm::openMicroAppFromChat,
+            onPinMicroApp = vm::pinMicroAppFromChat,
+            isMicroAppPinned = vm::isMicroAppPinned,
+        )
+    }
+
+    if (activeMicroApp != null) {
+        MicroAppRunnerScreen(
+            session = activeMicroApp!!,
+            onClose = vm::closeMicroAppRunner,
+            onTogglePin = vm::togglePinActiveMicroApp,
+            onAddHomeShortcut = vm::pinActiveMicroAppToHomeScreen,
+            onBridgeMessage = vm::handleMicroAppBridgeMessage,
+            onResolveActionGuard = vm::resolveMicroAppActionGuard,
+        )
+        return
+    }
 
     BackHandler(enabled = resolvedConversationId != null) {
         vm.backToHub()
     }
 
-    if (resolvedConversationId != null) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.chassisVoid),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            val contentModifier = if (shouldUseNavigationRail(maxWidth.value)) {
-                Modifier.fillMaxHeight().widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP)
-            } else {
-                Modifier.fillMaxSize()
+    CompositionLocalProvider(LocalMicroAppActions provides microAppActions) {
+        if (resolvedConversationId != null) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.chassisVoid),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                val contentModifier = if (shouldUseNavigationRail(maxWidth.value)) {
+                    Modifier.fillMaxHeight().widthIn(max = TABLET_CONTENT_MAX_WIDTH_DP)
+                } else {
+                    Modifier.fillMaxSize()
+                }
+                Box(modifier = contentModifier) {
+                    ChatConsoleRoute(
+                        bootstrapState = bootstrapState,
+                        activeConversationId = resolvedConversationId,
+                        vm = vm,
+                        onStartVoiceMode = onStartVoiceMode,
+                        onStartDictation = onStartDictation,
+                        onVoiceRecoveryAction = onVoiceRecoveryAction,
+                    )
+                }
             }
-            Box(modifier = contentModifier) {
-                ChatConsoleRoute(
-                    bootstrapState = bootstrapState,
-                    activeConversationId = resolvedConversationId,
-                    vm = vm,
-                    onStartVoiceMode = onStartVoiceMode,
-                    onStartDictation = onStartDictation,
-                    onVoiceRecoveryAction = onVoiceRecoveryAction,
-                )
-            }
+        } else {
+            AgyntTabsRoute(
+                bootstrapState = bootstrapState,
+                vm = vm,
+                onStartVoiceMode = onStartVoiceMode,
+                onVoiceRecoveryAction = onVoiceRecoveryAction,
+                onPlayBriefings = onPlayBriefings,
+                onPlayBriefingItem = onPlayBriefingItem,
+            )
         }
-        return
     }
-
-    AgyntTabsRoute(
-        bootstrapState = bootstrapState,
-        vm = vm,
-        onStartVoiceMode = onStartVoiceMode,
-        onVoiceRecoveryAction = onVoiceRecoveryAction,
-        onPlayBriefings = onPlayBriefings,
-        onPlayBriefingItem = onPlayBriefingItem,
-    )
 }
 
 @Composable
@@ -1047,8 +1071,10 @@ private fun MindRoute(
     LaunchedEffect(selectedMindSection) {
         if (selectedMindSection == MindSection.TOOLS) {
             vm.refreshWebSearchSavedKeys()
+            vm.refreshPinnedMicroApps()
         }
     }
+    val pinnedMicroApps by vm.pinnedMicroApps.collectAsState()
     val permissionRules by vm.permissionRules.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
@@ -1129,6 +1155,11 @@ private fun MindRoute(
         webSearchTestInProgress = webSearchTestInProgress,
         webSearchTestResult = webSearchTestResult,
         permissionRules = permissionRules,
+        pinnedMicroApps = pinnedMicroApps,
+        onOpenMicroApp = vm::openPinnedMicroApp,
+        onRenameMicroApp = vm::renameMicroApp,
+        onDeleteMicroApp = vm::deleteMicroApp,
+        onPinMicroAppToHomeScreen = vm::pinMicroAppToHomeScreen,
         mcpServers = mcpServers,
         mcpConfigDirty = mcpConfigDirty,
         mcpTestInProgress = mcpTestInProgress,

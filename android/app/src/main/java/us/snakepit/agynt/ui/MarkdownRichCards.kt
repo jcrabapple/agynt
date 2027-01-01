@@ -28,6 +28,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Visibility
@@ -390,8 +393,21 @@ internal fun MermaidCard(
 }
 
 /**
+ * Callbacks provided by the host screen so [HtmlPreviewCard] can launch the opt-in
+ * interactive micro-app runner or pin an artifact without altering MarkdownContent signatures.
+ */
+data class MicroAppCardActions(
+    val onRunMicroApp: (language: String, source: String) -> Unit = { _, _ -> },
+    val onPinMicroApp: (language: String, source: String) -> Unit = { _, _ -> },
+    val isMicroAppPinned: (language: String, source: String) -> Boolean = { _, _ -> false },
+)
+
+val LocalMicroAppActions = staticCompositionLocalOf { MicroAppCardActions() }
+
+/**
  * Sandboxed HTML / SVG preview card (` ```html ` or ` ```svg `).
  * Runs untrusted markup with JavaScript disabled, strict CSP, and zero network/file access.
+ * Provides opt-in Run and Pin actions to launch or save the artifact as an offline micro-app.
  */
 @Composable
 internal fun HtmlPreviewCard(
@@ -402,8 +418,11 @@ internal fun HtmlPreviewCard(
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val microAppActions = LocalMicroAppActions.current
     var showSource by remember(source, isClosed) { mutableStateOf(false) }
     var copied by remember(source) { mutableStateOf(false) }
+    var pinnedLocal by remember(source) { mutableStateOf(microAppActions.isMicroAppPinned(language, source)) }
+    val isPinned = pinnedLocal || microAppActions.isMicroAppPinned(language, source)
     var resetJob by remember(source) { mutableStateOf<Job?>(null) }
 
     DisposableEffect(source) {
@@ -429,9 +448,10 @@ internal fun HtmlPreviewCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.stratumRaised)
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = language.ifBlank { "html" },
@@ -444,6 +464,25 @@ internal fun HtmlPreviewCard(
                     colors = colors,
                     onSelectPreview = { showSource = false },
                     onSelectSource = { showSource = true },
+                )
+                CardActionPill(
+                    label = "Run",
+                    icon = Icons.Rounded.PlayArrow,
+                    a11yDescription = "Run interactive micro-app",
+                    colors = colors,
+                    highlighted = false,
+                    onClick = { microAppActions.onRunMicroApp(language, source) },
+                )
+                CardActionPill(
+                    label = if (isPinned) "Pinned" else "Pin",
+                    icon = Icons.Rounded.PushPin,
+                    a11yDescription = if (isPinned) "Micro-app pinned" else "Pin micro-app to tools",
+                    colors = colors,
+                    highlighted = isPinned,
+                    onClick = {
+                        pinnedLocal = true
+                        microAppActions.onPinMicroApp(language, source)
+                    },
                 )
             }
             CardActionPill(
