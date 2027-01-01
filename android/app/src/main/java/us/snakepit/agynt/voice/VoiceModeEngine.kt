@@ -310,6 +310,9 @@ object VoiceErrorMapper {
     const val PERMISSION_REQUIRED_MESSAGE = "Microphone access is needed for voice chat and dictation."
     const val PERMISSION_PERMANENTLY_DENIED_MESSAGE =
         "Microphone access is blocked. Enable it in Settings to use Voice Mode."
+    const val TTS_INIT_FAILED_MESSAGE = "Text-to-speech is unavailable on this device."
+    const val TTS_SPEAK_FAILED_MESSAGE =
+        "Couldn't play voice response. Check your device text-to-speech settings."
 
     fun toPermissionDeniedBanner(
         permanentlyDenied: Boolean,
@@ -719,81 +722,94 @@ class AndroidVoiceEngine(
         if (isReleased || tts != null) return
         var createdTts: TextToSpeech? = null
         createdTts = TextToSpeech(appContext) { status ->
-            runOnMain {
-                if (isReleased || (tts != null && tts !== createdTts)) {
-                    runCatching { createdTts?.shutdown() }
-                    if (isReleased) {
-                        tts = null
-                        ttsReady = false
-                    }
-                    return@runOnMain
-                }
-                if (status == TextToSpeech.SUCCESS) {
-                    ttsReady = true
-                    tts?.language = Locale.getDefault()
-                    tts?.setSpeechRate(_state.value.speed)
-                    _state.value.selectedVoiceId?.let { savedId ->
-                        runCatching { tts?.voices?.firstOrNull { it.name == savedId } }.getOrNull()?.let { match ->
-                            tts?.voice = match
-                        }
-                    }
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            handleTtsStart(utteranceId)
-                        }
-
-                        override fun onDone(utteranceId: String?) {
-                            handleTtsDone(utteranceId, interrupted = false)
-                        }
-
-                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                            handleTtsDone(utteranceId, interrupted = interrupted)
-                        }
-
-                        override fun onError(utteranceId: String?, errorCode: Int) {
-                            handleTtsDone(utteranceId, interrupted = false)
-                        }
-
-                        @Suppress("OVERRIDE_DEPRECATION")
-                        override fun onError(utteranceId: String?) {
-                            handleTtsDone(utteranceId, interrupted = false)
-                        }
-                    })
-                    refreshAvailableVoices()
-                    pendingSpeechAfterInit?.let { queued ->
-                        pendingSpeechAfterInit = null
-                        speak(queued)
-                    } ?: pendingStandaloneSpeech?.let { (msgId, queuedText) ->
-                        pendingStandaloneSpeech = null
-                        speakStandaloneInternal(msgId, queuedText)
-                    }
-                } else {
-                    runCatching { createdTts?.shutdown() }
-                    tts = null
-                    ttsReady = false
-                    stopAllTtsInternal()
-                    if (_state.value.isActive && _state.value.phase == VoiceModePhase.PROCESSING) {
-                        _state.update {
-                            it.copy(
-                                phase = VoiceModePhase.LISTENING,
-                                statusHint = if (it.micMuted) "Microphone muted" else "Listening. Ask anything.",
-                            )
-                        }
-                        if (!_state.value.micMuted && !_state.value.isRetryPaused) {
-                            startListeningInternal()
-                        } else {
-                            abandonAudioFocusIfIdle()
-                        }
-                    } else {
-                        abandonAudioFocusIfIdle()
-                    }
-                }
-            }
+            handleTtsInitResult(createdTts, status)
         }
         if (isReleased) {
             runCatching { createdTts.shutdown() }
         } else {
             tts = createdTts
+        }
+    }
+
+    internal fun handleTtsInitResult(createdTts: TextToSpeech?, status: Int) {
+        runOnMain {
+            if (isReleased || (tts != null && tts !== createdTts)) {
+                runCatching { createdTts?.shutdown() }
+                if (isReleased) {
+                    tts = null
+                    ttsReady = false
+                }
+                return@runOnMain
+            }
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                tts?.language = Locale.getDefault()
+                tts?.setSpeechRate(_state.value.speed)
+                _state.value.selectedVoiceId?.let { savedId ->
+                    runCatching { tts?.voices?.firstOrNull { it.name == savedId } }.getOrNull()?.let { match ->
+                        tts?.voice = match
+                    }
+                }
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        handleTtsStart(utteranceId)
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        handleTtsDone(utteranceId, interrupted = false)
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        handleTtsDone(utteranceId, interrupted = interrupted)
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        handleTtsDone(utteranceId, interrupted = false)
+                    }
+
+                    @Suppress("OVERRIDE_DEPRECATION")
+                    override fun onError(utteranceId: String?) {
+                        handleTtsDone(utteranceId, interrupted = false)
+                    }
+                })
+                refreshAvailableVoices()
+                pendingSpeechAfterInit?.let { queued ->
+                    pendingSpeechAfterInit = null
+                    speak(queued)
+                } ?: pendingStandaloneSpeech?.let { (msgId, queuedText) ->
+                    pendingStandaloneSpeech = null
+                    speakStandaloneInternal(msgId, queuedText)
+                }
+            } else {
+                val msg = VoiceErrorMapper.TTS_INIT_FAILED_MESSAGE
+                val hadPendingSpeech = pendingSpeechAfterInit != null ||
+                    pendingStandaloneSpeech != null ||
+                    _state.value.speakingMessageId != null
+                runCatching { createdTts?.shutdown() }
+                tts = null
+                ttsReady = false
+                stopAllTtsInternal()
+                if (_state.value.isActive && _state.value.phase == VoiceModePhase.PROCESSING) {
+                    _state.update {
+                        val next = it.copy(
+                            phase = VoiceModePhase.LISTENING,
+                            errorMessage = msg,
+                        )
+                        next.copy(statusHint = defaultListeningHint(next))
+                    }
+                    if (!_state.value.micMuted && !_state.value.isPlaybackOnly && !_state.value.isRetryPaused) {
+                        startListeningInternal()
+                    } else {
+                        abandonAudioFocusIfIdle()
+                    }
+                } else {
+                    _state.update { it.copy(errorMessage = msg) }
+                    abandonAudioFocusIfIdle()
+                }
+                if (hadPendingSpeech) {
+                    onVoiceError(msg)
+                }
+            }
         }
     }
 
@@ -811,6 +827,7 @@ class AndroidVoiceEngine(
                     it.copy(
                         phase = VoiceModePhase.SPEAKING,
                         statusHint = "Agynt is speaking...",
+                        errorMessage = null,
                     )
                 }
             }
@@ -1463,6 +1480,9 @@ class AndroidVoiceEngine(
             val result = ttsSpeakDelegate?.invoke(spoken, utteranceId)
                 ?: tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
+                val msg = VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE
+                _state.update { it.copy(errorMessage = msg) }
+                onVoiceError(msg)
                 activeVoiceUtteranceId = null
                 resumeListening()
             }
@@ -1480,7 +1500,7 @@ class AndroidVoiceEngine(
             if (isReleased) return@runOnMain
             if (_state.value.isDictating) stopDictationInternal()
             if (_state.value.isActive) stopVoiceModeInternal()
-            _state.update { it.copy(speakingMessageId = messageId) }
+            _state.update { it.copy(speakingMessageId = messageId, errorMessage = null) }
             if (!ttsReady && ttsSpeakDelegate == null) {
                 pendingStandaloneSpeech = messageId to spoken
                 initializeTtsIfNeeded()
@@ -1506,8 +1526,10 @@ class AndroidVoiceEngine(
         val result = ttsSpeakDelegate?.invoke(spoken, utteranceId)
             ?: tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result != TextToSpeech.SUCCESS) {
+            val msg = VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE
+            _state.update { it.copy(errorMessage = msg, speakingMessageId = null) }
+            onVoiceError(msg)
             activeStandaloneUtteranceId = null
-            _state.update { it.copy(speakingMessageId = null) }
             abandonAudioFocusIfIdle()
         }
     }
@@ -1744,6 +1766,7 @@ class AndroidVoiceEngine(
 
                 if (cur.isActive) {
                     if (best.isNotEmpty()) {
+                        stopListeningInternal()
                         consecutiveErrorCount = 0
                         consecutiveRecoverableCount = 0
                         _state.update {
@@ -1756,7 +1779,16 @@ class AndroidVoiceEngine(
                             )
                         }
                         onVoiceModeUtterance(best)
-                        if (!cur.micMuted) {
+                        val updated = _state.value
+                        if (
+                            updated.isActive &&
+                            !updated.micMuted &&
+                            !updated.isPlaybackOnly &&
+                            !updated.isRetryPaused &&
+                            updated.phase != VoiceModePhase.PROCESSING &&
+                            updated.phase != VoiceModePhase.SPEAKING &&
+                            speechRecognizer == null
+                        ) {
                             scheduleListenRestart(350L)
                         }
                     } else if (!cur.micMuted && !cur.isRetryPaused) {
@@ -1805,13 +1837,31 @@ class AndroidVoiceEngine(
 
     private fun scheduleListenRestart(delayMs: Long) {
         if (isReleased || isRestartScheduled) return
+        val initial = _state.value
+        if (
+            !initial.isActive ||
+            initial.micMuted ||
+            initial.isPlaybackOnly ||
+            initial.isRetryPaused ||
+            initial.phase == VoiceModePhase.PROCESSING ||
+            initial.phase == VoiceModePhase.SPEAKING
+        ) {
+            return
+        }
         isRestartScheduled = true
         val runnable = Runnable {
             pendingRestartRunnable = null
             isRestartScheduled = false
             if (isReleased) return@Runnable
             val cur = _state.value
-            if (cur.isActive && !cur.micMuted && !cur.isRetryPaused && cur.phase != VoiceModePhase.SPEAKING) {
+            if (
+                cur.isActive &&
+                !cur.micMuted &&
+                !cur.isPlaybackOnly &&
+                !cur.isRetryPaused &&
+                cur.phase != VoiceModePhase.PROCESSING &&
+                cur.phase != VoiceModePhase.SPEAKING
+            ) {
                 startListeningInternal()
             }
         }

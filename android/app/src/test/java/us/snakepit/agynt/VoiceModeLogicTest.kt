@@ -9,6 +9,7 @@ import org.junit.Test
 import us.snakepit.agynt.acp.AvailableCommand
 import us.snakepit.agynt.ui.applySlashCommand
 import us.snakepit.agynt.ui.filterSlashCommands
+import us.snakepit.agynt.ui.resolveVoiceStatusLabel
 import us.snakepit.agynt.voice.VoiceBriefingItem
 import us.snakepit.agynt.voice.VoiceBriefingQueue
 import us.snakepit.agynt.voice.VoiceCommandParser
@@ -16,6 +17,8 @@ import us.snakepit.agynt.voice.VoiceDescriptor
 import us.snakepit.agynt.voice.VoiceErrorMapper
 import us.snakepit.agynt.voice.VoiceIntent
 import us.snakepit.agynt.voice.VoiceLabelFormatter
+import us.snakepit.agynt.voice.VoiceModePhase
+import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryMode
 import us.snakepit.agynt.voice.VoiceRetryPolicy
@@ -351,5 +354,37 @@ class VoiceModeLogicTest {
         assertEquals("b2", followUpItem?.itemId)
         assertEquals("conv_ci_42", followUpItem?.conversationId)
         assertNull(afterFollowUp)
+    }
+
+    @Test
+    fun resolvesPlaybackOnlyStatusLabelWithoutMutedAlert() {
+        val playbackSpeaking = VoiceModeUiState(
+            isActive = true,
+            isPlaybackOnly = true,
+            micMuted = true,
+            phase = VoiceModePhase.SPEAKING,
+        )
+        assertEquals("Speaking", resolveVoiceStatusLabel(playbackSpeaking))
+
+        val playbackBetweenItems = playbackSpeaking.copy(phase = VoiceModePhase.LISTENING)
+        assertEquals("Ready", resolveVoiceStatusLabel(playbackBetweenItems))
+
+        val playbackIdle = playbackSpeaking.copy(phase = VoiceModePhase.IDLE)
+        assertEquals("Ready", resolveVoiceStatusLabel(playbackIdle))
+
+        val playbackError = playbackSpeaking.copy(errorMessage = VoiceErrorMapper.TTS_SPEAK_FAILED_MESSAGE)
+        assertEquals("Error", resolveVoiceStatusLabel(playbackError))
+
+        // Interactive voice mode with manual mute still reports Muted
+        val interactiveMuted = VoiceModeUiState(
+            isActive = true,
+            isPlaybackOnly = false,
+            micMuted = true,
+            phase = VoiceModePhase.LISTENING,
+        )
+        assertEquals("Muted", resolveVoiceStatusLabel(interactiveMuted))
+
+        val interactiveListening = interactiveMuted.copy(micMuted = false)
+        assertEquals("Listening", resolveVoiceStatusLabel(interactiveListening))
     }
 }

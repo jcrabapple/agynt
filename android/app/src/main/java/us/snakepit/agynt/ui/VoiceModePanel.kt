@@ -266,7 +266,9 @@ fun VoiceModeCallPanel(
                 }
                 Column {
                     val voiceStatusLabel = resolveVoiceStatusLabel(voiceState)
-                    val isAlertStatus = voiceState.errorMessage != null || voiceState.micMuted || voiceState.isRetryPaused
+                    val isAlertStatus = voiceState.errorMessage != null ||
+                        (voiceState.micMuted && !voiceState.isPlaybackOnly) ||
+                        voiceState.isRetryPaused
                     Text(
                         text = speakerLabel,
                         style = MaterialTheme.typography.labelLarge,
@@ -284,7 +286,7 @@ fun VoiceModeCallPanel(
                 }
             }
 
-            if (voiceState.minimized) {
+            if (voiceState.minimized && !voiceState.isPlaybackOnly) {
                 VoiceControlCircle(
                     icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                     contentDescription = stringResource(
@@ -545,15 +547,17 @@ fun VoiceModeCallPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                VoiceControlCircle(
-                    icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = stringResource(
-                        if (voiceState.micMuted) R.string.voice_unmute_mic else R.string.voice_mute_mic,
-                    ),
-                    tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
-                    containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
-                    onClick = onToggleMicMuted,
-                )
+                if (!voiceState.isPlaybackOnly) {
+                    VoiceControlCircle(
+                        icon = if (voiceState.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = stringResource(
+                            if (voiceState.micMuted) R.string.voice_unmute_mic else R.string.voice_mute_mic,
+                        ),
+                        tint = if (voiceState.micMuted) colors.inkInverse else colors.inkPrimary,
+                        containerColor = if (voiceState.micMuted) colors.signalCrimson else colors.stratumRaised,
+                        onClick = onToggleMicMuted,
+                    )
+                }
 
                 VoiceControlCircle(
                     icon = if (voiceState.agentMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
@@ -907,10 +911,11 @@ internal fun formatVoiceElapsed(totalSeconds: Long): String {
 internal fun resolveVoiceStatusLabel(voiceState: VoiceModeUiState): String = when {
     voiceState.errorMessage != null -> "Error"
     voiceState.isRetryPaused -> "Paused"
-    voiceState.micMuted -> "Muted"
+    voiceState.micMuted && !voiceState.isPlaybackOnly -> "Muted"
     voiceState.phase == VoiceModePhase.CONNECTING -> "Connecting"
     voiceState.phase == VoiceModePhase.SPEAKING -> "Speaking"
     voiceState.phase == VoiceModePhase.PROCESSING -> "Thinking"
+    voiceState.isPlaybackOnly -> "Ready"
     voiceState.phase == VoiceModePhase.LISTENING && voiceState.partialTranscript.isNotBlank() -> "Hearing you"
     voiceState.phase == VoiceModePhase.LISTENING -> "Listening"
     else -> "Ready"
