@@ -406,13 +406,14 @@ class WorkspaceBackupManager(
             }
             liveDbFile.copyTo(targetFile, overwrite = true)
         }
-        // Drop FTS virtual table from the snapshot copy so archives stay portable across FTS5/FTS4 builds.
+        // Drop FTS virtual table and its rowid map from the snapshot copy so archives stay portable across FTS5/FTS4 builds.
         SQLiteDatabase.openDatabase(
             targetFile.absolutePath,
             null,
             SQLiteDatabase.OPEN_READWRITE,
         ).use { snapDb ->
             snapDb.execSQL("DROP TABLE IF EXISTS search_index")
+            snapDb.execSQL("DROP TABLE IF EXISTS search_index_map")
             snapDb.execSQL("VACUUM")
         }
     }
@@ -688,7 +689,9 @@ class WorkspaceBackupManager(
         // Reopen via dbHelper so onConfigure / onUpgrade run cleanly, then rebuild search index for this device.
         val reopened = dbHelper.writableDatabase
         reopened.execSQL("DROP TABLE IF EXISTS search_index")
+        reopened.execSQL("DROP TABLE IF EXISTS search_index_map")
         dbHelper.createV3SearchIndex(reopened)
+        dbHelper.createSearchIndexMapTable(reopened)
         dbHelper.backfillSearchIndex(reopened)
     }
 
@@ -805,6 +808,7 @@ class WorkspaceBackupManager(
         }
         if (committed) {
             dbHelper.createV3SearchIndex(liveDb)
+            dbHelper.createSearchIndexMapTable(liveDb)
             dbHelper.backfillSearchIndex(liveDb)
         }
     }

@@ -285,7 +285,7 @@ class ConversationStore(
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
-            db.delete("search_index", "conversation_id = ?", arrayOf(conversationId))
+            deleteSearchIndexRowsForConversation(db, conversationId, messagesOnly = false)
             db.delete("composer_drafts", "conversation_id = ?", arrayOf(conversationId))
             db.delete("conversations", "conversation_id = ?", arrayOf(conversationId))
             db.setTransactionSuccessful()
@@ -303,7 +303,7 @@ class ConversationStore(
         db.beginTransaction()
         try {
             db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
-            db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
+            deleteSearchIndexRowsForConversation(db, conversationId, messagesOnly = true)
             items.forEachIndexed { idx, item ->
                 val seq = idx + 1
                 val (role, content, meta) = encodeTimelineItem(item)
@@ -341,15 +341,7 @@ class ConversationStore(
             val loaded = mutableListOf<MessageRowFingerprint>()
             var contiguous = true
             var expectedSeq = 1
-            val ftsRowIdsBySeq = mutableMapOf<Int, Long>()
-            db.rawQuery(
-                "SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0",
-                arrayOf(conversationId),
-            ).use { fc ->
-                while (fc.moveToNext()) {
-                    ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
-                }
-            }
+            val ftsRowIdsBySeq = loadMessageFtsRowIds(db, conversationId)
             db.rawQuery(
                 "SELECT seq, role, content_markdown, metadata_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
                 arrayOf(conversationId),
@@ -390,7 +382,7 @@ class ConversationStore(
             db.beginTransaction()
             try {
                 deleted = db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
-                db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
+                deleteSearchIndexRowsForConversation(db, conversationId, messagesOnly = true)
                 items.forEachIndexed { idx, item ->
                     val seq = idx + 1
                     val (role, content, meta) = encodeTimelineItem(item)
@@ -522,29 +514,14 @@ class ConversationStore(
             if (hasTruncate) {
                 if (newSize == 0) {
                     deleted = db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
-                    db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(conversationId))
+                    deleteSearchIndexRowsForConversation(db, conversationId, messagesOnly = true)
                 } else {
                     deleted = db.delete(
                         "messages",
                         "conversation_id = ? AND seq > ?",
                         arrayOf(conversationId, newSize.toString()),
                     )
-                    var hadMissingRowId = false
-                    for (idx in newSize until existingSize) {
-                        val rowId = existing[idx].ftsRowId
-                        if (rowId != null) {
-                            db.delete("search_index", "rowid = ?", arrayOf(rowId.toString()))
-                        } else if (existing[idx].searchableBodyLength > 0) {
-                            hadMissingRowId = true
-                        }
-                    }
-                    if (hadMissingRowId) {
-                        db.delete(
-                            "search_index",
-                            "conversation_id = ? AND message_seq > ?",
-                            arrayOf(conversationId, newSize.toString()),
-                        )
-                    }
+                    deleteSearchIndexRowsForConversation(db, conversationId, minExclusiveSeq = newSize)
                 }
             }
 
@@ -724,6 +701,57 @@ class ConversationStore(
         return out
     }
 
+    private fun loadMessageFtsRowIds(db: SQLiteDatabase, conversationId: String): Map<Int, Long> {
+        val ftsRowIdsBySeq = mutableMapOf<Int, Long>()
+        db.rawQuery(SQL_LOAD_MESSAGE_FTS_ROWIDS, arrayOf(conversationId)).use { fc ->
+            while (fc.moveToNext()) {
+                ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
+            }
+        }
+        return ftsRowIdsBySeq
+    }
+
+    private fun lookupFtsRowId(
+        db: SQLiteDatabase,
+        conversationId: String,
+        messageSeq: Int,
+    ): Long? = db.rawQuery(
+        SQL_LOOKUP_FTS_ROWID,
+        arrayOf(conversationId, messageSeq.toString()),
+    ).use { c ->
+        if (c.moveToFirst()) c.getLong(0) else null
+    }
+
+    private fun deleteSearchIndexRowsForConversation(
+        db: SQLiteDatabase,
+        conversationId: String,
+        messagesOnly: Boolean = false,
+        minExclusiveSeq: Int? = null,
+    ) {
+        val deleteSql: String
+        val mapWhere: String
+        val args: Array<String>
+        when {
+            minExclusiveSeq != null -> {
+                deleteSql = SQL_DELETE_TRUNCATED_FTS_ROWS
+                mapWhere = "conversation_id = ? AND message_seq > ?"
+                args = arrayOf(conversationId, minExclusiveSeq.toString())
+            }
+            messagesOnly -> {
+                deleteSql = SQL_DELETE_CONVERSATION_MESSAGE_FTS_ROWS
+                mapWhere = "conversation_id = ? AND message_seq > 0"
+                args = arrayOf(conversationId)
+            }
+            else -> {
+                deleteSql = SQL_DELETE_CONVERSATION_FTS_ROWS
+                mapWhere = "conversation_id = ?"
+                args = arrayOf(conversationId)
+            }
+        }
+        db.execSQL(deleteSql, args)
+        db.delete("search_index_map", mapWhere, args)
+    }
+
     private fun syncConversationHeaderIndex(
         db: SQLiteDatabase,
         conversationId: String,
@@ -731,14 +759,7 @@ class ConversationStore(
         preview: String,
         cachedRowId: Long? = null,
     ): Long {
-        if (cachedRowId != null) {
-            val removed = db.delete("search_index", "rowid = ?", arrayOf(cachedRowId.toString()))
-            if (removed == 0) {
-                db.delete("search_index", "conversation_id = ? AND message_seq = 0", arrayOf(conversationId))
-            }
-        } else {
-            db.delete("search_index", "conversation_id = ? AND message_seq = 0", arrayOf(conversationId))
-        }
+        deleteSearchIndexRow(db, conversationId, messageSeq = 0, cachedRowId = cachedRowId)
         return insertSearchIndexRow(db, conversationId, 0, "title", title, preview)
     }
 
@@ -748,12 +769,18 @@ class ConversationStore(
         messageSeq: Int,
         cachedRowId: Long?,
     ) {
-        if (cachedRowId != null) {
-            val removed = db.delete("search_index", "rowid = ?", arrayOf(cachedRowId.toString()))
-            if (removed > 0) return
+        val rowId = cachedRowId ?: lookupFtsRowId(db, conversationId, messageSeq)
+        if (rowId != null) {
+            val removed = db.delete("search_index", "rowid = ?", arrayOf(rowId.toString()))
+            if (removed == 0 && cachedRowId != null) {
+                val mappedRowId = lookupFtsRowId(db, conversationId, messageSeq)
+                if (mappedRowId != null && mappedRowId != cachedRowId) {
+                    db.delete("search_index", "rowid = ?", arrayOf(mappedRowId.toString()))
+                }
+            }
         }
         db.delete(
-            "search_index",
+            "search_index_map",
             "conversation_id = ? AND message_seq = ?",
             arrayOf(conversationId, messageSeq.toString()),
         )
@@ -774,7 +801,21 @@ class ConversationStore(
             put("title", title)
             put("body", body)
         }
-        return db.insert("search_index", null, values)
+        val rowId = db.insert("search_index", null, values)
+        if (rowId >= 0L) {
+            val mapValues = ContentValues().apply {
+                put("conversation_id", conversationId)
+                put("message_seq", messageSeq)
+                put("fts_rowid", rowId)
+            }
+            db.insertWithOnConflict(
+                "search_index_map",
+                null,
+                mapValues,
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
+        return rowId
     }
 
     private fun extractSearchableBody(item: TimelineItem): String = when (item) {
@@ -819,15 +860,7 @@ class ConversationStore(
         val fingerprints = mutableListOf<MessageRowFingerprint>()
         var contiguous = true
         var expectedSeq = 1
-        val ftsRowIdsBySeq = mutableMapOf<Int, Long>()
-        db.rawQuery(
-            "SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0",
-            arrayOf(conversationId),
-        ).use { fc ->
-            while (fc.moveToNext()) {
-                ftsRowIdsBySeq[fc.getInt(1)] = fc.getLong(0)
-            }
-        }
+        val ftsRowIdsBySeq = loadMessageFtsRowIds(db, conversationId)
         db.rawQuery(
             "SELECT seq, role, content_markdown, metadata_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
             arrayOf(conversationId),
@@ -1207,6 +1240,19 @@ class ConversationStore(
     }
 
     companion object {
+        internal const val SQL_LOAD_MESSAGE_FTS_ROWIDS =
+            "SELECT fts_rowid, message_seq FROM search_index_map WHERE conversation_id = ? AND message_seq > 0"
+        internal const val SQL_LOOKUP_FTS_ROWID =
+            "SELECT fts_rowid FROM search_index_map WHERE conversation_id = ? AND message_seq = ? LIMIT 1"
+        internal const val SQL_DELETE_CONVERSATION_FTS_ROWS =
+            "DELETE FROM search_index WHERE rowid IN (SELECT fts_rowid FROM search_index_map WHERE conversation_id = ?)"
+        internal const val SQL_DELETE_CONVERSATION_MESSAGE_FTS_ROWS =
+            "DELETE FROM search_index WHERE rowid IN (SELECT fts_rowid FROM search_index_map WHERE conversation_id = ? AND message_seq > 0)"
+        internal const val SQL_DELETE_TRUNCATED_FTS_ROWS =
+            "DELETE FROM search_index WHERE rowid IN (SELECT fts_rowid FROM search_index_map WHERE conversation_id = ? AND message_seq > ?)"
+        internal const val SQL_DELETE_FTS_BY_ROWID =
+            "DELETE FROM search_index WHERE rowid = ?"
+
         private const val FNV1A_OFFSET_BASIS = -3750763034362895579L // 0xcbf29ce484222325
         private const val FNV1A_PRIME = 1099511628211L // 0x100000001b3
         private const val ALT_OFFSET_BASIS = 1125899906842597L

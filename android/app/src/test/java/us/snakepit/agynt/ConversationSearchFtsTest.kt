@@ -547,4 +547,559 @@ class ConversationSearchFtsTest {
             helper.close()
         }
     }
+
+    private fun readSearchIndexRowMap(db: SQLiteDatabase): Map<Pair<String, Int>, Long> {
+        val map = mutableMapOf<Pair<String, Int>, Long>()
+        db.rawQuery("SELECT conversation_id, message_seq, rowid FROM search_index", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0) to c.getInt(1)] = c.getLong(2)
+            }
+        }
+        return map
+    }
+
+    private fun readSearchIndexMapTable(db: SQLiteDatabase): Map<Pair<String, Int>, Long> {
+        val map = mutableMapOf<Pair<String, Int>, Long>()
+        db.rawQuery("SELECT conversation_id, message_seq, fts_rowid FROM search_index_map", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0) to c.getInt(1)] = c.getLong(2)
+            }
+        }
+        return map
+    }
+
+    private fun explainQueryPlan(db: SQLiteDatabase, sql: String, args: Array<String>): List<String> {
+        val details = mutableListOf<String>()
+        db.rawQuery("EXPLAIN QUERY PLAN $sql", args).use { c ->
+            val detailIdx = c.getColumnIndex("detail").takeIf { it >= 0 } ?: (c.columnCount - 1)
+            while (c.moveToNext()) {
+                details.add(c.getString(detailIdx).orEmpty())
+            }
+        }
+        return details
+    }
+
+    @Test
+    fun upgradeFromV8ToV9CreatesAndPopulatesSearchIndexMapIdempotently() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+
+        val v8Helper = object : SQLiteOpenHelper(context, AgyntDbHelper.DB_NAME, null, 8) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, mode TEXT NOT NULL, host_id TEXT, project_id TEXT, acp_session_id TEXT, workspace_path TEXT NOT NULL, title TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', model_id TEXT, thought_level TEXT, agent_id TEXT, parent_conversation_id TEXT, is_pinned INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+                db.execSQL("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, content_markdown TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)")
+                db.execSQL("CREATE TABLE composer_drafts (conversation_id TEXT PRIMARY KEY, draft_text TEXT NOT NULL DEFAULT '', attachments_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL)")
+                val fts5Ok = runCatching {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE search_index USING fts5(
+                            conversation_id UNINDEXED,
+                            message_seq UNINDEXED,
+                            role UNINDEXED,
+                            title,
+                            body,
+                            tokenize = 'unicode61'
+                        )
+                        """.trimIndent(),
+                    )
+                }.isSuccess
+                if (!fts5Ok) {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE search_index USING fts4(
+                            conversation_id,
+                            message_seq,
+                            role,
+                            title,
+                            body,
+                            notindexed=conversation_id,
+                            notindexed=message_seq,
+                            notindexed=role,
+                            tokenize=unicode61
+                        )
+                        """.trimIndent(),
+                    )
+                }
+                db.insert("conversations", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("mode", ConversationRecord.MODE_ASSISTANT_LOCAL)
+                    put("workspace_path", "/root/agynt")
+                    put("title", "V8 Header Title")
+                    put("preview", "V8 Preview")
+                    put("updated_at", "2026-12-28T10:00:00Z")
+                    put("created_at", "2026-12-28T10:00:00Z")
+                })
+                db.insert("search_index", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("message_seq", 0)
+                    put("role", "title")
+                    put("title", "V8 Header Title")
+                    put("body", "V8 Preview")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("seq", 1)
+                    put("role", "user")
+                    put("content_markdown", "First v8 message alpha_v8")
+                    put("metadata_json", """{"id":"u1"}""")
+                    put("created_at", "2026-12-28T10:00:01Z")
+                })
+                db.insert("search_index", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("message_seq", 1)
+                    put("role", "user")
+                    put("title", "")
+                    put("body", "First v8 message alpha_v8")
+                })
+                db.insert("messages", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("seq", 2)
+                    put("role", "assistant")
+                    put("content_markdown", "Second v8 message beta_v8")
+                    put("metadata_json", """{"id":"a1"}""")
+                    put("created_at", "2026-12-28T10:00:02Z")
+                })
+                db.insert("search_index", null, ContentValues().apply {
+                    put("conversation_id", "c-v8")
+                    put("message_seq", 2)
+                    put("role", "assistant")
+                    put("title", "")
+                    put("body", "Second v8 message beta_v8")
+                })
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v8Helper.writableDatabase.close()
+        v8Helper.close()
+
+        val v9Helper = AgyntDbHelper(context)
+        try {
+            val db = v9Helper.writableDatabase
+            assertEquals(AgyntDbHelper.SCHEMA_VERSION, db.version)
+            assertTrue(v9Helper.tableExists(db, "search_index_map"))
+
+            val expectedMap = readSearchIndexRowMap(db)
+            val actualMap = readSearchIndexMapTable(db)
+            assertEquals("Expected header + 2 messages mapped", 3, actualMap.size)
+            assertEquals(expectedMap, actualMap)
+            assertTrue(("c-v8" to 0) in actualMap)
+            assertTrue(("c-v8" to 1) in actualMap)
+            assertTrue(("c-v8" to 2) in actualMap)
+
+            // Idempotent downgrade + re-upgrade preserves data and mapping
+            v9Helper.onDowngrade(db, AgyntDbHelper.SCHEMA_VERSION, 8)
+            v9Helper.onUpgrade(db, 8, AgyntDbHelper.SCHEMA_VERSION)
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            val store = ConversationStore(v9Helper)
+            assertEquals(2, store.loadMessages("c-v8").size)
+            store.updateTitle("c-v8", "Renamed V9 Title")
+            assertTrue(store.searchConversations("V8 Header Title").isEmpty())
+            assertEquals(1, store.searchConversations("Renamed V9 Title").size)
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            store.deleteConversation("c-v8")
+            assertTrue(readSearchIndexRowMap(db).isEmpty())
+            assertTrue(readSearchIndexMapTable(db).isEmpty())
+        } finally {
+            v9Helper.close()
+        }
+    }
+
+    @Test
+    fun explainQueryPlanUsesIndexedSearchIndexMapWithZeroFullSearchIndexScans() {
+        fun verifyPlans(forceFts4: Boolean) {
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            context.deleteDatabase(AgyntDbHelper.DB_NAME)
+            val helper = AgyntDbHelper(context)
+            try {
+                val db = helper.writableDatabase
+                if (forceFts4) {
+                    db.execSQL("DROP TABLE IF EXISTS search_index")
+                    helper.createV3SearchIndex(db, forceFts4 = true)
+                    assertFalse(helper.isUsingFts5(db))
+                }
+
+                val mapLookupQueries = listOf(
+                    "loadMessages/syncMessages cold-cache" to (ConversationStore.SQL_LOAD_MESSAGE_FTS_ROWIDS to arrayOf("c1")),
+                    "lookupFtsRowId (header/single row)" to (ConversationStore.SQL_LOOKUP_FTS_ROWID to arrayOf("c1", "0")),
+                )
+
+                for ((label, queryAndArgs) in mapLookupQueries) {
+                    val (sql, args) = queryAndArgs
+                    val plan = explainQueryPlan(db, sql, args)
+                    val joined = plan.joinToString(" | ")
+                    assertTrue(
+                        "[$label, forceFts4=$forceFts4] Expected SEARCH search_index_map USING INDEX, got: $joined",
+                        plan.any { it.contains("SEARCH search_index_map USING", ignoreCase = true) && it.contains("INDEX", ignoreCase = true) },
+                    )
+                    assertFalse(
+                        "[$label, forceFts4=$forceFts4] Unexpected full scan of search_index: $joined",
+                        plan.any { it.contains("SCAN search_index", ignoreCase = true) },
+                    )
+                }
+
+                val deleteQueries = listOf(
+                    "deleteConversation" to (ConversationStore.SQL_DELETE_CONVERSATION_FTS_ROWS to arrayOf("c1")),
+                    "replaceMessages/forceFullRewrite" to (ConversationStore.SQL_DELETE_CONVERSATION_MESSAGE_FTS_ROWS to arrayOf("c1")),
+                    "syncMessages truncate" to (ConversationStore.SQL_DELETE_TRUNCATED_FTS_ROWS to arrayOf("c1", "5")),
+                    "deleteByRowId" to (ConversationStore.SQL_DELETE_FTS_BY_ROWID to arrayOf("1")),
+                )
+
+                for ((label, queryAndArgs) in deleteQueries) {
+                    val (sql, args) = queryAndArgs
+                    val deletePlan = explainQueryPlan(db, sql, args)
+                    val deleteJoined = deletePlan.joinToString(" | ")
+                    if (sql.contains("search_index_map")) {
+                        assertTrue(
+                            "[$label, forceFts4=$forceFts4] Expected SEARCH search_index_map USING INDEX, got: $deleteJoined",
+                            deletePlan.any { it.contains("SEARCH search_index_map USING", ignoreCase = true) && it.contains("INDEX", ignoreCase = true) },
+                        )
+                    }
+                    // Full virtual-table scan is "VIRTUAL TABLE INDEX 0:" with nothing after the colon.
+                    // Rowid lookup is "VIRTUAL TABLE INDEX 0:=" (FTS5) or "VIRTUAL TABLE INDEX 1:" (FTS4).
+                    val isFullFtsScan = deletePlan.any { line ->
+                        line.contains("VIRTUAL TABLE INDEX 0:", ignoreCase = true) &&
+                            !line.contains("VIRTUAL TABLE INDEX 0:=", ignoreCase = true)
+                    }
+                    assertFalse(
+                        "[$label, forceFts4=$forceFts4] Expected rowid lookup, got full FTS scan: $deleteJoined",
+                        isFullFtsScan,
+                    )
+                }
+            } finally {
+                helper.close()
+            }
+        }
+
+        verifyPlans(forceFts4 = false)
+        verifyPlans(forceFts4 = true)
+    }
+
+    @Test
+    fun fts4ModeSupportsFullStoreLifecycleWithSearchIndexMap() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+        val helper = AgyntDbHelper(context)
+        try {
+            val db = helper.writableDatabase
+            db.execSQL("DROP TABLE IF EXISTS search_index")
+            helper.createV3SearchIndex(db, forceFts4 = true)
+            helper.backfillSearchIndex(db)
+            assertFalse(helper.isUsingFts5(db))
+
+            val store = ConversationStore(helper)
+            store.upsertConversation(
+                ConversationRecord(
+                    conversationId = "fts4-life",
+                    mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    workspacePath = "/root/agynt",
+                    title = "Initial FTS4 Title",
+                    preview = "Start",
+                    updatedAt = "2026-12-29T04:00:00Z",
+                    createdAt = "2026-12-29T04:00:00Z",
+                ),
+            )
+            store.syncMessages(
+                "fts4-life",
+                listOf(
+                    TimelineItem.UserMessage("u1", "first_fts4_term"),
+                    TimelineItem.AssistantMessage("a1", "second_fts4_term"),
+                    TimelineItem.AssistantMessage("a2", "third_fts4_term"),
+                ),
+            )
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            // Cold store reload + truncate + update + rename + replace + delete
+            val coldStore = ConversationStore(helper)
+            assertEquals(3, coldStore.loadMessages("fts4-life").size)
+            coldStore.syncMessages(
+                "fts4-life",
+                listOf(
+                    TimelineItem.UserMessage("u1", "first_fts4_term"),
+                    TimelineItem.AssistantMessage("a1", "updated_fts4_term"),
+                ),
+            )
+            assertTrue(coldStore.searchConversations("second_fts4_term").isEmpty())
+            assertTrue(coldStore.searchConversations("third_fts4_term").isEmpty())
+            assertEquals(1, coldStore.searchConversations("updated_fts4_term").size)
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            coldStore.updateTitle("fts4-life", "Renamed FTS4 Title")
+            assertTrue(coldStore.searchConversations("Initial FTS4 Title").isEmpty())
+            assertEquals(1, coldStore.searchConversations("Renamed FTS4 Title").size)
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            coldStore.replaceMessages("fts4-life", listOf(TimelineItem.UserMessage("u2", "replaced_fts4_term")))
+            assertTrue(coldStore.searchConversations("first_fts4_term").isEmpty())
+            assertEquals(1, coldStore.searchConversations("replaced_fts4_term").size)
+            assertEquals(readSearchIndexRowMap(db), readSearchIndexMapTable(db))
+
+            coldStore.deleteConversation("fts4-life")
+            assertTrue(readSearchIndexRowMap(db).isEmpty())
+            assertTrue(readSearchIndexMapTable(db).isEmpty())
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun benchmark200Conversations50MessagesFtsMapVsFullScan() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.deleteDatabase(AgyntDbHelper.DB_NAME)
+        val helper = AgyntDbHelper(context)
+        try {
+            val db = helper.writableDatabase
+            val store = ConversationStore(helper)
+            val convCount = 200
+            val msgsPerConv = 50
+            val filler = "x".repeat(1_950)
+
+            db.rawQuery("PRAGMA synchronous=OFF", null).use { }
+            db.beginTransaction()
+            try {
+                val convStmt = db.compileStatement(
+                    "INSERT INTO conversations(conversation_id, mode, workspace_path, title, preview, updated_at, created_at) VALUES (?, ?, '/root/agynt', ?, ?, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+                )
+                val msgStmt = db.compileStatement(
+                    "INSERT INTO messages(conversation_id, seq, role, content_markdown, metadata_json, created_at) VALUES (?, ?, 'assistant', ?, ?, '2026-12-29T00:00:00Z')",
+                )
+                val ftsStmt = db.compileStatement(
+                    "INSERT INTO search_index(conversation_id, message_seq, role, title, body) VALUES (?, ?, ?, ?, ?)",
+                )
+                val mapStmt = db.compileStatement(
+                    "INSERT OR REPLACE INTO search_index_map(conversation_id, message_seq, fts_rowid) VALUES (?, ?, ?)",
+                )
+                try {
+                    for (c in 1..convCount) {
+                        val convId = "bench-$c"
+                        convStmt.clearBindings()
+                        convStmt.bindString(1, convId)
+                        convStmt.bindString(2, ConversationRecord.MODE_ASSISTANT_LOCAL)
+                        convStmt.bindString(3, "Bench Conversation $c")
+                        convStmt.bindString(4, "Preview $c")
+                        convStmt.executeInsert()
+
+                        ftsStmt.clearBindings()
+                        ftsStmt.bindString(1, convId)
+                        ftsStmt.bindLong(2, 0L)
+                        ftsStmt.bindString(3, "title")
+                        ftsStmt.bindString(4, "Bench Conversation $c")
+                        ftsStmt.bindString(5, "Preview $c")
+                        val headerRowId = ftsStmt.executeInsert()
+
+                        mapStmt.clearBindings()
+                        mapStmt.bindString(1, convId)
+                        mapStmt.bindLong(2, 0L)
+                        mapStmt.bindLong(3, headerRowId)
+                        mapStmt.executeInsert()
+
+                        for (s in 1..msgsPerConv) {
+                            val body = "conv_${c}_msg_${s}_$filler"
+                            msgStmt.clearBindings()
+                            msgStmt.bindString(1, convId)
+                            msgStmt.bindLong(2, s.toLong())
+                            msgStmt.bindString(3, body)
+                            msgStmt.bindString(4, """{"id":"m_${c}_$s"}""")
+                            msgStmt.executeInsert()
+
+                            ftsStmt.clearBindings()
+                            ftsStmt.bindString(1, convId)
+                            ftsStmt.bindLong(2, s.toLong())
+                            ftsStmt.bindString(3, "assistant")
+                            ftsStmt.bindString(4, "")
+                            ftsStmt.bindString(5, body)
+                            val msgRowId = ftsStmt.executeInsert()
+
+                            mapStmt.clearBindings()
+                            mapStmt.bindString(1, convId)
+                            mapStmt.bindLong(2, s.toLong())
+                            mapStmt.bindLong(3, msgRowId)
+                            mapStmt.executeInsert()
+                        }
+                    }
+                } finally {
+                    convStmt.close()
+                    msgStmt.close()
+                    ftsStmt.close()
+                    mapStmt.close()
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+
+            // Confirm 10,200 FTS rows (200 headers + 10,000 messages)
+            val totalFtsRows = db.rawQuery("SELECT COUNT(*) FROM search_index", null).use { c ->
+                c.moveToFirst(); c.getInt(0)
+            }
+            assertEquals(10_200, totalFtsRows)
+
+            val runs = 11
+
+            // 1. loadMessages FTS metadata lookup: legacy unindexed scan vs indexed search_index_map lookup
+            val loadLegacyNs = LongArray(runs)
+            val loadIndexedNs = LongArray(runs)
+            repeat(3) {
+                db.rawQuery("SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0", arrayOf("bench-100")).use { c -> while (c.moveToNext()) {} }
+                db.rawQuery(ConversationStore.SQL_LOAD_MESSAGE_FTS_ROWIDS, arrayOf("bench-100")).use { c -> while (c.moveToNext()) {} }
+            }
+            for (r in 0 until runs) {
+                val target = "bench-${50 + r}"
+                val t0 = System.nanoTime()
+                db.rawQuery(
+                    "SELECT rowid, message_seq FROM search_index WHERE conversation_id = ? AND message_seq > 0",
+                    arrayOf(target),
+                ).use { c -> while (c.moveToNext()) {} }
+                loadLegacyNs[r] = System.nanoTime() - t0
+
+                val t1 = System.nanoTime()
+                db.rawQuery(ConversationStore.SQL_LOAD_MESSAGE_FTS_ROWIDS, arrayOf(target)).use { c ->
+                    while (c.moveToNext()) {}
+                }
+                loadIndexedNs[r] = System.nanoTime() - t1
+            }
+
+            // 2. replaceMessages FTS delete step: legacy unindexed delete vs indexed map+rowid delete
+            val replaceLegacyNs = LongArray(runs)
+            val replaceIndexedNs = LongArray(runs)
+            for (r in 0 until runs) {
+                val legacyTarget = "bench-${1 + r}"
+                val t0 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    db.delete("search_index", "conversation_id = ? AND message_seq > 0", arrayOf(legacyTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                replaceLegacyNs[r] = System.nanoTime() - t0
+
+                val indexedTarget = "bench-${20 + r}"
+                val t1 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    db.execSQL(ConversationStore.SQL_DELETE_CONVERSATION_MESSAGE_FTS_ROWS, arrayOf(indexedTarget))
+                    db.delete("search_index_map", "conversation_id = ? AND message_seq > 0", arrayOf(indexedTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                replaceIndexedNs[r] = System.nanoTime() - t1
+            }
+
+            // 3. deleteConversation FTS delete step: legacy unindexed delete vs indexed map+rowid delete
+            val deleteLegacyNs = LongArray(runs)
+            val deleteIndexedNs = LongArray(runs)
+            for (r in 0 until runs) {
+                val legacyTarget = "bench-${100 + r}"
+                val t0 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    db.delete("search_index", "conversation_id = ?", arrayOf(legacyTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                deleteLegacyNs[r] = System.nanoTime() - t0
+
+                val indexedTarget = "bench-${150 + r}"
+                val t1 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    db.execSQL(ConversationStore.SQL_DELETE_CONVERSATION_FTS_ROWS, arrayOf(indexedTarget))
+                    db.delete("search_index_map", "conversation_id = ?", arrayOf(indexedTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                deleteIndexedNs[r] = System.nanoTime() - t1
+            }
+
+            // 4. syncConversationHeaderIndex single-row FTS delete: legacy unindexed delete vs indexed lookup+rowid delete
+            val headerLegacyNs = LongArray(runs)
+            val headerIndexedNs = LongArray(runs)
+            for (r in 0 until runs) {
+                val legacyTarget = "bench-${70 + r}"
+                val t0 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    db.delete("search_index", "conversation_id = ? AND message_seq = 0", arrayOf(legacyTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                headerLegacyNs[r] = System.nanoTime() - t0
+
+                val indexedTarget = "bench-${85 + r}"
+                val t1 = System.nanoTime()
+                db.beginTransaction()
+                try {
+                    val rowId = db.rawQuery(ConversationStore.SQL_LOOKUP_FTS_ROWID, arrayOf(indexedTarget, "0")).use { c ->
+                        if (c.moveToFirst()) c.getLong(0) else null
+                    }
+                    if (rowId != null) {
+                        db.delete("search_index", "rowid = ?", arrayOf(rowId.toString()))
+                    }
+                    db.delete("search_index_map", "conversation_id = ? AND message_seq = 0", arrayOf(indexedTarget))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                headerIndexedNs[r] = System.nanoTime() - t1
+            }
+
+            loadLegacyNs.sort()
+            loadIndexedNs.sort()
+            replaceLegacyNs.sort()
+            replaceIndexedNs.sort()
+            deleteLegacyNs.sort()
+            deleteIndexedNs.sort()
+            headerLegacyNs.sort()
+            headerIndexedNs.sort()
+
+            val mid = runs / 2
+            val loadLegacyUs = loadLegacyNs[mid] / 1_000L
+            val loadIndexedUs = (loadIndexedNs[mid] / 1_000L).coerceAtLeast(1L)
+            val replaceLegacyUs = replaceLegacyNs[mid] / 1_000L
+            val replaceIndexedUs = (replaceIndexedNs[mid] / 1_000L).coerceAtLeast(1L)
+            val deleteLegacyUs = deleteLegacyNs[mid] / 1_000L
+            val deleteIndexedUs = (deleteIndexedNs[mid] / 1_000L).coerceAtLeast(1L)
+            val headerLegacyUs = headerLegacyNs[mid] / 1_000L
+            val headerIndexedUs = (headerIndexedNs[mid] / 1_000L).coerceAtLeast(1L)
+
+            val loadSpeedup = loadLegacyUs.toDouble() / loadIndexedUs.toDouble()
+            val replaceSpeedup = replaceLegacyUs.toDouble() / replaceIndexedUs.toDouble()
+            val deleteSpeedup = deleteLegacyUs.toDouble() / deleteIndexedUs.toDouble()
+            val headerSpeedup = headerLegacyUs.toDouble() / headerIndexedUs.toDouble()
+
+            println(
+                "BENCHMARK_FTS_ROWID_MAP_10200_ROWS: " +
+                    "load_lookup(before=${loadLegacyUs}us, after=${loadIndexedUs}us, speedup=${"%.1f".format(loadSpeedup)}x) " +
+                    "header_delete(before=${headerLegacyUs}us, after=${headerIndexedUs}us, speedup=${"%.1f".format(headerSpeedup)}x) " +
+                    "replace_fts_delete(before=${replaceLegacyUs}us, after=${replaceIndexedUs}us, speedup=${"%.1f".format(replaceSpeedup)}x) " +
+                    "delete_conversation(before=${deleteLegacyUs}us, after=${deleteIndexedUs}us, speedup=${"%.1f".format(deleteSpeedup)}x)",
+            )
+
+            assertTrue(
+                "Expected >= 10x speedup for loadMessages FTS lookup (before=${loadLegacyUs}us, after=${loadIndexedUs}us, speedup=${"%.1f".format(loadSpeedup)}x)",
+                loadSpeedup >= 10.0,
+            )
+            assertTrue(
+                "Expected >= 10x speedup for single-row header FTS delete (before=${headerLegacyUs}us, after=${headerIndexedUs}us, speedup=${"%.1f".format(headerSpeedup)}x)",
+                headerSpeedup >= 10.0,
+            )
+            assertTrue(
+                "Expected >= 3x speedup for 50-row replaceMessages FTS delete (before=${replaceLegacyUs}us, after=${replaceIndexedUs}us, speedup=${"%.1f".format(replaceSpeedup)}x)",
+                replaceSpeedup >= 3.0,
+            )
+            assertTrue(
+                "Expected >= 3x speedup for 51-row deleteConversation FTS delete (before=${deleteLegacyUs}us, after=${deleteIndexedUs}us, speedup=${"%.1f".format(deleteSpeedup)}x)",
+                deleteSpeedup >= 3.0,
+            )
+        } finally {
+            helper.close()
+        }
+    }
 }
