@@ -139,7 +139,6 @@ data class VoiceModeUiState(
     val minimized: Boolean = false,
     val speed: Float = 1.0f,
     val elapsedSeconds: Long = 0L,
-    val rmsLevel: Float = 0f,
     val partialTranscript: String = "",
     val lastSpokenReply: String = "",
     val statusHint: String = "Listening. Ask anything.",
@@ -640,6 +639,9 @@ class AndroidVoiceEngine(
     )
     val state: StateFlow<VoiceModeUiState> = _state.asStateFlow()
 
+    private val _rmsLevel = MutableStateFlow(0f)
+    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -833,7 +835,8 @@ class AndroidVoiceEngine(
                         st.isActive && !st.micMuted && !st.isRetryPaused -> startListeningInternal()
                         st.isDictating -> {
                             if (!startListeningInternal()) {
-                                _state.update { it.copy(isDictating = false, rmsLevel = 0f, partialTranscript = "") }
+                                _rmsLevel.value = 0f
+                                _state.update { it.copy(isDictating = false, partialTranscript = "") }
                             }
                         }
                         else -> abandonAudioFocusIfIdle()
@@ -877,10 +880,10 @@ class AndroidVoiceEngine(
                     stopAllTtsInternal()
                     if (st.isActive) {
                         stopListeningInternal()
+                        _rmsLevel.value = 0f
                         _state.update {
                             it.copy(
                                 phase = VoiceModePhase.IDLE,
-                                rmsLevel = 0f,
                                 isRetryPaused = true,
                                 errorMessage = "Audio focus lost.",
                                 statusHint = "Audio focus lost. Tap Retry to resume.",
@@ -911,9 +914,9 @@ class AndroidVoiceEngine(
                         if (st.phase == VoiceModePhase.SPEAKING || activeVoiceUtteranceId != null) {
                             stopAllTtsInternal()
                         }
+                        _rmsLevel.value = 0f
                         _state.update {
                             it.copy(
-                                rmsLevel = 0f,
                                 statusHint = "Paused for another audio app...",
                             )
                         }
@@ -1174,18 +1177,19 @@ class AndroidVoiceEngine(
 
             consecutiveErrorCount = 0
             consecutiveRecoverableCount = 0
+            _rmsLevel.value = 0f
             _state.update {
                 it.copy(
                     isActive = false,
                     isDictating = true,
                     phase = VoiceModePhase.IDLE,
-                    rmsLevel = 0f,
                     partialTranscript = "",
                     errorMessage = null,
                 )
             }
             if (!startListeningInternal()) {
-                _state.update { it.copy(isDictating = false, rmsLevel = 0f, partialTranscript = "") }
+                _rmsLevel.value = 0f
+                _state.update { it.copy(isDictating = false, partialTranscript = "") }
                 abandonAudioFocusIfIdle()
             }
         }
@@ -1217,13 +1221,13 @@ class AndroidVoiceEngine(
         voiceStartedAtMs = 0L
         consecutiveErrorCount = 0
         consecutiveRecoverableCount = 0
+        _rmsLevel.value = 0f
         _state.update {
             it.copy(
                 isActive = false,
                 isDictating = false,
                 isPlaybackOnly = false,
                 phase = VoiceModePhase.IDLE,
-                rmsLevel = 0f,
                 partialTranscript = "",
                 showVoicePicker = false,
                 errorMessage = null,
@@ -1238,7 +1242,8 @@ class AndroidVoiceEngine(
     private fun stopDictationInternal() {
         if (!_state.value.isDictating) return
         stopListeningInternal()
-        _state.update { it.copy(isDictating = false, rmsLevel = 0f, partialTranscript = "") }
+        _rmsLevel.value = 0f
+        _state.update { it.copy(isDictating = false, partialTranscript = "") }
         abandonAudioFocusIfIdle()
     }
 
@@ -1252,11 +1257,12 @@ class AndroidVoiceEngine(
             if (!nextMuted) {
                 consecutiveErrorCount = 0
                 consecutiveRecoverableCount = 0
+            } else {
+                _rmsLevel.value = 0f
             }
             _state.update {
                 val updated = it.copy(
                     micMuted = nextMuted,
-                    rmsLevel = if (nextMuted) 0f else it.rmsLevel,
                     isRetryPaused = if (!nextMuted) false else it.isRetryPaused,
                     errorMessage = if (!nextMuted) null else it.errorMessage,
                 )
@@ -1290,6 +1296,9 @@ class AndroidVoiceEngine(
 
     fun setMinimized(minimized: Boolean) {
         if (isReleased) return
+        if (minimized) {
+            _rmsLevel.value = 0f
+        }
         _state.update { it.copy(minimized = minimized) }
     }
 
@@ -1338,7 +1347,8 @@ class AndroidVoiceEngine(
                         st.isActive && !st.micMuted && !st.isRetryPaused -> startListeningInternal()
                         st.isDictating -> {
                             if (!startListeningInternal()) {
-                                _state.update { it.copy(isDictating = false, rmsLevel = 0f, partialTranscript = "") }
+                                _rmsLevel.value = 0f
+                                _state.update { it.copy(isDictating = false, partialTranscript = "") }
                                 abandonAudioFocusIfIdle()
                             }
                         }
@@ -1566,7 +1576,7 @@ class AndroidVoiceEngine(
 
     internal fun handleRecognitionError(error: Int) {
         if (isReleased) return
-        _state.update { it.copy(rmsLevel = 0f) }
+        _rmsLevel.value = 0f
         val cur = _state.value
         if (cur.isDictating) {
             stopListeningInternal()
@@ -1714,14 +1724,15 @@ class AndroidVoiceEngine(
             override fun onBeginningOfSpeech() = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
-                val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                _state.update { it.copy(rmsLevel = normalized) }
+                val cur = _state.value
+                if (!cur.isActive || cur.minimized || cur.micMuted) return
+                _rmsLevel.value = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
-                _state.update { it.copy(rmsLevel = 0f) }
+                _rmsLevel.value = 0f
             }
 
             override fun onError(error: Int) {
@@ -1732,7 +1743,8 @@ class AndroidVoiceEngine(
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val best = matches?.firstOrNull()?.trim().orEmpty()
                 val cur = _state.value
-                _state.update { it.copy(rmsLevel = 0f, partialTranscript = "") }
+                _rmsLevel.value = 0f
+                _state.update { it.copy(partialTranscript = "") }
 
                 if (cur.isDictating) {
                     stopListeningInternal()
@@ -1865,6 +1877,7 @@ class AndroidVoiceEngine(
             consecutiveErrorCount = 0
             consecutiveRecoverableCount = 0
             voiceStartedAtMs = 0L
+            _rmsLevel.value = 0f
             _state.value = VoiceModeUiState()
         }
     }

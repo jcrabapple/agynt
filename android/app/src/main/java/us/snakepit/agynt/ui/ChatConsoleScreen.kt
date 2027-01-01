@@ -170,6 +170,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import us.snakepit.agynt.R
@@ -619,6 +621,9 @@ internal fun formatLocalPersonaLabel(personaName: String, runtimeAwake: Boolean)
     return "$personaName · $status"
 }
 
+internal var onChatConsoleScreenContentComposedForTest: (() -> Unit)? = null
+internal var onAssistantMessageRowComposedForTest: ((String) -> Unit)? = null
+
 @OptIn(
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class,
@@ -663,6 +668,7 @@ internal fun ChatConsoleScreenContent(
     onChatRecoveryAction: (ChatRecoveryAction) -> Unit = {},
     onDismissChatRecovery: () -> Unit = {},
     voiceState: VoiceModeUiState,
+    voiceRmsLevelFlow: StateFlow<Float> = MutableStateFlow(0f),
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     conversationId: String = "",
     statusMessage: String? = null,
@@ -757,6 +763,7 @@ internal fun ChatConsoleScreenContent(
         onSubmitDraft: (String) -> Unit,
     ) -> Unit,
 ) {
+    onChatConsoleScreenContentComposedForTest?.invoke()
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -1460,6 +1467,7 @@ internal fun ChatConsoleScreenContent(
                                             },
                                         )
                                         is TimelineItem.AssistantMessage -> {
+                                            onAssistantMessageRowComposedForTest?.invoke(item.id)
                                             val isItemStreaming = isStreaming && item.id == lastAssistantId
                                             val isItemSpeaking = voiceState.speakingMessageId == item.id
                                             val citations = remember(sessionState.items, item.id) {
@@ -1748,6 +1756,7 @@ internal fun ChatConsoleScreenContent(
                             }
                             ChatDockPanel.VOICE_CALL_PANEL -> VoiceModeCallPanel(
                                 voiceState = voiceState,
+                                voiceRmsLevelFlow = voiceRmsLevelFlow,
                                 onToggleMicMuted = onToggleVoiceMicMuted,
                                 onToggleAgentMuted = onToggleVoiceAgentMuted,
                                 onCycleSpeed = onCycleVoiceSpeed,

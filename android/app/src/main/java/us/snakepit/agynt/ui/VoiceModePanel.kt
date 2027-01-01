@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +64,8 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import us.snakepit.agynt.R
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
@@ -171,9 +174,13 @@ fun VoiceSessionScopeBadge(
     }
 }
 
+internal var onVoiceModeCallPanelComposedForTest: (() -> Unit)? = null
+internal var onVoiceEqualizerBarHeightsForTest: ((List<Float>) -> Unit)? = null
+
 @Composable
 fun VoiceModeCallPanel(
     voiceState: VoiceModeUiState,
+    voiceRmsLevelFlow: StateFlow<Float> = MutableStateFlow(0f),
     onToggleMicMuted: () -> Unit,
     onToggleAgentMuted: () -> Unit,
     onCycleSpeed: () -> Unit,
@@ -187,6 +194,7 @@ fun VoiceModeCallPanel(
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    onVoiceModeCallPanelComposedForTest?.invoke()
     val colors = AgyntTheme.colors
     val briefingQueue = voiceState.briefingQueue
     val activeBriefing = briefingQueue?.currentItem
@@ -218,11 +226,6 @@ fun VoiceModeCallPanel(
     } else {
         0.35f
     }
-    val smoothRms by animateFloatAsState(
-        targetValue = voiceState.rmsLevel.coerceIn(0f, 1f),
-        animationSpec = tween(110),
-        label = "voice_rms",
-    )
 
     Column(
         modifier = modifier
@@ -403,7 +406,7 @@ fun VoiceModeCallPanel(
                             phase = voiceState.phase,
                             micMuted = voiceState.micMuted,
                             idleWave = idleWave,
-                            smoothRms = smoothRms,
+                            rmsLevelFlow = voiceRmsLevelFlow,
                             accent = if (voiceState.phase == VoiceModePhase.SPEAKING) colors.signalSky else speakerAccent,
                         )
                         Text(
@@ -485,7 +488,7 @@ fun VoiceModeCallPanel(
                             phase = voiceState.phase,
                             micMuted = voiceState.micMuted,
                             idleWave = idleWave,
-                            smoothRms = smoothRms,
+                            rmsLevelFlow = voiceRmsLevelFlow,
                             accent = speakerAccent,
                         )
 
@@ -610,9 +613,15 @@ private fun VoiceEqualizerBars(
     phase: VoiceModePhase,
     micMuted: Boolean,
     idleWave: Float,
-    smoothRms: Float,
+    rmsLevelFlow: StateFlow<Float>,
     accent: Color,
 ) {
+    val rmsLevel by rmsLevelFlow.collectAsState()
+    val smoothRms by animateFloatAsState(
+        targetValue = rmsLevel.coerceIn(0f, 1f),
+        animationSpec = tween(110),
+        label = "voice_rms",
+    )
     Row(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -625,12 +634,13 @@ private fun VoiceEqualizerBars(
             VoiceModePhase.PROCESSING -> idleWave * 0.6f
             else -> 0.2f
         }
-        multipliers.forEach { mult ->
-            val barDp = (6f + 22f * energy * mult).dp
+        val barHeightsDp = multipliers.map { mult -> 6f + 22f * energy * mult }
+        onVoiceEqualizerBarHeightsForTest?.invoke(barHeightsDp)
+        barHeightsDp.forEach { barHeight ->
             Box(
                 modifier = Modifier
                     .width(3.dp)
-                    .height(barDp)
+                    .height(barHeight.dp)
                     .clip(AgyntShapes.pill)
                     .background(accent),
             )
