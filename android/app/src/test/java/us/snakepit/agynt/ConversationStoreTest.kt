@@ -921,8 +921,8 @@ class ConversationStoreTest {
             store.archiveAssistantVersion("c_prune", "vg_a1", turn1V1)
             store.archiveAssistantVersion("c_prune", "vg_a2", turn2V1)
 
-            val turn1V2 = TimelineItem.AssistantMessage("a1_v2", "Turn 1 v2", "vg_a1", 2, 2)
-            val turn2V2 = TimelineItem.AssistantMessage("a2_v2", "Turn 2 v2", "vg_a2", 2, 2)
+            val turn1V2 = TimelineItem.AssistantMessage("a1_v2", "Turn 1 v2", versionGroupId = "vg_a1", versionIndex = 2, versionCount = 2)
+            val turn2V2 = TimelineItem.AssistantMessage("a2_v2", "Turn 2 v2", versionGroupId = "vg_a2", versionIndex = 2, versionCount = 2)
             val fullTimeline = listOf(
                 TimelineItem.UserMessage("u1", "Prompt 1"),
                 turn1V2,

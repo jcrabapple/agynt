@@ -140,7 +140,8 @@ object SemanticNodeMatcher {
                 strategy = scored.first,
                 score = scored.second,
             )
-            if (best == null || match.score > best!!.score) {
+            val currentBest = best
+            if (currentBest == null || match.score > currentBest.score) {
                 best = match
             }
         }

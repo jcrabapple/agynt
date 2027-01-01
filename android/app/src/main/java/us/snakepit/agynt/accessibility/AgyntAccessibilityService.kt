@@ -282,7 +282,7 @@ class AgyntAccessibilityService : AccessibilityService() {
                         safeRecycle(source)
                     }
                 } else {
-                    val fallbackText = event.text?.joinToString(" ") { it?.toString().orEmpty() }.orEmpty().trim()
+                    val fallbackText = event.text.joinToString(" ") { it?.toString().orEmpty() }.trim()
                     val fallbackDesc = event.contentDescription?.toString().orEmpty().trim()
                     UiNodeSummary(
                         nodeId = "rec",
@@ -346,7 +346,7 @@ class AgyntAccessibilityService : AccessibilityService() {
                 val rawTyped = if (isPassword) {
                     ""
                 } else {
-                    val eventText = event.text?.joinToString("") { it?.toString().orEmpty() }.orEmpty()
+                    val eventText = event.text.joinToString("") { it?.toString().orEmpty() }
                     eventText.ifBlank { summary.text }
                 }
                 val locator = SemanticNodeLocator.fromNodeSummary(
@@ -450,14 +450,6 @@ class AgyntAccessibilityService : AccessibilityService() {
             }
         }
         return ScrollDirection.DOWN
-    }
-
-    private fun resolveAppLabel(pkg: String): String {
-        val fromPm = runCatching {
-            val appInfo = packageManager.getApplicationInfo(pkg, 0)
-            packageManager.getApplicationLabel(appInfo)?.toString()?.trim()
-        }.getOrNull()
-        return fromPm?.takeIf { it.isNotBlank() } ?: PhoneToolRegistry.formatAppLabel(pkg)
     }
 
     private fun buildNodeSummary(
@@ -1094,7 +1086,7 @@ class AgyntAccessibilityService : AccessibilityService() {
 
         return if (best != null && matchedNode != null) {
             LiveNodeMatch(
-                node = matchedNode!!,
+                node = matchedNode,
                 liveSummary = best.summary,
                 rootPackageName = rootPkg,
             )
