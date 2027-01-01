@@ -47,6 +47,7 @@ import us.snakepit.agynt.voice.VoiceRecoveryMode
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
     private var pendingLaunchAction by mutableStateOf<String?>(null)
+    private var pendingLaunchMicroAppId by mutableStateOf<String?>(null)
     private var pendingVoiceIsolated by mutableStateOf(false)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
     private var pendingReminderTitle by mutableStateOf<String?>(null)
@@ -218,11 +219,17 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(
                 isAppReady,
                 pendingLaunchAction,
+                pendingLaunchMicroAppId,
                 pendingOpenConversationId,
                 pendingReminderTitle,
                 pendingRoutedShare,
             ) {
                 if (!isAppReady) return@LaunchedEffect
+                val launchMicroAppId = pendingLaunchMicroAppId
+                if (!launchMicroAppId.isNullOrBlank()) {
+                    pendingLaunchMicroAppId = null
+                    vm.openPinnedMicroApp(launchMicroAppId)
+                }
                 val routedShare = pendingRoutedShare
                 if (routedShare != null) {
                     pendingRoutedShare = null
@@ -336,6 +343,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         pendingLaunchAction?.let { outState.putString(STATE_PENDING_LAUNCH_ACTION, it) }
+        pendingLaunchMicroAppId?.let { outState.putString(STATE_PENDING_LAUNCH_MICROAPP_ID, it) }
         pendingOpenConversationId?.let { outState.putString(STATE_PENDING_OPEN_CONVERSATION_ID, it) }
         pendingReminderTitle?.let { outState.putString(STATE_PENDING_REMINDER_TITLE, it) }
         pendingReminderNotes?.let { outState.putString(STATE_PENDING_REMINDER_NOTES, it) }
@@ -356,6 +364,7 @@ class MainActivity : ComponentActivity() {
 
     private fun restorePendingIntentState(savedInstanceState: Bundle) {
         pendingLaunchAction = savedInstanceState.getString(STATE_PENDING_LAUNCH_ACTION)
+        pendingLaunchMicroAppId = savedInstanceState.getString(STATE_PENDING_LAUNCH_MICROAPP_ID)
         pendingOpenConversationId = savedInstanceState.getString(STATE_PENDING_OPEN_CONVERSATION_ID)
         pendingReminderTitle = savedInstanceState.getString(STATE_PENDING_REMINDER_TITLE)
         pendingReminderNotes = savedInstanceState.getString(STATE_PENDING_REMINDER_NOTES)
@@ -442,6 +451,10 @@ class MainActivity : ComponentActivity() {
             pendingVoiceIsolated = intent.getBooleanExtra(EXTRA_ISOLATE_VOICE_SESSION, false)
             intent.removeExtra(EXTRA_ISOLATE_VOICE_SESSION)
         }
+        intent.getStringExtra(EXTRA_LAUNCH_MICROAPP_ID)?.takeIf { it.isNotBlank() }?.let {
+            pendingLaunchMicroAppId = it
+            intent.removeExtra(EXTRA_LAUNCH_MICROAPP_ID)
+        }
         intent.getStringExtra(EXTRA_LAUNCH_ACTION)?.takeIf { it.isNotBlank() }?.let {
             pendingLaunchAction = it
             intent.removeExtra(EXTRA_LAUNCH_ACTION)
@@ -450,6 +463,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_LAUNCH_ACTION = "us.snakepit.agynt.extra.LAUNCH_ACTION"
+        const val EXTRA_LAUNCH_MICROAPP_ID = "us.snakepit.agynt.extra.LAUNCH_MICROAPP_ID"
         const val EXTRA_ISOLATE_VOICE_SESSION = "us.snakepit.agynt.extra.ISOLATE_VOICE_SESSION"
         const val EXTRA_OPEN_CONVERSATION_ID = "us.snakepit.agynt.extra.OPEN_CONVERSATION_ID"
         internal const val EXTRA_SHARE_ROUTE_TOKEN = "us.snakepit.agynt.extra.SHARE_ROUTE_TOKEN"
@@ -463,6 +477,7 @@ class MainActivity : ComponentActivity() {
         const val LAUNCH_ACTION_INBOX = "inbox"
 
         internal const val STATE_PENDING_LAUNCH_ACTION = "agynt_pending_launch_action"
+        internal const val STATE_PENDING_LAUNCH_MICROAPP_ID = "agynt_pending_launch_microapp_id"
         internal const val STATE_PENDING_OPEN_CONVERSATION_ID = "agynt_pending_open_conversation_id"
         internal const val STATE_PENDING_REMINDER_TITLE = "agynt_pending_reminder_title"
         internal const val STATE_PENDING_REMINDER_NOTES = "agynt_pending_reminder_notes"

@@ -28,6 +28,7 @@ import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.microapp.MicroAppRecord
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
@@ -149,6 +150,7 @@ data class MindToolsUiState(
     val webSearchTestInProgress: Boolean = false,
     val webSearchTestResult: WebSearchTestResult? = null,
     val permissionRules: List<PermissionRuleRecord> = emptyList(),
+    val pinnedMicroApps: List<MicroAppRecord> = emptyList(),
     val mcpServers: List<McpServerRecord> = emptyList(),
     val mcpConfigDirty: Boolean = false,
     val mcpTestInProgress: Boolean = false,
@@ -171,6 +173,10 @@ data class MindToolsActions(
     val onTestWebSearchConnection: (WebSearchProvider, String?, String) -> Unit = { _, _, _ -> },
     val onClearWebSearchTestResult: () -> Unit = {},
     val onRevokePermissionRule: (String) -> Unit = {},
+    val onOpenMicroApp: (String) -> Unit = {},
+    val onRenameMicroApp: (String, String) -> Unit = { _, _ -> },
+    val onDeleteMicroApp: (String) -> Unit = {},
+    val onPinMicroAppToHomeScreen: (MicroAppRecord) -> Unit = {},
     val onLoadMcpServerSecret: suspend (String) -> StoredMcpSecret = { StoredMcpSecret(null, emptyMap()) },
     val onSaveMcpServer: (McpServerDraft) -> Unit = {},
     val onToggleMcpServerEnabled: (String, Boolean) -> Unit = { _, _ -> },

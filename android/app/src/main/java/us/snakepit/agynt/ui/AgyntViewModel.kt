@@ -94,6 +94,7 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.McpConnectionTester
 import us.snakepit.agynt.mcp.McpTestResult
@@ -112,6 +113,10 @@ import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.memory.PromptVariableContext
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.microapp.MicroAppBridgeController
+import us.snakepit.agynt.microapp.MicroAppRecord
+import us.snakepit.agynt.microapp.MicroAppShortcutHelper
+import us.snakepit.agynt.microapp.MicroAppStore
 import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
 import us.snakepit.agynt.orchestration.RemoteOrchestrationUiBridge
 import us.snakepit.agynt.runtime.AgyCliContract
@@ -565,6 +570,21 @@ class AgyntViewModel internal constructor(
     val autoDistillProjectSessions: StateFlow<Boolean> = preferences.autoDistillProjectSessions
     private val _pendingActionGuard = MutableStateFlow<PendingActionGuard?>(null)
     val pendingActionGuard: StateFlow<PendingActionGuard?> = _pendingActionGuard.asStateFlow()
+
+    private val microAppStore: MicroAppStore get() = app.microAppStore
+    private val _pinnedMicroApps = MutableStateFlow<List<MicroAppRecord>>(emptyList())
+    val pinnedMicroApps: StateFlow<List<MicroAppRecord>> = _pinnedMicroApps.asStateFlow()
+
+    private val _activeMicroApp = MutableStateFlow<ActiveMicroAppSession?>(null)
+    val activeMicroApp: StateFlow<ActiveMicroAppSession?> = _activeMicroApp.asStateFlow()
+
+    @Volatile
+    private var activeMicroAppBroker: ActionGuardBroker? = null
+
+    @Volatile
+    private var activeMicroAppBridge: MicroAppBridgeController? = null
+
+    private var activeMicroAppGuardJob: Job? = null
 
     private val voiceEngine: AndroidVoiceEngine = AndroidVoiceEngine(
         context = app,
@@ -1313,6 +1333,9 @@ class AgyntViewModel internal constructor(
             actionGuardBroker.pendingGuard.collect { guard ->
                 _pendingActionGuard.value = guard
             }
+        }
+        viewModelScope.launch(ioDispatcher) {
+            _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
         }
         viewModelScope.launch {
             var syncedVoicePrefs = false
@@ -6173,7 +6196,278 @@ class AgyntViewModel internal constructor(
         )
     }
 
+    fun refreshPinnedMicroApps() {
+        viewModelScope.launch(ioDispatcher) {
+            _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+        }
+    }
+
+    fun isMicroAppPinned(language: String, source: String): Boolean {
+        val id = MicroAppStore.computeArtifactId(source, language)
+        return _pinnedMicroApps.value.any { it.id == id }
+    }
+
+    fun openMicroAppFromChat(language: String, source: String) {
+        viewModelScope.launch(ioDispatcher) {
+            val appId = MicroAppStore.computeArtifactId(source, language)
+            val existing = runCatching { microAppStore.getApp(appId) }.getOrNull()
+            val title = existing?.title ?: MicroAppStore.deriveTitleFromSource(source, language)
+            val isPinned = existing?.pinned == true
+            val saved = runCatching {
+                microAppStore.saveOrPinApp(
+                    appId = appId,
+                    title = title,
+                    language = language,
+                    sourceHtml = source,
+                    pinned = isPinned,
+                )
+            }.getOrNull()
+            val initialStorage = runCatching { microAppStore.getAllStorage(appId) }.getOrDefault(emptyMap())
+            val storageBytes = saved?.storageBytes ?: runCatching { microAppStore.getStorageBytes(appId) }.getOrDefault(0L)
+            startMicroAppSession(
+                appId = appId,
+                title = saved?.title ?: title,
+                language = saved?.language ?: MicroAppStore.normalizeLanguage(language),
+                sourceHtml = source,
+                isPinned = isPinned,
+                initialStorage = initialStorage,
+                storageBytes = storageBytes,
+            )
+            if (isPinned) {
+                _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+            }
+        }
+    }
+
+    fun openPinnedMicroApp(appId: String) {
+        viewModelScope.launch(ioDispatcher) {
+            val record = runCatching { microAppStore.markOpened(appId) ?: microAppStore.getApp(appId) }.getOrNull()
+            if (record == null) {
+                noticeChannel.emit(NoticeScope.MIND, "Pinned micro-app not found.", NoticeSeverity.WARNING)
+                return@launch
+            }
+            val initialStorage = runCatching { microAppStore.getAllStorage(record.id) }.getOrDefault(emptyMap())
+            startMicroAppSession(
+                appId = record.id,
+                title = record.title,
+                language = record.language,
+                sourceHtml = record.sourceHtml,
+                isPinned = record.pinned,
+                initialStorage = initialStorage,
+                storageBytes = record.storageBytes,
+            )
+            _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun startMicroAppSession(
+        appId: String,
+        title: String,
+        language: String,
+        sourceHtml: String,
+        isPinned: Boolean,
+        initialStorage: Map<String, String>,
+        storageBytes: Long,
+    ) {
+        activeMicroAppGuardJob?.cancel()
+        activeMicroAppBroker?.cancelAll()
+
+        val permScope = MicroAppStore.permissionScopeFor(appId)
+        val broker = ActionGuardBroker(
+            hasAllowRuleForCall = { toolName, rawArgsJson ->
+                permissionRuleStore.hasAllowRule(permScope, toolName, rawArgsJson)
+            },
+            saveAllowRuleForCall = { toolName, _ ->
+                permissionRuleStore.upsertAllowRule(permScope, toolName)
+                viewModelScope.launch(ioDispatcher) {
+                    mcpDiagnosticsCoordinator.refreshPermissionRulesSync()
+                }
+            },
+            isInteractiveUiAvailable = { true },
+        )
+        val bridge = MicroAppBridgeController(
+            appId = appId,
+            appTitle = title,
+            microAppStore = microAppStore,
+            actionGuardBroker = broker,
+            phoneToolRegistry = app.phoneToolRegistry,
+            onStorageChanged = { bytes ->
+                _activeMicroApp.update { current ->
+                    if (current?.appId == appId) current.copy(storageBytes = bytes) else current
+                }
+            },
+        )
+        activeMicroAppBroker = broker
+        activeMicroAppBridge = bridge
+        activeMicroAppGuardJob = viewModelScope.launch(ioDispatcher) {
+            broker.pendingGuard.collect { guard ->
+                _activeMicroApp.update { current ->
+                    if (current?.appId == appId) current.copy(pendingGuard = guard) else current
+                }
+            }
+        }
+        _activeMicroApp.value = ActiveMicroAppSession(
+            appId = appId,
+            title = title,
+            language = language,
+            sourceHtml = sourceHtml,
+            isPinned = isPinned,
+            initialStorage = initialStorage,
+            storageBytes = storageBytes,
+        )
+    }
+
+    fun closeMicroAppRunner() {
+        activeMicroAppGuardJob?.cancel()
+        activeMicroAppGuardJob = null
+        activeMicroAppBroker?.cancelAll()
+        activeMicroAppBroker = null
+        activeMicroAppBridge = null
+        _activeMicroApp.value = null
+        refreshPinnedMicroApps()
+    }
+
+    suspend fun handleMicroAppBridgeMessage(rawJson: String): String? {
+        val bridge = activeMicroAppBridge ?: return null
+        return bridge.handleMessage(rawJson)
+    }
+
+    fun resolveMicroAppActionGuard(requestId: String, decision: ActionGuardDecision) {
+        activeMicroAppBroker?.resolve(requestId, decision)
+    }
+
+    fun pinMicroAppFromChat(language: String, source: String) {
+        viewModelScope.launch(ioDispatcher) {
+            val appId = MicroAppStore.computeArtifactId(source, language)
+            val existing = runCatching { microAppStore.getApp(appId) }.getOrNull()
+            val title = existing?.title ?: MicroAppStore.deriveTitleFromSource(source, language)
+            val saved = runCatching {
+                microAppStore.saveOrPinApp(
+                    appId = appId,
+                    title = title,
+                    language = language,
+                    sourceHtml = source,
+                    pinned = true,
+                )
+            }.getOrNull()
+            if (saved != null) {
+                _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+                _activeMicroApp.update { current ->
+                    if (current?.appId == appId) current.copy(isPinned = true) else current
+                }
+                noticeChannel.emit(NoticeScope.CHAT, "Pinned \"${saved.title}\" to Mind → Tools.", NoticeSeverity.SUCCESS)
+            }
+        }
+    }
+
+    fun togglePinActiveMicroApp() {
+        val current = _activeMicroApp.value ?: return
+        viewModelScope.launch(ioDispatcher) {
+            val nextPinned = !current.isPinned
+            val saved = runCatching {
+                microAppStore.saveOrPinApp(
+                    appId = current.appId,
+                    title = current.title,
+                    language = current.language,
+                    sourceHtml = current.sourceHtml,
+                    pinned = nextPinned,
+                )
+            }.getOrNull()
+            if (saved != null) {
+                _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+                _activeMicroApp.update { s ->
+                    if (s?.appId == current.appId) {
+                        s.copy(
+                            isPinned = nextPinned,
+                            statusNotice = if (nextPinned) {
+                                "Pinned to Mind → Tools. Tap the home icon to add a launcher shortcut."
+                            } else {
+                                "Unpinned from Tools shelf."
+                            },
+                        )
+                    } else {
+                        s
+                    }
+                }
+            }
+        }
+    }
+
+    fun pinMicroAppToHomeScreen(record: MicroAppRecord) {
+        val requested = MicroAppShortcutHelper.requestPinShortcut(app, record)
+        val msg = if (requested) {
+            "Requested home-screen shortcut for \"${record.title}\"."
+        } else {
+            "Launcher does not support pinned shortcuts on this device."
+        }
+        val sev = if (requested) NoticeSeverity.SUCCESS else NoticeSeverity.WARNING
+        noticeChannel.emit(NoticeScope.MIND, msg, sev)
+    }
+
+    fun pinActiveMicroAppToHomeScreen() {
+        val current = _activeMicroApp.value ?: return
+        viewModelScope.launch(ioDispatcher) {
+            val record = runCatching {
+                microAppStore.saveOrPinApp(
+                    appId = current.appId,
+                    title = current.title,
+                    language = current.language,
+                    sourceHtml = current.sourceHtml,
+                    pinned = true,
+                )
+            }.getOrNull() ?: return@launch
+            _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+            val requested = withContext(Dispatchers.Main) {
+                MicroAppShortcutHelper.requestPinShortcut(app, record)
+            }
+            _activeMicroApp.update { s ->
+                if (s?.appId == current.appId) {
+                    s.copy(
+                        isPinned = true,
+                        statusNotice = if (requested) {
+                            "Home-screen shortcut requested for \"${record.title}\"."
+                        } else {
+                            "Pinned to Mind → Tools (launcher shortcuts unsupported)."
+                        },
+                    )
+                } else {
+                    s
+                }
+            }
+        }
+    }
+
+    fun renameMicroApp(appId: String, newTitle: String) {
+        viewModelScope.launch(ioDispatcher) {
+            val updated = runCatching { microAppStore.renameApp(appId, newTitle) }.getOrNull()
+            if (updated != null) {
+                _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+                _activeMicroApp.update { current ->
+                    if (current?.appId == appId) current.copy(title = updated.title) else current
+                }
+                noticeChannel.emit(NoticeScope.MIND, "Renamed micro-app to \"${updated.title}\".", NoticeSeverity.SUCCESS)
+            }
+        }
+    }
+
+    fun deleteMicroApp(appId: String) {
+        viewModelScope.launch(ioDispatcher) {
+            val deleted = runCatching { microAppStore.deleteApp(appId) }.getOrDefault(false)
+            runCatching { permissionRuleStore.deleteRulesForScope(MicroAppStore.permissionScopeFor(appId)) }
+            mcpDiagnosticsCoordinator.refreshPermissionRulesSync()
+            _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
+            if (_activeMicroApp.value?.appId == appId) {
+                closeMicroAppRunner()
+            }
+            if (deleted) {
+                noticeChannel.emit(NoticeScope.MIND, "Deleted micro-app and its local data.", NoticeSeverity.SUCCESS)
+            }
+        }
+    }
+
     override fun onCleared() {
+        activeMicroAppGuardJob?.cancel()
+        activeMicroAppBroker?.cancelAll()
         keystrokeCoordinator.flushAllDraftsForShutdown()
         persistenceScheduler.flushAllForShutdown()
         app.onInboxChanged = null

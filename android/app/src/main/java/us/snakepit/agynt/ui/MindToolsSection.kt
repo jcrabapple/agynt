@@ -130,6 +130,19 @@ internal fun MindToolsSection(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 140.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        // Pinned offline micro-apps shelf
+        item(key = "pinned_micro_apps") {
+            PinnedMicroAppsShelf(
+                pinnedApps = state.pinnedMicroApps,
+                permissionRules = state.permissionRules,
+                onOpenApp = actions.onOpenMicroApp,
+                onRenameApp = actions.onRenameMicroApp,
+                onDeleteApp = actions.onDeleteMicroApp,
+                onPinToHomeScreen = actions.onPinMicroAppToHomeScreen,
+                onRevokePermissionRule = actions.onRevokePermissionRule,
+            )
+        }
+
         // Phone Tools (agynt-android-mcp)
         item(key = "phone_tools") {
             Column(

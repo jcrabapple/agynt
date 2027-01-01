@@ -11,18 +11,24 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.ViewGroup
+import android.webkit.WebMessage
+import android.webkit.WebMessagePort
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -31,15 +37,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import us.snakepit.agynt.theme.AgyntColors
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicLong
 
 internal const val SANDBOX_ASSET_ORIGIN = "https://agynt-assets.local"
 internal const val SANDBOX_ASSET_HOST = "agynt-assets.local"
+internal const val SANDBOX_MICROAPP_ORIGIN = "https://agynt-microapp.local"
 
 /**
  * Applies strict offline sandboxing settings to an Android [WebView].
@@ -198,6 +213,11 @@ internal object SandboxedHtmlTemplates {
             "style-src $SANDBOX_ASSET_ORIGIN 'unsafe-inline'; font-src $SANDBOX_ASSET_ORIGIN; " +
             "img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; " +
             "base-uri 'none'; form-action 'none';"
+
+    const val MICROAPP_INTERACTIVE_CSP =
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+            "img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none'; " +
+            "object-src 'none'; base-uri 'none'; form-action 'none';"
 
     fun colorToCssHex(color: Color): String {
         val rgb = color.toArgb() and 0x00FFFFFF
@@ -471,9 +491,235 @@ internal object SandboxedHtmlTemplates {
         return raw
             .replace(Regex("""(?is)<script\b[^>]*>.*?</script>"""), "")
             .replace(Regex("""(?is)<iframe\b[^>]*>.*?</iframe>"""), "")
+            .replace(Regex("""(?is)<iframe\b[^>]*/?>"""), "")
             .replace(Regex("""(?is)<object\b[^>]*>.*?</object>"""), "")
             .replace(Regex("""(?is)<embed\b[^>]*>"""), "")
             .replace(Regex("""(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>"""), "")
+    }
+
+    /**
+     * Strips frame/object/embed/refresh tags for opt-in interactive micro-apps while
+     * preserving inline `<script>` blocks under [MICROAPP_INTERACTIVE_CSP].
+     */
+    internal fun stripInteractiveDangerousTags(raw: String): String {
+        return raw
+            .replace(Regex("""(?is)<iframe\b[^>]*>.*?</iframe>"""), "")
+            .replace(Regex("""(?is)<iframe\b[^>]*/?>"""), "")
+            .replace(Regex("""(?is)<object\b[^>]*>.*?</object>"""), "")
+            .replace(Regex("""(?is)<embed\b[^>]*>"""), "")
+            .replace(Regex("""(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>"""), "")
+    }
+
+    /**
+     * Builds the opt-in offline interactive micro-app document with:
+     * - Zero-network [MICROAPP_INTERACTIVE_CSP]
+     * - Obsidian or Warm Daylight CSS variables injected from [AgyntColors]
+     * - Structured `WebMessagePort` bridge (`window.agynt.storage`, `window.agynt.tools`, `window.agynt.theme`)
+     * - Watchdog heartbeat responder (no `addJavascriptInterface`)
+     */
+    fun buildInteractiveMicroAppHtml(
+        source: String,
+        language: String,
+        colors: AgyntColors,
+        initialStorage: Map<String, String> = emptyMap(),
+    ): String {
+        val bg = colorToCssHex(colors.stratumBase)
+        val well = colorToCssHex(colors.stratumWell)
+        val raised = colorToCssHex(colors.stratumRaised)
+        val elevated = colorToCssHex(colors.stratumElevated)
+        val border = colorToCssHex(colors.hairline)
+        val borderStrong = colorToCssHex(colors.hairlineStrong)
+        val ink = colorToCssHex(colors.inkPrimary)
+        val inkSecondary = colorToCssHex(colors.inkSecondary)
+        val inkMuted = colorToCssHex(colors.inkMuted)
+        val inkInverse = colorToCssHex(colors.inkInverse)
+        val sky = colorToCssHex(colors.signalSky)
+        val skyDim = colorToCssHex(colors.signalSkyDim)
+        val amber = colorToCssHex(colors.signalAmber)
+        val amberDim = colorToCssHex(colors.signalAmberDim)
+        val emerald = colorToCssHex(colors.signalEmerald)
+        val emeraldDim = colorToCssHex(colors.signalEmeraldDim)
+        val violet = colorToCssHex(colors.signalViolet)
+        val crimson = colorToCssHex(colors.signalCrimson)
+        val presetName = if (colors.isLight) "warm-daylight" else "obsidian"
+
+        val encodedInitialStorage = Json.encodeToString(initialStorage)
+        val sanitizedSource = stripInteractiveDangerousTags(source)
+        val bodyContent = if (language.equals("svg", ignoreCase = true)) {
+            "<div class=\"svg-wrap\">$sanitizedSource</div>"
+        } else {
+            sanitizedSource
+        }
+
+        return """
+            <!DOCTYPE html>
+            <html data-agynt-theme="$presetName">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <meta http-equiv="Content-Security-Policy" content="$MICROAPP_INTERACTIVE_CSP" />
+              <style>
+                :root {
+                  color-scheme: ${if (colors.isLight) "light" else "dark"};
+                  --agynt-bg: $bg;
+                  --agynt-well: $well;
+                  --agynt-surface: $raised;
+                  --agynt-surface-elevated: $elevated;
+                  --agynt-border: $border;
+                  --agynt-border-strong: $borderStrong;
+                  --agynt-ink: $ink;
+                  --agynt-ink-secondary: $inkSecondary;
+                  --agynt-ink-muted: $inkMuted;
+                  --agynt-ink-inverse: $inkInverse;
+                  --agynt-accent: $sky;
+                  --agynt-accent-dim: $skyDim;
+                  --agynt-amber: $amber;
+                  --agynt-amber-dim: $amberDim;
+                  --agynt-emerald: $emerald;
+                  --agynt-emerald-dim: $emeraldDim;
+                  --agynt-violet: $violet;
+                  --agynt-crimson: $crimson;
+                }
+                html, body {
+                  margin: 0;
+                  padding: 16px;
+                  background: var(--agynt-bg);
+                  color: var(--agynt-ink);
+                  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                  font-size: 14px;
+                  line-height: 1.5;
+                  box-sizing: border-box;
+                  min-height: 100%;
+                }
+                *, *::before, *::after { box-sizing: border-box; }
+                .svg-wrap {
+                  display: flex;
+                  justify-content: center;
+                  align-items: center;
+                  min-height: 240px;
+                }
+                svg { max-width: 100%; height: auto; }
+                button, input, select, textarea {
+                  font-family: inherit;
+                  color: var(--agynt-ink);
+                }
+              </style>
+              <script>
+                (function() {
+                  var BRIDGE_ORIGIN = "$SANDBOX_MICROAPP_ORIGIN";
+                  var port = null;
+                  var seq = 0;
+                  var pending = Object.create(null);
+                  var queued = [];
+                  var cache = $encodedInitialStorage || Object.create(null);
+
+                  function sendPacket(payload) {
+                    return new Promise(function(resolve, reject) {
+                      var id = "req_" + (++seq);
+                      payload.id = id;
+                      pending[id] = { resolve: resolve, reject: reject };
+                      var raw = JSON.stringify(payload);
+                      if (port) {
+                        port.postMessage(raw);
+                      } else {
+                        queued.push(raw);
+                      }
+                    });
+                  }
+
+                  window.addEventListener("message", function(event) {
+                    if (event.origin && event.origin !== BRIDGE_ORIGIN && event.origin !== "null") {
+                      return;
+                    }
+                    if (event.data === "agynt_bridge_init" && event.ports && event.ports.length > 0) {
+                      port = event.ports[0];
+                      port.onmessage = function(msgEvent) {
+                        try {
+                          var msg = JSON.parse(msgEvent.data);
+                          if (msg && msg.type === "watchdog_ping") {
+                            port.postMessage(JSON.stringify({ type: "watchdog_pong", seq: msg.seq || 0 }));
+                            return;
+                          }
+                          if (msg && msg.id && pending[msg.id]) {
+                            var entry = pending[msg.id];
+                            delete pending[msg.id];
+                            if (msg.ok) {
+                              entry.resolve(msg.result);
+                            } else {
+                              entry.reject(new Error(msg.error || "Bridge request failed"));
+                            }
+                          }
+                        } catch (e) {}
+                      };
+                      while (queued.length > 0) {
+                        port.postMessage(queued.shift());
+                      }
+                    }
+                  });
+
+                  window.agynt = Object.freeze({
+                    theme: Object.freeze({
+                      preset: "$presetName",
+                      isLight: ${colors.isLight},
+                      colors: Object.freeze({
+                        bg: "$bg",
+                        well: "$well",
+                        surface: "$raised",
+                        surfaceElevated: "$elevated",
+                        border: "$border",
+                        ink: "$ink",
+                        inkSecondary: "$inkSecondary",
+                        inkMuted: "$inkMuted",
+                        accent: "$sky",
+                        amber: "$amber",
+                        emerald: "$emerald",
+                        crimson: "$crimson"
+                      })
+                    }),
+                    storage: Object.freeze({
+                      getSync: function(key) {
+                        return Object.prototype.hasOwnProperty.call(cache, key) ? cache[key] : null;
+                      },
+                      get: function(key) {
+                        return sendPacket({ type: "storage", op: "get", key: String(key) });
+                      },
+                      set: function(key, value) {
+                        var k = String(key);
+                        var v = String(value);
+                        cache[k] = v;
+                        return sendPacket({ type: "storage", op: "set", key: k, value: v });
+                      },
+                      remove: function(key) {
+                        var k = String(key);
+                        delete cache[k];
+                        return sendPacket({ type: "storage", op: "remove", key: k });
+                      },
+                      clear: function() {
+                        cache = Object.create(null);
+                        return sendPacket({ type: "storage", op: "clear" });
+                      },
+                      keys: function() {
+                        return sendPacket({ type: "storage", op: "keys" });
+                      }
+                    }),
+                    tools: Object.freeze({
+                      call: function(toolName, args) {
+                        return sendPacket({
+                          type: "tool",
+                          tool: String(toolName),
+                          args: args && typeof args === "object" ? args : {}
+                        });
+                      }
+                    })
+                  });
+                })();
+              </script>
+            </head>
+            <body>
+              $bodyContent
+            </body>
+            </html>
+        """.trimIndent()
     }
 }
 
@@ -626,4 +872,173 @@ private fun measureWebViewHeight(
             )
         }
     }
+}
+
+internal const val MICROAPP_WATCHDOG_INTERVAL_MS = 3_000L
+internal const val MICROAPP_WATCHDOG_TIMEOUT_MS = 6_000L
+
+/**
+ * Dedicated opt-in interactive offline micro-app [WebView].
+ *
+ * Security invariants:
+ * - Never pooled with inline chat previews.
+ * - Never attaches `addJavascriptInterface`.
+ * - Enforces `blockNetworkLoads = true`, `allowFileAccess = false`, `allowContentAccess = false`,
+ *   `domStorageEnabled = false`, `databaseEnabled = false`.
+ * - Intercepts ALL subresource requests with HTTP 403 (`allowBundledAssets = false`).
+ * - Establishes a structured `WebMessageChannel` bridge only after verifying the page origin
+ *   matches [SANDBOX_MICROAPP_ORIGIN].
+ * - Runs a coroutine watchdog heartbeat that pauses runaway scripts if the JS thread stops responding.
+ */
+@Composable
+internal fun InteractiveMicroAppWebView(
+    html: String,
+    reloadToken: Int,
+    onBridgeMessage: suspend (String) -> String?,
+    onScriptPaused: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestBridgeHandler by rememberUpdatedState(onBridgeMessage)
+    val latestScriptPaused by rememberUpdatedState(onScriptPaused)
+    val interceptor = remember(context) {
+        SandboxedAssetInterceptor(context.applicationContext, allowBundledAssets = false)
+    }
+
+    val lastPongAtMs = remember(html, reloadToken) { AtomicLong(System.currentTimeMillis()) }
+    val pingSeq = remember(html, reloadToken) { AtomicLong(0L) }
+    val bridgeReady = remember(html, reloadToken) { AtomicLong(0L) }
+    val activePortRef = remember(html, reloadToken) { arrayOfNulls<WebMessagePort>(1) }
+    val webViewRef = remember(html, reloadToken) { arrayOfNulls<WebView>(1) }
+
+    LaunchedEffect(html, reloadToken) {
+        latestScriptPaused(false)
+        while (isActive) {
+            delay(MICROAPP_WATCHDOG_INTERVAL_MS)
+            val port = activePortRef[0] ?: continue
+            val readyAt = bridgeReady.get()
+            if (readyAt == 0L) continue
+            val now = System.currentTimeMillis()
+            val lastPong = lastPongAtMs.get()
+            if (now - lastPong > MICROAPP_WATCHDOG_TIMEOUT_MS) {
+                withContext(Dispatchers.Main) {
+                    webViewRef[0]?.let { wv ->
+                        wv.stopLoading()
+                        wv.pauseTimers()
+                        wv.onPause()
+                    }
+                }
+                latestScriptPaused(true)
+                break
+            }
+            val nextSeq = pingSeq.incrementAndGet()
+            val pingPayload = buildJsonObject {
+                put("type", "watchdog_ping")
+                put("seq", nextSeq)
+            }.toString()
+            withContext(Dispatchers.Main) {
+                runCatching { port.postMessage(WebMessage(pingPayload)) }
+            }
+        }
+    }
+
+    DisposableEffect(html, reloadToken) {
+        onDispose {
+            runCatching { activePortRef[0]?.close() }
+            activePortRef[0] = null
+            webViewRef[0]?.let { wv ->
+                wv.stopLoading()
+                wv.resumeTimers()
+                wv.loadUrl("about:blank")
+                wv.destroy()
+            }
+            webViewRef[0] = null
+        }
+    }
+
+    AndroidView(
+        factory = { viewCtx ->
+            WebView(viewCtx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                SandboxedWebViewConfig.apply(this, allowJavaScript = true)
+                isVerticalScrollBarEnabled = true
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse = interceptor.intercept(request?.url)
+
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean = true
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (view == null || url == null) return
+                        if (!url.startsWith(SANDBOX_MICROAPP_ORIGIN)) return
+
+                        runCatching { activePortRef[0]?.close() }
+                        val channel = view.createWebMessageChannel()
+                        val hostPort = channel[0]
+                        val webPort = channel[1]
+                        activePortRef[0] = hostPort
+                        lastPongAtMs.set(System.currentTimeMillis())
+                        bridgeReady.set(System.currentTimeMillis())
+
+                        hostPort.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+                            override fun onMessage(port: WebMessagePort, message: WebMessage) {
+                                val data = message.data ?: return
+                                if (data.contains("\"watchdog_pong\"")) {
+                                    lastPongAtMs.set(System.currentTimeMillis())
+                                }
+                                scope.launch(Dispatchers.IO) {
+                                    val reply = latestBridgeHandler(data)
+                                    if (reply != null) {
+                                        withContext(Dispatchers.Main) {
+                                            runCatching { port.postMessage(WebMessage(reply)) }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+
+                        view.postWebMessage(
+                            WebMessage("agynt_bridge_init", arrayOf(webPort)),
+                            Uri.parse(SANDBOX_MICROAPP_ORIGIN),
+                        )
+                    }
+                }
+                webViewRef[0] = this
+                loadDataWithBaseURL(
+                    "$SANDBOX_MICROAPP_ORIGIN/",
+                    html,
+                    "text/html",
+                    "UTF-8",
+                    null,
+                )
+            }
+        },
+        update = { view ->
+            val currentTag = view.tag as? Pair<*, *>
+            val desiredTag = html to reloadToken
+            if (currentTag != desiredTag) {
+                view.tag = desiredTag
+                view.resumeTimers()
+                view.onResume()
+                view.loadDataWithBaseURL(
+                    "$SANDBOX_MICROAPP_ORIGIN/",
+                    html,
+                    "text/html",
+                    "UTF-8",
+                    null,
+                )
+            }
+        },
+        modifier = modifier.fillMaxSize(),
+    )
 }

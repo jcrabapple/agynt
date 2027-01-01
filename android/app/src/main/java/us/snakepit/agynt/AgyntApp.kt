@@ -57,6 +57,7 @@ import us.snakepit.agynt.mcp.WebResearchEngine
 import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.WorkspaceCheckpointRecorder
+import us.snakepit.agynt.microapp.MicroAppStore
 import us.snakepit.agynt.orchestration.RemoteOrchestrationCoordinator
 import us.snakepit.agynt.runtime.AgyAuthFlow
 import us.snakepit.agynt.runtime.ProotRuntimeManager
@@ -166,6 +167,9 @@ class AgyntApp : Application() {
                 }
             }
         }
+    }
+    val microAppStore: MicroAppStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MicroAppStore(workspaceManager.microAppsDir)
     }
     val preferences: AgyntPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AgyntPreferences(

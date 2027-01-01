@@ -39,6 +39,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -293,11 +294,35 @@ fun AgyntShellRoute(
 ) {
     val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
+    val activeMicroApp by vm.activeMicroApp.collectAsState()
+    val pinnedMicroApps by vm.pinnedMicroApps.collectAsState()
     val currentTab by vm.currentTab.collectAsState()
     val unreadInboxCount by vm.unreadInboxCount.collectAsState()
     val resolvedConversationId = activeConversationId
     val tabStateHolder = rememberSaveableStateHolder()
 
+    val microAppActions = remember(vm, pinnedMicroApps) {
+        MicroAppCardActions(
+            onRunMicroApp = vm::openMicroAppFromChat,
+            onPinMicroApp = vm::pinMicroAppFromChat,
+            isMicroAppPinned = vm::isMicroAppPinned,
+        )
+    }
+
+    val currentMicroApp = activeMicroApp
+    if (currentMicroApp != null) {
+        MicroAppRunnerScreen(
+            session = currentMicroApp,
+            onClose = vm::closeMicroAppRunner,
+            onTogglePin = vm::togglePinActiveMicroApp,
+            onAddHomeShortcut = vm::pinActiveMicroAppToHomeScreen,
+            onBridgeMessage = vm::handleMicroAppBridgeMessage,
+            onResolveActionGuard = vm::resolveMicroAppActionGuard,
+        )
+        return
+    }
+
+    CompositionLocalProvider(LocalMicroAppActions provides microAppActions) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -385,6 +410,7 @@ fun AgyntShellRoute(
                 }
             }
         }
+    }
     }
 }
 
@@ -1259,8 +1285,10 @@ private fun MindRoute(
     LaunchedEffect(selectedMindSection) {
         if (selectedMindSection == MindSection.TOOLS) {
             vm.refreshWebSearchSavedKeys()
+            vm.refreshPinnedMicroApps()
         }
     }
+    val pinnedMicroApps by vm.pinnedMicroApps.collectAsState()
     val permissionRules by vm.permissionRules.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val mcpConfigDirty by vm.mcpConfigDirty.collectAsState()
@@ -1402,6 +1430,7 @@ private fun MindRoute(
             webSearchTestInProgress = webSearchTestInProgress,
             webSearchTestResult = webSearchTestResult,
             permissionRules = permissionRules,
+            pinnedMicroApps = pinnedMicroApps,
             mcpServers = mcpServers,
             mcpConfigDirty = mcpConfigDirty,
             mcpTestInProgress = mcpTestInProgress,
@@ -1422,6 +1451,10 @@ private fun MindRoute(
             onTestWebSearchConnection = vm::testWebSearchConnection,
             onClearWebSearchTestResult = vm::clearWebSearchTestResult,
             onRevokePermissionRule = vm::revokePermissionRule,
+            onOpenMicroApp = vm::openPinnedMicroApp,
+            onRenameMicroApp = vm::renameMicroApp,
+            onDeleteMicroApp = vm::deleteMicroApp,
+            onPinMicroAppToHomeScreen = vm::pinMicroAppToHomeScreen,
             onLoadMcpServerSecret = vm::loadMcpServerSecret,
             onSaveMcpServer = vm::saveMcpServer,
             onToggleMcpServerEnabled = vm::toggleMcpServerEnabled,

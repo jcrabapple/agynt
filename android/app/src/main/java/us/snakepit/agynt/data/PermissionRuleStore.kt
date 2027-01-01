@@ -152,4 +152,9 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         val db = dbHelper.writableDatabase
         db.delete("permission_rules", "rule_id = ?", arrayOf(ruleId)) > 0
     }
+
+    fun deleteRulesForScope(scope: String): Int = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.delete("permission_rules", "scope = ?", arrayOf(scope))
+    }
 }
