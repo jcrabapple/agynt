@@ -2,7 +2,7 @@
 
 A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening & 25 PRs merged (683/683 JVM & Robolectric unit tests passing across 108 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
+> **Status:** `v0.2.0` — Waves 0–6 + Waves 1–5 hardening & 41 PRs merged (771/771 JVM & Robolectric unit tests passing across 118 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
 > **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
 > **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
@@ -137,9 +137,9 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Expected Verification Output
-- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **108 suites (`683/683` tests)** with **0** background `OutOfMemoryError` failures.
+- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **118 suites (`771/771` tests)** with **0** background `OutOfMemoryError` failures.
 - `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 required Termux `proot` libs for `arm64-v8a` & `x86_64` + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
-- R8-shrunk `app-release.apk` is `~7.4 MB` (debug APK is `~31 MB`).
+- R8-shrunk `app-release.apk` is `~7.5 MB` (debug APK is `~31 MB`).
 
 ### Native `proot` Libraries, F-Droid Status & Release Signing
 - Pre-fetched Termux native libraries (`libproot.so`, `libproot-loader.so`, `libtalloc.so`, `libandroid-shmem.so` for `arm64-v8a` and `x86_64`) are tracked in `android/app/src/main/jniLibs/` and SHA-256 verified via `./scripts/fetch_proot_libs.sh` (`--verify-local` verifies the committed binaries offline).

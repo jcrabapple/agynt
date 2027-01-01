@@ -13,6 +13,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.ProcessResult
@@ -40,7 +41,7 @@ data class McpTestResult(
  */
 class McpConnectionTester(
     private val httpClient: OkHttpClient = defaultHttpClient(),
-    private val clientVersion: String = "0.1.0",
+    private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val allowInsecureHttpForTest: Boolean = false,
     private val prootExecutableChecker: (executable: String) -> ProcessResult,
 ) {

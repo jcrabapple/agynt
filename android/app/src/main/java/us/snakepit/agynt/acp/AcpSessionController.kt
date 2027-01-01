@@ -30,6 +30,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.data.AttachmentStagingManager
 import java.io.IOException
 import java.util.UUID
@@ -51,7 +52,7 @@ class AcpSessionController(
     private val transport: AcpTransport,
     private val target: ExecutionTarget,
     private val clientName: String = "agynt-android",
-    private val clientVersion: String = "0.1.0",
+    private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val flushIntervalMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
 ) {

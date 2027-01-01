@@ -17,6 +17,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.BuildConfig
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -37,7 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class AgyntAndroidMcpServer(
     private val toolRegistry: PhoneToolRegistry,
-    private val serverVersion: String = "0.1.0",
+    private val serverVersion: String = BuildConfig.VERSION_NAME,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val maxConcurrentConnections: Int = MAX_CONCURRENT_CONNECTIONS,
     private val preAuthReadTimeoutMs: Int = PRE_AUTH_READ_TIMEOUT_MS,

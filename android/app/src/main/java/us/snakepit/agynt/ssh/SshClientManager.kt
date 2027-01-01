@@ -27,6 +27,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.CloudStreamEvent
 import us.snakepit.agynt.acp.CloudStreamJsonParser
 import us.snakepit.agynt.data.RemoteHostRecord
@@ -987,7 +988,7 @@ class SshClientManager(
                             "clientInfo",
                             buildJsonObject {
                                 put("name", "agynt-android-probe")
-                                put("version", "0.1.0")
+                                put("version", BuildConfig.VERSION_NAME)
                             },
                         )
                     },
