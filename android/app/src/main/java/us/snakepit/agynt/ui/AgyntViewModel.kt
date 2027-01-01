@@ -617,8 +617,13 @@ class AgyntViewModel internal constructor(
 
     private val _interceptedQuotaPrompt = MutableStateFlow<String?>(null)
 
+    private val _dismissedQuotaGuardKey = MutableStateFlow<QuotaGuardDismissalKey?>(null)
+
     private val _preFlightQuotaGuard = MutableStateFlow<PreFlightQuotaGuardState?>(null)
     val preFlightQuotaGuard: StateFlow<PreFlightQuotaGuardState?> = _preFlightQuotaGuard.asStateFlow()
+
+    private val _pendingHandoffFollowUp = MutableStateFlow<PendingHandoffFollowUp?>(null)
+    val pendingHandoffFollowUp: StateFlow<PendingHandoffFollowUp?> = _pendingHandoffFollowUp.asStateFlow()
 
     private val _pendingUndoAction = MutableStateFlow<PendingUndoAction?>(null)
     val pendingUndoAction: StateFlow<PendingUndoAction?> = _pendingUndoAction.asStateFlow()
@@ -714,6 +719,19 @@ class AgyntViewModel internal constructor(
             emptyList()
         } else {
             allOffline.filter { it.conversationId == convId && it.mode == mode }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val activeQuotaQueuedPrompts: StateFlow<List<QueuedPromptRecord>> = combine(
+        _queuedPrompts,
+        _activeConversationId,
+    ) { allQueued, convId ->
+        if (convId == null) {
+            emptyList()
+        } else {
+            allQueued.filter {
+                it.conversationId == convId && it.status == QueuedPromptRecord.STATUS_PENDING
+            }
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -884,6 +902,8 @@ class AgyntViewModel internal constructor(
             _activeParentConversationTitle.value = null
             _activeAttachments.value = emptyList()
             _composerNotice.value = null
+            _pendingHandoffFollowUp.value = null
+            _dismissedQuotaGuardKey.value = null
             mindMemoryCoordinator.clearStackedSkills()
             setActiveDraftState("")
             _runtimeAwake.value = false
@@ -1314,21 +1334,39 @@ class AgyntViewModel internal constructor(
         }
         viewModelScope.launch {
             combine(
-                quotaSnapshot,
-                _sessionState,
-                _activeConversationId,
-                activePersonaSlug,
-                _interceptedQuotaPrompt,
-            ) { snapshot, st, activeId, personaSlug, intercepted ->
-                val convModel = activeId?.let { id -> _conversations.value.firstOrNull { it.conversationId == id }?.modelId }
-                val personaModel = personas.value.firstOrNull { it.slug == personaSlug }?.defaultModelId
-                QuotaPolicyEngine.evaluatePreFlightGuard(
-                    snapshot = snapshot,
-                    configOptions = st.configOptions,
-                    fallbackModelId = convModel ?: personaModel,
-                    nowMs = System.currentTimeMillis(),
-                    interceptedPrompt = intercepted,
-                )
+                combine(
+                    quotaSnapshot,
+                    _sessionState,
+                    _activeConversationId,
+                    activePersonaSlug,
+                    _interceptedQuotaPrompt,
+                ) { snapshot, st, activeId, personaSlug, intercepted ->
+                    val convModel = activeId?.let { id -> _conversations.value.firstOrNull { it.conversationId == id }?.modelId }
+                    val personaModel = personas.value.firstOrNull { it.slug == personaSlug }?.defaultModelId
+                    activeId to QuotaPolicyEngine.evaluatePreFlightGuard(
+                        snapshot = snapshot,
+                        configOptions = st.configOptions,
+                        fallbackModelId = convModel ?: personaModel,
+                        nowMs = System.currentTimeMillis(),
+                        interceptedPrompt = intercepted,
+                    )
+                },
+                _dismissedQuotaGuardKey,
+            ) { (activeId, guardState), dismissedKey ->
+                if (guardState == null) {
+                    null
+                } else {
+                    val currentKey = QuotaGuardDismissalKey(
+                        conversationId = activeId,
+                        bucketFamily = guardState.activeFamily,
+                        resetTimeIso = guardState.activeBucket.resetTimeIso,
+                    )
+                    if (dismissedKey == currentKey && guardState.interceptedPrompt == null) {
+                        null
+                    } else {
+                        guardState
+                    }
+                }
             }.collect { guardState ->
                 _preFlightQuotaGuard.value = guardState
             }
@@ -1339,6 +1377,7 @@ class AgyntViewModel internal constructor(
                 app.isInteractiveChatActive = convId != null
                 _isWaitingForNetwork.value = false
                 _editingOfflineQueuedPromptId.value = null
+                _pendingHandoffFollowUp.value = null
                 if (convId != null) {
                     triggerOfflineQueueDrainIfReady()
                 }
@@ -3057,6 +3096,35 @@ class AgyntViewModel internal constructor(
     fun addStackedSkill(skill: SkillEntry) = mindMemoryCoordinator.addStackedSkill(skill)
     fun removeStackedSkill(slug: String) = mindMemoryCoordinator.removeStackedSkill(slug)
 
+    fun attachHandoffFollowUp(card: TimelineItem.HandoffCard) {
+        val projectTitle = card.workspacePath
+            .trimEnd('/')
+            .substringAfterLast('/')
+            .ifBlank { card.workspacePath.ifBlank { card.hostLabel } }
+        _pendingHandoffFollowUp.value = PendingHandoffFollowUp(
+            targetConversationId = card.targetConversationId,
+            hostLabel = card.hostLabel,
+            workspacePath = card.workspacePath,
+            projectTitle = projectTitle,
+        )
+    }
+
+    fun clearPendingHandoffFollowUp() {
+        _pendingHandoffFollowUp.value = null
+    }
+
+    fun dismissPreFlightQuotaGuard() {
+        val current = _preFlightQuotaGuard.value ?: evaluateCurrentPreFlightGuard(interceptedPrompt = null)
+        _interceptedQuotaPrompt.value = null
+        if (current != null) {
+            _dismissedQuotaGuardKey.value = QuotaGuardDismissalKey(
+                conversationId = _activeConversationId.value,
+                bucketFamily = current.activeFamily,
+                resetTimeIso = current.activeBucket.resetTimeIso,
+            )
+        }
+    }
+
     fun sendPrompt(text: String) {
         sendPromptInternal(text, bypassQuotaGuard = false)
     }
@@ -3098,12 +3166,18 @@ class AgyntViewModel internal constructor(
     }
 
     fun queuePromptForQuotaReset(promptText: String) {
-        val effective = promptText.trim().ifEmpty { _interceptedQuotaPrompt.value?.trim().orEmpty() }
-        if (effective.isEmpty()) {
+        val rawEffective = promptText.trim().ifEmpty { _interceptedQuotaPrompt.value?.trim().orEmpty() }
+        if (rawEffective.isEmpty()) {
             noticeChannel.emit(NoticeScope.CHAT, "Type a prompt before queueing it for quota reset.", NoticeSeverity.WARNING)
             return
         }
         val activeId = _activeConversationId.value ?: return
+        val pendingFollowUp = _pendingHandoffFollowUp.value
+        val effective = if (pendingFollowUp != null) {
+            formatHandoffFollowUpPrompt(pendingFollowUp, rawEffective)
+        } else {
+            rawEffective
+        }
         val guard = evaluateCurrentPreFlightGuard(effective)
         val nowMs = System.currentTimeMillis()
         val nowIso = ConversationStore.nowIso()
@@ -3117,6 +3191,7 @@ class AgyntViewModel internal constructor(
         }
 
         _interceptedQuotaPrompt.value = null
+        _pendingHandoffFollowUp.value = null
         onDraftChange("")
 
         viewModelScope.launch(ioDispatcher) {
@@ -3162,27 +3237,39 @@ class AgyntViewModel internal constructor(
     }
 
     fun runQueuedPromptNow(promptId: String) {
+        val scope = if (currentTab.value == AgyntTab.CHAT) NoticeScope.CHAT else NoticeScope.MIND
         val error = RoutineRunnerService.runQueuedPromptNow(app, promptId)
         if (error != null) {
             val detail = SecretRedactor.redact(error.message ?: error::class.java.simpleName)
                 .ifBlank { "Unable to start background runner." }
                 .take(180)
             noticeChannel.emit(
-                NoticeScope.MIND,
+                scope,
                 "Could not run queued prompt: $detail",
                 NoticeSeverity.ERROR,
             )
         } else {
-            noticeChannel.emit(NoticeScope.MIND, "Running queued prompt now...", NoticeSeverity.INFO)
+            noticeChannel.emit(scope, "Running queued prompt now...", NoticeSeverity.INFO)
         }
     }
 
-    fun cancelQueuedPrompt(promptId: String) {
+    fun editQueuedPromptInComposer(promptId: String) {
+        val target = _queuedPrompts.value.firstOrNull { it.promptId == promptId } ?: return
+        onDraftChange(target.promptText)
         viewModelScope.launch(ioDispatcher) {
             queuedPromptStore.deletePrompt(promptId)
             refreshQueuedPromptListsSync()
             QuotaResetScheduler.syncFromStoredState(app)
-            noticeChannel.emit(NoticeScope.MIND, "Removed queued prompt.", NoticeSeverity.INFO)
+        }
+    }
+
+    fun cancelQueuedPrompt(promptId: String) {
+        val scope = if (currentTab.value == AgyntTab.CHAT) NoticeScope.CHAT else NoticeScope.MIND
+        viewModelScope.launch(ioDispatcher) {
+            queuedPromptStore.deletePrompt(promptId)
+            refreshQueuedPromptListsSync()
+            QuotaResetScheduler.syncFromStoredState(app)
+            noticeChannel.emit(scope, "Removed queued prompt.", NoticeSeverity.INFO)
         }
     }
 
@@ -3425,12 +3512,20 @@ class AgyntViewModel internal constructor(
             return
         }
         if (!bypassOfflineQueue && !app.networkMonitor.isOnlineNow() && trimmed.isNotEmpty()) {
+            val pendingFollowUp = _pendingHandoffFollowUp.value
+            val offlinePrompt = if (pendingFollowUp != null) {
+                formatHandoffFollowUpPrompt(pendingFollowUp, trimmed)
+            } else {
+                trimmed
+            }
+            _pendingHandoffFollowUp.value = null
             _interceptedQuotaPrompt.value = null
             _composerNotice.value = null
-            enqueueOfflinePrompt(activeId, trimmed, attachments, selectedSkills)
+            enqueueOfflinePrompt(activeId, offlinePrompt, attachments, selectedSkills)
             return
         }
         if (!bypassQuotaGuard && trimmed.isNotEmpty()) {
+            _dismissedQuotaGuardKey.value = null
             val guard = evaluateCurrentPreFlightGuard(trimmed)
             if (guard != null) {
                 _interceptedQuotaPrompt.value = trimmed
@@ -3440,21 +3535,28 @@ class AgyntViewModel internal constructor(
                 return
             }
         }
+        val pendingFollowUp = _pendingHandoffFollowUp.value
+        val outboundPrompt = if (pendingFollowUp != null && trimmed.isNotEmpty()) {
+            formatHandoffFollowUpPrompt(pendingFollowUp, trimmed)
+        } else {
+            trimmed
+        }
+        _pendingHandoffFollowUp.value = null
         _interceptedQuotaPrompt.value = null
         _composerNotice.value = null
         _chatRecoveryState.value = null
 
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-            sendRemotePrompt(activeId, trimmed, attachments, selectedSkills)
+            sendRemotePrompt(activeId, outboundPrompt, attachments, selectedSkills)
             return
         }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
-            sendCloudPrompt(activeId, trimmed, selectedSkills)
+            sendCloudPrompt(activeId, outboundPrompt, selectedSkills)
             return
         }
 
-        val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
-        val baseAssembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
+        val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(outboundPrompt, selectedSkills)
+        val baseAssembledPrompt = SlashPromptBuilder.assemblePrompt(outboundPrompt, selectedSkills)
         val attachedPriorScreen = voiceEngine.consumeAttachedPriorScreenIfFresh()
         if (attachedPriorScreen != null) {
             us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
@@ -6105,3 +6207,29 @@ private data class LaunchGateInputs(
     val splashTimedOut: Boolean,
     val preferencesLoaded: Boolean,
 )
+
+data class PendingHandoffFollowUp(
+    val targetConversationId: String,
+    val hostLabel: String,
+    val workspacePath: String,
+    val projectTitle: String,
+)
+
+internal data class QuotaGuardDismissalKey(
+    val conversationId: String?,
+    val bucketFamily: QuotaBucketFamily,
+    val resetTimeIso: String?,
+)
+
+internal fun formatHandoffFollowUpPrompt(
+    followUp: PendingHandoffFollowUp,
+    userText: String,
+): String {
+    val trimmed = userText.trim()
+    val prefix = "Follow up on ${followUp.hostLabel} (${followUp.targetConversationId}): "
+    return when {
+        trimmed.isEmpty() -> prefix.trimEnd()
+        trimmed.contains(followUp.targetConversationId) -> trimmed
+        else -> "$prefix$trimmed"
+    }
+}

@@ -712,6 +712,7 @@ private fun ChatConsoleRoute(
     val isWaitingForNetwork by vm.isWaitingForNetwork.collectAsState()
     val networkStatus by vm.networkStatus.collectAsState()
     val activeOfflineQueuedPrompts by vm.activeOfflineQueuedPrompts.collectAsState()
+    val activeQuotaQueuedPrompts by vm.activeQuotaQueuedPrompts.collectAsState()
     val editingOfflineQueuedPromptId by vm.editingOfflineQueuedPromptId.collectAsState()
     val runtimeAwake by vm.runtimeAwake.collectAsState()
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
@@ -748,6 +749,7 @@ private fun ChatConsoleRoute(
     val isDistillingSession by vm.isDistillingSession.collectAsState()
     val pendingMemoryFacts by vm.pendingMemoryFacts.collectAsState()
     val preFlightQuotaGuard by vm.preFlightQuotaGuard.collectAsState()
+    val pendingHandoffFollowUp by vm.pendingHandoffFollowUp.collectAsState()
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
@@ -778,15 +780,7 @@ private fun ChatConsoleRoute(
         }
     }
     val onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = remember(vm) {
-        { card ->
-            val current = vm.activeDraft.value.trim()
-            val prefix = "Follow up on ${card.hostLabel} (${card.targetConversationId}): "
-            if (current.isEmpty()) {
-                vm.onDraftChange(prefix)
-            } else if (!current.contains(card.targetConversationId)) {
-                vm.onDraftChange("$prefix$current")
-            }
-        }
+        { card -> vm.attachHandoffFollowUp(card) }
     }
 
     ChatConsoleScreenContent(
@@ -927,9 +921,16 @@ private fun ChatConsoleRoute(
         onDismissPendingMemoryFact = vm::dismissPendingMemoryFact,
         onDismissAllPendingMemoryFacts = vm::dismissAllPendingMemoryFacts,
         preFlightQuotaGuard = preFlightQuotaGuard,
+        onDismissPreFlightQuotaGuard = vm::dismissPreFlightQuotaGuard,
         onSwitchQuotaBucket = vm::switchToSiblingQuotaBucket,
         onQueuePromptForReset = vm::queuePromptForQuotaReset,
         onSendPromptAnyway = vm::sendPromptBypassingQuotaGuard,
+        queuedPrompts = activeQuotaQueuedPrompts,
+        onRunQueuedPromptNow = vm::runQueuedPromptNow,
+        onEditQueuedPromptInComposer = vm::editQueuedPromptInComposer,
+        onCancelQueuedPrompt = vm::cancelQueuedPrompt,
+        pendingHandoffFollowUp = pendingHandoffFollowUp,
+        onClearHandoffFollowUp = vm::clearPendingHandoffFollowUp,
         remoteHosts = remoteHosts,
         pinnedProjects = pinnedProjects,
         onHandOffToProject = vm::handOffActiveChatToProject,
