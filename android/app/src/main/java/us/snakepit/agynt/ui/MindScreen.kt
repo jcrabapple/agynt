@@ -91,6 +91,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -132,6 +133,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.UiRecipe
 import us.snakepit.agynt.data.BuiltinPersonas
@@ -175,6 +177,7 @@ import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.QuotaBucketFamily
 import us.snakepit.agynt.runtime.QuotaBucketSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.runtime.StorageMetrics
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.LinearProgressIndicator
@@ -494,6 +497,8 @@ fun MindScreen(
     onCompactConversations: () -> Unit,
     onSignOut: () -> Unit,
     onClearStatusMessage: () -> Unit,
+    clockMs: () -> Long = { System.currentTimeMillis() },
+    tickerDelay: suspend (Long) -> Unit = { delay(it) },
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
@@ -2516,6 +2521,29 @@ fun MindScreen(
                     MindSection.SETTINGS -> {
                         // Account Quota
                         item(key = "quota_card") {
+                            var quotaNowMs by remember { mutableLongStateOf(clockMs()) }
+                            val currentClockMs by rememberUpdatedState(clockMs)
+                            val currentTickerDelay by rememberUpdatedState(tickerDelay)
+                            val currentQuotaSnapshot by rememberUpdatedState(quotaSnapshot)
+                            val currentNextWakeupMs by rememberUpdatedState(nextQuotaResetWakeupMs)
+                            val currentQueuedPrompts by rememberUpdatedState(queuedPrompts)
+                            val currentRoutines by rememberUpdatedState(routines)
+                            LaunchedEffect(lifecycleOwner) {
+                                lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                                    while (true) {
+                                        val now = currentClockMs()
+                                        quotaNowMs = now
+                                        val intervalMs = computeQuotaTickerIntervalMs(
+                                            nowMs = now,
+                                            quotaSnapshot = currentQuotaSnapshot,
+                                            nextQuotaResetWakeupMs = currentNextWakeupMs,
+                                            queuedPrompts = currentQueuedPrompts,
+                                            routines = currentRoutines,
+                                        )
+                                        currentTickerDelay(intervalMs)
+                                    }
+                                }
+                            }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2536,7 +2564,7 @@ fun MindScreen(
                                             color = colors.inkPrimary,
                                             modifier = Modifier.semantics { heading() },
                                         )
-                                        val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
+                                        val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, quotaNowMs)
                                         Text(
                                             text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
                                             style = MaterialTheme.typography.labelSmall,
@@ -2554,14 +2582,12 @@ fun MindScreen(
                                     }
                                 }
                                 if (quotaSnapshot != null) {
-                                    val nowMs = System.currentTimeMillis()
-                                    quotaSnapshot.geminiFiveHour?.let { QuotaRow("Gemini · 5h", it, nowMs) }
-                                    quotaSnapshot.geminiWeekly?.let { QuotaRow("Gemini · Weekly", it, nowMs) }
-                                    quotaSnapshot.thirdPartyFiveHour?.let { QuotaRow("Claude & GPT · 5h", it, nowMs) }
-                                    quotaSnapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, nowMs) }
+                                    quotaSnapshot.geminiFiveHour?.let { QuotaRow("Gemini · 5h", it, quotaNowMs) }
+                                    quotaSnapshot.geminiWeekly?.let { QuotaRow("Gemini · Weekly", it, quotaNowMs) }
+                                    quotaSnapshot.thirdPartyFiveHour?.let { QuotaRow("Claude & GPT · 5h", it, quotaNowMs) }
+                                    quotaSnapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, quotaNowMs) }
                                 }
                                 HorizontalDivider(color = colors.hairline)
-                                val nowMs = System.currentTimeMillis()
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2576,9 +2602,9 @@ fun MindScreen(
                                             style = MaterialTheme.typography.labelLarge,
                                             color = colors.inkPrimary,
                                         )
-                                        val wakeupText = nextQuotaResetWakeupMs?.takeIf { it > nowMs }?.let { ms ->
+                                        val wakeupText = nextQuotaResetWakeupMs?.takeIf { it > quotaNowMs }?.let { ms ->
                                             val iso = Instant.ofEpochMilli(ms).toString()
-                                            val countdown = AgyQuotaParser.formatShortCountdown(iso, nowMs)
+                                            val countdown = AgyQuotaParser.formatShortCountdown(iso, quotaNowMs)
                                             val clock = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(inboxTimeFormatter)
                                             if (countdown != null) "Next wakeup in $countdown ($clock)" else "Next wakeup at $clock"
                                         }
@@ -2608,64 +2634,15 @@ fun MindScreen(
                                         color = colors.inkSecondary,
                                     )
                                     queuedPrompts.forEach { qp ->
-                                        val bucketName = QuotaBucketFamily.fromStorage(qp.targetBucket)?.displayName ?: qp.targetBucket
-                                        val countdown = AgyQuotaParser.formatFriendlyReset(qp.scheduledForIso, nowMs)
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(AgyntShapes.compactRow)
-                                                .background(colors.stratumRaised)
-                                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                                                .padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(
-                                                    text = qp.conversationTitle.ifBlank { "Queued prompt" },
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = colors.inkPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                Text(
-                                                    text = "$bucketName · $countdown",
-                                                    style = AgyntTextStyles.monoMicro,
-                                                    color = colors.signalAmber,
-                                                )
-                                            }
-                                            Text(
-                                                text = qp.promptText,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.inkSecondary,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.End,
-                                            ) {
-                                                TextButton(
-                                                    onClick = { onRunQueuedPromptNow(qp.promptId) },
-                                                    modifier = Modifier.heightIn(min = 48.dp),
-                                                ) {
-                                                    Text("Run now", color = colors.signalSky)
-                                                }
-                                                TextButton(
-                                                    onClick = { onCancelQueuedPrompt(qp.promptId) },
-                                                    modifier = Modifier.heightIn(min = 48.dp),
-                                                ) {
-                                                    Text("Cancel", color = colors.inkMuted)
-                                                }
-                                            }
-                                        }
+                                        AccountQuotaQueuedPromptCard(
+                                            prompt = qp,
+                                            nowMs = quotaNowMs,
+                                            onRunNow = onRunQueuedPromptNow,
+                                            onCancel = onCancelQueuedPrompt,
+                                        )
                                     }
                                     deferredRoutines.forEach { rt ->
-                                        val countdown = AgyQuotaParser.formatFriendlyReset(rt.deferredUntilIso, nowMs)
+                                        val countdown = AgyQuotaParser.formatFriendlyReset(rt.deferredUntilIso, quotaNowMs)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -4606,6 +4583,188 @@ private fun formatInboxTimestamp(iso: String): String {
             else -> zoned.format(inboxDateFormatter)
         }
     }.getOrDefault("")
+}
+
+internal const val QUOTA_TICKER_NORMAL_INTERVAL_MS: Long = 30_000L
+internal const val QUOTA_TICKER_FAST_INTERVAL_MS: Long = 1_000L
+
+internal fun computeQuotaTickerIntervalMs(
+    nowMs: Long,
+    quotaSnapshot: AgyQuotaSnapshot?,
+    nextQuotaResetWakeupMs: Long?,
+    queuedPrompts: List<QueuedPromptRecord>,
+    routines: List<RoutineRecord>,
+): Long {
+    val targets = buildList {
+        quotaSnapshot?.geminiFiveHour?.resetTimeIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it)?.let(::add) }
+        quotaSnapshot?.geminiWeekly?.resetTimeIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it)?.let(::add) }
+        quotaSnapshot?.thirdPartyFiveHour?.resetTimeIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it)?.let(::add) }
+        quotaSnapshot?.thirdPartyWeekly?.resetTimeIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it)?.let(::add) }
+        nextQuotaResetWakeupMs?.let(::add)
+        queuedPrompts.forEach { qp ->
+            if (qp.status == QueuedPromptRecord.STATUS_PENDING) {
+                val isoMs = qp.scheduledForIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it) }
+                add(isoMs ?: qp.scheduledForMs)
+            }
+        }
+        routines.forEach { rt ->
+            rt.deferredUntilIso?.let { AgyQuotaParser.parseIsoMillisOrNull(it)?.let(::add) }
+        }
+    }
+    val hasSubMinuteCountdown = targets.any { targetMs ->
+        val remainingMs = targetMs - nowMs
+        remainingMs in 1L..60_000L
+    }
+    return if (hasSubMinuteCountdown) QUOTA_TICKER_FAST_INTERVAL_MS else QUOTA_TICKER_NORMAL_INTERVAL_MS
+}
+
+internal fun formatQueuedPromptTargetMetadata(prompt: QueuedPromptRecord): String {
+    val modeLabel = when (prompt.mode) {
+        ConversationRecord.MODE_PROJECT_CLOUD -> "Cloud"
+        ConversationRecord.MODE_PROJECT_SSH -> "SSH"
+        else -> "Local"
+    }
+    val model = prompt.modelId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (model != null) "$modeLabel · $model" else modeLabel
+}
+
+@Composable
+private fun AccountQuotaQueuedPromptCard(
+    prompt: QueuedPromptRecord,
+    nowMs: Long,
+    onRunNow: (String) -> Unit,
+    onCancel: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val isRunning = prompt.status == QueuedPromptRecord.STATUS_RUNNING
+    val isFailed = prompt.status == QueuedPromptRecord.STATUS_FAILED
+    val containerColor = if (isFailed) colors.signalCrimsonDim else colors.stratumRaised
+    val borderColor = if (isFailed) colors.signalCrimson.copy(alpha = 0.45f) else colors.hairline
+    val targetMetadata = remember(prompt.mode, prompt.modelId) {
+        formatQueuedPromptTargetMetadata(prompt)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(containerColor)
+            .border(1.dp, borderColor, AgyntShapes.compactRow)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = prompt.conversationTitle.ifBlank { "Queued prompt" },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = targetMetadata,
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (isRunning) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.signalSky,
+                    )
+                    Text(
+                        text = "Running...",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalSky,
+                    )
+                }
+            }
+        }
+
+        if (isFailed) {
+            val safeError = remember(prompt.lastError) {
+                SecretRedactor.redact(prompt.lastError.orEmpty())
+                    .trim()
+                    .ifBlank { "Queued prompt failed." }
+            }
+            Text(
+                text = safeError,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.signalCrimson,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (!isRunning) {
+            val bucketName = QuotaBucketFamily.fromStorage(prompt.targetBucket)?.displayName ?: prompt.targetBucket
+            val countdown = AgyQuotaParser.formatFriendlyReset(prompt.scheduledForIso, nowMs)
+            Text(
+                text = "$bucketName · $countdown",
+                style = AgyntTextStyles.monoMicro,
+                color = colors.signalAmber,
+            )
+        }
+
+        Text(
+            text = prompt.promptText,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.inkSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isFailed) {
+                TextButton(
+                    onClick = { onRunNow(prompt.promptId) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Retry now", color = colors.signalSky)
+                }
+                TextButton(
+                    onClick = { onCancel(prompt.promptId) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Dismiss", color = colors.inkMuted)
+                }
+            } else {
+                TextButton(
+                    onClick = { onRunNow(prompt.promptId) },
+                    enabled = !isRunning,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = "Run now",
+                        color = if (isRunning) colors.inkMuted.copy(alpha = 0.5f) else colors.signalSky,
+                    )
+                }
+                TextButton(
+                    onClick = { onCancel(prompt.promptId) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkMuted)
+                }
+            }
+        }
+    }
 }
 
 @Composable

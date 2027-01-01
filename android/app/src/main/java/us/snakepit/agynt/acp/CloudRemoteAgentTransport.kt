@@ -76,6 +76,7 @@ object CloudCommandBuilder {
         agyBin: String = AgyCliContract.GUEST_AGY_BIN,
         personaInstructions: String? = null,
         thoughtLevel: String? = null,
+        modelId: String? = null,
     ): List<String> = buildList {
         add(agyBin)
         add("--remote-agent")
@@ -91,6 +92,10 @@ object CloudCommandBuilder {
         if (cleanEffort != null) {
             add("--thought-level")
             add(cleanEffort)
+        }
+        if (!modelId.isNullOrBlank()) {
+            add("--model")
+            add(modelId.trim())
         }
         add("--output-format")
         add("stream-json")

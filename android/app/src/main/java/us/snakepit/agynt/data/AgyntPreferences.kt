@@ -303,6 +303,9 @@ class AgyntPreferences private constructor(
             return quotaAutoSyncEnabledFlow
         }
 
+    @Volatile
+    private var _quotaRefreshBackoffAttempts: Int = 0
+
     private val _nextQuotaResetWakeupMs = MutableStateFlow<Long?>(null)
     private val nextQuotaResetWakeupMsFlow: StateFlow<Long?> = _nextQuotaResetWakeupMs.asStateFlow()
     val nextQuotaResetWakeupMs: StateFlow<Long?>
@@ -501,6 +504,9 @@ class AgyntPreferences private constructor(
                 }
                 if (KEY_QUOTA_NEXT_WAKEUP_MS !in dirtyKeysBeforeHydrate) {
                     _nextQuotaResetWakeupMs.value = sp.getLong(KEY_QUOTA_NEXT_WAKEUP_MS, 0L).takeIf { it > 0L }
+                }
+                if (KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS !in dirtyKeysBeforeHydrate) {
+                    _quotaRefreshBackoffAttempts = sp.getInt(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS, 0).coerceAtLeast(0)
                 }
                 if (KEY_VOICE_SPEED !in dirtyKeysBeforeHydrate) {
                     _voiceSpeed.value = sp.getFloat(KEY_VOICE_SPEED, 1.0f).coerceIn(0.75f, 2.0f)
@@ -846,6 +852,29 @@ class AgyntPreferences private constructor(
         )
     }
 
+    val quotaRefreshBackoffAttempts: Int
+        get() {
+            ensureHydratedIfBackground()
+            return _quotaRefreshBackoffAttempts
+        }
+
+    fun setQuotaRefreshBackoffAttempts(attempts: Int) {
+        val clamped = attempts.coerceAtLeast(0)
+        editPrefs(
+            keys = listOf(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS),
+            inMemoryUpdate = { _quotaRefreshBackoffAttempts = clamped },
+            diskWrite = { it.putInt(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS, clamped) },
+        )
+    }
+
+    fun resetQuotaRefreshBackoffAttempts() {
+        editPrefs(
+            keys = listOf(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS),
+            inMemoryUpdate = { _quotaRefreshBackoffAttempts = 0 },
+            diskWrite = { it.remove(KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS) },
+        )
+    }
+
     override fun setVoiceSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.75f, 2.0f)
         editPrefs(
@@ -1143,6 +1172,7 @@ class AgyntPreferences private constructor(
         private const val KEY_CACHED_MODEL_OPTIONS_JSON = "cached_model_options_json"
         private const val KEY_QUOTA_AUTO_SYNC = "quota_auto_sync_enabled"
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
+        private const val KEY_QUOTA_REFRESH_BACKOFF_ATTEMPTS = "quota_refresh_backoff_attempts"
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_VOICE_SCREEN_OFF_COCKPIT = "voice_screen_off_cockpit"

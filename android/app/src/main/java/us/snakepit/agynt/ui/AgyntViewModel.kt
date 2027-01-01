@@ -3037,8 +3037,19 @@ class AgyntViewModel internal constructor(
     }
 
     fun runQueuedPromptNow(promptId: String) {
-        RoutineRunnerService.runQueuedPromptNow(app, promptId)
-        noticeChannel.emit(NoticeScope.MIND, "Running queued prompt now...", NoticeSeverity.INFO)
+        val error = RoutineRunnerService.runQueuedPromptNow(app, promptId)
+        if (error != null) {
+            val detail = SecretRedactor.redact(error.message ?: error::class.java.simpleName)
+                .ifBlank { "Unable to start background runner." }
+                .take(180)
+            noticeChannel.emit(
+                NoticeScope.MIND,
+                "Could not run queued prompt: $detail",
+                NoticeSeverity.ERROR,
+            )
+        } else {
+            noticeChannel.emit(NoticeScope.MIND, "Running queued prompt now...", NoticeSeverity.INFO)
+        }
     }
 
     fun cancelQueuedPrompt(promptId: String) {
@@ -3051,7 +3062,7 @@ class AgyntViewModel internal constructor(
     }
 
     private fun refreshQueuedPromptListsSync() {
-        _queuedPrompts.value = queuedPromptStore.listPending(QueuedPromptRecord.REASON_QUOTA_RESET)
+        _queuedPrompts.value = queuedPromptStore.listVisible(QueuedPromptRecord.REASON_QUOTA_RESET)
         _offlineQueuedPrompts.value = queuedPromptStore.listPending(QueuedPromptRecord.REASON_OFFLINE)
     }
 

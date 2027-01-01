@@ -42,6 +42,7 @@ import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
+import us.snakepit.agynt.runtime.ProcessResult
 import us.snakepit.agynt.runtime.QuotaBucketFamily
 import us.snakepit.agynt.runtime.QuotaPolicyEngine
 import us.snakepit.agynt.runtime.RoutineQuotaDecision
@@ -95,17 +96,23 @@ object RoutineCommandBuilder {
         prompt: String,
         agentName: String = AgyCliContract.GUEST_AGENT_NAME,
         agyBin: String = AgyCliContract.GUEST_AGY_BIN,
-    ): List<String> = listOf(
-        agyBin,
-        "--agent",
-        agentName,
-        "--dangerously-skip-permissions",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        "150s",
-        "-p=$prompt",
-    )
+        modelId: String? = null,
+    ): List<String> = buildList {
+        add(agyBin)
+        add("--agent")
+        add(agentName)
+        val cleanModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanModel != null) {
+            add("--model")
+            add(cleanModel)
+        }
+        add("--dangerously-skip-permissions")
+        add("--output-format")
+        add("json")
+        add("--print-timeout")
+        add("150s")
+        add("-p=$prompt")
+    }
 
     fun buildRemoteShellCommand(
         agyBinPath: String,
@@ -113,6 +120,7 @@ object RoutineCommandBuilder {
         prompt: String,
         agentName: String? = null,
         thoughtLevel: String? = null,
+        modelId: String? = null,
     ): String {
         val cleanBin = agyBinPath.trim().ifEmpty { "agy" }
         val agyCmd = if (cleanBin.startsWith("~/")) {
@@ -127,6 +135,9 @@ object RoutineCommandBuilder {
         val effortPrefix = thoughtLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { level ->
             "export AGYNT_THOUGHT_LEVEL=${SshShellEscaper.quote(level)}; "
         }.orEmpty()
+        val modelFlag = modelId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            "--model ${SshShellEscaper.quote(it)} "
+        }.orEmpty()
         return buildString {
             append(SshClientManager.REMOTE_PATH_EXPORT)
             append(effortPrefix)
@@ -136,6 +147,7 @@ object RoutineCommandBuilder {
             append(agyCmd)
             append(" ")
             append(agentFlag)
+            append(modelFlag)
             append("--dangerously-skip-permissions --output-format json --print-timeout 150s ")
             append(SshShellEscaper.quote("-p=$prompt"))
         }
@@ -164,6 +176,7 @@ class RoutineRunnerService : Service() {
     private val stateLock = Any()
     private val activeRuns = LinkedHashMap<Int, String>()
     private val activeRoutineIds = LinkedHashMap<Int, String>()
+    private val activeQueuedPromptIds = HashSet<String>()
     private val activeJobs = LinkedHashMap<Int, Job>()
     private val cancelledStartIds = HashSet<Int>()
     private var latestStartId: Int = 0
@@ -250,11 +263,7 @@ class RoutineRunnerService : Service() {
                 val app = applicationContext as? AgyntApp
                 try {
                     if (app != null) {
-                        val queued = app.queuedPromptStore.getPrompt(queuedPromptId)
-                        if (queued != null && queued.status == QueuedPromptRecord.STATUS_PENDING) {
-                            executeAndDeliverQueuedPrompt(app, queued)
-                            runCatching { QuotaSyncCoordinator.refreshIfEligible(app, force = false) }
-                        }
+                        runQueuedPromptById(app, queuedPromptId)
                     }
                 } finally {
                     finishRun(startId)
@@ -976,11 +985,41 @@ class RoutineRunnerService : Service() {
         runRoutineAndRecord(app, routine, eventContext)
     }
 
+    internal suspend fun runQueuedPromptNowForTesting(app: AgyntApp, queuedPromptId: String) {
+        runQueuedPromptById(app, queuedPromptId)
+    }
+
+    private suspend fun runQueuedPromptById(app: AgyntApp, queuedPromptId: String) {
+        val queued = app.queuedPromptStore.getPrompt(queuedPromptId) ?: return
+        val runnable = when (queued.status) {
+            QueuedPromptRecord.STATUS_PENDING -> queued
+            QueuedPromptRecord.STATUS_FAILED -> {
+                if (!app.queuedPromptStore.requeueFailedToPending(queued.promptId)) return
+                queued.copy(status = QueuedPromptRecord.STATUS_PENDING, lastError = null)
+            }
+            else -> return
+        }
+        executeAndDeliverQueuedPrompt(app, runnable)
+        runCatching { QuotaSyncCoordinator.refreshIfEligible(app, force = false) }
+    }
+
     private suspend fun handleQuotaResetDrain(app: AgyntApp) {
         val nowMs = QuotaSyncCoordinator.clockMs()
+        val activePromptIds = synchronized(stateLock) { activeQueuedPromptIds.toSet() }
+        val recoveredCount = app.queuedPromptStore.resetAllRunningToPending(
+            queueReason = QueuedPromptRecord.REASON_QUOTA_RESET,
+            excludePromptIds = activePromptIds,
+        )
+        if (recoveredCount > 0) {
+            app.onQuotaQueueChanged?.invoke(null)
+        }
         // Re-verify fresh quota before draining queued prompts or deferred routines.
         val refreshOutcome = QuotaSyncCoordinator.refreshIfEligible(app, force = true)
-        val freshSnapshot = refreshOutcome.snapshot ?: return
+        val freshSnapshot = refreshOutcome.snapshot
+        if (freshSnapshot == null) {
+            QuotaResetScheduler.scheduleRetryBackoffAlarm(app, nowMs)
+            return
+        }
 
         var ranAnyWork = false
 
@@ -1047,11 +1086,16 @@ class RoutineRunnerService : Service() {
         prompt: QueuedPromptRecord,
     ) {
         if (!app.queuedPromptStore.markRunning(prompt.promptId)) return
+        synchronized(stateLock) { activeQueuedPromptIds.add(prompt.promptId) }
         app.onQuotaQueueChanged?.invoke(prompt.conversationId)
         try {
             val execOutput = executeQueuedPromptOverride?.invoke(app, prompt)
                 ?: executeQueuedPrompt(app, prompt)
-            val parsed = RoutineOutputParser.parse(execOutput.stdout)
+            val parsed = if (execOutput.conversationMode == ConversationRecord.MODE_PROJECT_CLOUD) {
+                parseCloudOneShotOutput(execOutput.stdout)
+            } else {
+                RoutineOutputParser.parse(execOutput.stdout)
+            }
             val doneIso = ConversationStore.nowIso()
             val hasResponse = !execOutput.timedOut && !parsed.isEmpty && parsed.text.isNotBlank()
             if (!hasResponse) {
@@ -1134,12 +1178,58 @@ class RoutineRunnerService : Service() {
             app.onInboxChanged?.invoke()
             app.onQuotaQueueChanged?.invoke(prompt.conversationId)
         } catch (t: Throwable) {
-            if (t is CancellationException) throw t
+            if (t is CancellationException) {
+                withContext(NonCancellable) {
+                    runCatching { app.queuedPromptStore.resetRunningToPending(prompt.promptId) }
+                    runCatching { app.onQuotaQueueChanged?.invoke(prompt.conversationId) }
+                }
+                throw t
+            }
             val err = SecretRedactor.redact(t.message ?: t::class.java.simpleName).take(240)
             app.queuedPromptStore.markFailed(prompt.promptId, err)
             notifyRoutineFailure(app, prompt.promptId, prompt.conversationTitle.ifBlank { "Queued prompt" }, err)
             app.onQuotaQueueChanged?.invoke(prompt.conversationId)
+        } finally {
+            synchronized(stateLock) { activeQueuedPromptIds.remove(prompt.promptId) }
         }
+    }
+
+    internal fun parseCloudOneShotOutput(rawStdout: String): ParsedRoutineOutput {
+        val trimmed = rawStdout.trim()
+        if (trimmed.isEmpty()) {
+            return ParsedRoutineOutput(
+                conversationId = null,
+                text = "",
+                isSilent = false,
+                cliStatus = null,
+                isEmpty = true,
+            )
+        }
+        var conversationId: String? = null
+        var finalResponse: String? = null
+        val streamedDeltas = StringBuilder()
+        var parsedAnyEvent = false
+
+        for (line in trimmed.lineSequence()) {
+            val event = CloudStreamJsonParser.parseLine(line) ?: continue
+            parsedAnyEvent = true
+            event.conversationId?.takeIf { it.isNotBlank() }?.let { conversationId = it }
+            event.textDelta?.let { streamedDeltas.append(it) }
+            event.finalResponse?.takeIf { it.isNotBlank() }?.let { finalResponse = it }
+        }
+
+        if (!parsedAnyEvent) {
+            return RoutineOutputParser.parse(rawStdout)
+        }
+
+        val text = (finalResponse ?: streamedDeltas.toString()).trim()
+        return ParsedRoutineOutput(
+            conversationId = conversationId,
+            text = text,
+            isSilent = false,
+            cliStatus = null,
+            isEmpty = text.isEmpty(),
+        )
     }
 
     private suspend fun executeQueuedPrompt(
@@ -1158,6 +1248,7 @@ class RoutineRunnerService : Service() {
                 workspacePath = prompt.workspacePath,
                 prompt = prompt.promptText,
                 agentName = prompt.agentId,
+                modelId = prompt.modelId,
             )
             val (session, _) = app.sshClientManager.openSession(
                 host = host,
@@ -1182,18 +1273,50 @@ class RoutineRunnerService : Service() {
             )
         }
 
+        if (prompt.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
+            val existingConv = app.conversationStore.getConversation(prompt.conversationId)
+            val rawProject = prompt.workspacePath.trim()
+                .ifEmpty { existingConv?.workspacePath?.trim().orEmpty() }
+            val projectName = rawProject.takeIf { it.isNotEmpty() && it != "default" }
+            val remoteConversationId = existingConv?.acpSessionId?.takeIf { it.isNotBlank() }
+            val cloudCmd = CloudCommandBuilder.buildCommand(
+                promptText = prompt.promptText,
+                projectName = projectName,
+                conversationId = remoteConversationId,
+                modelId = prompt.modelId,
+            )
+            val res = prootOneShotOverride?.invoke(cloudCmd) ?: app.runtimeManager.runProotOneShot(
+                command = cloudCmd,
+                guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                timeoutMs = 180_000L,
+            )
+            return RoutineExecOutput(
+                exitCode = res.exitCode,
+                stdout = res.stdout,
+                stderr = res.stderr,
+                timedOut = res.timedOut,
+                conversationMode = ConversationRecord.MODE_PROJECT_CLOUD,
+                hostId = null,
+                projectId = prompt.projectId,
+                workspacePath = prompt.workspacePath,
+                agentId = prompt.agentId,
+            )
+        }
+
         val agentName = prompt.agentId?.takeIf { it.isNotBlank() } ?: AgyCliContract.GUEST_AGENT_NAME
         val isolatedMcpConfig = app.createIsolatedMcpConfigFile(
             personaSlug = agentName,
             loopbackServer = app.mcpServer,
             prefix = "queued_mcp",
         )
+        val localCmd = RoutineCommandBuilder.buildCommand(
+            prompt = prompt.promptText,
+            agentName = agentName,
+            modelId = prompt.modelId,
+        )
         val res = try {
-            app.runtimeManager.runProotOneShot(
-                command = RoutineCommandBuilder.buildCommand(
-                    prompt = prompt.promptText,
-                    agentName = agentName,
-                ),
+            prootOneShotOverride?.invoke(localCmd) ?: app.runtimeManager.runProotOneShot(
+                command = localCmd,
                 guestCwd = AgyCliContract.GUEST_WORKSPACE,
                 timeoutMs = 180_000L,
                 extraBindMounts = listOf(isolatedMcpConfig to AgyCliContract.GUEST_MCP_CONFIG_FILE),
@@ -1618,6 +1741,7 @@ class RoutineRunnerService : Service() {
             activeRuns.clear()
             activeRoutineIds.clear()
             cancelledStartIds.clear()
+            activeQueuedPromptIds.clear()
         }
         serviceScope.cancel()
         super.onDestroy()
@@ -1658,6 +1782,9 @@ class RoutineRunnerService : Service() {
 
         @Volatile
         internal var stagedActionClockMs: () -> Long = { System.currentTimeMillis() }
+
+        @Volatile
+        internal var prootOneShotOverride: ((List<String>) -> ProcessResult)? = null
 
         internal fun failureNotificationId(routineId: String): Int =
             AgyntNotifications.routineFailureNotificationId(routineId)

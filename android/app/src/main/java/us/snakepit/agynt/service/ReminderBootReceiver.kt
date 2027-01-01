@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.backup.BackupSyncScheduler
+import us.snakepit.agynt.data.QueuedPromptRecord
 
 class ReminderBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -48,6 +49,11 @@ class ReminderBootReceiver : BroadcastReceiver() {
             val reminders = ReminderScheduler.rescheduleAllPending(app, app.reminderStore, nowMs)
             val routines = RoutineScheduler.rescheduleAllEnabled(app, app.routineStore, nowMs)
             val backup = BackupSyncScheduler.syncSchedule(app, app.preferences, nowMs)
+            runCatching {
+                app.queuedPromptStore.resetAllRunningToPending(
+                    queueReason = QueuedPromptRecord.REASON_QUOTA_RESET,
+                )
+            }
             runCatching { QuotaResetScheduler.syncFromStoredState(app, nowMs) }
             RescheduleSummary(
                 remindersScheduled = reminders,
