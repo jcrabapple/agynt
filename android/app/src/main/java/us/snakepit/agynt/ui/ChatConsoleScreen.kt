@@ -919,6 +919,9 @@ internal fun ChatConsoleScreenContent(
     }
 
     val displayEntries = remember(sessionState.items) { groupChatTimeline(sessionState.items) }
+    val turnWebToolsByAssistantId = remember(sessionState.items) {
+        WebCitationExtractor.collectTurnWebToolsByAssistantId(sessionState.items)
+    }
     val lastAssistantId = remember(sessionState.items) {
         sessionState.items.lastOrNull { it is TimelineItem.AssistantMessage }?.id
     }
@@ -1649,8 +1652,20 @@ internal fun ChatConsoleScreenContent(
                                             val isItemStreaming = isStreaming && item.id == lastAssistantId
                                             val isItemSpeaking = voiceState.speakingMessageId == item.id
                                             val synthHostsCount = item.synthesizedFromHostsCount
-                                            val citations = remember(sessionState.items, item.id) {
-                                                WebCitationExtractor.extractTurnCitations(sessionState.items, item.id)
+                                            val turnWebTools = turnWebToolsByAssistantId[item.id].orEmpty()
+                                            val toolCitations = remember(turnWebTools) {
+                                                WebCitationExtractor.extractToolCitations(turnWebTools)
+                                            }
+                                            val hasTurnWebTools = turnWebTools.isNotEmpty()
+                                            val citations = remember(item.text, hasTurnWebTools, toolCitations) {
+                                                if (!hasTurnWebTools) {
+                                                    emptyList()
+                                                } else {
+                                                    WebCitationExtractor.mergeTurnCitations(
+                                                        assistantText = item.text,
+                                                        toolCitations = toolCitations,
+                                                    )
+                                                }
                                             }
                                             Column(modifier = Modifier.fillMaxWidth()) {
                                                 if (synthHostsCount != null && synthHostsCount > 0) {
