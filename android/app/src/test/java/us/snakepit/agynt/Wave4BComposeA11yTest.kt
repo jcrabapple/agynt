@@ -60,6 +60,8 @@ import us.snakepit.agynt.ui.ExternalMcpServersCard
 import us.snakepit.agynt.ui.MarkdownContent
 import us.snakepit.agynt.ui.MindScreen
 import us.snakepit.agynt.ui.MindSection
+import us.snakepit.agynt.ui.MindSettingsUiState
+import us.snakepit.agynt.ui.MindToolsUiState
 import us.snakepit.agynt.ui.ROUTINE_WEEKDAY_MIN_TARGET_DP
 import us.snakepit.agynt.ui.RoutineWeekdaySelectorRow
 import us.snakepit.agynt.ui.VoiceModeCallPanel
@@ -636,7 +638,7 @@ class Wave4BComposeA11yTest {
     }
 
     @Test
-    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h2400dp")
+    @Config(application = Application::class, sdk = [34], qualifiers = "w412dp-h3200dp")
     fun mindScreenExposesHeadingSemanticsOnScreenAndSectionTitles() {
         val readyState = BootstrapState.Ready(
             agyVersion = "0.1.0-test",
@@ -653,109 +655,23 @@ class Wave4BComposeA11yTest {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         activity.setContent {
             AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                Box(modifier = Modifier.width(400.dp).height(2400.dp)) {
+                Box(modifier = Modifier.width(400.dp).height(3200.dp)) {
                     key(sectionState.value) {
                         MindScreen(
-                        bootstrapState = readyState,
-                        selectedSection = sectionState.value,
-                        onSelectSection = { sectionState.value = it },
-                        runtimeAwake = true,
-                        memoryFiles = emptyList(),
-                        memorySearchResults = emptyList(),
-                        skills = emptyList(),
-                        skillImporting = false,
-                        statusMessage = null,
-                        bootstrapLogs = emptyList(),
-                        stderrTail = emptyList(),
-                        doctorReport = null,
-                        doctorRunning = false,
-                        themePreset = AgyntThemePreset.OBSIDIAN,
-                        keepaliveEnabled = false,
-                        idleTimeoutMinutes = 10,
-                        mcpPort = 18791,
-                        enabledToolGroups = emptySet(),
-                        permissionRules = emptyList(),
-                        mcpServers = emptyList(),
-                        mcpConfigDirty = false,
-                        mcpTestInProgress = false,
-                        mcpTestResult = null,
-                        routines = emptyList(),
-                        routineRunCounts = emptyMap(),
-                        activeRoutineRuns = emptyList(),
-                        runningRoutineIds = emptySet(),
-                        pinnedProjects = emptyList(),
-                        inboxItems = emptyList(),
-                        unreadInboxCount = 0,
-                        quotaSnapshot = null,
-                        quotaRefreshing = false,
-                        ntfyEnabled = false,
-                        ntfyServerUrl = "https://ntfy.sh",
-                        ntfyTopic = "",
-                        ntfyConnected = false,
-                        hasNtfyToken = false,
-                        upEndpoint = null,
-                        upRegistrationError = null,
-                        detectedPushDistributor = null,
-                        backupUiState = BackupUiState(),
-                        onSearchMemory = {},
-                        onReadMemoryFile = { "" },
-                        onSaveMemoryFile = { _, _ -> },
-                        onCreateNote = { _, _ -> },
-                        onDeleteMemoryFile = {},
-                        onReadSkill = { "" },
-                        onCreateSkill = { _, _, _ -> },
-                        onSaveSkill = { _, _ -> },
-                        onToggleSkillEnabled = { _, _ -> },
-                        onDeleteSkill = {},
-                        onImportSkillMarkdown = {},
-                        onImportSkillFile = {},
-                        onImportSkillFromGitHub = {},
-                        onSaveWebDavConfig = { _, _, _, _, _, _, _ -> },
-                        onTestWebDavConnection = { _, _, _, _ -> },
-                        onBackupNow = {},
-                        onRefreshRemoteBackups = {},
-                        onRestoreFromWebDav = { _, _, _ -> },
-                        onExportEncryptedBackup = { _, _ -> },
-                        onRestoreFromLocalUri = { _, _, _ -> },
-                        onRollbackSnapshot = {},
-                        onDismissRestoredSshNotice = {},
-                        onSelectTheme = {},
-                        onToggleKeepalive = {},
-                        onSelectIdleTimeout = {},
-                        onToggleToolGroup = { _, _ -> },
-                        onRevokePermissionRule = {},
-                        onSaveRoutine = {},
-                        onLoadRoutineRuns = {},
-                        onLoadMcpServerSecret = { StoredMcpSecret(null, emptyMap()) },
-                        onSaveMcpServer = {},
-                        onToggleMcpServerEnabled = { _, _ -> },
-                        onDeleteMcpServer = {},
-                        onTestMcpServerConnection = {},
-                        onClearMcpTestResult = {},
-                        onImportMcpServers = {},
-                        onReloadRuntimeForMcp = {},
-                        onToggleRoutineEnabled = { _, _ -> },
-                        onDeleteRoutine = {},
-                        onRunRoutineNow = {},
-                        onOpenConversation = {},
-                        onOpenInboxItem = {},
-                        onMarkInboxRead = {},
-                        onMarkAllInboxRead = {},
-                        onDeleteInboxItem = {},
-                        onSaveNtfyConfig = { _, _, _, _ -> },
-                        onSendTestNtfyAlert = {},
-                        onRefreshPushDistributor = {},
-                        onAutoConfigureNtfy = {},
-                        onDisconnectUnifiedPush = {},
-                        onRefreshQuota = {},
-                        onSleepRuntimeNow = {},
-                        onUpdateAgy = {},
-                        onPruneBackups = {},
-                        onRunSystemDoctor = {},
-                        onBuildRedactedBundle = { "" },
-                        onCompactConversations = {},
-                        onSignOut = {},
-                        onClearStatusMessage = {},
+                            selectedSection = sectionState.value,
+                            onSelectSection = { sectionState.value = it },
+                            toolsState = MindToolsUiState(
+                                runtimeAwake = true,
+                                mcpPort = 18791,
+                            ),
+                            settingsState = MindSettingsUiState(
+                                bootstrapState = readyState,
+                                runtimeAwake = true,
+                                themePreset = AgyntThemePreset.OBSIDIAN,
+                                keepaliveEnabled = false,
+                                idleTimeoutMinutes = 10,
+                                backupUiState = BackupUiState(),
+                            ),
                         )
                     }
                 }
@@ -763,41 +679,82 @@ class Wave4BComposeA11yTest {
         }
         ShadowLooper.idleMainLooper()
 
-        val memoryHeadings = collectSemanticsNodes(activity)
+        val memoryNodes = collectSemanticsNodes(activity)
+        val memoryTexts = memoryNodes.flatMap { it.allTextAndContentDescriptions() }
+        val memoryHeadings = memoryNodes
             .filter { it.config.contains(SemanticsProperties.Heading) }
             .flatMap { it.allTextAndContentDescriptions() }
         assertTrue("Mind screen title must have heading() semantics", memoryHeadings.contains("Mind"))
+        assertTrue(
+            "Memory tab must render its dynamic subtitle",
+            memoryTexts.contains(MindSection.MEMORY.subtitle),
+        )
         assertTrue("Personal Memory must have heading() semantics", memoryHeadings.contains("Personal Memory"))
         assertTrue("Skills must have heading() semantics", memoryHeadings.contains("Skills"))
         assertTrue("Personas must have heading() semantics", memoryHeadings.contains("Personas"))
-        assertTrue("Backup & Sync must have heading() semantics", memoryHeadings.contains("Backup & Sync"))
+        assertFalse("Backup & Sync must be relocated out of Memory tab", memoryHeadings.contains("Backup & Sync"))
 
         sectionState.value = MindSection.INBOX
         repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
-        val inboxHeadings = collectSemanticsNodes(activity)
+        val inboxNodes = collectSemanticsNodes(activity)
+        val inboxTexts = inboxNodes.flatMap { it.allTextAndContentDescriptions() }
+        val inboxHeadings = inboxNodes
             .filter { it.config.contains(SemanticsProperties.Heading) }
             .flatMap { it.allTextAndContentDescriptions() }
-        assertTrue("Scheduled Routines must have heading() semantics", inboxHeadings.contains("Scheduled Routines"))
         assertTrue(
-            "Remote Push Alerts must have heading() semantics",
+            "Inbox tab must render its dynamic subtitle",
+            inboxTexts.contains(MindSection.INBOX.subtitle),
+        )
+        assertTrue("Scheduled Routines must have heading() semantics", inboxHeadings.contains("Scheduled Routines"))
+        assertFalse(
+            "Remote Push Alerts must be relocated out of Inbox tab",
             inboxHeadings.contains("Remote Push Alerts (ntfy.sh)"),
         )
 
         sectionState.value = MindSection.TOOLS
         repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
-        val toolsHeadings = collectSemanticsNodes(activity)
+        val toolsNodes = collectSemanticsNodes(activity)
+        val toolsTexts = toolsNodes.flatMap { it.allTextAndContentDescriptions() }
+        val toolsHeadings = toolsNodes
             .filter { it.config.contains(SemanticsProperties.Heading) }
             .flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(
+            "Tools tab must render its dynamic subtitle",
+            toolsTexts.contains(MindSection.TOOLS.subtitle),
+        )
         assertTrue("Phone Tools must have heading() semantics", toolsHeadings.contains("Phone Tools"))
 
         sectionState.value = MindSection.SETTINGS
         repeat(3) { ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS) }
-        val settingsHeadings = collectSemanticsNodes(activity)
-            .filter { it.config.contains(SemanticsProperties.Heading) }
-            .flatMap { it.allTextAndContentDescriptions() }
-        assertTrue("Account Quota must have heading() semantics", settingsHeadings.contains("Account Quota"))
-        assertTrue("Appearance & Behavior must have heading() semantics", settingsHeadings.contains("Appearance & Behavior"))
-        assertTrue("Assistant & Storage must have heading() semantics", settingsHeadings.contains("Assistant & Storage"))
+        val settingsNodes = collectSemanticsNodes(activity)
+        val settingsTexts = settingsNodes.flatMap { it.allTextAndContentDescriptions() }
+        val settingsHeadingNodes = settingsNodes.filter { it.config.contains(SemanticsProperties.Heading) }
+        val settingsHeadings = settingsHeadingNodes.flatMap { it.allTextAndContentDescriptions() }
+        assertTrue(
+            "Settings tab must render its dynamic subtitle",
+            settingsTexts.contains(MindSection.SETTINGS.subtitle),
+        )
+        val expectedSettingsOrder = listOf(
+            "Appearance & Behavior",
+            "Backup & Sync",
+            "Remote Push Alerts (ntfy.sh)",
+            "Assistant & Storage",
+            "Account Quota",
+        )
+        expectedSettingsOrder.forEach { title ->
+            assertTrue("$title must have heading() semantics in Settings", settingsHeadings.contains(title))
+        }
+        val headingTopByTitle = expectedSettingsOrder.associateWith { title ->
+            settingsHeadingNodes.first { it.allTextAndContentDescriptions().contains(title) }.boundsInRoot.top
+        }
+        for (i in 0 until expectedSettingsOrder.lastIndex) {
+            val currentTitle = expectedSettingsOrder[i]
+            val nextTitle = expectedSettingsOrder[i + 1]
+            assertTrue(
+                "Expected '$currentTitle' (${headingTopByTitle[currentTitle]}) above '$nextTitle' (${headingTopByTitle[nextTitle]})",
+                headingTopByTitle.getValue(currentTitle) < headingTopByTitle.getValue(nextTitle),
+            )
+        }
     }
 
     @Test
