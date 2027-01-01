@@ -368,46 +368,51 @@ class AmbientScreenSnapshotTest {
         )
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val activity = controller.get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                VoiceModeCallPanel(
-                    voiceState = voiceState,
-                    onToggleMicMuted = {},
-                    onToggleAgentMuted = {},
-                    onCycleSpeed = {},
-                    onOpenVoicePicker = {},
-                    onToggleMinimized = {},
-                    onInterruptSpeaking = {},
-                    onDismissPriorScreenContext = { dismissed = true },
-                    onEndCall = {},
-                )
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    VoiceModeCallPanel(
+                        voiceState = voiceState,
+                        onToggleMicMuted = {},
+                        onToggleAgentMuted = {},
+                        onCycleSpeed = {},
+                        onOpenVoicePicker = {},
+                        onToggleMinimized = {},
+                        onInterruptSpeaking = {},
+                        onDismissPriorScreenContext = { dismissed = true },
+                        onEndCall = {},
+                    )
+                }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            ShadowLooper.idleMainLooper()
 
-        val nodes = collectSemanticsNodes(activity)
-        val allTexts = nodes.flatMap { node ->
-            node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
-        }
-        val allTags = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+            val nodes = collectSemanticsNodes(activity)
+            val allTexts = nodes.flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+            }
+            val allTags = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
 
-        assertTrue("Expected prior screen context chip tag", "prior_screen_context_chip" in allTags)
-        assertTrue("Expected 'Gmail · 4s ago' in chip, got: $allTexts", allTexts.contains("Gmail · 4s ago"))
-        assertTrue("Expected 'Inspect' trigger in chip", allTexts.contains("Inspect"))
-        assertTrue("Expected 'Local Voice · Isolated' badge", allTexts.contains("Local Voice · Isolated"))
-        assertTrue(
-            "Expected redaction helper text",
-            allTexts.contains("Passwords redacted · Say 'bye' to end"),
-        )
+            assertTrue("Expected prior screen context chip tag", "prior_screen_context_chip" in allTags)
+            assertTrue("Expected 'Gmail · 4s ago' in chip, got: $allTexts", allTexts.contains("Gmail · 4s ago"))
+            assertTrue("Expected 'Inspect' trigger in chip", allTexts.contains("Inspect"))
+            assertTrue("Expected 'Local Voice · Isolated' badge", allTexts.contains("Local Voice · Isolated"))
+            assertTrue(
+                "Expected redaction helper text",
+                allTexts.contains("Passwords redacted · Say 'bye' to end"),
+            )
 
-        val dismissNode = nodes.firstOrNull {
-            it.config.getOrNull(SemanticsProperties.TestTag) == "prior_screen_context_dismiss"
+            val dismissNode = nodes.firstOrNull {
+                it.config.getOrNull(SemanticsProperties.TestTag) == "prior_screen_context_dismiss"
+            }
+            assertNotNull("Expected dismiss control node", dismissNode)
+            val onClick = dismissNode!!.config.getOrNull(SemanticsActions.OnClick)?.action
+            assertNotNull("Expected clickable action on dismiss control", onClick)
+            onClick!!.invoke()
+            assertTrue("Tapping dismiss control must invoke callback", dismissed)
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        assertNotNull("Expected dismiss control node", dismissNode)
-        val onClick = dismissNode!!.config.getOrNull(SemanticsActions.OnClick)?.action
-        assertNotNull("Expected clickable action on dismiss control", onClick)
-        onClick!!.invoke()
-        assertTrue("Tapping dismiss control must invoke callback", dismissed)
     }
 }

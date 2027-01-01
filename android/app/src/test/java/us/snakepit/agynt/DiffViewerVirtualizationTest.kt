@@ -248,24 +248,29 @@ class DiffViewerVirtualizationTest {
         val composedRowIds = LinkedHashSet<String>()
         val diffUiState = DiffUiState(parsed = parsedState, isLoading = false, errorMessage = null)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent {
-            AgyntTheme {
-                DiffViewerContent(
-                    title = "Files Changed · Remote",
-                    diffState = diffUiState,
-                    modifier = Modifier.size(width = 360.dp, height = 640.dp),
-                    onRowComposedForTest = { id -> composedRowIds.add(id) },
-                )
+        try {
+            controller.get().setContent {
+                AgyntTheme {
+                    DiffViewerContent(
+                        title = "Files Changed · Remote",
+                        diffState = diffUiState,
+                        modifier = Modifier.size(width = 360.dp, height = 640.dp),
+                        onRowComposedForTest = { id -> composedRowIds.add(id) },
+                    )
+                }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            ShadowLooper.idleMainLooper()
 
-        println("DIFF_VIRTUALIZATION total_rows=${parsedState.rows.size} composed_rows=${composedRowIds.size}")
-        assertTrue("Expected at least some visible rows to compose", composedRowIds.isNotEmpty())
-        assertTrue(
-            "Expected O(V) composed rows (< 150) out of ${parsedState.rows.size}, got ${composedRowIds.size}",
-            composedRowIds.size < 150,
-        )
+            println("DIFF_VIRTUALIZATION total_rows=${parsedState.rows.size} composed_rows=${composedRowIds.size}")
+            assertTrue("Expected at least some visible rows to compose", composedRowIds.isNotEmpty())
+            assertTrue(
+                "Expected O(V) composed rows (< 150) out of ${parsedState.rows.size}, got ${composedRowIds.size}",
+                composedRowIds.size < 150,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 
     private fun buildSyntheticDiff(fileCount: Int, bodyLinesPerFile: Int): String {

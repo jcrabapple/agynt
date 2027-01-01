@@ -264,63 +264,75 @@ class MarkdownRichRenderingTest {
 
     @Test
     fun richCardsAndFullScreenReadersExposeExpectedControlsAndStreamingFallbacks() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                Column {
-                    CodeFenceCard(language = "kotlin", code = "fun hi() = 1")
-                    MathBlockCard(expression = "E = mc^2", isClosed = false)
-                    MermaidCard(diagram = "graph TD; A-->B;", isClosed = true)
-                    HtmlPreviewCard(language = "html", source = "<b>Hello</b>", isClosed = true)
-                    MarkdownContent(
-                        """
-                        | ColA | ColB |
-                        | --- | --- |
-                        | 1 | 2 |
-                        """.trimIndent(),
-                    )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    Column {
+                        CodeFenceCard(language = "kotlin", code = "fun hi() = 1")
+                        MathBlockCard(expression = "E = mc^2", isClosed = false)
+                        MermaidCard(diagram = "graph TD; A-->B;", isClosed = true)
+                        HtmlPreviewCard(language = "html", source = "<b>Hello</b>", isClosed = true)
+                        MarkdownContent(
+                            """
+                            | ColA | ColB |
+                            | --- | --- |
+                            | 1 | 2 |
+                            """.trimIndent(),
+                        )
+                    }
                 }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            ShadowLooper.idleMainLooper()
 
-        val nodes = collectSemanticsNodes(activity)
-        val texts = nodes.flatMap { it.allTextAndDescriptions() }
-        assertTrue("CodeFenceCard should expose Expand button", texts.any { it.contains("Expand") })
-        assertTrue("CodeFenceCard should expose Copy button", texts.any { it.contains("Copy") })
-        assertTrue("Streaming MathBlockCard should show raw fallback", texts.any { it.contains("E = mc^2") })
-        assertTrue("MermaidCard should expose Preview toggle", texts.any { it == "Preview" })
-        assertTrue("MermaidCard should expose Source toggle", texts.any { it == "Source" })
-        assertTrue("MermaidCard should expose Save PNG action", texts.any { it.contains("Save PNG") })
-        assertTrue("MarkdownTableCard should expose table header", texts.any { it.contains("table") })
+            val nodes = collectSemanticsNodes(activity)
+            val texts = nodes.flatMap { it.allTextAndDescriptions() }
+            assertTrue("CodeFenceCard should expose Expand button", texts.any { it.contains("Expand") })
+            assertTrue("CodeFenceCard should expose Copy button", texts.any { it.contains("Copy") })
+            assertTrue("Streaming MathBlockCard should show raw fallback", texts.any { it.contains("E = mc^2") })
+            assertTrue("MermaidCard should expose Preview toggle", texts.any { it == "Preview" })
+            assertTrue("MermaidCard should expose Source toggle", texts.any { it == "Source" })
+            assertTrue("MermaidCard should expose Save PNG action", texts.any { it.contains("Save PNG") })
+            assertTrue("MarkdownTableCard should expose table header", texts.any { it.contains("table") })
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 
     @Test
     fun fullScreenCodeAndTableReadersRenderWordWrapCopyAndCloseControls() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.WARM_DAYLIGHT) {
-                MarkdownCodeFullScreenReader(
-                    language = "kotlin",
-                    code = "val a = 1\nval b = 2",
-                    onDismiss = {},
-                )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.WARM_DAYLIGHT) {
+                    MarkdownCodeFullScreenReader(
+                        language = "kotlin",
+                        code = "val a = 1\nval b = 2",
+                        onDismiss = {},
+                    )
+                }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            ShadowLooper.idleMainLooper()
 
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MarkdownTableFullScreenReader(
-                    block = AgyntMdBlock.Table(
-                        headers = listOf("Service", "Status"),
-                        rows = listOf(listOf("Gateway", "200 OK")),
-                    ),
-                    onDismiss = {},
-                )
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    MarkdownTableFullScreenReader(
+                        block = AgyntMdBlock.Table(
+                            headers = listOf("Service", "Status"),
+                            rows = listOf(listOf("Gateway", "200 OK")),
+                        ),
+                        onDismiss = {},
+                    )
+                }
             }
+            ShadowLooper.idleMainLooper()
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
     }
 
     private fun collectSemanticsNodes(activity: ComponentActivity): List<SemanticsNode> {

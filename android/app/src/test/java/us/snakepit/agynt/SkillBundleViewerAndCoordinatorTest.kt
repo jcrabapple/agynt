@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
@@ -15,6 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
 import us.snakepit.agynt.memory.SkillBundleFile
 import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
@@ -45,40 +47,49 @@ class SkillBundleViewerAndCoordinatorTest {
             ),
         )
 
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                SkillEditorSheetContent(
-                    skill = skill,
-                    skillEditorText = "---\nname: pr-review\ndescription: Automated PR checklist\n---\n",
-                    onSkillEditorTextChange = {},
-                    sheetInlineError = null,
-                    isSavingSkill = false,
-                    onDeleteClick = {},
-                    onSaveClick = {},
-                    onReadBundleFile = { path ->
-                        SkillBundleFileContent.Text(
-                            relativePath = path,
-                            sizeBytes = 1840L,
-                            content = "def get_changed_files():\n    return []",
-                        )
-                    },
-                    initialTab = SkillEditorTab.BUNDLE_FILES,
-                )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    SkillEditorSheetContent(
+                        skill = skill,
+                        skillEditorText = "---\nname: pr-review\ndescription: Automated PR checklist\n---\n",
+                        onSkillEditorTextChange = {},
+                        sheetInlineError = null,
+                        isSavingSkill = false,
+                        onDeleteClick = {},
+                        onSaveClick = {},
+                        onReadBundleFile = { path ->
+                            SkillBundleFileContent.Text(
+                                relativePath = path,
+                                sizeBytes = 1840L,
+                                content = "def get_changed_files():\n    return []",
+                            )
+                        },
+                        initialTab = SkillEditorTab.BUNDLE_FILES,
+                    )
+                }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            repeat(4) {
+                Snapshot.sendApplyNotifications()
+                ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+            }
 
-        val texts = collectSemanticsTexts(activity.window.decorView)
-        assertTrue("Expected /pr-review title, got $texts", texts.any { it.contains("/pr-review") })
-        assertTrue("Expected bundled count subtitle, got $texts", texts.any { it.contains("4 bundled files") })
-        assertTrue("Expected Bundle Files (4) tab, got $texts", texts.any { it.contains("Bundle Files (4)") })
-        assertTrue("Expected scripts/check_diff.py row, got $texts", texts.any { it.contains("scripts/check_diff.py") })
-        assertTrue("Expected references/checklist.md row, got $texts", texts.any { it.contains("references/checklist.md") })
-        assertTrue("Expected templates/review.md row, got $texts", texts.any { it.contains("templates/review.md") })
-        assertTrue("Expected assets/rubric.json row, got $texts", texts.any { it.contains("assets/rubric.json") })
-        assertTrue("Expected read-only header, got $texts", texts.any { it.contains("scripts/check_diff.py · Read-only") })
-        assertTrue("Expected file text preview, got $texts", texts.any { it.contains("def get_changed_files()") })
+            val texts = collectSemanticsTexts(activity.window.decorView)
+            assertTrue("Expected /pr-review title, got $texts", texts.any { it.contains("/pr-review") })
+            assertTrue("Expected bundled count subtitle, got $texts", texts.any { it.contains("4 bundled files") })
+            assertTrue("Expected Bundle Files (4) tab, got $texts", texts.any { it.contains("Bundle Files (4)") })
+            assertTrue("Expected scripts/check_diff.py row, got $texts", texts.any { it.contains("scripts/check_diff.py") })
+            assertTrue("Expected references/checklist.md row, got $texts", texts.any { it.contains("references/checklist.md") })
+            assertTrue("Expected templates/review.md row, got $texts", texts.any { it.contains("templates/review.md") })
+            assertTrue("Expected assets/rubric.json row, got $texts", texts.any { it.contains("assets/rubric.json") })
+            assertTrue("Expected read-only header, got $texts", texts.any { it.contains("scripts/check_diff.py · Read-only") })
+            assertTrue("Expected file text preview, got $texts", texts.any { it.contains("def get_changed_files()") })
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 
     @Test
@@ -96,37 +107,46 @@ class SkillBundleViewerAndCoordinatorTest {
             ),
         )
 
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.WARM_DAYLIGHT) {
-                SkillEditorSheetContent(
-                    skill = skill,
-                    skillEditorText = "---\nname: brand-kit\ndescription: Brand assets\n---\n",
-                    onSkillEditorTextChange = {},
-                    sheetInlineError = null,
-                    isSavingSkill = false,
-                    onDeleteClick = {},
-                    onSaveClick = {},
-                    onReadBundleFile = { path ->
-                        SkillBundleFileContent.Binary(
-                            relativePath = path,
-                            sizeBytes = 4096L,
-                            mimeHint = "PNG image",
-                        )
-                    },
-                    initialTab = SkillEditorTab.BUNDLE_FILES,
-                )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.WARM_DAYLIGHT) {
+                    SkillEditorSheetContent(
+                        skill = skill,
+                        skillEditorText = "---\nname: brand-kit\ndescription: Brand assets\n---\n",
+                        onSkillEditorTextChange = {},
+                        sheetInlineError = null,
+                        isSavingSkill = false,
+                        onDeleteClick = {},
+                        onSaveClick = {},
+                        onReadBundleFile = { path ->
+                            SkillBundleFileContent.Binary(
+                                relativePath = path,
+                                sizeBytes = 4096L,
+                                mimeHint = "PNG image",
+                            )
+                        },
+                        initialTab = SkillEditorTab.BUNDLE_FILES,
+                    )
+                }
             }
-        }
-        ShadowLooper.idleMainLooper()
+            repeat(4) {
+                Snapshot.sendApplyNotifications()
+                ShadowLooper.idleMainLooper(50, TimeUnit.MILLISECONDS)
+            }
 
-        val texts = collectSemanticsTexts(activity.window.decorView)
-        assertTrue("Expected 1 bundled file subtitle, got $texts", texts.any { it.contains("1 bundled file") })
-        assertTrue("Expected PNG image mime hint, got $texts", texts.any { it.contains("PNG image") })
-        assertTrue(
-            "Expected binary asset summary, got $texts",
-            texts.any { it.contains("Binary asset", ignoreCase = true) },
-        )
+            val texts = collectSemanticsTexts(activity.window.decorView)
+            assertTrue("Expected 1 bundled file subtitle, got $texts", texts.any { it.contains("1 bundled file") })
+            assertTrue("Expected PNG image mime hint, got $texts", texts.any { it.contains("PNG image") })
+            assertTrue(
+                "Expected binary asset summary, got $texts",
+                texts.any { it.contains("Binary asset", ignoreCase = true) },
+            )
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 
     private fun collectSemanticsTexts(root: View): List<String> {

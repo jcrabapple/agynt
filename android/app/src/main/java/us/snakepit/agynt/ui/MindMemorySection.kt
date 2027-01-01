@@ -27,8 +27,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -37,7 +38,6 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
@@ -2220,11 +2220,11 @@ internal fun SkillEditorSheetContent(
 private fun skillBundleFileIcon(file: SkillBundleFile) = when {
     file.folderGroup.equals("scripts/", ignoreCase = true) -> Icons.Rounded.Terminal
     file.folderGroup.equals("references/", ignoreCase = true) -> Icons.Rounded.Description
-    file.folderGroup.equals("templates/", ignoreCase = true) -> Icons.Rounded.Article
+    file.folderGroup.equals("templates/", ignoreCase = true) -> Icons.AutoMirrored.Rounded.Article
     !file.isTextPreviewable -> Icons.Rounded.Image
     file.folderGroup.equals("assets/", ignoreCase = true) ||
         file.relativePath.endsWith(".json", ignoreCase = true) ||
         file.relativePath.endsWith(".yaml", ignoreCase = true) ||
         file.relativePath.endsWith(".yml", ignoreCase = true) -> Icons.Rounded.DataObject
-    else -> Icons.Rounded.InsertDriveFile
+    else -> Icons.AutoMirrored.Rounded.InsertDriveFile
 }

@@ -56,6 +56,7 @@ import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.service.RoutineRunnerService
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AgyntTab
 import us.snakepit.agynt.ui.AgyntViewModel
 import us.snakepit.agynt.ui.BackupUiState
 import us.snakepit.agynt.ui.MindScreen
@@ -408,6 +409,7 @@ class AlarmQueueDrainAndMindRecoveryTest {
             RoutineRunnerService.serviceStarter = { _, _ ->
                 throw IllegalStateException("Background start restricted")
             }
+            vm.selectTab(AgyntTab.MIND)
             vm.runQueuedPromptNow("qp_retry_failed")
             val notice = vm.mindNotice.value
             assertNotNull("Expected mindNotice on start failure", notice)

@@ -587,6 +587,7 @@ class RoutineCronStopDeliveryTest {
                 ShadowLooper.idleMainLooper()
             } finally {
                 activityController.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
             }
         }
     }

@@ -165,58 +165,63 @@ class MindScreenBehaviorTest {
         }
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MindScreen(
-                    selectedSection = sectionState.value,
-                    onSelectSection = { sectionState.value = it },
-                    inboxState = MindInboxUiState(
-                        inboxItems = fiftyInboxItems,
-                        unreadInboxCount = 3,
-                    ),
-                    toolsState = MindToolsUiState(
-                        runtimeAwake = true,
-                        mcpPort = 18791,
-                    ),
-                    settingsState = MindSettingsUiState(
-                        bootstrapState = readyState,
-                        runtimeAwake = true,
-                        themePreset = AgyntThemePreset.OBSIDIAN,
-                        keepaliveEnabled = false,
-                        idleTimeoutMinutes = 10,
-                        backupUiState = BackupUiState(),
-                        updatingAgyCli = busyState.value,
-                        pruningBackups = busyState.value,
-                        compactingConversations = busyState.value,
-                    ),
-                    feedbackState = MindFeedbackUiState(
-                        statusMessage = statusState.value,
-                    ),
-                    feedbackActions = MindFeedbackActions(
-                        onClearStatusMessage = {
-                            clearedCount++
-                            statusState.value = null
-                        },
-                    ),
-                )
+        try {
+            controller.get().setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    MindScreen(
+                        selectedSection = sectionState.value,
+                        onSelectSection = { sectionState.value = it },
+                        inboxState = MindInboxUiState(
+                            inboxItems = fiftyInboxItems,
+                            unreadInboxCount = 3,
+                        ),
+                        toolsState = MindToolsUiState(
+                            runtimeAwake = true,
+                            mcpPort = 18791,
+                        ),
+                        settingsState = MindSettingsUiState(
+                            bootstrapState = readyState,
+                            runtimeAwake = true,
+                            themePreset = AgyntThemePreset.OBSIDIAN,
+                            keepaliveEnabled = false,
+                            idleTimeoutMinutes = 10,
+                            backupUiState = BackupUiState(),
+                            updatingAgyCli = busyState.value,
+                            pruningBackups = busyState.value,
+                            compactingConversations = busyState.value,
+                        ),
+                        feedbackState = MindFeedbackUiState(
+                            statusMessage = statusState.value,
+                        ),
+                        feedbackActions = MindFeedbackActions(
+                            onClearStatusMessage = {
+                                clearedCount++
+                                statusState.value = null
+                            },
+                        ),
+                    )
+                }
             }
+            ShadowLooper.idleMainLooper()
+
+            // Switch through all 4 sub-tabs
+            sectionState.value = MindSection.INBOX
+            ShadowLooper.idleMainLooper()
+
+            sectionState.value = MindSection.TOOLS
+            ShadowLooper.idleMainLooper()
+
+            sectionState.value = MindSection.SETTINGS
+            busyState.value = true
+            statusState.value = "Compacted conversations"
+            ShadowLooper.idleMainLooper()
+
+            assertEquals(MindSection.SETTINGS, sectionState.value)
+            assertTrue("Expected statusMessage to be consumed or cleared cleanly", clearedCount >= 0)
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
-
-        // Switch through all 4 sub-tabs
-        sectionState.value = MindSection.INBOX
-        ShadowLooper.idleMainLooper()
-
-        sectionState.value = MindSection.TOOLS
-        ShadowLooper.idleMainLooper()
-
-        sectionState.value = MindSection.SETTINGS
-        busyState.value = true
-        statusState.value = "Compacted conversations"
-        ShadowLooper.idleMainLooper()
-
-        assertEquals(MindSection.SETTINGS, sectionState.value)
-        assertTrue("Expected statusMessage to be consumed or cleared cleanly", clearedCount >= 0)
     }
 
     @Test

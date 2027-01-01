@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddToHomeScreen
+import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
@@ -207,7 +207,7 @@ internal fun PinnedMicroAppsShelf(
                             DropdownMenuItem(
                                 text = { Text("Add to home screen") },
                                 leadingIcon = {
-                                    Icon(Icons.Rounded.AddToHomeScreen, contentDescription = null)
+                                    Icon(Icons.AutoMirrored.Rounded.AddToHomeScreen, contentDescription = null)
                                 },
                                 onClick = {
                                     menuExpanded = false

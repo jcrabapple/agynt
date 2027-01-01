@@ -654,41 +654,46 @@ class StagedRoutineActionsTest {
         )
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MindScreen(
-                    selectedSection = MindSection.INBOX,
-                    inboxState = MindInboxUiState(
-                        inboxItems = inboxItems,
-                        stagedActionsByInboxItem = stagedByInbox,
-                        unreadInboxCount = 1,
-                    ),
-                    toolsState = MindToolsUiState(
-                        runtimeAwake = true,
-                        mcpPort = 18791,
-                        permissionRules = scopedRules,
-                    ),
-                    settingsState = MindSettingsUiState(
-                        bootstrapState = BootstrapState.Ready(
-                            agyVersion = "0.1.0-test",
-                            storage = StorageMetrics(
-                                rootfsBytes = 1024L,
-                                homeBytes = 512L,
-                                agyBinaryBytes = 256L,
-                                oldBackupsBytes = 128L,
-                                cacheBytes = 64L,
-                            ),
-                            bootstrapElapsedMs = 42L,
+        try {
+            controller.get().setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    MindScreen(
+                        selectedSection = MindSection.INBOX,
+                        inboxState = MindInboxUiState(
+                            inboxItems = inboxItems,
+                            stagedActionsByInboxItem = stagedByInbox,
+                            unreadInboxCount = 1,
                         ),
-                        runtimeAwake = true,
-                        themePreset = AgyntThemePreset.OBSIDIAN,
-                        keepaliveEnabled = false,
-                        idleTimeoutMinutes = 10,
-                        backupUiState = BackupUiState(),
-                    ),
-                )
+                        toolsState = MindToolsUiState(
+                            runtimeAwake = true,
+                            mcpPort = 18791,
+                            permissionRules = scopedRules,
+                        ),
+                        settingsState = MindSettingsUiState(
+                            bootstrapState = BootstrapState.Ready(
+                                agyVersion = "0.1.0-test",
+                                storage = StorageMetrics(
+                                    rootfsBytes = 1024L,
+                                    homeBytes = 512L,
+                                    agyBinaryBytes = 256L,
+                                    oldBackupsBytes = 128L,
+                                    cacheBytes = 64L,
+                                ),
+                                bootstrapElapsedMs = 42L,
+                            ),
+                            runtimeAwake = true,
+                            themePreset = AgyntThemePreset.OBSIDIAN,
+                            keepaliveEnabled = false,
+                            idleTimeoutMinutes = 10,
+                            backupUiState = BackupUiState(),
+                        ),
+                    )
+                }
             }
+            ShadowLooper.idleMainLooper()
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
     }
 }

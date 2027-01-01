@@ -318,46 +318,51 @@ class MindSafetyAndUndoTest {
         )
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controller.get().setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MindScreen(
-                    selectedSection = MindSection.MEMORY,
-                    memoryState = MindMemoryUiState(
-                        memoryFiles = listOf(sampleEntry),
-                        memoryEditorState = MemoryEditorState.Error(sampleEntry, "File exceeds 2 MiB limit."),
-                        zipImportPreviewState = ZipImportPreviewState.Ready(Uri.parse("file:///tmp/test.zip"), samplePreview),
-                    ),
-                    toolsState = MindToolsUiState(
-                        runtimeAwake = true,
-                        mcpPort = 18791,
-                    ),
-                    settingsState = MindSettingsUiState(
-                        bootstrapState = readyBootstrap,
-                        runtimeAwake = true,
-                        themePreset = AgyntThemePreset.OBSIDIAN,
-                        keepaliveEnabled = false,
-                        idleTimeoutMinutes = 10,
-                        backupUiState = BackupUiState(),
-                    ),
-                    feedbackState = MindFeedbackUiState(
-                        pendingUndoAction = PendingUndoAction.MemoryFile(
-                            relativePath = "notes/ideas.md",
-                            content = "hello",
+        try {
+            controller.get().setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    MindScreen(
+                        selectedSection = MindSection.MEMORY,
+                        memoryState = MindMemoryUiState(
+                            memoryFiles = listOf(sampleEntry),
+                            memoryEditorState = MemoryEditorState.Error(sampleEntry, "File exceeds 2 MiB limit."),
+                            zipImportPreviewState = ZipImportPreviewState.Ready(Uri.parse("file:///tmp/test.zip"), samplePreview),
                         ),
-                    ),
-                )
-                DiscardChangesDialog(onKeepEditing = {}, onDiscard = {})
-                SignOutConfirmDialog(onDismiss = {}, onConfirmSignOut = {})
-                RoutineEditorSheet(
-                    editingRoutine = null,
-                    pinnedProjects = emptyList(),
-                    runCount = 0,
-                    onOpenHistory = {},
-                    onDismiss = {},
-                    onSave = {},
-                )
+                        toolsState = MindToolsUiState(
+                            runtimeAwake = true,
+                            mcpPort = 18791,
+                        ),
+                        settingsState = MindSettingsUiState(
+                            bootstrapState = readyBootstrap,
+                            runtimeAwake = true,
+                            themePreset = AgyntThemePreset.OBSIDIAN,
+                            keepaliveEnabled = false,
+                            idleTimeoutMinutes = 10,
+                            backupUiState = BackupUiState(),
+                        ),
+                        feedbackState = MindFeedbackUiState(
+                            pendingUndoAction = PendingUndoAction.MemoryFile(
+                                relativePath = "notes/ideas.md",
+                                content = "hello",
+                            ),
+                        ),
+                    )
+                    DiscardChangesDialog(onKeepEditing = {}, onDiscard = {})
+                    SignOutConfirmDialog(onDismiss = {}, onConfirmSignOut = {})
+                    RoutineEditorSheet(
+                        editingRoutine = null,
+                        pinnedProjects = emptyList(),
+                        runCount = 0,
+                        onOpenHistory = {},
+                        onDismiss = {},
+                        onSave = {},
+                    )
+                }
             }
+            ShadowLooper.idleMainLooper()
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
     }
 }

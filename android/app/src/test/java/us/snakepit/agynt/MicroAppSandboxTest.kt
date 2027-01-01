@@ -400,89 +400,107 @@ class MicroAppSandboxTest {
 
     @Test
     fun htmlPreviewCardExposesRunAndPinActionsAndRunnerRendersActionGuardSheet() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                CompositionLocalProvider(LocalMicroAppActions provides MicroAppCardActions()) {
-                    HtmlPreviewCard(
-                        language = "html",
-                        source = "<h1>Daily Habit Tracker</h1>",
-                        isClosed = true,
+        val cardController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = cardController.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    CompositionLocalProvider(LocalMicroAppActions provides MicroAppCardActions()) {
+                        HtmlPreviewCard(
+                            language = "html",
+                            source = "<h1>Daily Habit Tracker</h1>",
+                            isClosed = true,
+                        )
+                    }
+                }
+            }
+            ShadowLooper.idleMainLooper()
+            val cardTexts = collectTexts(activity)
+            assertTrue("Expected Run action pill on HtmlPreviewCard, got $cardTexts", cardTexts.any { it == "Run" })
+            assertTrue("Expected Pin action pill on HtmlPreviewCard, got $cardTexts", cardTexts.any { it == "Pin" })
+        } finally {
+            cardController.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
+
+        val runnerController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val runnerActivity = runnerController.get()
+            runnerActivity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    MicroAppRunnerScreen(
+                        session = ActiveMicroAppSession(
+                            appId = "app_habits_01",
+                            title = "Daily Habit Tracker",
+                            language = "html",
+                            sourceHtml = "<h1>Daily Habit Tracker</h1>",
+                            isPinned = false,
+                            pendingGuard = PendingActionGuard(
+                                requestId = "guard_1",
+                                toolName = "reminders_create",
+                                headline = "Action Guard · Reminders",
+                                summary = "Daily Habit Tracker wants to create a local reminder: Evening stretch at 8:00 PM.",
+                                rawArgsJson = """{"title":"Evening stretch at 8:00 PM"}""",
+                                allowAlways = true,
+                            ),
+                        ),
+                        onClose = {},
+                        onTogglePin = {},
+                        onAddHomeShortcut = {},
+                        onBridgeMessage = { null },
+                        onResolveActionGuard = { _, _ -> },
                     )
                 }
             }
+            ShadowLooper.idleMainLooper()
+            val runnerTexts = collectTexts(runnerActivity)
+            assertTrue(runnerTexts.any { it == "Daily Habit Tracker" })
+            assertTrue(runnerTexts.any { it.contains("Offline sandbox") })
+            assertTrue(runnerTexts.any { it == "Action Guard · Reminders" })
+            assertTrue(runnerTexts.any { it == "Allow once" })
+            assertTrue(runnerTexts.any { it == "Allow for app" })
+            assertTrue(runnerTexts.any { it == "Deny" })
+        } finally {
+            runnerController.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
-        val cardTexts = collectTexts(activity)
-        assertTrue("Expected Run action pill on HtmlPreviewCard, got $cardTexts", cardTexts.any { it == "Run" })
-        assertTrue("Expected Pin action pill on HtmlPreviewCard, got $cardTexts", cardTexts.any { it == "Pin" })
 
-        val runnerActivity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        runnerActivity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                MicroAppRunnerScreen(
-                    session = ActiveMicroAppSession(
-                        appId = "app_habits_01",
-                        title = "Daily Habit Tracker",
-                        language = "html",
-                        sourceHtml = "<h1>Daily Habit Tracker</h1>",
-                        isPinned = false,
-                        pendingGuard = PendingActionGuard(
-                            requestId = "guard_1",
-                            toolName = "reminders_create",
-                            headline = "Action Guard · Reminders",
-                            summary = "Daily Habit Tracker wants to create a local reminder: Evening stretch at 8:00 PM.",
-                            rawArgsJson = """{"title":"Evening stretch at 8:00 PM"}""",
-                            allowAlways = true,
+        val shelfController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val shelfActivity = shelfController.get()
+            shelfActivity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    PinnedMicroAppsShelf(
+                        pinnedApps = listOf(
+                            MicroAppRecord(
+                                id = "app_habits_01",
+                                title = "Daily Habit Tracker",
+                                language = "html",
+                                sourceHtml = "<h1>Habits</h1>",
+                                pinned = true,
+                                createdAtMs = 1L,
+                                updatedAtMs = 1L,
+                                lastOpenedAtMs = 1L,
+                                storageBytes = 2048L,
+                            ),
                         ),
-                    ),
-                    onClose = {},
-                    onTogglePin = {},
-                    onAddHomeShortcut = {},
-                    onBridgeMessage = { null },
-                    onResolveActionGuard = { _, _ -> },
-                )
+                        permissionRules = emptyList(),
+                        onOpenApp = {},
+                        onRenameApp = { _, _ -> },
+                        onDeleteApp = {},
+                        onPinToHomeScreen = {},
+                        onRevokePermissionRule = {},
+                    )
+                }
             }
+            ShadowLooper.idleMainLooper()
+            val shelfTexts = collectTexts(shelfActivity)
+            assertTrue(shelfTexts.any { it == "Pinned Tools" })
+            assertTrue(shelfTexts.any { it == "Daily Habit Tracker" })
+        } finally {
+            shelfController.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        ShadowLooper.idleMainLooper()
-        val runnerTexts = collectTexts(runnerActivity)
-        assertTrue(runnerTexts.any { it == "Daily Habit Tracker" })
-        assertTrue(runnerTexts.any { it.contains("Offline sandbox") })
-        assertTrue(runnerTexts.any { it == "Action Guard · Reminders" })
-        assertTrue(runnerTexts.any { it == "Allow once" })
-        assertTrue(runnerTexts.any { it == "Allow for app" })
-        assertTrue(runnerTexts.any { it == "Deny" })
-
-        val shelfActivity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        shelfActivity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                PinnedMicroAppsShelf(
-                    pinnedApps = listOf(
-                        MicroAppRecord(
-                            id = "app_habits_01",
-                            title = "Daily Habit Tracker",
-                            language = "html",
-                            sourceHtml = "<h1>Habits</h1>",
-                            pinned = true,
-                            createdAtMs = 1L,
-                            updatedAtMs = 1L,
-                            lastOpenedAtMs = 1L,
-                            storageBytes = 2048L,
-                        ),
-                    ),
-                    permissionRules = emptyList(),
-                    onOpenApp = {},
-                    onRenameApp = { _, _ -> },
-                    onDeleteApp = {},
-                    onPinToHomeScreen = {},
-                    onRevokePermissionRule = {},
-                )
-            }
-        }
-        ShadowLooper.idleMainLooper()
-        val shelfTexts = collectTexts(shelfActivity)
-        assertTrue(shelfTexts.any { it == "Pinned Tools" })
-        assertTrue(shelfTexts.any { it == "Daily Habit Tracker" })
     }
 
     private fun collectTexts(activity: ComponentActivity): List<String> {

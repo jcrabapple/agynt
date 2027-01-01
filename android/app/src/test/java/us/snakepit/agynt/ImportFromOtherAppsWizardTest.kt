@@ -110,82 +110,100 @@ class ImportFromOtherAppsWizardTest {
             ),
         )
 
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                ImportFromOtherAppsWizardContent(
-                    state = ExternalImportUiState(visible = true, plan = plan),
-                    onPickFile = {},
-                    onCommitImport = {},
-                    onBackToPicker = {},
-                    onDismiss = {},
-                )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    ImportFromOtherAppsWizardContent(
+                        state = ExternalImportUiState(visible = true, plan = plan),
+                        onPickFile = {},
+                        onCommitImport = {},
+                        onBackToPicker = {},
+                        onDismiss = {},
+                    )
+                }
             }
-        }
 
-        val allText = collectAllText(activity).joinToString("\n")
-        assertTrue("Expected header title", allText.contains("Import from Other Apps"))
-        assertTrue("Expected step subtitle", allText.contains("Step 2 of 2 · Review & Import"))
-        assertTrue("Expected detection badge", allText.contains("Detected · Cherry Studio & OpenClaw Bundle"))
-        assertTrue("Expected filename", allText.contains("workspace-export-2026.zip"))
-        assertTrue("Expected Conversations row", allText.contains("Conversations"))
-        assertTrue("Expected Personas & Memory row", allText.contains("Personas & Memory"))
-        assertTrue("Expected SOUL.md merge warning", allText.contains("Will merge with existing SOUL.md"))
-        assertTrue("Expected Skills row", allText.contains("Skills"))
-        assertTrue("Expected MCP Servers row", allText.contains("MCP Servers"))
-        assertTrue("Expected Keystore secrets note", allText.contains("secrets stored in Keystore"))
-        assertTrue("Expected Skip duplicates toggle", allText.contains("Skip duplicates"))
-        assertTrue("Expected Import as copies toggle", allText.contains("Import as copies"))
-        assertTrue("Expected rollback assurance", allText.contains("Pre-import rollback snapshot will be saved automatically"))
-        assertTrue("Expected CTA label", allText.contains("Import Selected (4 categories)"))
+            val allText = collectAllText(activity).joinToString("\n")
+            assertTrue("Expected header title", allText.contains("Import from Other Apps"))
+            assertTrue("Expected step subtitle", allText.contains("Step 2 of 2 · Review & Import"))
+            assertTrue("Expected detection badge", allText.contains("Detected · Cherry Studio & OpenClaw Bundle"))
+            assertTrue("Expected filename", allText.contains("workspace-export-2026.zip"))
+            assertTrue("Expected Conversations row", allText.contains("Conversations"))
+            assertTrue("Expected Personas & Memory row", allText.contains("Personas & Memory"))
+            assertTrue("Expected SOUL.md merge warning", allText.contains("Will merge with existing SOUL.md"))
+            assertTrue("Expected Skills row", allText.contains("Skills"))
+            assertTrue("Expected MCP Servers row", allText.contains("MCP Servers"))
+            assertTrue("Expected Keystore secrets note", allText.contains("secrets stored in Keystore"))
+            assertTrue("Expected Skip duplicates toggle", allText.contains("Skip duplicates"))
+            assertTrue("Expected Import as copies toggle", allText.contains("Import as copies"))
+            assertTrue("Expected rollback assurance", allText.contains("Pre-import rollback snapshot will be saved automatically"))
+            assertTrue("Expected CTA label", allText.contains("Import Selected (4 categories)"))
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 
     @Test
     fun errorAndSummaryStepsRenderPlainLanguageFeedback() {
-        val errorActivity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        errorActivity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                ImportFromOtherAppsWizardContent(
-                    state = ExternalImportUiState(
-                        visible = true,
-                        error = "Unsupported or malformed file. Supported formats: Chatbox, Cherry Studio, ChatGPT, Claude, OpenClaw, Claude Code.",
-                    ),
-                    onPickFile = {},
-                    onCommitImport = {},
-                    onBackToPicker = {},
-                    onDismiss = {},
-                )
-            }
-        }
-        val errorText = collectAllText(errorActivity).joinToString("\n")
-        assertTrue(errorText.contains("Could not import file"))
-        assertTrue(errorText.contains("Choose Another File"))
-
-        val summaryActivity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        summaryActivity.setContent {
-            AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
-                ImportFromOtherAppsWizardContent(
-                    state = ExternalImportUiState(
-                        visible = true,
-                        result = ExternalImportResult(
-                            detectedSourceLabel = "ChatGPT Export",
-                            importedConversations = 5,
-                            importedMessages = 42,
-                            skippedItems = listOf("Skipped 1 duplicate conversation(s)."),
-                            snapshot = SnapshotMetadata("snap_1.zip", "snap_1.zip", 1700000000000L, 4096L, "import-other-apps"),
+        val errorController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val errorActivity = errorController.get()
+            errorActivity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    ImportFromOtherAppsWizardContent(
+                        state = ExternalImportUiState(
+                            visible = true,
+                            error = "Unsupported or malformed file. Supported formats: Chatbox, Cherry Studio, ChatGPT, Claude, OpenClaw, Claude Code.",
                         ),
-                    ),
-                    onPickFile = {},
-                    onCommitImport = {},
-                    onBackToPicker = {},
-                    onDismiss = {},
-                )
+                        onPickFile = {},
+                        onCommitImport = {},
+                        onBackToPicker = {},
+                        onDismiss = {},
+                    )
+                }
             }
+            val errorText = collectAllText(errorActivity).joinToString("\n")
+            assertTrue(errorText.contains("Could not import file"))
+            assertTrue(errorText.contains("Choose Another File"))
+        } finally {
+            errorController.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
-        val summaryText = collectAllText(summaryActivity).joinToString("\n")
-        assertTrue(summaryText.contains("Import complete"))
-        assertTrue(summaryText.contains("Conversations: 5 imported (42 messages)"))
-        assertTrue(summaryText.contains("Skipped & Unsupported Items"))
-        assertTrue(summaryText.contains("Pre-import rollback snapshot saved"))
+
+        val summaryController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val summaryActivity = summaryController.get()
+            summaryActivity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    ImportFromOtherAppsWizardContent(
+                        state = ExternalImportUiState(
+                            visible = true,
+                            result = ExternalImportResult(
+                                detectedSourceLabel = "ChatGPT Export",
+                                importedConversations = 5,
+                                importedMessages = 42,
+                                skippedItems = listOf("Skipped 1 duplicate conversation(s)."),
+                                snapshot = SnapshotMetadata("snap_1.zip", "snap_1.zip", 1700000000000L, 4096L, "import-other-apps"),
+                            ),
+                        ),
+                        onPickFile = {},
+                        onCommitImport = {},
+                        onBackToPicker = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+            val summaryText = collectAllText(summaryActivity).joinToString("\n")
+            assertTrue(summaryText.contains("Import complete"))
+            assertTrue(summaryText.contains("Conversations: 5 imported (42 messages)"))
+            assertTrue(summaryText.contains("Skipped & Unsupported Items"))
+            assertTrue(summaryText.contains("Pre-import rollback snapshot saved"))
+        } finally {
+            summaryController.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
     }
 }
