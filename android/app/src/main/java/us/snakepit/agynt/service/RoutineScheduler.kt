@@ -22,6 +22,12 @@ object RoutineScheduler {
         return 1_100_000 + ((rawHash and 0x7fffffff) % 800_000)
     }
 
+    fun resolveZoneId(timezoneId: String?): ZoneId {
+        val raw = timezoneId?.trim()
+        if (raw.isNullOrEmpty()) return ZoneId.systemDefault()
+        return runCatching { ZoneId.of(raw) }.getOrElse { ZoneId.systemDefault() }
+    }
+
     /**
      * Computes the next trigger epoch millis for [schedule] strictly after [nowMs] in [zoneId],
      * preserving target wall-clock time across DST spring-forward gaps and using the earlier
@@ -35,6 +41,10 @@ object RoutineScheduler {
         val spec = RoutineSchedule.parseOrNull(schedule) ?: return null
         return when (spec) {
             is RoutineScheduleSpec.EveryHours -> nowMs + spec.hours * 3_600_000L
+            is RoutineScheduleSpec.OneShot ->
+                if (spec.triggerAtEpochMs > nowMs) spec.triggerAtEpochMs else null
+            is RoutineScheduleSpec.Cron ->
+                RoutineSchedule.computeNextCronTriggerMsOrNull(spec, nowMs, zoneId)
             is RoutineScheduleSpec.Daily -> computeNextWallClockTriggerMs(
                 hour = spec.hour,
                 minute = spec.minute,
@@ -66,6 +76,22 @@ object RoutineScheduler {
     ): Long = computeNextTriggerMsOrNull(schedule, nowMs, zoneId)
         ?: throw IllegalArgumentException(RoutineSchedule.validate(schedule) ?: "Invalid routine schedule: $schedule")
 
+    fun isExhausted(routine: RoutineRecord): Boolean =
+        routine.maxRuns != null && routine.completedRuns >= routine.maxRuns
+
+    fun disableIfExhausted(
+        context: Context,
+        store: RoutineStore,
+        routine: RoutineRecord,
+    ): Boolean {
+        val spec = RoutineSchedule.parseOrNull(routine.cronOrSchedule)
+        val shouldDisable = spec is RoutineScheduleSpec.OneShot || isExhausted(routine)
+        if (!shouldDisable) return false
+        store.setRoutineEnabled(routine.routineId, false)
+        cancelRoutine(context, routine.routineId)
+        return true
+    }
+
     private fun computeNextWallClockTriggerMs(
         hour: Int,
         minute: Int,
@@ -93,7 +119,7 @@ object RoutineScheduler {
         routine: RoutineRecord,
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
-        if (!routine.enabled) {
+        if (!routine.enabled || isExhausted(routine)) {
             cancelRoutine(context, routine.routineId)
             return false
         }
@@ -108,6 +134,12 @@ object RoutineScheduler {
         }
         RoutineConstraintQueue.syncDeviceStateRoutine(context, routine)
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
+        val zoneId = resolveZoneId(routine.timezoneId)
+        val triggerAtMs = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs, zoneId)
+        if (triggerAtMs == null) {
+            cancelRoutine(context, routine.routineId)
+            return false
+        }
         val intent = Intent(context, RoutineReceiver::class.java).apply {
             action = RoutineReceiver.ACTION_FIRE_ROUTINE
             putExtra(RoutineReceiver.EXTRA_ROUTINE_ID, routine.routineId)
@@ -118,8 +150,6 @@ object RoutineScheduler {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val triggerAtMs = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs)
-            ?: return false
         return try {
             if (ReminderScheduler.canScheduleExactAlarms(context)) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
@@ -146,12 +176,14 @@ object RoutineScheduler {
     /**
      * Reschedules the next occurrence when a routine alarm fires, guarding against
      * slightly early alarm delivery (< 60s before target minute) so the same occurrence
-     * cannot re-arm immediately.
+     * cannot re-arm immediately. One-shot routines and routines that have reached
+     * [RoutineRecord.maxRuns] are not re-armed (and are disabled in [store] when provided).
      */
     fun scheduleNextAfterFire(
         context: Context,
         routine: RoutineRecord,
         nowMs: Long = System.currentTimeMillis(),
+        store: RoutineStore? = null,
     ): Boolean {
         if (!routine.enabled) {
             cancelRoutine(context, routine.routineId)
@@ -160,7 +192,18 @@ object RoutineScheduler {
         if (routine.triggerKind != RoutineRecord.TRIGGER_KIND_SCHEDULE) {
             return false
         }
-        val firstNext = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs) ?: return false
+        val spec = RoutineSchedule.parseOrNull(routine.cronOrSchedule)
+        if (spec is RoutineScheduleSpec.OneShot || isExhausted(routine)) {
+            cancelRoutine(context, routine.routineId)
+            store?.setRoutineEnabled(routine.routineId, false)
+            return false
+        }
+        val zoneId = resolveZoneId(routine.timezoneId)
+        val firstNext = computeNextTriggerMsOrNull(routine.cronOrSchedule, nowMs, zoneId)
+        if (firstNext == null) {
+            cancelRoutine(context, routine.routineId)
+            return false
+        }
         val effectiveNowMs = if (firstNext - nowMs < EARLY_FIRE_GUARD_MS) {
             firstNext + 1_000L
         } else {

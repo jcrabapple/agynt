@@ -32,6 +32,11 @@ data class RoutineRecord(
     val cooldownMinutes: Int = DEFAULT_COOLDOWN_MINUTES,
     val queuedConstraintsUntilIso: String? = null,
     val lastEventTriggeredAtMs: Long? = null,
+    val timezoneId: String? = null,
+    val maxRuns: Int? = null,
+    val completedRuns: Int = 0,
+    val deliveryTarget: String = DELIVERY_INBOX_NOTIFY,
+    val deliveryConversationId: String? = null,
 ) {
     val protectsQuota: Boolean
         get() = quotaPolicy != QUOTA_POLICY_ALWAYS_RUN
@@ -60,6 +65,11 @@ data class RoutineRecord(
 
         const val DEFAULT_EXPIRY_MINUTES = 360
         const val DEFAULT_COOLDOWN_MINUTES = 15
+
+        const val DELIVERY_INBOX_NOTIFY = "inbox_notify"
+        const val DELIVERY_INBOX_SILENT = "inbox_silent"
+        const val DELIVERY_CONVERSATION = "conversation"
+        const val DELIVERY_HISTORY_ONLY = "history_only"
     }
 }
 
@@ -168,6 +178,15 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             } else {
                 putNull("last_event_triggered_at_ms")
             }
+            put("timezone_id", record.timezoneId?.trim()?.takeIf { it.isNotEmpty() })
+            if (record.maxRuns != null) {
+                put("max_runs", record.maxRuns)
+            } else {
+                putNull("max_runs")
+            }
+            put("completed_runs", record.completedRuns.coerceAtLeast(0))
+            put("delivery_target", record.deliveryTarget)
+            put("delivery_conversation_id", record.deliveryConversationId?.trim()?.takeIf { it.isNotEmpty() })
         }
         // Update in place first so SQLite CONFLICT_REPLACE does not fire ON DELETE CASCADE on routine_runs.
         db.beginTransaction()
@@ -339,6 +358,27 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
             }
         }
         out
+    }
+
+    fun incrementCompletedRuns(routineId: String): Int = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                "UPDATE routines SET completed_runs = COALESCE(completed_runs, 0) + 1 WHERE routine_id = ?",
+                arrayOf<Any>(routineId),
+            )
+            val count = db.rawQuery(
+                "SELECT COALESCE(completed_runs, 0) FROM routines WHERE routine_id = ? LIMIT 1",
+                arrayOf(routineId),
+            ).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+            db.setTransactionSuccessful()
+            count
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun deleteRoutine(routineId: String): Boolean = synchronized(lock) {
@@ -649,6 +689,11 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         cooldownMinutes = getNullableInt("cooldown_minutes") ?: RoutineRecord.DEFAULT_COOLDOWN_MINUTES,
         queuedConstraintsUntilIso = getNullableString("queued_constraints_until_iso"),
         lastEventTriggeredAtMs = getNullableLong("last_event_triggered_at_ms"),
+        timezoneId = getNullableString("timezone_id"),
+        maxRuns = getNullableInt("max_runs"),
+        completedRuns = getNullableInt("completed_runs") ?: 0,
+        deliveryTarget = getNullableString("delivery_target") ?: RoutineRecord.DELIVERY_INBOX_NOTIFY,
+        deliveryConversationId = getNullableString("delivery_conversation_id"),
     )
 
     private fun Cursor.toRoutineRunRecord(): RoutineRunRecord = RoutineRunRecord(
@@ -704,7 +749,6 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         if (idx < 0) return null
         return if (isNull(idx)) null else getLong(idx)
     }
-
     companion object {
         const val MAX_RUN_HISTORY_PER_ROUTINE = 50
         const val MAX_ROUTINE_SKILLS = 5

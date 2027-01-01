@@ -59,6 +59,7 @@ import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
@@ -163,6 +164,7 @@ import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.RoutineSchedule
+import us.snakepit.agynt.service.RoutineScheduler
 import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -364,6 +366,7 @@ fun MindScreen(
     activeRoutineRuns: List<RoutineRunRecord>,
     runningRoutineIds: Set<String>,
     pinnedProjects: List<PinnedProjectRecord>,
+    conversations: List<ConversationRecord> = emptyList(),
     inboxItems: List<InboxItemRecord>,
     stagedActionsByInboxItem: Map<String, List<StagedActionRecord>> = emptyMap(),
     executingStagedActionIds: Set<String> = emptySet(),
@@ -463,6 +466,7 @@ fun MindScreen(
     onToggleRoutineEnabled: (String, Boolean) -> Unit,
     onDeleteRoutine: (String) -> Unit,
     onRunRoutineNow: (String) -> Unit,
+    onStopRoutine: (String) -> Unit = {},
     onOpenConversation: (String) -> Unit,
     onOpenInboxItem: (InboxItemRecord) -> Unit,
     onPlayBriefings: () -> Unit = {},
@@ -1650,6 +1654,9 @@ fun MindScreen(
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
+                                                    val routineZone = RoutineScheduler.resolveZoneId(rt.timezoneId)
+                                                    val tzSuffix = rt.timezoneId?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                                    val limitSuffix = rt.maxRuns?.let { " · ${rt.completedRuns}/$it runs" }.orEmpty()
                                                     Text(rt.title, style = MaterialTheme.typography.labelLarge, color = colors.inkPrimary)
                                                     val constraintPolicyLabel = if (rt.requireWifi || rt.requireCharging) {
                                                         if (rt.waitsForConstraints) {
@@ -1662,7 +1669,13 @@ fun MindScreen(
                                                         ""
                                                     }
                                                     Text(
-                                                        text = RoutineTriggerDispatcher.formatTriggerLabel(rt) +
+                                                        text = (if (rt.triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+                                                            RoutineSchedule.formatScheduleLabel(rt.cronOrSchedule, routineZone) +
+                                                                tzSuffix +
+                                                                limitSuffix
+                                                        } else {
+                                                            RoutineTriggerDispatcher.formatTriggerLabel(rt)
+                                                        }) +
                                                             targetLabel +
                                                             (if (rt.requireWifi) " · Wi-Fi" else "") +
                                                             (if (rt.requireCharging) " · Charging" else "") +
@@ -1727,6 +1740,7 @@ fun MindScreen(
                                                 val statusPrefix = when (rt.lastStatus) {
                                                     "error" -> "Failed"
                                                     "silent" -> "Quiet run"
+                                                    "cancelled" -> "Stopped"
                                                     "expired_constraints" -> "Expired"
                                                     "skipped_constraints" -> "Skipped"
                                                     else -> "Last run"
@@ -1742,14 +1756,33 @@ fun MindScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
-                                                OutlinedButton(
-                                                    onClick = { onRunRoutineNow(rt.routineId) },
-                                                    enabled = !isRunning,
-                                                    modifier = Modifier.heightIn(min = 48.dp),
-                                                ) {
-                                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text(if (isRunning) "Running..." else "Run now")
+                                                if (isRunning) {
+                                                    OutlinedButton(
+                                                        onClick = { onStopRoutine(rt.routineId) },
+                                                        border = BorderStroke(1.dp, colors.signalCrimson.copy(alpha = 0.6f)),
+                                                        colors = ButtonDefaults.outlinedButtonColors(
+                                                            contentColor = colors.signalCrimson,
+                                                        ),
+                                                        modifier = Modifier.heightIn(min = 48.dp),
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Rounded.Stop,
+                                                            contentDescription = null,
+                                                            tint = colors.signalCrimson,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Stop", color = colors.signalCrimson)
+                                                    }
+                                                } else {
+                                                    OutlinedButton(
+                                                        onClick = { onRunRoutineNow(rt.routineId) },
+                                                        modifier = Modifier.heightIn(min = 48.dp),
+                                                    ) {
+                                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Run now")
+                                                    }
                                                 }
                                                 TextButton(
                                                     onClick = {
@@ -3839,6 +3872,7 @@ fun MindScreen(
             editingRoutine = editingRoutine,
             runCount = editingRoutine?.let { routineRunCounts[it.routineId] ?: 0 } ?: 0,
             pinnedProjects = pinnedProjects,
+            conversations = conversations,
             availableSkills = skills,
             isSaving = isSavingRoutine,
             externalError = sheetInlineError,

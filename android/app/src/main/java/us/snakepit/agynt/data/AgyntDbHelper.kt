@@ -922,6 +922,22 @@ class AgyntDbHelper(
                     ON routines(enabled, trigger_kind)
                 """.trimIndent(),
             )
+            // PR #69: cron/one-shot timezone, repeat limits, and output delivery routing
+            if (!hasColumn(db, "routines", "timezone_id")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN timezone_id TEXT")
+            }
+            if (!hasColumn(db, "routines", "max_runs")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN max_runs INTEGER")
+            }
+            if (!hasColumn(db, "routines", "completed_runs")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN completed_runs INTEGER DEFAULT 0")
+            }
+            if (!hasColumn(db, "routines", "delivery_target")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN delivery_target TEXT")
+            }
+            if (!hasColumn(db, "routines", "delivery_conversation_id")) {
+                db.execSQL("ALTER TABLE routines ADD COLUMN delivery_conversation_id TEXT")
+            }
         }
     }
 

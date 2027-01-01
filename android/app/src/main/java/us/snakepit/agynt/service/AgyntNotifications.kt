@@ -450,6 +450,7 @@ object AgyntNotifications {
         inlineAcpPermission: InlineAcpPermissionPrompt? = null,
         conversationId: String? = null,
         showStopAction: Boolean = false,
+        stopPendingIntent: PendingIntent? = null,
     ): Notification {
         ensureChannels(context)
         val effectiveConvId = conversationId?.takeIf { it.isNotBlank() }
@@ -589,17 +590,19 @@ object AgyntNotifications {
                     requestCodeOffset = 3,
                 ),
             )
+        } else if (stopPendingIntent != null) {
+            builder.addAction(0, "Stop", stopPendingIntent)
         } else if (showStopAction) {
             val stopIntent = Intent(context, AgyntSessionService::class.java).apply {
                 action = AgyntSessionService.ACTION_STOP
             }
-            val stopPendingIntent = PendingIntent.getService(
+            val sessionStopPi = PendingIntent.getService(
                 context,
                 STOP_ACTION_REQUEST_CODE,
                 stopIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            builder.addAction(0, "Stop", stopPendingIntent)
+            builder.addAction(0, "Stop", sessionStopPi)
         }
         return builder.build()
     }
