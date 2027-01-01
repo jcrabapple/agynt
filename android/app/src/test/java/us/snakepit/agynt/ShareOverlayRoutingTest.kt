@@ -5,14 +5,19 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.service.PendingSharePayload
@@ -21,6 +26,16 @@ import us.snakepit.agynt.ui.ShareDestination
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(application = Application::class)
 class ShareOverlayRoutingTest {
+
+    @Before
+    fun setUp() {
+        RoutedShareHandoffStore.clear()
+    }
+
+    @After
+    fun tearDown() {
+        RoutedShareHandoffStore.clear()
+    }
 
     @Test
     fun manifestDeclaresShareOverlayActivityExcludedFromRecentsForSendIntents() {
@@ -86,7 +101,7 @@ class ShareOverlayRoutingTest {
     }
 
     @Test
-    fun routedShareIntentCarriesShareIdPromptAndProjectTarget() {
+    fun routedShareIntentCarriesOpaqueOneTimeTokenOnly() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val intent = MainActivity.createRoutedShareIntent(
             context = context,
@@ -97,10 +112,199 @@ class ShareOverlayRoutingTest {
         )
 
         assertEquals(MainActivity::class.java.name, intent.component?.className)
-        assertEquals("shr_12345678", intent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_SHARE_ID))
-        assertEquals("Find the root cause of this stack trace.", intent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_PROMPT))
-        assertEquals("proj_api_server", intent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_PROJECT_ID))
-        assertFalse(intent.getBooleanExtra(MainActivity.EXTRA_SHARE_ROUTE_USE_CURRENT_CHAT, true))
+        val token = intent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN)
+        assertNotNull("Routed share intent must carry an opaque one-time token", token)
+        assertTrue(token!!.isNotBlank())
+        assertEquals(setOf(MainActivity.EXTRA_SHARE_ROUTE_TOKEN), intent.extras?.keySet())
+
+        val consumed = RoutedShareHandoffStore.consume(token)
+        assertEquals(
+            PendingRoutedShare(
+                shareId = "shr_12345678",
+                prompt = "Find the root cause of this stack trace.",
+                projectId = "proj_api_server",
+                useCurrentChat = false,
+            ),
+            consumed,
+        )
+        assertNull("Token must be single-use", RoutedShareHandoffStore.consume(token))
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34])
+    fun mainActivityIgnoresSpoofedRawShareRouteExtrasInOnCreateAndOnNewIntent() {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val spoofedCreateIntent = Intent().apply {
+            setClassName(app.packageName, MainActivity::class.java.name)
+            putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_SHARE_ID", "shr_spoofed")
+            putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_PROMPT", "PING_MARKER_TEST_ON_CREATE")
+            putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_PROJECT_ID", "proj_spoofed")
+            putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_USE_CURRENT_CHAT", true)
+        }
+        val controller = Robolectric.buildActivity(MainActivity::class.java, spoofedCreateIntent).create()
+        try {
+            val createState = Bundle()
+            controller.saveInstanceState(createState)
+            assertNull(createState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+            assertNull(createState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_ID))
+            assertNull(createState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROJECT_ID))
+
+            val spoofedNewIntent = Intent().apply {
+                setClassName(app.packageName, MainActivity::class.java.name)
+                putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_SHARE_ID", "shr_spoofed_new")
+                putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_PROMPT", "PING_MARKER_TEST_ON_NEW_INTENT")
+                putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_PROJECT_ID", "proj_spoofed_new")
+                putExtra("us.snakepit.agynt.extra.SHARE_ROUTE_USE_CURRENT_CHAT", true)
+            }
+            controller.newIntent(spoofedNewIntent)
+
+            val newIntentState = Bundle()
+            controller.saveInstanceState(newIntentState)
+            assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+            assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_ID))
+            assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROJECT_ID))
+        } finally {
+            controller.destroy()
+            cleanupAgyntApp(app)
+        }
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34])
+    fun mainActivityIgnoresUnknownShareRouteTokensInOnCreateAndOnNewIntent() {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val unknownCreateIntent = Intent().apply {
+            setClassName(app.packageName, MainActivity::class.java.name)
+            putExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN, "forged-token-on-create")
+        }
+        val controller = Robolectric.buildActivity(MainActivity::class.java, unknownCreateIntent).create()
+        try {
+            assertFalse(controller.get().intent.hasExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN))
+            val createState = Bundle()
+            controller.saveInstanceState(createState)
+            assertNull(createState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+
+            val unknownNewIntent = Intent().apply {
+                setClassName(app.packageName, MainActivity::class.java.name)
+                putExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN, "forged-token-on-new-intent")
+            }
+            controller.newIntent(unknownNewIntent)
+            assertFalse(unknownNewIntent.hasExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN))
+
+            val newIntentState = Bundle()
+            controller.saveInstanceState(newIntentState)
+            assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+        } finally {
+            controller.destroy()
+            cleanupAgyntApp(app)
+        }
+    }
+
+    @Test
+    @Config(application = AgyntApp::class, sdk = [34])
+    fun mainActivityAcceptsLegitimateRoutedShareOnceAndRejectsReplay() {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val legitimateIntent = MainActivity.createRoutedShareIntent(
+            context = app,
+            shareId = "shr_legit_1",
+            prompt = "Summarize this error log.",
+            projectId = "proj_api_server",
+            useCurrentChat = true,
+        )
+        val originalToken = legitimateIntent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN)
+        assertNotNull(originalToken)
+
+        val controller1 = Robolectric.buildActivity(MainActivity::class.java, legitimateIntent).create()
+        try {
+            assertFalse(controller1.get().intent.hasExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN))
+            val state1 = Bundle()
+            controller1.saveInstanceState(state1)
+            assertEquals("shr_legit_1", state1.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_ID))
+            assertEquals("Summarize this error log.", state1.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+            assertEquals("proj_api_server", state1.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROJECT_ID))
+            assertTrue(state1.getBoolean(MainActivity.STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, false))
+
+            // Replay of the already-consumed token via onCreate must be ignored.
+            val replayCreateIntent = Intent(app, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN, originalToken)
+            }
+            val controller2 = Robolectric.buildActivity(MainActivity::class.java, replayCreateIntent).create()
+            try {
+                val replayCreateState = Bundle()
+                controller2.saveInstanceState(replayCreateState)
+                assertNull(replayCreateState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+
+                // Replay via onNewIntent must also be ignored.
+                val replayNewIntent = Intent(app, MainActivity::class.java).apply {
+                    putExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN, originalToken)
+                }
+                controller2.newIntent(replayNewIntent)
+                val replayNewState = Bundle()
+                controller2.saveInstanceState(replayNewState)
+                assertNull(replayNewState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+
+                // A fresh legitimate handoff delivered via onNewIntent must succeed once.
+                val freshNewIntent = MainActivity.createRoutedShareIntent(
+                    context = app,
+                    shareId = "shr_legit_2",
+                    prompt = "Inspect the failing test.",
+                    projectId = null,
+                    useCurrentChat = false,
+                )
+                val freshToken = freshNewIntent.getStringExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN)
+                assertNotNull(freshToken)
+                controller2.newIntent(freshNewIntent)
+                assertFalse(freshNewIntent.hasExtra(MainActivity.EXTRA_SHARE_ROUTE_TOKEN))
+
+                val freshState = Bundle()
+                controller2.saveInstanceState(freshState)
+                assertEquals("shr_legit_2", freshState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_ID))
+                assertEquals("Inspect the failing test.", freshState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
+                assertNull(freshState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROJECT_ID))
+                assertFalse(freshState.getBoolean(MainActivity.STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, true))
+
+                assertNull("Fresh token must not be replayable", RoutedShareHandoffStore.consume(freshToken))
+            } finally {
+                controller2.destroy()
+            }
+        } finally {
+            controller1.destroy()
+            cleanupAgyntApp(app)
+        }
+    }
+
+    @Test
+    fun routedShareHandoffStoreExpiresStaleEntriesAndBoundsCapacity() {
+        var nowMs = 1_000L
+        val store = RoutedShareHandoffStore(
+            clockMs = { nowMs },
+            ttlMs = 60_000L,
+            maxEntries = 2,
+        )
+
+        val payload1 = PendingRoutedShare("s1", "prompt 1", null, false)
+        val payload2 = PendingRoutedShare("s2", "prompt 2", "p2", true)
+        val payload3 = PendingRoutedShare("s3", "prompt 3", "p3", false)
+
+        val token1 = store.register(payload1)
+        nowMs += 10_000L
+        val token2 = store.register(payload2)
+        nowMs += 10_000L
+        // Exceeding maxEntries (2) must evict the oldest entry (token1).
+        val token3 = store.register(payload3)
+
+        assertNull("Oldest entry should be evicted when capacity is exceeded", store.consume(token1))
+        assertEquals(payload2, store.consume(token2))
+        assertNull("Consumed entry must not be replayable", store.consume(token2))
+
+        // Advance past TTL for token3 (registered at 21_000L, TTL 60_000L -> expires at 81_000L).
+        nowMs = 81_000L
+        assertNull("Expired entry must not be consumable", store.consume(token3))
+    }
+
+    private fun cleanupAgyntApp(app: AgyntApp) {
+        runBlocking { app.mcpInitJob.join() }
+        app.mcpServer.stop()
     }
 
     @Test
