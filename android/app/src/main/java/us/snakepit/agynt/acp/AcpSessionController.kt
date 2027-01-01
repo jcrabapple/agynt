@@ -412,8 +412,8 @@ class AcpSessionController(
             AttachmentStagingManager.encodeImageToBase64(att.localPath)
         },
         appendUserMessage: Boolean = true,
-        onDispatched: (() -> Unit)? = null,
         onUserMessageCreated: ((String) -> Unit)? = null,
+        onDispatched: (() -> Unit)? = null,
     ) {
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }

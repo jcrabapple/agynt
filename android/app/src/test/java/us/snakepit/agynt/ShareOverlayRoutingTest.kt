@@ -19,6 +19,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.ui.ShareDestination
@@ -165,6 +166,7 @@ class ShareOverlayRoutingTest {
             assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROJECT_ID))
         } finally {
             controller.destroy()
+            ShadowLooper.idleMainLooper()
             cleanupAgyntApp(app)
         }
     }
@@ -196,6 +198,7 @@ class ShareOverlayRoutingTest {
             assertNull(newIntentState.getString(MainActivity.STATE_PENDING_SHARE_ROUTE_PROMPT))
         } finally {
             controller.destroy()
+            ShadowLooper.idleMainLooper()
             cleanupAgyntApp(app)
         }
     }
@@ -266,9 +269,11 @@ class ShareOverlayRoutingTest {
                 assertNull("Fresh token must not be replayable", RoutedShareHandoffStore.consume(freshToken))
             } finally {
                 controller2.destroy()
+                ShadowLooper.idleMainLooper()
             }
         } finally {
             controller1.destroy()
+            ShadowLooper.idleMainLooper()
             cleanupAgyntApp(app)
         }
     }

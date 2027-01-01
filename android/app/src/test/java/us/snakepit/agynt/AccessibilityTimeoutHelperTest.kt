@@ -27,6 +27,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -91,6 +92,17 @@ private class FakeAccessibilityManager(
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(application = Application::class)
 class AccessibilityTimeoutHelperTest {
+
+    private val activeControllers = mutableListOf<org.robolectric.android.controller.ActivityController<ComponentActivity>>()
+
+    @After
+    fun tearDown() {
+        activeControllers.forEach { controller ->
+            runCatching { controller.pause().stop().destroy() }
+        }
+        activeControllers.clear()
+        ShadowLooper.idleMainLooper()
+    }
 
     // -------------------------------------------------------------------------
     // Pure helper unit tests
@@ -358,6 +370,7 @@ class AccessibilityTimeoutHelperTest {
         var bannerToken by mutableIntStateOf(1)
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        activeControllers.add(controller)
         val activity = controller.get()
         activity.setContent {
             CompositionLocalProvider(
@@ -480,6 +493,7 @@ class AccessibilityTimeoutHelperTest {
             bootstrapElapsedMs = 12L,
         )
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        activeControllers.add(controller)
         controller.get().setContent {
             CompositionLocalProvider(
                 LocalAccessibilityManager provides accessibilityManager,

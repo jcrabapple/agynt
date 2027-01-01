@@ -10,6 +10,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.backup.BackupSyncService
 import us.snakepit.agynt.backup.WebDavClient
@@ -701,11 +703,20 @@ class AgyntApp : Application() {
         }
         networkMonitorScope.cancel()
         appScope.cancel()
+        runBlocking {
+            withTimeoutOrNull(3_000L) {
+                if (::startupInitJob.isInitialized) startupInitJob.join()
+                if (::mcpInitJob.isInitialized) mcpInitJob.join()
+            }
+        }
         if (ntfyPushSubscriberDelegate.isInitialized()) {
             ntfyPushSubscriber.stop()
         }
         if (mcpServerDelegate.isInitialized()) {
             mcpServer.stop()
+        }
+        if (::dbHelper.isInitialized) {
+            runCatching { dbHelper.close() }
         }
         super.onTerminate()
     }
