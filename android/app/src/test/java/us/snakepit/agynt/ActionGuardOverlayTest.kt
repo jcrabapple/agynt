@@ -4,14 +4,22 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.util.TypedValue
 import android.view.Display
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.TextView
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.view.ViewCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -44,8 +52,10 @@ import us.snakepit.agynt.mcp.PhoneToolBackend
 import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.service.ActionGuardNotificationReceiver
 import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.InlineActionGuardPrompt
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AgyntViewModel
 
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -186,7 +196,8 @@ class ActionGuardOverlayTest {
 
         val cardWindow = wm.addedWindows.first { it.view !is ActionGuardHighlightView }
         assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, cardWindow.params.type)
-        assertTrue((cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0)
+        assertEquals(0, cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        assertTrue((cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
         assertEquals(0, cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
 
         val root = cardWindow.view
@@ -576,5 +587,208 @@ class ActionGuardOverlayTest {
             "SYSTEM_ALERT_WINDOW must not be requested when using TYPE_ACCESSIBILITY_OVERLAY",
             android.Manifest.permission.SYSTEM_ALERT_WINDOW in requested,
         )
+    }
+
+    @Test
+    fun overlayControlsAreFocusableHaveButtonRolesAndAnnouncePane() {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val wm = RecordingWindowManager(app.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        val controller = ActionGuardOverlayController(
+            context = app,
+            onResolve = { _, _ -> },
+            windowManager = wm,
+        )
+        val guard = PendingActionGuard(
+            requestId = "guard_a11y_1",
+            toolName = "screen_scroll",
+            headline = "Scroll screen",
+            summary = "Direction: down",
+            rawArgsJson = """{"direction":"down"}""",
+            isSensitive = false,
+            targetBounds = null,
+        )
+
+        assertTrue(controller.showOrUpdate(guard, AgyntThemePreset.OBSIDIAN))
+        Robolectric.flushForegroundThreadScheduler()
+
+        val cardWindow = wm.addedWindows.single()
+        assertEquals(0, cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        assertTrue((cardWindow.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0)
+
+        val root = cardWindow.view
+        val card = root.findViewWithTag<View>(ActionGuardOverlayController.TAG_CARD_CONTAINER)
+        val paneTitle = ViewCompat.getAccessibilityPaneTitle(card)?.toString().orEmpty()
+        assertTrue("Expected pane title to include headline, got: $paneTitle", paneTitle.contains("Scroll screen"))
+        assertEquals(
+            View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE,
+            card.accessibilityLiveRegion,
+        )
+
+        val controls = listOf(
+            root.findViewWithTag<TextView>(ActionGuardOverlayController.TAG_DETAILS_BTN),
+            root.findViewWithTag<TextView>(ActionGuardOverlayController.TAG_DENY_BTN),
+            root.findViewWithTag<TextView>(ActionGuardOverlayController.TAG_ALWAYS_BTN),
+            root.findViewWithTag<TextView>(ActionGuardOverlayController.TAG_ALLOW_ONCE_BTN),
+        )
+        controls.forEach { control ->
+            assertTrue("Control ${control.tag} must be focusable", control.isFocusable)
+            assertFalse("Control ${control.tag} must keep single-tap touch activation", control.isFocusableInTouchMode)
+            val info = control.createAccessibilityNodeInfo()
+            assertEquals(
+                "Control ${control.tag} must expose Button role",
+                Button::class.java.name,
+                info.className?.toString(),
+            )
+            val ripple = control.background as? RippleDrawable
+            assertNotNull("Control ${control.tag} should have RippleDrawable background", ripple)
+            assertTrue(
+                "Control ${control.tag} ripple content should include focused state outline",
+                ripple!!.getDrawable(0) is StateListDrawable,
+            )
+        }
+
+        val denyBtn = root.findViewWithTag<TextView>(ActionGuardOverlayController.TAG_DENY_BTN)
+        assertTrue("Initial keyboard focus should land on first visible action button", denyBtn.isFocused)
+
+        controller.dismiss()
+    }
+
+    @Test
+    fun escapeAndBackKeysDismissOverlayAndDenyPendingAction() {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        val wm = RecordingWindowManager(app.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        val resolved = mutableListOf<Pair<String, ActionGuardDecision>>()
+        val controller = ActionGuardOverlayController(
+            context = app,
+            onResolve = { id, decision -> resolved.add(id to decision) },
+            windowManager = wm,
+        )
+
+        val escapeGuard = PendingActionGuard(
+            requestId = "guard_esc_1",
+            toolName = "screen_tap",
+            headline = "Tap on screen",
+            summary = "Tap button",
+            rawArgsJson = """{"node_id":"n1"}""",
+            isSensitive = true,
+        )
+        assertTrue(controller.showOrUpdate(escapeGuard, AgyntThemePreset.OBSIDIAN))
+        val escRoot = wm.addedWindows.single().view
+        assertTrue(escRoot.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE)))
+        assertTrue(escRoot.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE)))
+        assertFalse(controller.isShowing)
+        assertTrue(wm.addedWindows.isEmpty())
+        assertEquals(listOf("guard_esc_1" to ActionGuardDecision.DENY), resolved)
+
+        val backGuard = PendingActionGuard(
+            requestId = "guard_back_1",
+            toolName = "screen_tap",
+            headline = "Tap on screen",
+            summary = "Tap button",
+            rawArgsJson = """{"node_id":"n2"}""",
+            isSensitive = false,
+        )
+        assertTrue(controller.showOrUpdate(backGuard, AgyntThemePreset.OBSIDIAN))
+        val backRoot = wm.addedWindows.single().view
+        assertTrue(backRoot.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)))
+        assertTrue(backRoot.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK)))
+        assertFalse(controller.isShowing)
+        assertTrue(wm.addedWindows.isEmpty())
+        assertEquals(
+            listOf(
+                "guard_esc_1" to ActionGuardDecision.DENY,
+                "guard_back_1" to ActionGuardDecision.DENY,
+            ),
+            resolved,
+        )
+    }
+
+    @Test
+    fun inlineNotificationFallbackRemainsActiveWhileOverlayIsShowing() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<AgyntApp>()
+        app.isInteractiveChatActive = true
+        val serviceController = Robolectric.buildService(AgyntAccessibilityService::class.java).create()
+        val service = serviceController.get()
+        val onConnected = AgyntAccessibilityService::class.java.getDeclaredMethod("onServiceConnected")
+        onConnected.isAccessible = true
+        onConnected.invoke(service)
+
+        val viewModelStore = ViewModelStore()
+        val vm = ViewModelProvider(
+            viewModelStore,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    AgyntViewModel(app, Dispatchers.IO) as T
+            },
+        )[AgyntViewModel::class.java]
+        assertNotNull(vm)
+        Robolectric.flushForegroundThreadScheduler()
+        app.isInteractiveChatActive = true
+
+        try {
+            assertFalse(app.foregroundTracker.isInForeground.value)
+            val deferred = async(Dispatchers.Default) {
+                app.actionGuardBroker.requestApproval(
+                    toolName = "screen_tap",
+                    headline = "Tap on screen",
+                    summary = "Tap Send",
+                    rawArgsJson = """{"node_id":"n14"}""",
+                    allowSavedRule = false,
+                    targetBounds = ScreenBounds(900, 1800, 1020, 1920),
+                    targetPackageName = "com.google.android.apps.messaging",
+                )
+            }
+
+            repeat(50) {
+                Robolectric.flushForegroundThreadScheduler()
+                if (AgyntAccessibilityService.isOverlayShowing.value) return@repeat
+                delay(10)
+            }
+            assertTrue(AgyntAccessibilityService.isOverlayShowing.value)
+
+            val pending = app.actionGuardBroker.pendingGuard.value
+            assertNotNull(pending)
+
+            var foundInlineGuardIntent = false
+            repeat(50) {
+                Robolectric.flushForegroundThreadScheduler()
+                while (true) {
+                    val started = shadowOf(app).nextStartedService ?: break
+                    if (started.component?.className == AgyntSessionService::class.java.name &&
+                        started.getStringExtra("guard_request_id") == pending!!.requestId
+                    ) {
+                        foundInlineGuardIntent = true
+                    }
+                }
+                if (foundInlineGuardIntent) return@repeat
+                delay(10)
+            }
+            assertTrue(
+                "Expected inline notification fallback intent while overlay is showing",
+                foundInlineGuardIntent,
+            )
+
+            // Resolving from notification dismisses overlay via idempotent broker resolution
+            val receiver = ActionGuardNotificationReceiver()
+            receiver.onReceive(
+                app,
+                ActionGuardNotificationReceiver.createIntent(
+                    context = app,
+                    requestId = pending!!.requestId,
+                    decision = ActionGuardDecision.ALLOW_ONCE,
+                ),
+            )
+            assertEquals(ActionGuardDecision.ALLOW_ONCE, deferred.await())
+            repeat(30) {
+                Robolectric.flushForegroundThreadScheduler()
+                if (!AgyntAccessibilityService.isOverlayShowing.value) return@repeat
+                delay(10)
+            }
+            assertFalse(AgyntAccessibilityService.isOverlayShowing.value)
+        } finally {
+            viewModelStore.clear()
+            serviceController.destroy()
+        }
     }
 }

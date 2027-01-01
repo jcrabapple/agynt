@@ -1373,7 +1373,7 @@ class AgyntViewModel internal constructor(
                 guardState to voiceSt
             }
                 .collect { (guardState, voiceSt) ->
-                    val (st, guard, inForeground, overlayShowing, runningCloudId) = guardState
+                    val (st, guard, inForeground, _, runningCloudId) = guardState
                     val activeId = _activeConversationId.value
                     val queueItems = syncVoiceSupervisionQueue(
                         activeId = activeId,
@@ -1385,7 +1385,7 @@ class AgyntViewModel internal constructor(
                     val foregroundBusy = guard != null || st.status == "awaiting_approval" || st.status == "streaming" || st.status == "connecting"
                     val cloudBackgroundBusy = runningCloudId != null
                     val busy = foregroundBusy || cloudBackgroundBusy
-                    val inlineFallback = if (guard != null && !inForeground && !overlayShowing) {
+                    val inlineFallback = if (guard != null && !inForeground) {
                         us.snakepit.agynt.service.InlineActionGuardPrompt(
                             requestId = guard.requestId,
                             headline = guard.headline,
