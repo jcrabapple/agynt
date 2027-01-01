@@ -66,6 +66,8 @@ import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
 
@@ -114,6 +116,7 @@ fun ChatsHubScreen(
     searchResults: List<ConversationSearchHit>,
     unreadInboxCount: Int,
     statusMessage: String?,
+    noticeSeverity: NoticeSeverity? = null,
     voiceRecoveryBanner: VoiceRecoveryBannerState? = null,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit = {},
     onDismissVoiceRecoveryBanner: () -> Unit = {},
@@ -337,29 +340,27 @@ fun ChatsHubScreen(
         }
 
         if (!statusMessage.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp)
-                    .clip(AgyntShapes.compactRow)
-                    .background(colors.signalSkyDim)
-                    .border(1.dp, colors.signalSky.copy(alpha = 0.35f), AgyntShapes.compactRow)
-                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            val resolvedSeverity = noticeSeverity ?: ScopedNoticeChannel.inferSeverity(statusMessage)
+            AccessibleStatusBanner(
+                severity = resolvedSeverity,
+                containerColor = colors.signalSkyDim,
+                borderColor = colors.signalSky.copy(alpha = 0.35f),
+                contentPadding = PaddingValues(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                modifier = Modifier.padding(bottom = 12.dp),
+                trailing = {
+                    TextButton(
+                        onClick = onClearStatusMessage,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Dismiss", color = colors.signalSky)
+                    }
+                },
             ) {
                 Text(
                     text = statusMessage,
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkPrimary,
-                    modifier = Modifier.weight(1f),
                 )
-                TextButton(
-                    onClick = onClearStatusMessage,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Dismiss", color = colors.signalSky)
-                }
             }
         }
 

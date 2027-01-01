@@ -4,7 +4,7 @@ import android.content.ClipData
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import android.widget.Toast
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -14,9 +14,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import us.snakepit.agynt.data.PinnedProjectRecord
@@ -40,8 +50,10 @@ import us.snakepit.agynt.service.SharePromptFormatter
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.AccessibleStatusBanner
 import us.snakepit.agynt.ui.ShareDestination
 import us.snakepit.agynt.ui.ShareIntakeSheetContent
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import java.io.File
 
 /**
@@ -57,6 +69,7 @@ class ShareOverlayActivity : ComponentActivity() {
     private var themePreset by mutableStateOf(AgyntThemePreset.OBSIDIAN)
     private var workspaceDir by mutableStateOf<File?>(null)
     private var isSubmitting by mutableStateOf(false)
+    private var confirmationMessage by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,6 +116,7 @@ class ShareOverlayActivity : ComponentActivity() {
                 ) {
                     val payload = pendingPayload
                     val wsDir = workspaceDir
+                    val activeConfirmation = confirmationMessage
                     if (payload != null && wsDir != null) {
                         val sheetInteraction = remember { MutableInteractionSource() }
                         Surface(
@@ -117,19 +131,50 @@ class ShareOverlayActivity : ComponentActivity() {
                                     indication = null,
                                 ) { /* Consume taps inside sheet */ },
                         ) {
-                            ShareIntakeSheetContent(
-                                payload = payload,
-                                workspaceDir = wsDir,
-                                pinnedProjects = pinnedProjects,
-                                hasActiveLocalChat = false,
-                                showDragHandle = true,
-                                enabled = !isSubmitting,
-                                onSend = { shared, instruction, destination, useCurrentChat ->
-                                    handleSend(shared, instruction, destination, useCurrentChat)
-                                },
-                                onQueueForLater = { handleQueueForLater() },
-                                onSaveToNotes = { shared -> handleSaveToNotes(app, shared) },
-                            )
+                            if (activeConfirmation != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding()
+                                        .padding(20.dp),
+                                ) {
+                                    AccessibleStatusBanner(
+                                        severity = NoticeSeverity.SUCCESS,
+                                        containerColor = colors.signalEmeraldDim,
+                                        shape = AgyntShapes.compactRow,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                                        leading = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = null,
+                                                tint = colors.signalEmerald,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        },
+                                        content = {
+                                            Text(
+                                                text = activeConfirmation,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = colors.signalEmerald,
+                                            )
+                                        },
+                                    )
+                                }
+                            } else {
+                                ShareIntakeSheetContent(
+                                    payload = payload,
+                                    workspaceDir = wsDir,
+                                    pinnedProjects = pinnedProjects,
+                                    hasActiveLocalChat = false,
+                                    showDragHandle = true,
+                                    enabled = !isSubmitting,
+                                    onSend = { shared, instruction, destination, useCurrentChat ->
+                                        handleSend(shared, instruction, destination, useCurrentChat)
+                                    },
+                                    onQueueForLater = { handleQueueForLater() },
+                                    onSaveToNotes = { shared -> handleSaveToNotes(app, shared) },
+                                )
+                            }
                         }
                     }
                 }
@@ -189,8 +234,7 @@ class ShareOverlayActivity : ComponentActivity() {
     private fun handleQueueForLater() {
         if (isSubmitting) return
         isSubmitting = true
-        Toast.makeText(this, "Queued for later", Toast.LENGTH_SHORT).show()
-        finishOverlay()
+        showAccessibleConfirmationAndFinish("Queued for later")
     }
 
     private fun handleSaveToNotes(app: AgyntApp, payload: PendingSharePayload) {
@@ -204,7 +248,20 @@ class ShareOverlayActivity : ComponentActivity() {
                 payload.shareId?.let { app.shareInboxStore.markSavedToNote(it, created.relativePath) }
                 created.relativePath
             }
-            Toast.makeText(this@ShareOverlayActivity, "Saved to $notePath", Toast.LENGTH_SHORT).show()
+            showAccessibleConfirmationAndFinish("Saved to $notePath")
+        }
+    }
+
+    private fun showAccessibleConfirmationAndFinish(message: String) {
+        confirmationMessage = message
+        val a11yManager = getSystemService(AccessibilityManager::class.java)
+        val holdMs = if (a11yManager?.isEnabled == true || a11yManager?.isTouchExplorationEnabled == true) {
+            A11Y_CONFIRMATION_HOLD_MS
+        } else {
+            VISUAL_CONFIRMATION_HOLD_MS
+        }
+        lifecycleScope.launch {
+            delay(holdMs)
             finishOverlay()
         }
     }
@@ -256,6 +313,9 @@ class ShareOverlayActivity : ComponentActivity() {
     )
 
     companion object {
+        private const val A11Y_CONFIRMATION_HOLD_MS = 1600L
+        private const val VISUAL_CONFIRMATION_HOLD_MS = 650L
+
         internal fun isReadyForOverlay(app: AgyntApp): Boolean {
             if (!app.preferences.hasCompletedPersonalization.value) return false
             if (app.runtimeManager.probeInstallState() != InstallProbeResult.READY_TO_RESUME) return false

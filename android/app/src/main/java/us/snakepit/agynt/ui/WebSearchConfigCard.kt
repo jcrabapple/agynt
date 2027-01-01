@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -223,12 +225,18 @@ internal fun WebSearchConfigCard(
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 if (testInProgress) {
+                    val testingAnnouncement = rememberDebouncedStatusAnnouncement(
+                        rawStatus = "Testing web search…",
+                    )
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Testing…")
+                    Text(
+                        text = "Testing…",
+                        modifier = Modifier.statusLiveRegion(announcement = testingAnnouncement),
+                    )
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -242,20 +250,16 @@ internal fun WebSearchConfigCard(
         }
 
         if (testResult != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.compactRow)
-                    .background(if (testResult.success) colors.signalEmeraldDim else colors.signalCrimsonDim)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            AccessibleStatusBanner(
+                severity = if (testResult.success) NoticeSeverity.SUCCESS else NoticeSeverity.ERROR,
+                containerColor = if (testResult.success) colors.signalEmeraldDim else colors.signalCrimsonDim,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = testResult.message,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (testResult.success) colors.signalEmerald else colors.signalCrimson,
-                    modifier = Modifier.weight(1f),
                 )
             }
         }

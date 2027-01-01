@@ -74,6 +74,7 @@ import us.snakepit.agynt.ssh.SshGitCommandBuilder
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
 
 enum class DiffSection(val label: String) {
     UNSTAGED("Unstaged"),
@@ -1266,24 +1267,27 @@ internal fun DiffViewerContent(
         ) {
             if (diffState.isLoading) {
                 item(key = "diff_loading", contentType = "diff_status") {
+                    val loadingAnnouncement = rememberDebouncedStatusAnnouncement(
+                        rawStatus = "Fetching git diff over SSH...",
+                    )
                     Text(
                         text = "Fetching git diff over SSH...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkSecondary,
-                        modifier = Modifier.padding(vertical = 8.dp),
+                        modifier = Modifier
+                            .padding(vertical = 8.dp)
+                            .statusLiveRegion(announcement = loadingAnnouncement),
                     )
                 }
             }
 
             if (!diffState.errorMessage.isNullOrBlank()) {
                 item(key = "diff_error", contentType = "diff_error") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.signalCrimsonDim)
-                            .padding(12.dp),
+                    AccessibleStatusBanner(
+                        severity = NoticeSeverity.ERROR,
+                        containerColor = colors.signalCrimsonDim,
+                        contentPadding = PaddingValues(12.dp),
+                        modifier = Modifier.padding(bottom = 8.dp),
                     ) {
                         Text(
                             text = diffState.errorMessage,

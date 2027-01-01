@@ -172,6 +172,8 @@ import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 
 enum class MindSection(val label: String) {
     MEMORY("Memory"),
@@ -319,6 +321,7 @@ fun MindScreen(
     personas: List<PersonaRecord> = emptyList(),
     activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     statusMessage: String?,
+    noticeSeverity: NoticeSeverity? = null,
     bootstrapLogs: List<String>,
     stderrTail: List<String>,
     doctorReport: DoctorReport?,
@@ -2205,10 +2208,19 @@ fun MindScreen(
                                             modifier = Modifier.semantics { heading() },
                                         )
                                         val age = AgyQuotaParser.formatRelativeAge(quotaSnapshot?.fetchedAtIso, System.currentTimeMillis())
+                                        val quotaSyncLabel = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage"
+                                        val debouncedQuotaSync = rememberDebouncedStatusAnnouncement(
+                                            rawStatus = if (quotaRefreshing || age != null) quotaSyncLabel else "",
+                                        )
                                         Text(
-                                            text = if (quotaRefreshing) "Checking usage..." else age?.let { "Synced $it" } ?: "Tap refresh to check usage",
+                                            text = quotaSyncLabel,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.inkMuted,
+                                            modifier = if (quotaRefreshing || age != null) {
+                                                Modifier.statusLiveRegion(announcement = debouncedQuotaSync)
+                                            } else {
+                                                Modifier
+                                            },
                                         )
                                     }
                                     TextButton(
@@ -2250,14 +2262,19 @@ fun MindScreen(
                                             val clock = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(inboxTimeFormatter)
                                             if (countdown != null) "Next wakeup in $countdown ($clock)" else "Next wakeup at $clock"
                                         }
+                                        val autoSyncStatusText = when {
+                                            !quotaAutoSyncEnabled -> "Paused — refresh manually"
+                                            wakeupText != null -> "Active · $wakeupText"
+                                            else -> "Active · Auto-syncs after turns (5m throttle)"
+                                        }
+                                        val debouncedAutoSyncStatus = rememberDebouncedStatusAnnouncement(
+                                            rawStatus = autoSyncStatusText,
+                                        )
                                         Text(
-                                            text = when {
-                                                !quotaAutoSyncEnabled -> "Paused — refresh manually"
-                                                wakeupText != null -> "Active · $wakeupText"
-                                                else -> "Active · Auto-syncs after turns (5m throttle)"
-                                            },
+                                            text = autoSyncStatusText,
                                             style = AgyntTextStyles.monoMicro,
                                             color = if (quotaAutoSyncEnabled) colors.signalEmerald else colors.inkMuted,
+                                            modifier = Modifier.statusLiveRegion(announcement = debouncedAutoSyncStatus),
                                         )
                                     }
                                     Switch(
@@ -2270,10 +2287,15 @@ fun MindScreen(
                                 }
                                 if (queuedPrompts.isNotEmpty() || deferredRoutines.isNotEmpty()) {
                                     HorizontalDivider(color = colors.hairline)
+                                    val quotaQueueSummary = "Queued for quota reset (${queuedPrompts.size + deferredRoutines.size})"
+                                    val debouncedQuotaQueueSummary = rememberDebouncedStatusAnnouncement(
+                                        rawStatus = quotaQueueSummary,
+                                    )
                                     Text(
-                                        text = "Queued for quota reset (${queuedPrompts.size + deferredRoutines.size})",
+                                        text = quotaQueueSummary,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = colors.inkSecondary,
+                                        modifier = Modifier.statusLiveRegion(announcement = debouncedQuotaQueueSummary),
                                     )
                                     queuedPrompts.forEach { qp ->
                                         val bucketName = QuotaBucketFamily.fromStorage(qp.targetBucket)?.displayName ?: qp.targetBucket
@@ -2771,13 +2793,20 @@ fun MindScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val snackbarSeverity = when {
+                    isUndoSnackbar -> NoticeSeverity.INFO
+                    data.visuals.message == statusMessage && noticeSeverity != null -> noticeSeverity
+                    else -> ScopedNoticeChannel.inferSeverity(data.visuals.message)
+                }
                 Text(
                     text = data.visuals.message,
                     style = if (isUndoSnackbar) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
                     color = if (isUndoSnackbar) colors.inkPrimary else colors.inkInverse,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .noticeLiveRegion(severity = snackbarSeverity),
                 )
                 data.visuals.actionLabel?.let { label ->
                     TextButton(
@@ -3276,39 +3305,41 @@ fun MindScreen(
                         }
                     }
                     is MemoryEditorState.Error -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.signalCrimsonDim)
-                                .border(1.dp, colors.signalCrimson.copy(alpha = 0.4f), AgyntShapes.compactRow)
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        AccessibleStatusBanner(
+                            severity = NoticeSeverity.ERROR,
+                            containerColor = colors.signalCrimsonDim,
+                            borderColor = colors.signalCrimson.copy(alpha = 0.4f),
+                            contentPadding = PaddingValues(14.dp),
+                            bottomSpacing = 10.dp,
+                            bottomContent = {
+                                OutlinedButton(
+                                    onClick = onRetryMemoryEditor,
+                                    shape = AgyntShapes.pill,
+                                    border = BorderStroke(1.dp, colors.signalCrimson.copy(alpha = 0.5f)),
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = colors.signalCrimson,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Retry", color = colors.signalCrimson)
+                                }
+                            },
                         ) {
-                            Text(
-                                text = "Unable to load file",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.signalCrimson,
-                            )
-                            Text(
-                                text = memoryEditorState.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.inkPrimary,
-                            )
-                            OutlinedButton(
-                                onClick = onRetryMemoryEditor,
-                                shape = AgyntShapes.pill,
-                                border = BorderStroke(1.dp, colors.signalCrimson.copy(alpha = 0.5f)),
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = null,
-                                    tint = colors.signalCrimson,
-                                    modifier = Modifier.size(18.dp),
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    text = "Unable to load file",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.signalCrimson,
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Retry", color = colors.signalCrimson)
+                                Text(
+                                    text = memoryEditorState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkPrimary,
+                                )
                             }
                         }
                     }
@@ -3962,25 +3993,24 @@ private fun ZipImportPreviewSheet(
                     }
                 }
                 is ZipImportPreviewState.Error -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(AgyntShapes.compactRow)
-                            .background(colors.signalCrimsonDim)
-                            .border(1.dp, colors.signalCrimson.copy(alpha = 0.4f), AgyntShapes.compactRow)
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    AccessibleStatusBanner(
+                        severity = NoticeSeverity.ERROR,
+                        containerColor = colors.signalCrimsonDim,
+                        borderColor = colors.signalCrimson.copy(alpha = 0.4f),
+                        contentPadding = PaddingValues(14.dp),
                     ) {
-                        Text(
-                            text = "Archive could not be inspected",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.signalCrimson,
-                        )
-                        Text(
-                            text = state.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.inkPrimary,
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Archive could not be inspected",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.signalCrimson,
+                            )
+                            Text(
+                                text = state.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                            )
+                        }
                     }
                     OutlinedButton(
                         onClick = onDismiss,

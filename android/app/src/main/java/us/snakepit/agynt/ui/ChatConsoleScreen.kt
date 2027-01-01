@@ -207,6 +207,8 @@ import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
+import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 import us.snakepit.agynt.voice.VoiceModeUiState
 import us.snakepit.agynt.voice.VoiceRecoveryAction
 import us.snakepit.agynt.voice.VoiceRecoveryBannerState
@@ -666,6 +668,7 @@ internal fun ChatConsoleScreenContent(
     voiceRecoveryBanner: VoiceRecoveryBannerState?,
     conversationId: String = "",
     statusMessage: String? = null,
+    noticeSeverity: NoticeSeverity? = null,
     pendingScrollToMessageSeq: Int? = null,
     pendingInitialFindQuery: String? = null,
     onConsumePendingScrollTarget: () -> Unit = {},
@@ -1135,6 +1138,10 @@ internal fun ChatConsoleScreenContent(
                             isOffline = isOffline,
                             isWaitingForNetwork = isWaitingForNetwork,
                         )
+                        val debouncedSubtitle = rememberDebouncedStatusAnnouncement(
+                            rawStatus = subtitleText,
+                            immediatePredicate = { isErrorState || isOffline || isWaitingState },
+                        )
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
@@ -1147,6 +1154,10 @@ internal fun ChatConsoleScreenContent(
                             color = if (isErrorState) colors.signalCrimson else colors.inkSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.noticeLiveRegion(
+                                severity = if (isErrorState) NoticeSeverity.ERROR else NoticeSeverity.INFO,
+                                announcement = debouncedSubtitle,
+                            ),
                         )
                     }
                     if (!parentConversationId.isNullOrBlank()) {
@@ -1591,6 +1602,22 @@ internal fun ChatConsoleScreenContent(
 
                         if (isStreaming && sessionState.pendingPermission == null && sessionState.pendingQuestion == null) {
                             item(key = "streaming_indicator") {
+                                val streamingLabel = if (isCloudMode) {
+                                    if (sessionState.status == "connecting") {
+                                        "Connecting to Cloud..."
+                                    } else {
+                                        "Working in Cloud · safe to switch tabs"
+                                    }
+                                } else {
+                                    if (sessionState.status == "connecting") {
+                                        stringResource(R.string.chat_starting_assistant)
+                                    } else {
+                                        stringResource(R.string.chat_thinking)
+                                    }
+                                }
+                                val debouncedStreamingLabel = rememberDebouncedStatusAnnouncement(
+                                    rawStatus = streamingLabel,
+                                )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1604,24 +1631,18 @@ internal fun ChatConsoleScreenContent(
                                                 .background(colors.signalViolet),
                                         )
                                         Text(
-                                            text = if (sessionState.status == "connecting") {
-                                                "Connecting to Cloud..."
-                                            } else {
-                                                "Working in Cloud · safe to switch tabs"
-                                            },
+                                            text = streamingLabel,
                                             style = AgyntTextStyles.monoMicro,
                                             color = colors.inkSecondary,
+                                            modifier = Modifier.statusLiveRegion(announcement = debouncedStreamingLabel),
                                         )
                                     } else {
                                         LoadingIndicator(modifier = Modifier.size(22.dp), color = colors.signalSky)
                                         Text(
-                                            text = if (sessionState.status == "connecting") {
-                                                stringResource(R.string.chat_starting_assistant)
-                                            } else {
-                                                stringResource(R.string.chat_thinking)
-                                            },
+                                            text = streamingLabel,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.inkMuted,
+                                            modifier = Modifier.statusLiveRegion(announcement = debouncedStreamingLabel),
                                         )
                                     }
                                 }
@@ -1736,6 +1757,8 @@ internal fun ChatConsoleScreenContent(
                                 ChatStatusBanner(
                                     message = errorMsg,
                                     isError = true,
+                                    severity = noticeSeverity?.takeIf { it == NoticeSeverity.WARNING || it == NoticeSeverity.ERROR }
+                                        ?: NoticeSeverity.ERROR,
                                     onDismiss = { pinnedErrorBanner = null },
                                 )
                             }
@@ -1791,6 +1814,7 @@ internal fun ChatConsoleScreenContent(
                                 ChatStatusBanner(
                                     message = infoMsg,
                                     isError = false,
+                                    severity = noticeSeverity ?: ScopedNoticeChannel.inferSeverity(infoMsg),
                                     onDismiss = { transientInfoBanner = null },
                                 )
                             }
@@ -1840,27 +1864,26 @@ internal fun ChatConsoleScreenContent(
                         )
                     }
                     if (editingOfflineQueuedPromptId != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.signalAmber.copy(alpha = 0.12f))
-                                .border(1.dp, colors.signalAmber.copy(alpha = 0.3f), AgyntShapes.compactRow)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        AccessibleStatusBanner(
+                            severity = NoticeSeverity.INFO,
+                            containerColor = colors.signalAmber.copy(alpha = 0.12f),
+                            borderColor = colors.signalAmber.copy(alpha = 0.3f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            trailing = {
+                                TextButton(
+                                    onClick = onCancelEditOfflineQueuedPrompt,
+                                    modifier = Modifier.heightIn(min = 36.dp),
+                                ) {
+                                    Text("Cancel", color = colors.inkSecondary)
+                                }
+                            },
                         ) {
                             Text(
                                 text = "Editing queued prompt",
                                 style = AgyntTextStyles.monoMicro,
                                 color = colors.signalAmber,
                             )
-                            TextButton(
-                                onClick = onCancelEditOfflineQueuedPrompt,
-                                modifier = Modifier.heightIn(min = 36.dp),
-                            ) {
-                                Text("Cancel", color = colors.inkSecondary)
-                            }
                         }
                     }
                     composer(
@@ -4064,41 +4087,40 @@ private fun ComposerNoticeBanner(
     val isInfo = message.startsWith("Saved note")
     val accent = if (isInfo) colors.signalEmerald else colors.signalCrimson
     val bg = if (isInfo) colors.signalEmeraldDim else colors.signalCrimsonDim
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.compactRow)
-            .background(bg)
-            .border(1.dp, accent.copy(alpha = 0.45f), AgyntShapes.compactRow)
-            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    AccessibleStatusBanner(
+        severity = if (isInfo) NoticeSeverity.SUCCESS else NoticeSeverity.ERROR,
+        containerColor = bg,
+        borderColor = accent.copy(alpha = 0.45f),
+        contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        leading = {
+            Icon(
+                imageVector = if (isInfo) Icons.Rounded.EditNote else Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(18.dp),
+            )
+        },
+        trailing = {
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss notice",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        },
     ) {
-        Icon(
-            imageVector = if (isInfo) Icons.Rounded.EditNote else Icons.Rounded.ErrorOutline,
-            contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(18.dp),
-        )
         Text(
             text = message,
             style = MaterialTheme.typography.labelSmall,
             color = colors.inkPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
         )
-        IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "Dismiss notice",
-                tint = colors.inkSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-        }
     }
 }
 
@@ -4340,32 +4362,18 @@ private fun ChatNoticeBanner(
     val showReconnect = isError && isProjectMode && notice.recoveryAction == "reconnect"
     val showResend = isError && resendPrompt != null
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.compactRow)
-            .background(if (isError) colors.signalCrimsonDim else colors.stratumRaised)
-            .then(
-                if (isError) {
-                    Modifier.border(1.dp, colors.signalCrimson.copy(alpha = 0.35f), AgyntShapes.compactRow)
-                } else {
-                    Modifier
-                },
-            )
-            .padding(
-                start = 14.dp,
-                end = 14.dp,
-                top = 10.dp,
-                bottom = if (showReconnect || showResend) 4.dp else 10.dp,
-            ),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (isError) {
+    AccessibleStatusBanner(
+        severity = if (isError) NoticeSeverity.ERROR else NoticeSeverity.INFO,
+        containerColor = if (isError) colors.signalCrimsonDim else colors.stratumRaised,
+        borderColor = if (isError) colors.signalCrimson.copy(alpha = 0.35f) else null,
+        contentPadding = PaddingValues(
+            start = 14.dp,
+            end = 14.dp,
+            top = 10.dp,
+            bottom = if (showReconnect || showResend) 4.dp else 10.dp,
+        ),
+        leading = if (isError) {
+            {
                 Icon(
                     imageVector = if (notice.recoveryAction == "reconnect") Icons.Rounded.WifiOff else Icons.Rounded.ErrorOutline,
                     contentDescription = null,
@@ -4373,49 +4381,55 @@ private fun ChatNoticeBanner(
                     modifier = Modifier.size(18.dp),
                 )
             }
-            Text(
-                text = ChatFindEngine.buildHighlightedText(
-                    text = notice.message,
-                    terms = highlightTerms,
-                    highlightInk = colors.signalSky,
-                    highlightBg = colors.signalSkyDim,
-                ),
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isError) colors.signalCrimson else colors.inkSecondary,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        if (showReconnect || showResend) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (showReconnect) {
-                    TextButton(
-                        onClick = onReconnect,
-                        enabled = actionsEnabled,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            stringResource(R.string.action_reconnect),
-                            color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
-                        )
+        } else {
+            null
+        },
+        bottomContent = if (showReconnect || showResend) {
+            {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (showReconnect) {
+                        TextButton(
+                            onClick = onReconnect,
+                            enabled = actionsEnabled,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.action_reconnect),
+                                color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
+                            )
+                        }
                     }
-                }
-                if (showResend) {
-                    TextButton(
-                        onClick = { onResend(resendPrompt) },
-                        enabled = actionsEnabled,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            stringResource(R.string.action_resend),
-                            color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
-                        )
+                    if (showResend) {
+                        TextButton(
+                            onClick = { onResend(resendPrompt) },
+                            enabled = actionsEnabled,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.action_resend),
+                                color = if (actionsEnabled) colors.signalCrimson else colors.inkMuted,
+                            )
+                        }
                     }
                 }
             }
-        }
+        } else {
+            null
+        },
+    ) {
+        Text(
+            text = ChatFindEngine.buildHighlightedText(
+                text = notice.message,
+                terms = highlightTerms,
+                highlightInk = colors.signalSky,
+                highlightBg = colors.signalSkyDim,
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isError) colors.signalCrimson else colors.inkSecondary,
+        )
     }
 }
 
@@ -4453,7 +4467,9 @@ private fun ChatRecoveryCard(
                 text = state.title,
                 style = MaterialTheme.typography.titleSmall,
                 color = colors.inkPrimary,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .alertLiveRegion(announcement = "${state.title}. ${state.summary}"),
             )
             IconButton(
                 onClick = onDismiss,
@@ -4562,6 +4578,7 @@ private fun ChatRecoveryCard(
 private fun ChatStatusBanner(
     message: String,
     isError: Boolean = false,
+    severity: NoticeSeverity = if (isError) NoticeSeverity.ERROR else NoticeSeverity.INFO,
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
@@ -4569,30 +4586,38 @@ private fun ChatStatusBanner(
     val borderColor = if (isError) colors.signalCrimson.copy(alpha = 0.5f) else colors.signalSky.copy(alpha = 0.35f)
     val accentColor = if (isError) colors.signalCrimson else colors.signalSky
     val errorPrefix = stringResource(R.string.error_banner_prefix)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(AgyntShapes.compactRow)
-            .background(containerColor)
-            .border(1.dp, borderColor, AgyntShapes.compactRow)
-            .semantics {
-                if (isError) {
-                    liveRegion = LiveRegionMode.Polite
-                }
+    AccessibleStatusBanner(
+        severity = severity,
+        containerColor = containerColor,
+        borderColor = borderColor,
+        contentPadding = PaddingValues(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        leading = if (isError) {
+            {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp),
+                )
             }
-            .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        } else {
+            null
+        },
+        trailing = {
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_dismiss),
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        },
     ) {
-        if (isError) {
-            Icon(
-                imageVector = Icons.Rounded.ErrorOutline,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
+        Column {
             if (isError) {
                 Text(
                     text = errorPrefix,
@@ -4604,17 +4629,6 @@ private fun ChatStatusBanner(
                 text = message,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkPrimary,
-            )
-        }
-        IconButton(
-            onClick = onDismiss,
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.action_dismiss),
-                tint = accentColor,
-                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -4638,19 +4652,25 @@ private fun ActionGuardGateCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = stringResource(
-                if (guard.isSensitive) R.string.permission_sensitive_header else R.string.permission_phone_action_header,
-            ),
-            style = MaterialTheme.typography.labelLarge,
-            color = accent,
+        val guardHeader = stringResource(
+            if (guard.isSensitive) R.string.permission_sensitive_header else R.string.permission_phone_action_header,
         )
-        Text(
-            text = guard.headline,
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.inkPrimary,
-            modifier = Modifier.semantics { heading() },
-        )
+        AccessibleGateAnnouncement(
+            announcement = "$guardHeader. ${guard.headline}",
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = guardHeader,
+                style = MaterialTheme.typography.labelLarge,
+                color = accent,
+            )
+            Text(
+                text = guard.headline,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4725,17 +4745,23 @@ private fun ChatPermissionGateCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = stringResource(R.string.permission_acp_header),
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.signalAmber,
-        )
-        Text(
-            text = permission.title,
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.inkPrimary,
-            modifier = Modifier.semantics { heading() },
-        )
+        val permissionHeader = stringResource(R.string.permission_acp_header)
+        AccessibleGateAnnouncement(
+            announcement = "$permissionHeader. ${permission.title}",
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = permissionHeader,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.signalAmber,
+            )
+            Text(
+                text = permission.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4808,12 +4834,16 @@ private fun ChatQuestionGateCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = question.message,
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.inkPrimary,
-            modifier = Modifier.semantics { heading() },
-        )
+        AccessibleGateAnnouncement(
+            announcement = question.message,
+        ) {
+            Text(
+                text = question.message,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -5136,36 +5166,41 @@ private fun PreFlightQuotaGuardCard(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
+        AccessibleGateAnnouncement(
+            announcement = "${guard.activeFamily.displayName} 5h quota low. ${guard.activePercentLabel}, ${guard.resetCountdownLabel}",
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.WarningAmber,
-                    contentDescription = null,
-                    tint = colors.signalCrimson,
-                    modifier = Modifier.size(18.dp),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = colors.signalCrimson,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "${guard.activeFamily.displayName} 5h quota low",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "${guard.activeFamily.displayName} 5h quota low",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = "${guard.activePercentLabel} · ${guard.resetCountdownLabel}",
+                    style = AgyntTextStyles.monoMicro,
+                    color = colors.signalCrimson,
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "${guard.activePercentLabel} · ${guard.resetCountdownLabel}",
-                style = AgyntTextStyles.monoMicro,
-                color = colors.signalCrimson,
-            )
         }
 
         LinearProgressIndicator(
@@ -5737,6 +5772,10 @@ private fun OfflineOutboxDockTray(
         queuedCount = queuedPrompts.size,
         isProjectMode = isProjectMode,
     )
+    val debouncedStripLabel = rememberDebouncedStatusAnnouncement(
+        rawStatus = stripLabel,
+        immediatePredicate = { it.startsWith("Offline") || it.startsWith("Back online") },
+    )
 
     Column(
         modifier = Modifier
@@ -5772,7 +5811,9 @@ private fun OfflineOutboxDockTray(
                 color = colors.signalAmber,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .statusLiveRegion(announcement = debouncedStripLabel),
             )
             if (queuedPrompts.isNotEmpty()) {
                 Icon(
