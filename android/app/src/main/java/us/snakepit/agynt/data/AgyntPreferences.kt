@@ -56,6 +56,7 @@ interface RuntimePreferences {
     val autoDistillProjectSessions: StateFlow<Boolean>
     val cachedQuotaJson: StateFlow<String?>
     val cachedQuotaFetchedAt: StateFlow<String?>
+    val cachedModelOptionsJson: StateFlow<String?>
     val hasPromptedNotifications: Boolean
     fun setKeepaliveEnabled(enabled: Boolean)
     fun setIdleTimeoutMinutes(minutes: Int)
@@ -63,6 +64,7 @@ interface RuntimePreferences {
     fun setCloudShareMemoryByDefault(enabled: Boolean)
     fun setAutoDistillProjectSessions(enabled: Boolean)
     fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String)
+    fun saveCachedModelOptions(rawJson: String)
     fun markNotificationsPrompted()
 }
 
@@ -157,6 +159,9 @@ class AgyntPreferences internal constructor(
 
     private val _cachedQuotaFetchedAt = MutableStateFlow(prefs.getString(KEY_QUOTA_FETCHED_AT, null))
     override val cachedQuotaFetchedAt: StateFlow<String?> = _cachedQuotaFetchedAt.asStateFlow()
+
+    private val _cachedModelOptionsJson = MutableStateFlow(prefs.getString(KEY_CACHED_MODEL_OPTIONS_JSON, null))
+    override val cachedModelOptionsJson: StateFlow<String?> = _cachedModelOptionsJson.asStateFlow()
 
     private val _quotaAutoSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_QUOTA_AUTO_SYNC, true))
     val quotaAutoSyncEnabled: StateFlow<Boolean> = _quotaAutoSyncEnabled.asStateFlow()
@@ -324,6 +329,13 @@ class AgyntPreferences internal constructor(
             .apply()
         _cachedQuotaJson.value = rawJson
         _cachedQuotaFetchedAt.value = fetchedAtIso
+    }
+
+    override fun saveCachedModelOptions(rawJson: String) {
+        prefs.edit()
+            .putString(KEY_CACHED_MODEL_OPTIONS_JSON, rawJson)
+            .apply()
+        _cachedModelOptionsJson.value = rawJson
     }
 
     fun setQuotaAutoSyncEnabled(enabled: Boolean) {
@@ -541,6 +553,7 @@ class AgyntPreferences internal constructor(
         private const val KEY_UP_DISMISSED = "up_auto_config_dismissed"
         private const val KEY_QUOTA_JSON = "cached_quota_json"
         private const val KEY_QUOTA_FETCHED_AT = "cached_quota_fetched_at"
+        private const val KEY_CACHED_MODEL_OPTIONS_JSON = "cached_model_options_json"
         private const val KEY_QUOTA_AUTO_SYNC = "quota_auto_sync_enabled"
         private const val KEY_QUOTA_NEXT_WAKEUP_MS = "quota_next_reset_wakeup_ms"
         private const val KEY_VOICE_SPEED = "voice_speed"

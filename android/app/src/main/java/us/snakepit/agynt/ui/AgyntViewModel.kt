@@ -36,6 +36,7 @@ import us.snakepit.agynt.acp.ChatRecoveryAction
 import us.snakepit.agynt.acp.ChatRecoveryState
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
 import us.snakepit.agynt.acp.ComposerAttachment
+import us.snakepit.agynt.acp.ConfigOption
 import us.snakepit.agynt.acp.ExecutionTarget
 import us.snakepit.agynt.acp.LocalProotAcpTransport
 import us.snakepit.agynt.acp.PermissionDecision
@@ -61,9 +62,13 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.PermissionRuleRecord
+import us.snakepit.agynt.data.PersonaModelCatalogState
+import us.snakepit.agynt.data.PersonaModelWarning
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.data.PromptSnippetKind
+import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
@@ -86,6 +91,7 @@ import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PendingMemoryFact
 import us.snakepit.agynt.memory.PersonalizationRules
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
+import us.snakepit.agynt.memory.PromptVariableContext
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.SecretRedactor
@@ -186,6 +192,7 @@ class AgyntViewModel internal constructor(
     private val conversationStore = app.conversationStore
     private val permissionRuleStore = app.permissionRuleStore
     private val personaStore = app.personaStore
+    private val promptSnippetStore = app.promptSnippetStore
     private val remoteHostStore = app.remoteHostStore
     private val routineStore = app.routineStore
     private val queuedPromptStore = app.queuedPromptStore
@@ -748,6 +755,60 @@ class AgyntViewModel internal constructor(
     val personas: StateFlow<List<PersonaRecord>> = mindMemoryCoordinator.personas
     val activePersonaSlug: StateFlow<String> = mindMemoryCoordinator.activePersonaSlug
 
+    private val _promptSnippets = MutableStateFlow<List<PromptSnippetRecord>>(emptyList())
+    val promptSnippets: StateFlow<List<PromptSnippetRecord>> = _promptSnippets.asStateFlow()
+
+    private val _personaModelWarning = MutableStateFlow<PersonaModelWarning?>(null)
+    val personaModelWarning: StateFlow<PersonaModelWarning?> = _personaModelWarning.asStateFlow()
+
+    private val _modelCatalog = MutableStateFlow(PersonaModelCatalogState())
+    val modelCatalog: StateFlow<PersonaModelCatalogState> = _modelCatalog.asStateFlow()
+
+    private fun refreshCachedModelCatalogFromPrefs() {
+        val cached = PersonaModelCatalogState.decodeChoices(preferences.cachedModelOptionsJson.value)
+        _modelCatalog.update { it.copy(cachedChoices = cached) }
+    }
+
+    private fun updateModelCatalogFromConfigOptions(configOptions: List<ConfigOption>) {
+        val liveChoices = PersonaModelCatalogState.extractModelChoices(configOptions)
+        if (liveChoices.isNotEmpty()) {
+            val encoded = PersonaModelCatalogState.encodeChoices(liveChoices)
+            if (encoded != preferences.cachedModelOptionsJson.value) {
+                preferences.saveCachedModelOptions(encoded)
+            }
+            _modelCatalog.value = PersonaModelCatalogState(
+                liveChoices = liveChoices,
+                cachedChoices = liveChoices,
+            )
+        }
+    }
+
+    private fun buildPromptVariableContext(
+        persona: PersonaRecord,
+        overrideModelId: String? = null,
+    ): PromptVariableContext {
+        val catalog = _modelCatalog.value
+        val activeModelOpt = _sessionState.value.configOptions.firstOrNull {
+            it.id.equals("model", ignoreCase = true) || it.category.equals("model", ignoreCase = true)
+        }
+        val resolvedModelId = overrideModelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: persona.defaultModelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeModelOpt?.currentValue?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedModelName = resolvedModelId?.let { id ->
+            activeModelOpt?.options?.firstOrNull { it.value == id }?.name
+                ?: catalog.resolveDisplayName(id)
+        }
+        return PromptVariableContext.forPersona(
+            persona = persona,
+            activeModelId = resolvedModelId,
+            activeModelName = resolvedModelName,
+        )
+    }
+
+    fun dismissPersonaModelWarning() {
+        _personaModelWarning.value = null
+    }
+
     val backupUiState: StateFlow<BackupUiState> = backupCoordinator.backupUiState
     val backupSoulRestoreCount: StateFlow<Int> = backupCoordinator.backupSoulRestoreCount
 
@@ -793,6 +854,9 @@ class AgyntViewModel internal constructor(
         workspacePath: String? = _activeWorkspacePath.value,
         attachMode: RemoteAttachMode = _activeAttachMode.value,
     ) {
+        if (conversationId != _activeConversationId.value) {
+            _personaModelWarning.value = null
+        }
         _activeConversationId.value = conversationId
         _activeConversationMode.value = mode
         _activeHostId.value = hostId
@@ -1686,6 +1750,9 @@ class AgyntViewModel internal constructor(
         localStateObserverJob?.cancel()
         localStateObserverJob = viewModelScope.launch {
             ctrl.state.collect { st ->
+                if (st.configOptions.isNotEmpty()) {
+                    updateModelCatalogFromConfigOptions(st.configOptions)
+                }
                 if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
                     _sessionState.value = st
                 }
@@ -1726,8 +1793,36 @@ class AgyntViewModel internal constructor(
         val persona = personas.value.firstOrNull { it.slug == agentSlug }
             ?: withContext(ioDispatcher) { personaStore.getPersonaBySlug(agentSlug) }
             ?: return
-        persona.defaultModelId?.takeIf { it.isNotBlank() }?.let { modelId ->
-            runCatching { ctrl.setConfigOption("model", modelId) }
+        val requestedModelId = persona.defaultModelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (requestedModelId != null) {
+            val result = runCatching { ctrl.setConfigOption("model", requestedModelId) }
+            val updatedOptions = result.getOrNull()
+            if (updatedOptions != null) {
+                updateModelCatalogFromConfigOptions(updatedOptions)
+            }
+            val modelOpt = updatedOptions?.firstOrNull {
+                it.id.equals("model", ignoreCase = true) || it.category.equals("model", ignoreCase = true)
+            } ?: ctrl.state.value.configOptions.firstOrNull {
+                it.id.equals("model", ignoreCase = true) || it.category.equals("model", ignoreCase = true)
+            }
+            val isRejectedByCatalog = modelOpt != null &&
+                modelOpt.options.isNotEmpty() &&
+                modelOpt.options.none { it.value == requestedModelId } &&
+                modelOpt.currentValue != requestedModelId
+
+            if (result.isFailure || isRejectedByCatalog) {
+                val reason = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "Model is not offered by the active runtime."
+                _personaModelWarning.value = PersonaModelWarning(
+                    personaName = persona.displayName,
+                    modelId = requestedModelId,
+                    detail = reason,
+                )
+            } else {
+                _personaModelWarning.value = null
+            }
+        } else {
+            _personaModelWarning.value = null
         }
         persona.defaultThoughtLevel?.takeIf { it.isNotBlank() }?.let { effort ->
             runCatching { ctrl.setConfigOption("thought_level", effort) }
@@ -3663,10 +3758,27 @@ class AgyntViewModel internal constructor(
         }
 
         val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(trimmed, selectedSkills)
-        val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills)
         viewModelScope.launch {
             val record = withContext(ioDispatcher) { conversationStore.getConversation(activeId) }
             val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record?.agentId ?: activePersonaSlug.value)
+            val activeInstructionCards = _promptSnippets.value.filter { snippet ->
+                snippet.kind == PromptSnippetKind.INSTRUCTION_CARD &&
+                    snippet.enabled &&
+                    (snippet.personaSlug == null || snippet.personaSlug == resolvedSlug)
+            }
+            val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills, activeInstructionCards)
+            withContext(ioDispatcher) {
+                val persona = personas.value.firstOrNull { it.slug == resolvedSlug }
+                    ?: personaStore.getPersonaBySlug(resolvedSlug)
+                if (persona != null) {
+                    runCatching {
+                        workspaceManager.syncPersonaAgentProfile(
+                            persona = persona,
+                            variableContext = buildPromptVariableContext(persona),
+                        )
+                    }
+                }
+            }
             val ctrl = ensureLocalControllerForPersona(resolvedSlug)
             val existingSessionId = record?.acpSessionId
             val existingItems = _sessionState.value.items
@@ -4554,7 +4666,11 @@ class AgyntViewModel internal constructor(
                     } else AgyCliContract.GUEST_WORKSPACE
                     ctrl.attachOrResume(record?.acpSessionId, cwd)
                 }
-                ctrl.setConfigOption(configId, value)
+                val updated = ctrl.setConfigOption(configId, value)
+                updateModelCatalogFromConfigOptions(updated)
+                if (configId.equals("model", ignoreCase = true)) {
+                    _personaModelWarning.value = null
+                }
             } catch (t: Throwable) {
                 noticeChannel.emit(NoticeScope.CHAT, ChatErrorMapper.mapConfigError(t), NoticeSeverity.ERROR)
             }
@@ -4763,6 +4879,66 @@ class AgyntViewModel internal constructor(
     fun duplicatePersona(personaId: String) = mindMemoryCoordinator.duplicatePersona(personaId)
     fun deletePersona(personaId: String) = mindMemoryCoordinator.deletePersona(personaId)
     fun refreshPersonas() = mindMemoryCoordinator.refreshPersonas()
+
+    fun savePromptSnippet(
+        existingSnippetId: String?,
+        kind: PromptSnippetKind,
+        title: String,
+        triggerSlug: String,
+        content: String,
+        personaSlug: String?,
+        enabled: Boolean = true,
+    ) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                val existing = existingSnippetId?.let { promptSnippetStore.getSnippetById(it) }
+                val record = PromptSnippetRecord(
+                    snippetId = existing?.snippetId ?: "",
+                    kind = kind,
+                    title = title,
+                    triggerSlug = triggerSlug,
+                    content = content,
+                    personaSlug = personaSlug,
+                    enabled = enabled,
+                    createdAt = existing?.createdAt.orEmpty(),
+                )
+                promptSnippetStore.upsertSnippet(record)
+                refreshPromptSnippetsSync()
+                val label = if (kind == PromptSnippetKind.QUICK_PHRASE) "quick phrase" else "instruction card"
+                val verb = if (existing == null) "Saved" else "Updated"
+                noticeChannel.emit(NoticeScope.MIND, "$verb $label \"${record.title.trim()}\".", NoticeSeverity.SUCCESS)
+            }.onFailure { t ->
+                noticeChannel.emit(NoticeScope.MIND, t.message ?: "Failed to save snippet.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun togglePromptSnippetEnabled(snippetId: String, enabled: Boolean) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                promptSnippetStore.setSnippetEnabled(snippetId, enabled)
+                refreshPromptSnippetsSync()
+            }.onFailure { t ->
+                noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Could not update instruction card.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun deletePromptSnippet(snippetId: String) {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                promptSnippetStore.deleteSnippet(snippetId)
+                refreshPromptSnippetsSync()
+                noticeChannel.emit(NoticeScope.MIND, "Deleted snippet.", NoticeSeverity.SUCCESS)
+            }.onFailure { t ->
+                noticeChannel.emit(NoticeScope.MIND, t.message ?: "Could not delete snippet.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    private fun refreshPromptSnippetsSync() {
+        _promptSnippets.value = runCatching { promptSnippetStore.listSnippets() }.getOrDefault(emptyList())
+    }
     fun revokePermissionRule(ruleId: String) = mcpDiagnosticsCoordinator.revokePermissionRule(ruleId)
     fun refreshMemoryFiles() = mindMemoryCoordinator.refreshMemoryFiles()
     fun distillActiveSessionToDailyLog(silent: Boolean = false) = mindMemoryCoordinator.distillActiveSessionToDailyLog(silent)
@@ -5415,6 +5591,8 @@ class AgyntViewModel internal constructor(
         rerunActiveChatSearch()
         app.mcpInitJob.join()
         mindMemoryCoordinator.refreshPersonasSync()
+        refreshPromptSnippetsSync()
+        refreshCachedModelCatalogFromPrefs()
         try {
             if (!checkedReturningUserPersonalization) {
                 checkedReturningUserPersonalization = true

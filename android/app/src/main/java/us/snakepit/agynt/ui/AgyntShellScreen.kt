@@ -561,6 +561,9 @@ private fun ChatConsoleRoute(
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
+    val modelCatalog by vm.modelCatalog.collectAsState()
+    val personaModelWarning by vm.personaModelWarning.collectAsState()
+    val promptSnippets by vm.promptSnippets.collectAsState()
     val pendingScrollToMessageSeq by vm.pendingScrollToMessageSeq.collectAsState()
     val pendingInitialFindQuery by vm.pendingInitialFindQuery.collectAsState()
     val activeParentConversationId by vm.activeParentConversationId.collectAsState()
@@ -641,6 +644,13 @@ private fun ChatConsoleRoute(
         personas = personas,
         activePersonaSlug = activePersonaSlug,
         enabledToolGroups = enabledToolGroups,
+        modelCatalog = modelCatalog,
+        personaModelWarning = personaModelWarning,
+        onDismissPersonaModelWarning = vm::dismissPersonaModelWarning,
+        promptSnippets = promptSnippets,
+        onSavePromptSnippet = vm::savePromptSnippet,
+        onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
+        onDeletePromptSnippet = vm::deletePromptSnippet,
         pendingActionGuard = pendingActionGuard,
         remoteDiffState = remoteDiffState,
         remoteDiffActionBusyPath = remoteDiffActionBusyPath,
@@ -780,6 +790,8 @@ private fun ChatComposerRoute(
     val composerNotice by vm.composerNotice.collectAsState()
     val skills by vm.skills.collectAsState()
     val stackedSkills by vm.stackedSkills.collectAsState()
+    val promptSnippets by vm.promptSnippets.collectAsState()
+    val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val initialIsDictating = remember(vm) { vm.voiceState.value.isDictating }
     val voiceDictatingFlow = remember(vm) { vm.voiceState.map { it.isDictating }.distinctUntilChanged() }
     val isDictating by voiceDictatingFlow.collectAsState(initial = initialIsDictating)
@@ -794,6 +806,8 @@ private fun ChatComposerRoute(
         skills = skills,
         stackedSkills = stackedSkills,
         availableCommands = availableCommands,
+        promptSnippets = promptSnippets,
+        activePersonaSlug = activePersonaSlug,
         isProjectMode = isProjectMode,
         isCloudMode = isCloudMode,
         isStreaming = isStreaming,
@@ -816,6 +830,7 @@ private fun ChatComposerRoute(
         onOpenRemoteFilePicker = onOpenRemoteFilePicker,
         onAddStackedSkill = vm::addStackedSkill,
         onRemoveStackedSkill = vm::removeStackedSkill,
+        onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
         onOpenMind = onOpenMind,
     )
 }
@@ -979,6 +994,8 @@ private fun MindRoute(
     val skillImporting by vm.skillImporting.collectAsState()
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
+    val modelCatalog by vm.modelCatalog.collectAsState()
+    val promptSnippets by vm.promptSnippets.collectAsState()
     val mindNotice by vm.mindNotice.collectAsState()
     val statusMessage = mindNotice?.message
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
@@ -1048,6 +1065,8 @@ private fun MindRoute(
         skillImporting = skillImporting,
         personas = personas,
         activePersonaSlug = activePersonaSlug,
+        modelCatalog = modelCatalog,
+        promptSnippets = promptSnippets,
         statusMessage = statusMessage,
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
@@ -1125,6 +1144,9 @@ private fun MindRoute(
         onSavePersona = vm::savePersona,
         onDuplicatePersona = vm::duplicatePersona,
         onDeletePersona = vm::deletePersona,
+        onSavePromptSnippet = vm::savePromptSnippet,
+        onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
+        onDeletePromptSnippet = vm::deletePromptSnippet,
         onStartChatWithPersona = { slug ->
             vm.selectTab(AgyntTab.CHAT)
             vm.startNewConversation(personaSlug = slug)

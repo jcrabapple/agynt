@@ -204,6 +204,7 @@ class AgyntDbHelper(
         upgradeToV6(db)
         upgradeToV7(db)
         upgradeToV8(db)
+        upgradeToV9(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -610,6 +611,30 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV9(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS prompt_snippets (
+                snippet_id           TEXT PRIMARY KEY,
+                kind                 TEXT NOT NULL,
+                title                TEXT NOT NULL,
+                trigger_slug         TEXT NOT NULL,
+                content              TEXT NOT NULL,
+                persona_slug         TEXT,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                updated_at           TEXT NOT NULL,
+                created_at           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_prompt_snippets_scope_kind
+                ON prompt_snippets(persona_slug, kind, updated_at DESC)
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -632,6 +657,9 @@ class AgyntDbHelper(
         if (oldVersion < 8) {
             upgradeToV8(db)
         }
+        if (oldVersion < 9) {
+            upgradeToV9(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -641,6 +669,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
     }
 }
