@@ -2,7 +2,7 @@
 
 A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening complete (465/465 JVM & Robolectric unit tests passing across 80 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
+> **Status:** `v0.1.0` — Waves 0–6 + Waves 1–5 hardening & 25 PRs merged (683/683 JVM & Robolectric unit tests passing across 108 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
 > **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
 > **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
@@ -137,9 +137,9 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Expected Verification Output
-- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **80 suites (`465/465` tests)** with **0** background `OutOfMemoryError` failures.
+- Gradle compiles with **0 Kotlin compiler warnings**, `:app:lintDebug` reports **0 errors**, and `testDebugUnitTest` passes all **108 suites (`683/683` tests)** with **0** background `OutOfMemoryError` failures.
 - `scripts/verify_release_apk.sh` reports **PASS** for both APKs (only the 4 required Termux `proot` libs for `arm64-v8a` & `x86_64` + Compose's `libandroidx.graphics.path.so` under `lib/*/`, zero `agy`/secrets, backup disabled, localhost-only cleartext).
-- R8-shrunk `app-release.apk` is `~4.9 MB` (debug APK is `~27 MB`).
+- R8-shrunk `app-release.apk` is `~7.4 MB` (debug APK is `~31 MB`).
 
 ### Native `proot` Libraries, F-Droid Status & Release Signing
 - Pre-fetched Termux native libraries (`libproot.so`, `libproot-loader.so`, `libtalloc.so`, `libandroid-shmem.so` for `arm64-v8a` and `x86_64`) are tracked in `android/app/src/main/jniLibs/` and SHA-256 verified via `./scripts/fetch_proot_libs.sh` (`--verify-local` verifies the committed binaries offline).
@@ -164,7 +164,7 @@ All application code lives under `android/app/src/main/java/us/snakepit/agynt/`:
 | `acp/` | Unified `AcpTransport` interface, `AcpSessionController` JSON-RPC 2.0 state machine, `LocalProotAcpTransport`, `CloudRemoteAgentTransport` (`stream-json` parser) |
 | `accessibility/` | Opt-in Tier 3 `AgyntAccessibilityService`, `AccessibilityTreeFormatter`, `SensitiveUiActionDetector`, `AndroidPackageNameValidator` |
 | `backup/` | `WorkspaceBackupManager` (Argon2id + ChaCha20-Poly1305 encrypted `.agyntbak` snapshots & security diff), `WebDavClient`, `BackupSyncService` / `BackupSyncScheduler` |
-| `data/` | `AgyntDbHelper` (SQLite WAL `SCHEMA_VERSION = 7`), `ConversationStore`, `PersonaStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `McpServerStore`, `AgyntPreferences`, `SharedClients` |
+| `data/` | `AgyntDbHelper` (SQLite WAL `SCHEMA_VERSION = 9`), `ConversationStore`, `PersonaStore`, `RemoteHostStore`, `RoutineStore`, `ReminderStore`, `PermissionRuleStore`, `ShareInboxStore`, `McpServerStore`, `AgyntPreferences`, `SharedClients` |
 | `mcp/` | Loopback `AgyntAndroidMcpServer` (`127.0.0.1:0`, 256-bit Bearer token), `McpConfigRegistrar`, `ActionGuardBroker`, `PhoneToolRegistry`, `AndroidPhoneToolBackend` |
 | `memory/` | `AssistantWorkspaceManager` (`/root/agynt/` seeding, search, symlink-safe editing, zip export/import) |
 | `runtime/` | `ProotRuntimeManager`, `ProotCommandBuilder`, `TarXzExtractor`, `AgyAuthFlow`, `AgyCliContract`, `SecretRedactor`, `AgyQuotaParser`, `IdleProcessReaper` |
