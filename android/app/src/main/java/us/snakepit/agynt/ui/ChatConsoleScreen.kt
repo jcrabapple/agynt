@@ -107,6 +107,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
@@ -177,7 +178,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -220,9 +225,11 @@ import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.PreFlightQuotaGuardState
+import us.snakepit.agynt.runtime.QuotaBucketFamily
 import us.snakepit.agynt.runtime.StorageMetrics
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.theme.AgyntShapes
@@ -355,6 +362,8 @@ internal enum class ChatDockPanel {
     VOICE_CALL_PANEL,
     EDIT_BANNER,
     QUOTE_BAR,
+    HANDOFF_FOLLOW_UP_BAR,
+    QUEUED_PROMPTS_BAR,
     INFO_STATUS,
     SUGGESTED_MEMORY,
     PROJECT_MEMORY_BAR,
@@ -388,6 +397,8 @@ internal fun computeChatDockLayoutPlan(
     hasQuoteBar: Boolean,
     hasSuggestedMemory: Boolean,
     hasProjectMemoryBar: Boolean,
+    hasQueuedPromptsBar: Boolean = false,
+    hasHandoffFollowUpBar: Boolean = false,
 ): ChatDockLayoutPlan {
     val dockMaxHeightDp = computeChatDockMaxHeightDp(availableBodyHeightDp)
     val hasBlockingGate = hasActionGuard || hasPermissionGate || hasQuestionGate
@@ -431,6 +442,20 @@ internal fun computeChatDockLayoutPlan(
             suppressed += ChatDockPanel.QUOTE_BAR
         } else {
             visible += ChatDockPanel.QUOTE_BAR
+        }
+    }
+    if (hasHandoffFollowUpBar) {
+        if (hasBlockingGate && isCompactHeight) {
+            suppressed += ChatDockPanel.HANDOFF_FOLLOW_UP_BAR
+        } else {
+            visible += ChatDockPanel.HANDOFF_FOLLOW_UP_BAR
+        }
+    }
+    if (hasQueuedPromptsBar) {
+        if (hasBlockingGate && isCompactHeight) {
+            suppressed += ChatDockPanel.QUEUED_PROMPTS_BAR
+        } else {
+            visible += ChatDockPanel.QUEUED_PROMPTS_BAR
         }
     }
     if (hasInfoStatus) {
@@ -823,9 +848,16 @@ internal fun ChatConsoleScreenContent(
     onDismissPendingMemoryFact: (String) -> Unit = {},
     onDismissAllPendingMemoryFacts: () -> Unit = {},
     preFlightQuotaGuard: PreFlightQuotaGuardState? = null,
+    onDismissPreFlightQuotaGuard: () -> Unit = {},
     onSwitchQuotaBucket: (String) -> Unit = {},
     onQueuePromptForReset: (String) -> Unit = {},
     onSendPromptAnyway: (String) -> Unit = {},
+    queuedPrompts: List<QueuedPromptRecord> = emptyList(),
+    onRunQueuedPromptNow: (String) -> Unit = {},
+    onEditQueuedPromptInComposer: (String) -> Unit = {},
+    onCancelQueuedPrompt: (String) -> Unit = {},
+    pendingHandoffFollowUp: PendingHandoffFollowUp? = null,
+    onClearHandoffFollowUp: () -> Unit = {},
     remoteHosts: List<RemoteHostRecord> = emptyList(),
     pinnedProjects: List<PinnedProjectRecord> = emptyList(),
     onHandOffToProject: (RemoteHostRecord, String, String, Boolean, String?) -> Unit = { _, _, _, _, _ -> },
@@ -856,6 +888,7 @@ internal fun ChatConsoleScreenContent(
     var showMemoryContextSheet by rememberSaveable { mutableStateOf(false) }
     var showHandOffSheet by rememberSaveable { mutableStateOf(false) }
     var showSwitchWorkspaceSheet by rememberSaveable { mutableStateOf(false) }
+    var showQueuedPromptsSheet by rememberSaveable(conversationId) { mutableStateOf(false) }
     var fileFilter by rememberSaveable { mutableStateOf("") }
     var showFindBar by rememberSaveable(conversationId) { mutableStateOf(false) }
     var findQuery by rememberSaveable(conversationId) { mutableStateOf("") }
@@ -1525,6 +1558,8 @@ internal fun ChatConsoleScreenContent(
                 hasQuoteBar = quotedMessage != null,
                 hasSuggestedMemory = pendingMemoryFacts.isNotEmpty(),
                 hasProjectMemoryBar = isProjectMode || isCloudMode,
+                hasQueuedPromptsBar = queuedPrompts.isNotEmpty(),
+                hasHandoffFollowUpBar = pendingHandoffFollowUp != null,
             )
 
             Column(modifier = Modifier.fillMaxSize()) {
@@ -2137,11 +2172,15 @@ internal fun ChatConsoleScreenContent(
                                 },
                                 onToggleEnabled = onSetProjectMemoryEnabled,
                             )
+                            ChatDockPanel.QUEUED_PROMPTS_BAR,
+                            ChatDockPanel.HANDOFF_FOLLOW_UP_BAR,
+                            -> Unit
                         }
                     }
                     preFlightQuotaGuard?.let { guard ->
                         PreFlightQuotaGuardCard(
                             guard = guard,
+                            onDismiss = onDismissPreFlightQuotaGuard,
                             onSwitchToSibling = { targetModel ->
                                 onSwitchQuotaBucket(targetModel)
                             },
@@ -2151,6 +2190,12 @@ internal fun ChatConsoleScreenContent(
                             onSendAnyway = {
                                 onSendPromptAnyway(guard.interceptedPrompt ?: onGetCurrentDraft())
                             },
+                        )
+                    }
+                    if (ChatDockPanel.QUEUED_PROMPTS_BAR in dockPlan.visiblePanels && queuedPrompts.isNotEmpty()) {
+                        QueuedPromptBar(
+                            queuedPrompts = queuedPrompts,
+                            onClick = { showQueuedPromptsSheet = true },
                         )
                     }
                     if (isOffline || isWaitingForNetwork || offlineQueuedPrompts.isNotEmpty()) {
@@ -2164,6 +2209,14 @@ internal fun ChatConsoleScreenContent(
                             onSendNow = onSendOfflineQueuedPromptNow,
                             onCancel = onCancelOfflineQueuedPrompt,
                         )
+                    }
+                    if (ChatDockPanel.HANDOFF_FOLLOW_UP_BAR in dockPlan.visiblePanels) {
+                        pendingHandoffFollowUp?.let { followUp ->
+                            DockedHandoffFollowUpBar(
+                                followUp = followUp,
+                                onDismiss = onClearHandoffFollowUp,
+                            )
+                        }
                     }
                     if (personaModelWarning != null) {
                         Row(
@@ -2639,6 +2692,24 @@ internal fun ChatConsoleScreenContent(
                 onOpenProjects()
             },
             onDismiss = { showSwitchWorkspaceSheet = false },
+        )
+    }
+
+    if (showQueuedPromptsSheet && queuedPrompts.isNotEmpty()) {
+        QueuedPromptsSheet(
+            queuedPrompts = queuedPrompts,
+            onRunNow = { promptId ->
+                showQueuedPromptsSheet = false
+                onRunQueuedPromptNow(promptId)
+            },
+            onEditInComposer = { promptId ->
+                showQueuedPromptsSheet = false
+                onEditQueuedPromptInComposer(promptId)
+            },
+            onCancel = { promptId ->
+                onCancelQueuedPrompt(promptId)
+            },
+            onDismiss = { showQueuedPromptsSheet = false },
         )
     }
 
@@ -3481,6 +3552,263 @@ private fun DockedQuotePreviewBar(
 }
 
 @Composable
+internal fun DockedHandoffFollowUpBar(
+    followUp: PendingHandoffFollowUp,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val targetLabel = if (followUp.projectTitle.isNotBlank() && followUp.projectTitle != followUp.hostLabel) {
+        "${followUp.hostLabel} · ${followUp.projectTitle}"
+    } else {
+        followUp.hostLabel
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(30.dp)
+                .clip(AgyntShapes.pill)
+                .background(colors.signalSky),
+        )
+        Text(
+            text = buildAnnotatedString {
+                withStyle(SpanStyle(color = colors.inkSecondary)) {
+                    append("Following up on ")
+                }
+                withStyle(SpanStyle(color = colors.inkPrimary, fontWeight = FontWeight.Medium)) {
+                    append(targetLabel)
+                }
+            },
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Clear handoff follow-up",
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+internal fun formatQueuedPromptBarSummary(
+    queuedPrompts: List<QueuedPromptRecord>,
+    nowMs: Long = System.currentTimeMillis(),
+): Pair<String, String?> {
+    val count = queuedPrompts.size
+    val earliest = queuedPrompts.minByOrNull { it.scheduledForMs }
+    val countdown = earliest?.scheduledForIso?.let { AgyQuotaParser.formatShortCountdown(it, nowMs) }
+        ?: earliest?.scheduledForMs?.let { ms ->
+            val remainingMs = (ms - nowMs).coerceAtLeast(0L)
+            val totalMinutes = (remainingMs / 60_000L).coerceAtLeast(1L)
+            val hours = totalMinutes / 60L
+            val mins = totalMinutes % 60L
+            when {
+                hours > 0L && mins > 0L -> "${hours}h ${mins}m"
+                hours > 0L -> "${hours}h"
+                else -> "${mins}m"
+            }
+        }
+    return "$count queued" to countdown
+}
+
+@Composable
+internal fun QueuedPromptBar(
+    queuedPrompts: List<QueuedPromptRecord>,
+    onClick: () -> Unit,
+    nowMs: Long = System.currentTimeMillis(),
+) {
+    val colors = AgyntTheme.colors
+    val (countLabel, countdown) = remember(queuedPrompts, nowMs) {
+        formatQueuedPromptBarSummary(queuedPrompts, nowMs)
+    }
+    AgyntActionRow(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.compactRow)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        minHeight = 48.dp,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Schedule,
+            contentDescription = null,
+            tint = colors.signalAmber,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = buildAnnotatedString {
+                withStyle(SpanStyle(color = colors.inkPrimary)) {
+                    append(countLabel)
+                }
+                if (countdown != null) {
+                    withStyle(SpanStyle(color = colors.inkSecondary)) {
+                        append(" · Resets in ")
+                    }
+                    withStyle(SpanStyle(color = colors.signalAmber, fontWeight = FontWeight.Medium)) {
+                        append(countdown)
+                    }
+                } else {
+                    withStyle(SpanStyle(color = colors.inkSecondary)) {
+                        append(" · Waiting for reset")
+                    }
+                }
+            },
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = colors.inkSecondary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun QueuedPromptsSheet(
+    queuedPrompts: List<QueuedPromptRecord>,
+    onRunNow: (String) -> Unit,
+    onEditInComposer: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onDismiss: () -> Unit,
+    nowMs: Long = System.currentTimeMillis(),
+) {
+    val colors = AgyntTheme.colors
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        contentColor = colors.inkPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Queued prompts (${queuedPrompts.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close queued prompts",
+                        tint = colors.inkSecondary,
+                    )
+                }
+            }
+
+            queuedPrompts.forEach { prompt ->
+                val bucketName = QuotaBucketFamily.fromStorage(prompt.targetBucket)?.displayName ?: prompt.targetBucket
+                val countdown = AgyQuotaParser.formatFriendlyReset(prompt.scheduledForIso, nowMs)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.cardRow)
+                        .background(colors.stratumRaised)
+                        .border(1.dp, colors.hairline, AgyntShapes.cardRow)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "$bucketName · $countdown",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalAmber,
+                    )
+                    Text(
+                        text = prompt.promptText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkPrimary,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = { onRunNow(prompt.promptId) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Text("Run now", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onEditInComposer(prompt.promptId) },
+                            shape = AgyntShapes.pill,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            border = BorderStroke(1.dp, colors.hairline),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.stratumElevated,
+                                contentColor = colors.inkPrimary,
+                            ),
+                        ) {
+                            Text("Edit in composer", maxLines = 1)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = { onCancel(prompt.promptId) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Cancel", color = colors.signalCrimson)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InlineEditBanner(
     truncatesLaterTurns: Boolean,
     onCancel: () -> Unit,
@@ -4174,7 +4502,7 @@ internal fun resolveHandoffCardStatus(status: String): HandoffCardStatusPresenta
 }
 
 @Composable
-private fun HandoffLinkCard(
+internal fun HandoffLinkCard(
     card: TimelineItem.HandoffCard,
     onOpen: () -> Unit,
     onReconnect: () -> Unit = onOpen,
@@ -4348,27 +4676,53 @@ private fun HandoffLinkCard(
                     Button(
                         onClick = { onResolveApproval(reqId, PermissionDecision.ALLOW_ONCE) },
                         shape = AgyntShapes.pill,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.signalAmber,
                             contentColor = colors.inkInverse,
                         ),
                     ) {
-                        Text("Approve")
+                        Text("Approve", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
-                        onClick = { onResolveApproval(reqId, PermissionDecision.DENY) },
+                        onClick = { onResolveApproval(reqId, PermissionDecision.ALLOW_ALWAYS) },
                         shape = AgyntShapes.pill,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         border = BorderStroke(1.dp, colors.hairline),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = colors.stratumElevated,
                             contentColor = colors.inkPrimary,
                         ),
                     ) {
-                        Text("Deny")
+                        Text("Always", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { onResolveApproval(reqId, PermissionDecision.DENY) },
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        border = BorderStroke(1.dp, colors.hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.stratumElevated,
+                            contentColor = colors.inkPrimary,
+                        ),
+                    ) {
+                        Text("Deny", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextButton(
                         onClick = onOpen,
                         modifier = Modifier.heightIn(min = 48.dp),
@@ -6303,8 +6657,9 @@ private fun DiagMetricRow(label: String, value: String) {
 private fun formatMbDiag(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
 
 @Composable
-private fun PreFlightQuotaGuardCard(
+internal fun PreFlightQuotaGuardCard(
     guard: PreFlightQuotaGuardState,
+    onDismiss: () -> Unit = {},
     onSwitchToSibling: (String) -> Unit,
     onQueueForReset: () -> Unit,
     onSendAnyway: () -> Unit,
@@ -6320,39 +6675,56 @@ private fun PreFlightQuotaGuardCard(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        AccessibleGateAnnouncement(
-            announcement = "${guard.activeFamily.displayName} 5h quota low. ${guard.activePercentLabel}, ${guard.resetCountdownLabel}",
+        Row(
             modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            AccessibleGateAnnouncement(
+                announcement = "${guard.activeFamily.displayName} 5h quota low. ${guard.activePercentLabel}, ${guard.resetCountdownLabel}",
+                modifier = Modifier.weight(1f),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = colors.signalCrimson,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.signalCrimson,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "${guard.activeFamily.displayName} 5h quota low",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "${guard.activeFamily.displayName} 5h quota low",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "${guard.activePercentLabel} · ${guard.resetCountdownLabel}",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalCrimson,
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "${guard.activePercentLabel} · ${guard.resetCountdownLabel}",
-                    style = AgyntTextStyles.monoMicro,
-                    color = colors.signalCrimson,
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss quota warning",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -6441,6 +6813,20 @@ private fun PreFlightQuotaGuardCard(
 }
 
 @Composable
+private fun ChatOverflowMenuSectionHeader(title: String) {
+    val colors = AgyntTheme.colors
+    Text(
+        text = title,
+        style = AgyntTextStyles.monoMicro,
+        color = colors.inkMuted,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .semantics { heading() },
+    )
+}
+
+@Composable
 internal fun ChatOverflowMenuItems(
     isProjectMode: Boolean,
     isCloudMode: Boolean,
@@ -6463,6 +6849,10 @@ internal fun ChatOverflowMenuItems(
     onShowDiagnostics: () -> Unit = {},
     onNewChat: () -> Unit = {},
 ) {
+    val colors = AgyntTheme.colors
+
+    // Section 1: Conversation
+    ChatOverflowMenuSectionHeader("Conversation")
     DropdownMenuItem(
         text = { Text(stringResource(R.string.chat_menu_find)) },
         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
@@ -6479,6 +6869,19 @@ internal fun ChatOverflowMenuItems(
             onExportChat()
         },
     )
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.chat_menu_new_chat)) },
+        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+        onClick = {
+            onDismiss()
+            onNewChat()
+        },
+    )
+
+    HorizontalDivider(color = colors.hairline, modifier = Modifier.padding(vertical = 4.dp))
+
+    // Section 2: Workspace and Code
+    ChatOverflowMenuSectionHeader("Workspace and Code")
     DropdownMenuItem(
         text = { Text(stringResource(R.string.chat_menu_model)) },
         leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
@@ -6551,6 +6954,11 @@ internal fun ChatOverflowMenuItems(
             },
         )
     }
+
+    HorizontalDivider(color = colors.hairline, modifier = Modifier.padding(vertical = 4.dp))
+
+    // Section 3: Memory
+    ChatOverflowMenuSectionHeader("Memory")
     if (isProjectMode || isCloudMode) {
         DropdownMenuItem(
             text = { Text("Memory Context") },
@@ -6578,20 +6986,17 @@ internal fun ChatOverflowMenuItems(
             onOpenMind()
         },
     )
+
+    HorizontalDivider(color = colors.hairline, modifier = Modifier.padding(vertical = 4.dp))
+
+    // Section 4: Diagnostics
+    ChatOverflowMenuSectionHeader("Diagnostics")
     DropdownMenuItem(
         text = { Text("Runtime Diagnostics") },
         leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
         onClick = {
             onDismiss()
             onShowDiagnostics()
-        },
-    )
-    DropdownMenuItem(
-        text = { Text(stringResource(R.string.chat_menu_new_chat)) },
-        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-        onClick = {
-            onDismiss()
-            onNewChat()
         },
     )
 }
