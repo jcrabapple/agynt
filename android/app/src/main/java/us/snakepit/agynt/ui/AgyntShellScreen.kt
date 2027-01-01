@@ -685,6 +685,7 @@ private fun ChatConsoleRoute(
         onSelectConfigOption = vm::selectConfigOption,
         onResolvePermission = vm::resolvePermission,
         onResolveHandoffPermission = vm::resolveHandoffPermission,
+        onReconnectHandoff = vm::reconnectHandoffConversation,
         onFollowUpHandoff = onFollowUpHandoff,
         onResolveQuestion = vm::resolveQuestion,
         onResolveActionGuard = vm::resolveActionGuard,

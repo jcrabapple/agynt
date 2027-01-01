@@ -697,6 +697,7 @@ internal fun ChatConsoleScreenContent(
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
     onResolveHandoffPermission: (String, String, PermissionDecision) -> Unit = { _, _, _ -> },
+    onReconnectHandoff: (String) -> Unit = onOpenConversation,
     onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = {},
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
@@ -1579,6 +1580,7 @@ internal fun ChatConsoleScreenContent(
                                         is TimelineItem.HandoffCard -> HandoffLinkCard(
                                             card = item,
                                             onOpen = { onOpenConversation(item.targetConversationId) },
+                                            onReconnect = { onReconnectHandoff(item.targetConversationId) },
                                             onFollowUp = { onFollowUpHandoff(item) },
                                             onResolveApproval = { requestId, decision ->
                                                 onResolveHandoffPermission(item.targetConversationId, requestId, decision)
@@ -3472,10 +3474,77 @@ internal fun ChatComposerBar(
 
 }
 
+internal enum class HandoffStatusTone {
+    COMPLETED,
+    NEEDS_APPROVAL,
+    ERROR,
+    RUNNING,
+    EVICTED,
+    DISCONNECTED,
+    STARTING,
+}
+
+internal data class HandoffCardStatusPresentation(
+    val label: String,
+    val tone: HandoffStatusTone,
+    val needsReconnect: Boolean,
+    val defaultRecoveryMessage: String? = null,
+)
+
+internal fun resolveHandoffCardStatus(status: String): HandoffCardStatusPresentation {
+    val statusLower = status.trim().lowercase()
+    return when {
+        statusLower == "completed" -> HandoffCardStatusPresentation(
+            label = "Completed",
+            tone = HandoffStatusTone.COMPLETED,
+            needsReconnect = false,
+        )
+        statusLower == "needs approval" -> HandoffCardStatusPresentation(
+            label = "Needs approval",
+            tone = HandoffStatusTone.NEEDS_APPROVAL,
+            needsReconnect = false,
+        )
+        statusLower == "error" -> HandoffCardStatusPresentation(
+            label = "Error",
+            tone = HandoffStatusTone.ERROR,
+            needsReconnect = false,
+        )
+        statusLower == "running (detached)" || (statusLower.startsWith("running") && "detached" in statusLower) ->
+            HandoffCardStatusPresentation(
+                label = "Running · Detached",
+                tone = HandoffStatusTone.RUNNING,
+                needsReconnect = false,
+            )
+        statusLower.startsWith("running") -> HandoffCardStatusPresentation(
+            label = "Running",
+            tone = HandoffStatusTone.RUNNING,
+            needsReconnect = false,
+        )
+        statusLower == "evicted" -> HandoffCardStatusPresentation(
+            label = "Evicted",
+            tone = HandoffStatusTone.EVICTED,
+            needsReconnect = true,
+            defaultRecoveryMessage = "Session evicted to free pool capacity. Reconnect to check status or resume.",
+        )
+        statusLower == "disconnected" -> HandoffCardStatusPresentation(
+            label = "Disconnected",
+            tone = HandoffStatusTone.DISCONNECTED,
+            needsReconnect = true,
+            defaultRecoveryMessage = "Remote session disconnected. Reconnect to check status or resume.",
+        )
+        else -> HandoffCardStatusPresentation(
+            label = "Starting",
+            tone = HandoffStatusTone.STARTING,
+            needsReconnect = false,
+        )
+    }
+}
+
 @Composable
 private fun HandoffLinkCard(
     card: TimelineItem.HandoffCard,
     onOpen: () -> Unit,
+    onReconnect: () -> Unit = onOpen,
     onFollowUp: () -> Unit = {},
     onResolveApproval: (String, PermissionDecision) -> Unit = { _, _ -> },
 ) {
@@ -3489,39 +3558,35 @@ private fun HandoffLinkCard(
         card.workspacePath
     }
 
-    val statusLower = card.status.lowercase()
-    val statusLabel = when (statusLower) {
-        "completed" -> "Completed"
-        "needs approval" -> "Needs approval"
-        "error" -> "Error"
-        "running" -> "Running"
-        else -> "Starting"
+    val statusPresentation = resolveHandoffCardStatus(card.status)
+    val statusLabel = statusPresentation.label
+    val statusTextColor = when (statusPresentation.tone) {
+        HandoffStatusTone.COMPLETED -> colors.signalEmerald
+        HandoffStatusTone.NEEDS_APPROVAL, HandoffStatusTone.EVICTED -> colors.signalAmber
+        HandoffStatusTone.ERROR -> colors.signalCrimson
+        HandoffStatusTone.RUNNING -> colors.signalSky
+        HandoffStatusTone.DISCONNECTED, HandoffStatusTone.STARTING -> colors.inkSecondary
     }
-    val statusTextColor = when (statusLower) {
-        "completed" -> colors.signalEmerald
-        "needs approval" -> colors.signalAmber
-        "error" -> colors.signalCrimson
-        "running" -> colors.signalSky
-        else -> colors.inkSecondary
+    val statusBgColor = when (statusPresentation.tone) {
+        HandoffStatusTone.COMPLETED -> colors.signalEmeraldDim.copy(alpha = 0.7f)
+        HandoffStatusTone.NEEDS_APPROVAL, HandoffStatusTone.EVICTED -> colors.signalAmberDim.copy(alpha = 0.7f)
+        HandoffStatusTone.ERROR -> colors.signalCrimsonDim.copy(alpha = 0.7f)
+        HandoffStatusTone.RUNNING -> colors.signalSkyDim.copy(alpha = 0.7f)
+        HandoffStatusTone.DISCONNECTED, HandoffStatusTone.STARTING -> colors.stratumElevated
     }
-    val statusBgColor = when (statusLower) {
-        "completed" -> colors.signalEmeraldDim.copy(alpha = 0.7f)
-        "needs approval" -> colors.signalAmberDim.copy(alpha = 0.7f)
-        "error" -> colors.signalCrimsonDim.copy(alpha = 0.7f)
-        "running" -> colors.signalSkyDim.copy(alpha = 0.7f)
-        else -> colors.stratumElevated
-    }
-    val statusBorderColor = when (statusLower) {
-        "completed" -> colors.signalEmerald.copy(alpha = 0.45f)
-        "needs approval" -> colors.signalAmber.copy(alpha = 0.45f)
-        "error" -> colors.signalCrimson.copy(alpha = 0.45f)
-        "running" -> colors.signalSky.copy(alpha = 0.45f)
-        else -> colors.hairline
+    val statusBorderColor = when (statusPresentation.tone) {
+        HandoffStatusTone.COMPLETED -> colors.signalEmerald.copy(alpha = 0.45f)
+        HandoffStatusTone.NEEDS_APPROVAL, HandoffStatusTone.EVICTED -> colors.signalAmber.copy(alpha = 0.45f)
+        HandoffStatusTone.ERROR -> colors.signalCrimson.copy(alpha = 0.45f)
+        HandoffStatusTone.RUNNING -> colors.signalSky.copy(alpha = 0.45f)
+        HandoffStatusTone.DISCONNECTED, HandoffStatusTone.STARTING -> colors.hairline
     }
 
-    val showInlineApproval = statusLower == "needs approval" && !card.pendingApprovalId.isNullOrBlank()
+    val showInlineApproval = statusPresentation.tone == HandoffStatusTone.NEEDS_APPROVAL && !card.pendingApprovalId.isNullOrBlank()
     val bodyText = when {
-        statusLower == "error" && !card.errorMessage.isNullOrBlank() -> card.errorMessage
+        statusPresentation.needsReconnect ->
+            card.errorMessage?.takeIf { it.isNotBlank() } ?: statusPresentation.defaultRecoveryMessage.orEmpty()
+        statusPresentation.tone == HandoffStatusTone.ERROR && !card.errorMessage.isNullOrBlank() -> card.errorMessage
         !card.outcomeSummary.isNullOrBlank() -> {
             if (card.changedFilesCount > 0) {
                 val fileWord = if (card.changedFilesCount == 1) "file" else "files"
@@ -3531,6 +3596,12 @@ private fun HandoffLinkCard(
             }
         }
         else -> card.promptPreview
+    }
+    val bodyTextColor = when (statusPresentation.tone) {
+        HandoffStatusTone.ERROR -> colors.signalCrimson
+        HandoffStatusTone.EVICTED -> colors.signalAmber
+        HandoffStatusTone.DISCONNECTED -> colors.inkSecondary
+        else -> colors.inkPrimary
     }
 
     Column(
@@ -3600,7 +3671,7 @@ private fun HandoffLinkCard(
             Text(
                 text = bodyText,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (statusLower == "error") colors.signalCrimson else colors.inkPrimary,
+                color = bodyTextColor,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -3671,6 +3742,40 @@ private fun HandoffLinkCard(
                     ) {
                         Text("Open", color = accentColor)
                     }
+                }
+            }
+        } else if (statusPresentation.needsReconnect) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onReconnect,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalAmber,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text("Reconnect")
+                }
+                OutlinedButton(
+                    onClick = onOpen,
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    border = BorderStroke(1.dp, colors.hairline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.stratumElevated,
+                        contentColor = colors.inkPrimary,
+                    ),
+                ) {
+                    Text("Open Project")
                 }
             }
         } else {

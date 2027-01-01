@@ -213,4 +213,130 @@ class RemoteSessionPoolTest {
         )
         assertEquals("SSH auth failed", RemoteOutcomeExtractor.extractLatestError(errState))
     }
+
+    @Test
+    fun poolEvictsNonApprovalBusyHandleBeforeAwaitingApprovalHandle() {
+        var now = 1_000L
+        val pool = RemoteSessionPool(maxHandles = 2, clockMs = { now.also { now += 100L } })
+
+        val approvalCtrl = createControllerWithStatus(
+            status = "awaiting_approval",
+            pendingPermission = us.snakepit.agynt.acp.PendingPermission(
+                requestId = "req_1",
+                toolCallId = "tc_1",
+                title = "Run rm -rf build",
+                kind = "bash",
+                summary = "Run rm -rf build",
+                rawInputJson = null,
+                options = emptyList(),
+            ),
+        )
+        val streamingCtrl = createControllerWithStatus(status = "streaming")
+
+        val oldestApproval = RemoteSessionHandle(
+            conversationId = "rconv_approval_oldest",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h1",
+            targetLabel = "box1",
+            workspacePath = "~/a",
+            controller = approvalCtrl,
+            executionJob = CompletableDeferred<Unit>(),
+        )
+        val newerBusy = RemoteSessionHandle(
+            conversationId = "rconv_busy_newer",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h1",
+            targetLabel = "box2",
+            workspacePath = "~/b",
+            controller = streamingCtrl,
+            executionJob = CompletableDeferred<Unit>(),
+        )
+        val incoming = RemoteSessionHandle(
+            conversationId = "rconv_incoming",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h2",
+            targetLabel = "box3",
+            workspacePath = "~/c",
+            executionJob = CompletableDeferred<Unit>(),
+        )
+
+        pool.put(oldestApproval)
+        pool.put(newerBusy)
+        assertTrue(oldestApproval.isAwaitingApproval)
+        assertFalse(newerBusy.isAwaitingApproval)
+
+        val evicted = pool.put(incoming)
+        assertEquals(1, evicted.size)
+        assertEquals("rconv_busy_newer", evicted.first().conversationId)
+        assertNotNull(pool.get("rconv_approval_oldest"))
+        assertNotNull(pool.get("rconv_incoming"))
+        assertNull(pool.get("rconv_busy_newer"))
+    }
+
+    @Test
+    fun poolEvictsOldestAwaitingApprovalWhenAllEligibleHandlesAwaitApproval() {
+        var now = 1_000L
+        val pool = RemoteSessionPool(maxHandles = 2, clockMs = { now.also { now += 100L } })
+
+        val approval1 = RemoteSessionHandle(
+            conversationId = "rconv_approval_1",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h1",
+            targetLabel = "box1",
+            workspacePath = "~/a",
+            controller = createControllerWithStatus(status = "awaiting_approval"),
+        )
+        val approval2 = RemoteSessionHandle(
+            conversationId = "rconv_approval_2",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h1",
+            targetLabel = "box2",
+            workspacePath = "~/b",
+            controller = createControllerWithStatus(status = "awaiting_approval"),
+        )
+        val incoming = RemoteSessionHandle(
+            conversationId = "rconv_incoming",
+            mode = ConversationRecord.MODE_PROJECT_SSH,
+            hostId = "h2",
+            targetLabel = "box3",
+            workspacePath = "~/c",
+        )
+
+        pool.put(approval1)
+        pool.put(approval2)
+
+        val evicted = pool.put(incoming)
+        assertEquals(1, evicted.size)
+        assertEquals("rconv_approval_1", evicted.first().conversationId)
+        assertNull(pool.get("rconv_approval_1"))
+        assertNotNull(pool.get("rconv_approval_2"))
+        assertNotNull(pool.get("rconv_incoming"))
+    }
+
+    private fun createControllerWithStatus(
+        status: String,
+        pendingPermission: us.snakepit.agynt.acp.PendingPermission? = null,
+    ): us.snakepit.agynt.acp.AcpSessionController {
+        val fakeTransport = object : us.snakepit.agynt.acp.AcpTransport {
+            override val state: kotlinx.coroutines.flow.StateFlow<us.snakepit.agynt.acp.TransportState> =
+                kotlinx.coroutines.flow.MutableStateFlow(us.snakepit.agynt.acp.TransportState.Connected)
+            override val incomingFrames: kotlinx.coroutines.flow.SharedFlow<kotlinx.serialization.json.JsonObject> =
+                kotlinx.coroutines.flow.MutableSharedFlow()
+            override val stderrTail: kotlinx.coroutines.flow.StateFlow<List<String>> =
+                kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+            override suspend fun connect() = Unit
+            override suspend fun send(frame: kotlinx.serialization.json.JsonObject) = Unit
+            override suspend fun disconnect(graceful: Boolean) = Unit
+        }
+        val ctrl = us.snakepit.agynt.acp.AcpSessionController(
+            transport = fakeTransport,
+            target = us.snakepit.agynt.acp.ExecutionTarget.RemoteSsh("h1", "~/a"),
+        )
+        val stateField = ctrl.javaClass.getDeclaredField("_state")
+        stateField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val flow = stateField.get(ctrl) as kotlinx.coroutines.flow.MutableStateFlow<SessionUiState>
+        flow.value = flow.value.copy(status = status, pendingPermission = pendingPermission)
+        return ctrl
+    }
 }

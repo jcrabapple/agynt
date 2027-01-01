@@ -27,6 +27,7 @@ import us.snakepit.agynt.ssh.SshClientManager
 import us.snakepit.agynt.ssh.SshExecResult
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 internal data class DetachedTurnMappedFailure(
@@ -57,21 +58,66 @@ class DetachedSshTurnCoordinator(
     private val onDistillSession: () -> Unit,
     private val onRefreshAfterHandoff: suspend () -> Unit,
     private val flushDelayMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
+    private val onBackgroundHandoffCompleted: (
+        conversationId: String,
+        targetLabel: String,
+        status: String,
+        state: SessionUiState,
+    ) -> Unit = { convId, _, status, _ -> onUpdateHandoffCardStatus(convId, status) },
+    private val detachedTurnExecutor: suspend (
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        acpSessionId: String?,
+        prompt: String,
+        onSessionId: (String) -> Unit,
+        onToolEvent: (CloudStreamEvent) -> Unit,
+        onTextDelta: (String) -> Unit,
+    ) -> SshExecResult = { host, auth, workspacePath, acpSessionId, prompt, onSessionId, onToolEvent, onTextDelta ->
+        sshClient.runDetachedServerTurn(
+            host = host,
+            auth = auth,
+            workspacePath = workspacePath,
+            acpSessionId = acpSessionId,
+            prompt = prompt,
+            onSessionId = onSessionId,
+            onToolEvent = onToolEvent,
+            onTextDelta = onTextDelta,
+        )
+    },
 ) {
-    @Volatile
-    private var detachedJob: Job? = null
-
-    @Volatile
-    private var detachedConvId: String? = null
+    private val jobsByConversation = ConcurrentHashMap<String, Job>()
 
     fun isDetachedTurnActive(conversationId: String? = null): Boolean {
-        val active = detachedJob?.isActive == true
-        if (!active) return false
-        return conversationId == null || detachedConvId == conversationId
+        return if (conversationId == null) {
+            jobsByConversation.values.any { it.isActive }
+        } else {
+            jobsByConversation[conversationId]?.isActive == true
+        }
     }
 
-    fun cancelActiveTurn() {
-        detachedJob?.cancel()
+    fun cancelTurn(conversationId: String) {
+        jobsByConversation.remove(conversationId)?.cancel()
+    }
+
+    fun cancelActiveTurn(conversationId: String? = null) {
+        if (conversationId != null) {
+            cancelTurn(conversationId)
+            return
+        }
+        val snapshot = jobsByConversation.entries.toList()
+        snapshot.forEach { (convId, job) ->
+            jobsByConversation.remove(convId, job)
+            job.cancel()
+        }
+    }
+
+    private fun trackJob(conversationId: String, job: Job): Job {
+        jobsByConversation[conversationId] = job
+        job.invokeOnCompletion {
+            jobsByConversation.remove(conversationId, job)
+        }
+        return job
     }
 
     fun runInteractiveDetachedTurn(
@@ -82,9 +128,8 @@ class DetachedSshTurnCoordinator(
         existingSid: String?,
         prompt: String,
         wirePrompt: String = prompt,
-    ) {
-        detachedJob?.cancel()
-        detachedConvId = conversationId
+    ): Job {
+        cancelTurn(conversationId)
         onClearDraftAfterDispatch(conversationId, prompt)
         val userItem = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(8)}", prompt)
         val baseItems = readSessionState().items + userItem
@@ -97,7 +142,7 @@ class DetachedSshTurnCoordinator(
                 ),
             )
         }
-        detachedJob = scope.launch {
+        val job = scope.launch {
             executeDetachedTurn(
                 conversationId = conversationId,
                 host = host,
@@ -110,6 +155,7 @@ class DetachedSshTurnCoordinator(
                 isHandoffBackground = false,
             )
         }
+        return trackJob(conversationId, job)
     }
 
     fun runBackgroundHandoffTurn(
@@ -119,21 +165,37 @@ class DetachedSshTurnCoordinator(
         prompt: String,
         wirePrompt: String,
         userMessage: TimelineItem.UserMessage,
-    ) {
-        detachedJob?.cancel()
-        detachedConvId = conversationId
-        detachedJob = scope.launch {
-            withContext(ioDispatcher) { onRefreshAfterHandoff() }
+        existingSid: String? = null,
+        priorItems: List<TimelineItem> = emptyList(),
+    ): Job {
+        cancelTurn(conversationId)
+        val initialItems = priorItems + userMessage
+        val job = scope.launch {
+            withContext(ioDispatcher) {
+                if (priorItems.isNotEmpty()) {
+                    conversationStore.replaceMessages(conversationId, initialItems)
+                }
+                onRefreshAfterHandoff()
+            }
             val auth = loadAuthForHost(host)
             if (auth == null) {
+                val target = ExecutionTarget.RemoteSsh(host.hostId, workspace, RemoteAttachMode.SERVER_DETACHED)
                 val failure = mapFailure(
                     throwable = null,
                     rawError = "SSH key not found in vault.",
                     hadPartialOutput = false,
                     hasDraft = false,
-                    target = ExecutionTarget.RemoteSsh(host.hostId, workspace, RemoteAttachMode.SERVER_DETACHED),
+                    target = target,
                 )
-                val finalItems = listOf(userMessage, failure.notice)
+                val finalItems = initialItems + failure.notice
+                val errState = SessionUiState(
+                    sessionId = existingSid,
+                    target = target,
+                    title = workspace.trimEnd('/').substringAfterLast('/').ifEmpty { host.label },
+                    items = finalItems,
+                    status = "error",
+                    errorMessage = failure.notice.message,
+                )
                 withContext(ioDispatcher + NonCancellable) {
                     conversationStore.replaceMessages(conversationId, finalItems)
                     conversationStore.getConversation(conversationId)?.let { existing ->
@@ -153,7 +215,7 @@ class DetachedSshTurnCoordinator(
                     )
                     writeChatRecoveryState(failure.recoveryState)
                 }
-                onUpdateHandoffCardStatus(conversationId, "error")
+                onBackgroundHandoffCompleted(conversationId, host.label, "error", errState)
                 return@launch
             }
             executeDetachedTurn(
@@ -161,13 +223,14 @@ class DetachedSshTurnCoordinator(
                 host = host,
                 auth = auth,
                 workspace = workspace,
-                existingSid = null,
+                existingSid = existingSid,
                 prompt = prompt,
                 wirePrompt = wirePrompt,
-                initialItems = listOf(userMessage),
+                initialItems = initialItems,
                 isHandoffBackground = true,
             )
         }
+        return trackJob(conversationId, job)
     }
 
     private suspend fun executeDetachedTurn(
@@ -277,15 +340,15 @@ class DetachedSshTurnCoordinator(
         }
 
         val outcome = runCatching {
-            sshClient.runDetachedServerTurn(
-                host = host,
-                auth = auth,
-                workspacePath = workspace,
-                acpSessionId = existingSid,
-                prompt = wirePrompt,
-                onSessionId = { sidRef.set(it) },
-                onToolEvent = { ev -> applyToolEvent(ev) },
-                onTextDelta = { chunk ->
+            detachedTurnExecutor(
+                host,
+                auth,
+                workspace,
+                existingSid,
+                wirePrompt,
+                { sidRef.set(it) },
+                { ev -> applyToolEvent(ev) },
+                { chunk ->
                     if (textCoalescer.append(chunk)) {
                         scheduleFlush()
                     }
@@ -375,7 +438,27 @@ class DetachedSshTurnCoordinator(
             ),
         )
         withContext(ioDispatcher + NonCancellable) {
-            if (!sid.isNullOrBlank()) {
+            if (isHandoffBackground) {
+                conversationStore.replaceMessages(conversationId, finalItems)
+                conversationStore.getConversation(conversationId)?.let { existing ->
+                    val latestPreview = textCoalescer.snapshot().take(120).ifBlank { existing.preview }
+                    conversationStore.upsertConversation(
+                        existing.copy(
+                            acpSessionId = sid ?: existing.acpSessionId,
+                            preview = latestPreview,
+                            status = finalStatus,
+                            updatedAt = ConversationStore.nowIso(),
+                        ),
+                    )
+                }
+                onBackgroundHandoffCompleted(
+                    conversationId,
+                    host.label,
+                    if (finalStatus == "error") "error" else "completed",
+                    finalState,
+                )
+                onRefreshAfterHandoff()
+            } else if (!sid.isNullOrBlank()) {
                 conversationStore.getConversation(conversationId)?.let { existing ->
                     if (existing.acpSessionId != sid) {
                         conversationStore.upsertConversation(
@@ -383,10 +466,6 @@ class DetachedSshTurnCoordinator(
                         )
                     }
                 }
-            }
-            if (isHandoffBackground) {
-                onUpdateHandoffCardStatus(conversationId, if (finalStatus == "error") "error" else "completed")
-                onRefreshAfterHandoff()
             }
         }
         if (hasOutput && finalStatus != "error" && onShouldDistill(conversationId)) {

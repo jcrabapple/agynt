@@ -707,6 +707,15 @@ class AgyntViewModel internal constructor(
         onShouldDistill = { convId -> preferences.autoDistillProjectSessions.value && _activeConversationId.value == convId },
         onDistillSession = { distillActiveSessionToDailyLog(silent = true) },
         onRefreshAfterHandoff = { refreshAllData() },
+        onBackgroundHandoffCompleted = { convId, targetLabel, status, state ->
+            notifyParentOfChildTransition(
+                childConversationId = convId,
+                targetLabel = targetLabel,
+                targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
+                status = status,
+                state = state,
+            )
+        },
     )
 
     // Exposed coordinator StateFlows
@@ -2136,7 +2145,7 @@ class AgyntViewModel internal constructor(
                     executionJob = execJob,
                 )
                 val evicted = remoteSessionPool.put(placeholder, protectedConversationId = _activeConversationId.value)
-                teardownRemoteHandles(evicted)
+                teardownRemoteHandles(evicted, reason = "evicted")
             }
         }
         return "Dispatched task to ${host.label} ($resolvedWorkspace) as conversation $newConvId. A live handoff card has been added to chat."
@@ -2432,7 +2441,40 @@ class AgyntViewModel internal constructor(
         decision: PermissionDecision,
     ) {
         val handle = remoteSessionPool.get(targetConversationId)
-        val ctrl = handle?.controller ?: return
+        val ctrl = handle?.controller
+        if (ctrl == null) {
+            us.snakepit.agynt.service.AgyntNotifications.cancel(
+                app,
+                us.snakepit.agynt.service.AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
+            )
+            val staleMessage = "Remote session disconnected before this approval was sent. Reconnect to check status or resume."
+            val cardTransform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard = { card ->
+                card.copy(
+                    status = "disconnected",
+                    pendingApprovalId = null,
+                    pendingApprovalTitle = null,
+                    errorMessage = staleMessage,
+                )
+            }
+            noticeChannel.emit(
+                NoticeScope.CHAT,
+                "Remote session disconnected before approval was sent. Tap Reconnect to re-attach.",
+                NoticeSeverity.WARNING,
+            )
+            viewModelScope.launch(ioDispatcher) {
+                val existing = conversationStore.getConversation(targetConversationId)
+                if (existing != null &&
+                    existing.status in setOf("awaiting_approval", "streaming", "connecting", "needs approval", "running")
+                ) {
+                    conversationStore.upsertConversation(
+                        existing.copy(status = "disconnected", updatedAt = ConversationStore.nowIso()),
+                    )
+                }
+                val parentId = existing?.parentConversationId ?: _activeConversationId.value
+                updateParentHandoffCard(parentId, targetConversationId, transform = cardTransform)
+            }
+            return
+        }
         ctrl.resolvePermission(requestId, decision)
         us.snakepit.agynt.service.AgyntNotifications.cancel(
             app,
@@ -2449,7 +2491,7 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch(ioDispatcher) {
             val parentId = conversationStore.getConversation(targetConversationId)?.parentConversationId
                 ?: _activeConversationId.value
-            updateParentHandoffCard(parentId, targetConversationId, cardTransform)
+            updateParentHandoffCard(parentId, targetConversationId, transform = cardTransform)
         }
     }
 
@@ -2519,120 +2561,16 @@ class AgyntViewModel internal constructor(
         isFollowup: Boolean,
     ) {
         val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
-        val baseItems = if (isFollowup) priorItems + userMsg else listOf(userMsg)
-        val execJob = viewModelScope.launch(ioDispatcher) {
-            if (isFollowup) {
-                conversationStore.replaceMessages(conversationId, baseItems)
-            }
-            refreshAllData()
-            val auth = hostProjectsCoordinator.loadAuthForHost(host)
-            if (auth == null) {
-                val errItem = TimelineItem.SystemNotice("err_${UUID.randomUUID().toString().take(6)}", "SSH key not found in vault.", isError = true)
-                val errItems = baseItems + errItem
-                conversationStore.replaceMessages(conversationId, errItems)
-                conversationStore.getConversation(conversationId)?.let { existing ->
-                    conversationStore.upsertConversation(existing.copy(status = "error", updatedAt = ConversationStore.nowIso()))
-                }
-                if (_activeConversationId.value == conversationId) {
-                    _sessionState.value = _sessionState.value.copy(items = errItems, status = "error", errorMessage = errItem.message)
-                }
-                notifyParentOfChildTransition(
-                    childConversationId = conversationId,
-                    targetLabel = host.label,
-                    targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                    status = "error",
-                    state = SessionUiState(items = errItems, status = "error", errorMessage = errItem.message),
-                )
-                refreshAllData()
-                return@launch
-            }
-
-            var outText = ""
-            var convSid: String? = existingSid
-            val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
-            val outcome = runCatching {
-                sshClient.runDetachedServerTurn(
-                    host = host,
-                    auth = auth,
-                    workspacePath = workspacePath,
-                    acpSessionId = existingSid,
-                    prompt = wirePrompt,
-                    onTextDelta = { chunk ->
-                        outText += chunk
-                        if (_activeConversationId.value == conversationId) {
-                            _sessionState.value = _sessionState.value.copy(
-                                sessionId = convSid,
-                                items = baseItems + TimelineItem.AssistantMessage(assistantId, outText),
-                                status = "streaming",
-                            )
-                        }
-                    },
-                    onSessionId = { convSid = it },
-                )
-            }
-            val finalItems = baseItems.toMutableList()
-            if (outText.isNotBlank()) finalItems.add(TimelineItem.AssistantMessage(assistantId, outText))
-            var finalStatus = "idle"
-            var errMsg: String? = null
-            outcome.onSuccess { res ->
-                if (res.exitCode != 0 && outText.isBlank()) {
-                    finalStatus = "error"
-                    val detachedError = res.stderr.ifBlank { "Detached run failed (exit ${res.exitCode})" }
-                    errMsg = detachedError
-                    finalItems.add(
-                        TimelineItem.SystemNotice(
-                            "err_${UUID.randomUUID().toString().take(6)}",
-                            detachedError,
-                            isError = true,
-                        ),
-                    )
-                }
-            }.onFailure { t ->
-                if (t is CancellationException) throw t
-                finalStatus = "error"
-                val failureMsg = t.message ?: "Detached SSH error"
-                errMsg = failureMsg
-                finalItems.add(
-                    TimelineItem.SystemNotice(
-                        "err_${UUID.randomUUID().toString().take(6)}",
-                        failureMsg,
-                        isError = true,
-                    ),
-                )
-            }
-            conversationStore.replaceMessages(conversationId, finalItems)
-            conversationStore.getConversation(conversationId)?.let { existing ->
-                conversationStore.upsertConversation(
-                    existing.copy(
-                        acpSessionId = convSid ?: existing.acpSessionId,
-                        preview = outText.take(120).ifBlank { existing.preview },
-                        status = finalStatus,
-                        updatedAt = ConversationStore.nowIso(),
-                    ),
-                )
-            }
-            if (_activeConversationId.value == conversationId) {
-                _sessionState.value = _sessionState.value.copy(
-                    sessionId = convSid,
-                    items = finalItems,
-                    status = finalStatus,
-                    errorMessage = errMsg,
-                )
-            }
-            notifyParentOfChildTransition(
-                childConversationId = conversationId,
-                targetLabel = host.label,
-                targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
-                status = if (finalStatus == "error") "error" else "completed",
-                state = SessionUiState(
-                    sessionId = convSid,
-                    items = finalItems,
-                    status = finalStatus,
-                    errorMessage = errMsg,
-                ),
-            )
-            refreshAllData()
-        }
+        val execJob = detachedTurnCoordinator.runBackgroundHandoffTurn(
+            conversationId = conversationId,
+            host = host,
+            workspace = workspacePath,
+            prompt = prompt,
+            wirePrompt = wirePrompt,
+            userMessage = userMsg,
+            existingSid = existingSid,
+            priorItems = if (isFollowup) priorItems else emptyList(),
+        )
         val handle = RemoteSessionHandle(
             conversationId = conversationId,
             mode = ConversationRecord.MODE_PROJECT_SSH,
@@ -2643,12 +2581,13 @@ class AgyntViewModel internal constructor(
             isDetached = true,
         )
         val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted)
+        teardownRemoteHandles(evicted, reason = "evicted")
     }
 
     private fun updateParentHandoffCard(
         parentConversationId: String?,
         targetConversationId: String,
+        persistScope: CoroutineScope = viewModelScope,
         transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
     ) {
         if (parentConversationId == null) {
@@ -2660,7 +2599,7 @@ class AgyntViewModel internal constructor(
         ) {
             localController.updateHandoffCard(targetConversationId, transform)
         }
-        viewModelScope.launch(ioDispatcher) {
+        persistScope.launch(ioDispatcher + NonCancellable) {
             conversationStore.updateHandoffCard(parentConversationId, targetConversationId, transform)
         }
     }
@@ -2909,10 +2848,28 @@ class AgyntViewModel internal constructor(
         return record to liveItems
     }
 
+    fun reconnectHandoffConversation(conversationId: String) {
+        openConversation(conversationId = conversationId, autoReconnect = true)
+    }
+
     fun openConversation(
         conversationId: String,
         targetMessageSeq: Int? = null,
         initialFindQuery: String? = null,
+    ) {
+        openConversation(
+            conversationId = conversationId,
+            targetMessageSeq = targetMessageSeq,
+            initialFindQuery = initialFindQuery,
+            autoReconnect = false,
+        )
+    }
+
+    private fun openConversation(
+        conversationId: String,
+        targetMessageSeq: Int? = null,
+        initialFindQuery: String? = null,
+        autoReconnect: Boolean,
     ) {
         val cleanFindQuery = initialFindQuery?.takeIf { it.isNotBlank() }
         if (isLocalSessionBusy()) {
@@ -3006,6 +2963,9 @@ class AgyntViewModel internal constructor(
                         title = record.title,
                         items = messages,
                     )
+                    if (autoReconnect) {
+                        reconnectRemote()
+                    }
                 }
             } else if (record.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
                 val existingHandle = remoteSessionPool.get(record.conversationId)
@@ -3029,6 +2989,9 @@ class AgyntViewModel internal constructor(
                     title = record.title,
                     items = messages,
                 )
+                if (autoReconnect && existingHandle?.controller == null) {
+                    reconnectCloudConversation(record, messages)
+                }
             } else {
                 val resolvedSlug = mindMemoryCoordinator.resolveAvailablePersonaSlug(record.agentId)
                 val ctrl = ensureLocalControllerForPersona(resolvedSlug)
@@ -4279,7 +4242,7 @@ class AgyntViewModel internal constructor(
             }
         }
         val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted, cancelExecutionJob = cancelHandoffJob)
+        teardownRemoteHandles(evicted, cancelExecutionJob = cancelHandoffJob, reason = "evicted")
         return ctrl
     }
 
@@ -4440,7 +4403,12 @@ class AgyntViewModel internal constructor(
                     withContext(ioDispatcher) {
                         conversationStore.getConversation(convId)?.let { existing ->
                             conversationStore.upsertConversation(
-                                existing.copy(acpSessionId = sid, workspacePath = resolvedCwd, updatedAt = ConversationStore.nowIso()),
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    workspacePath = resolvedCwd,
+                                    status = if (existing.status in setOf("evicted", "disconnected")) "idle" else existing.status,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
                             )
                         }
                     }
@@ -4490,28 +4458,125 @@ class AgyntViewModel internal constructor(
             ?.conversationId
     }
 
-    private fun teardownRemoteHandles(
+    private fun reconnectCloudConversation(
+        record: ConversationRecord,
+        cachedMessages: List<TimelineItem>,
+    ) {
+        val cleanProjectName = record.workspacePath.takeUnless { it == "default" || it.isBlank() }
+        val agyVer = (bootstrapState.value as? BootstrapState.Ready)?.agyVersion ?: "1.6.5"
+        viewModelScope.launch {
+            _isReconnecting.value = true
+            _chatRecoveryState.value = null
+            runCatching {
+                val ctrl = ensureCloudController(
+                    conversationId = record.conversationId,
+                    projectName = cleanProjectName,
+                    agyVersion = agyVer,
+                    cachedSid = record.acpSessionId,
+                    projectId = record.projectId,
+                    targetLabel = record.title,
+                )
+                if (ctrl.state.value.items.isEmpty() && cachedMessages.isNotEmpty()) {
+                    ctrl.restoreCachedView(record.acpSessionId, record.title, cachedMessages)
+                }
+                val sid = ctrl.attachOrResume(record.acpSessionId, cleanProjectName ?: "default")
+                withContext(ioDispatcher + NonCancellable) {
+                    conversationStore.getConversation(record.conversationId)?.let { existing ->
+                        if (existing.acpSessionId != sid || existing.status in setOf("evicted", "disconnected")) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = sid,
+                                    status = "idle",
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }.onFailure { t ->
+                if (t is CancellationException) throw t
+                _chatRecoveryState.value = ChatErrorMapper.mapRecoveryError(
+                    throwable = t,
+                    mode = ConversationRecord.MODE_PROJECT_CLOUD,
+                    hasDraft = _activeDraft.value.isNotBlank(),
+                )
+            }
+            _isReconnecting.value = false
+        }
+    }
+
+    internal fun teardownRemoteHandles(
         handles: List<RemoteSessionHandle>,
         cancelExecutionJob: Boolean = true,
         teardownScope: CoroutineScope = app.appScope,
+        reason: String? = null,
     ) {
         var clearedRunningCloud = false
         handles.forEach { handle ->
             if (handle.conversationId == _runningCloudConversationId.value) {
                 clearedRunningCloud = true
             }
+            val controllerState = handle.controller?.state?.value
+            val wasAwaitingApproval = handle.isAwaitingApproval
+            val wasBusy = handle.isBusy || wasAwaitingApproval
+            val isReplacedSameConversation = remoteSessionPool.get(handle.conversationId) != null
             handle.reconnectJob?.cancel()
             handle.reconnectJob = null
-            if (cancelExecutionJob) {
+            if (cancelExecutionJob || !isReplacedSameConversation) {
                 handle.executionJob?.cancel()
                 handle.executionJob = null
+                if (handle.isDetached) {
+                    detachedTurnCoordinator.cancelTurn(handle.conversationId)
+                }
             }
             handle.observerJob?.cancel()
             handle.observerJob = null
             val ctrl = handle.controller
-            if (ctrl != null) {
+            val shouldUpdateStatus = reason != null && wasBusy && !isReplacedSameConversation
+            val recoveryMessage = if (shouldUpdateStatus) {
+                when {
+                    reason == "evicted" && wasAwaitingApproval ->
+                        "Session evicted to free pool capacity. Previous approval expired; reconnect to check status or resume."
+                    reason == "evicted" ->
+                        "Session evicted to free pool capacity. Reconnect to check status or resume."
+                    wasAwaitingApproval ->
+                        "Remote session disconnected before approval was completed. Reconnect to check status or resume."
+                    else ->
+                        "Remote session disconnected. Reconnect to check status or resume."
+                }
+            } else {
+                null
+            }
+            if (ctrl != null || shouldUpdateStatus) {
                 teardownScope.launch(ioDispatcher + NonCancellable) {
-                    runCatching { ctrl.disconnectPreservingView() }
+                    if (shouldUpdateStatus) {
+                        val teardownReason = reason
+                        val existing = conversationStore.getConversation(handle.conversationId)
+                        if (existing != null) {
+                            conversationStore.upsertConversation(
+                                existing.copy(
+                                    acpSessionId = controllerState?.sessionId ?: existing.acpSessionId,
+                                    status = teardownReason,
+                                    updatedAt = ConversationStore.nowIso(),
+                                ),
+                            )
+                            updateParentHandoffCard(
+                                parentConversationId = existing.parentConversationId,
+                                targetConversationId = handle.conversationId,
+                                persistScope = teardownScope,
+                            ) { card ->
+                                card.copy(
+                                    status = teardownReason,
+                                    pendingApprovalId = null,
+                                    pendingApprovalTitle = null,
+                                    errorMessage = recoveryMessage,
+                                )
+                            }
+                        }
+                    }
+                    if (ctrl != null) {
+                        runCatching { ctrl.disconnectPreservingView() }
+                    }
                 }
             }
         }
@@ -4520,12 +4585,17 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    private fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
+    internal fun detachAllRemoteSessions(teardownScope: CoroutineScope = app.appScope) {
         val all = remoteSessionPool.removeAll()
         _isReconnecting.value = false
         _isWaitingForNetwork.value = false
         _runningCloudConversationId.value = null
-        teardownRemoteHandles(all, cancelExecutionJob = true, teardownScope = teardownScope)
+        teardownRemoteHandles(
+            all,
+            cancelExecutionJob = true,
+            teardownScope = teardownScope,
+            reason = "disconnected",
+        )
     }
 
     fun cancelTurn() {
@@ -4533,8 +4603,10 @@ class AgyntViewModel internal constructor(
         val activeId = _activeConversationId.value
         if (activeId != null) {
             remoteSessionPool.get(activeId)?.executionJob?.cancel()
+            detachedTurnCoordinator.cancelTurn(activeId)
+        } else {
+            detachedTurnCoordinator.cancelActiveTurn()
         }
-        detachedTurnCoordinator.cancelActiveTurn()
         viewModelScope.launch { currentController().cancelTurn() }
         if (voiceEngine.state.value.isActive && voiceEngine.state.value.phase == VoiceModePhase.PROCESSING) {
             wasStreamingForVoice = false
@@ -5095,7 +5167,7 @@ class AgyntViewModel internal constructor(
             }
         }
         val evicted = remoteSessionPool.put(handle, protectedConversationId = _activeConversationId.value)
-        teardownRemoteHandles(evicted)
+        teardownRemoteHandles(evicted, reason = "evicted")
         return ctrl
     }
 
