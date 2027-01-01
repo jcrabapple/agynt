@@ -25,6 +25,8 @@ import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.CompiledMemoryBrief
 import us.snakepit.agynt.memory.MemoryBriefFileSummary
+import us.snakepit.agynt.memory.MemoryConsolidationEngine
+import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PendingMemoryFact
@@ -106,6 +108,9 @@ class MindMemoryCoordinator(
     private val _pendingMemoryFacts = MutableStateFlow<List<PendingMemoryFact>>(emptyList())
     val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = _pendingMemoryFacts.asStateFlow()
 
+    private val _consolidationState = MutableStateFlow<MemoryConsolidationState>(MemoryConsolidationState.Idle)
+    val consolidationState: StateFlow<MemoryConsolidationState> = _consolidationState.asStateFlow()
+
     private val _memoryZipExporting = MutableStateFlow(false)
     val memoryZipExporting: StateFlow<Boolean> = _memoryZipExporting.asStateFlow()
 
@@ -147,6 +152,108 @@ class MindMemoryCoordinator(
 
     fun clearPendingMemoryFacts() {
         _pendingMemoryFacts.value = emptyList()
+    }
+
+    fun startMemoryConsolidation() {
+        if (_consolidationState.value is MemoryConsolidationState.Loading) return
+        _consolidationState.value = MemoryConsolidationState.Loading
+        scope.launch(ioDispatcher) {
+            try {
+                val memoryMarkdown = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
+                val dailyLogs = runCatching { workspaceManager.listRecentDailyLogContents(limit = 7) }.getOrDefault(emptyList())
+                val existingSlugs = runCatching { workspaceManager.listSkills().map { it.slug }.toSet() }.getOrDefault(emptySet())
+                val prompt = MemoryConsolidationEngine.buildConsolidationPrompt(
+                    memoryMarkdown = memoryMarkdown,
+                    dailyLogs = dailyLogs,
+                    existingSkillSlugs = existingSlugs,
+                )
+                val execResult = runCatching {
+                    runtimeManager.runProotOneShot(
+                        command = MemoryConsolidationEngine.buildCommand(prompt),
+                        guestCwd = AgyCliContract.GUEST_WORKSPACE,
+                        timeoutMs = 120_000L,
+                    )
+                }.getOrNull()
+                val proposal = execResult
+                    ?.takeIf { !it.timedOut && it.stdout.isNotBlank() }
+                    ?.let {
+                        MemoryConsolidationEngine.parseConsolidationOutput(
+                            rawStdout = it.stdout,
+                            sourceDailyFiles = dailyLogs.map { (path, _) -> path },
+                            existingSkillSlugs = existingSlugs,
+                        )
+                    }
+                    ?: MemoryConsolidationEngine.buildFallbackProposal(memoryMarkdown, dailyLogs)
+                _consolidationState.value = MemoryConsolidationState.Ready(proposal)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                val msg = t.message ?: "Memory consolidation failed."
+                _consolidationState.value = MemoryConsolidationState.Error(msg)
+                emitNotice(NoticeScope.MIND, msg, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun dismissMemoryConsolidation() {
+        _consolidationState.value = MemoryConsolidationState.Idle
+    }
+
+    fun applyMemoryConsolidation(
+        approvedMergeIds: Set<String>,
+        approvedPruneIds: Set<String>,
+        approvedSkillIds: Set<String>,
+    ) {
+        val current = _consolidationState.value as? MemoryConsolidationState.Ready ?: return
+        val proposal = current.proposal
+        val merges = proposal.merges.filter { it.id in approvedMergeIds }
+        val prunes = proposal.prunes.filter { it.id in approvedPruneIds }
+        val skillsToCreate = proposal.skillDrafts.filter { it.id in approvedSkillIds }
+        if (merges.isEmpty() && prunes.isEmpty() && skillsToCreate.isEmpty()) {
+            _consolidationState.value = MemoryConsolidationState.Idle
+            return
+        }
+        scope.launch(ioDispatcher) {
+            try {
+                if (merges.isNotEmpty() || prunes.isNotEmpty()) {
+                    val existingMemory = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
+                    val updatedMemory = MemoryConsolidationEngine.applyApprovedEditsToMemory(
+                        existingMemoryMarkdown = existingMemory,
+                        approvedMerges = merges,
+                        approvedPrunes = prunes,
+                    )
+                    workspaceManager.writeFile("MEMORY.md", updatedMemory)
+                }
+                var createdSkillCount = 0
+                for (draft in skillsToCreate) {
+                    val created = runCatching {
+                        workspaceManager.createSkill(
+                            name = draft.name,
+                            description = draft.description,
+                            instructions = draft.fullInstructions,
+                        )
+                    }.getOrNull()
+                    if (created != null) {
+                        createdSkillCount++
+                    }
+                }
+                refreshMemoryFilesSync()
+                if (createdSkillCount > 0) {
+                    syncSkillsList()
+                }
+                _consolidationState.value = MemoryConsolidationState.Idle
+                val parts = buildList {
+                    if (merges.isNotEmpty()) add("${merges.size} merge${if (merges.size == 1) "" else "s"}")
+                    if (prunes.isNotEmpty()) add("${prunes.size} prune${if (prunes.size == 1) "" else "s"}")
+                    if (createdSkillCount > 0) add("$createdSkillCount skill${if (createdSkillCount == 1) "" else "s"}")
+                }
+                if (parts.isNotEmpty()) {
+                    emitNotice(NoticeScope.MIND, "Applied ${parts.joinToString(", ")}", NoticeSeverity.SUCCESS)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                emitNotice(NoticeScope.MIND, t.message ?: "Could not apply memory consolidation.", NoticeSeverity.ERROR)
+            }
+        }
     }
 
     fun clearStackedSkills() {
@@ -253,7 +360,7 @@ class MindMemoryCoordinator(
                     heading = heading,
                     bodyMarkdown = parsed.dailySummaryMarkdown,
                 )
-                _memoryFiles.value = workspaceManager.listFiles()
+                refreshMemoryFilesSync()
 
                 if (parsed.suggestedMemoryFacts.isNotEmpty()) {
                     val existingPending = _pendingMemoryFacts.value

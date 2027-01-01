@@ -988,6 +988,7 @@ private fun MindRoute(
     val memorySearchResults by vm.memorySearchResults.collectAsState()
     val memoryEditorState by vm.memoryEditorState.collectAsState()
     val zipImportPreviewState by vm.zipImportPreviewState.collectAsState()
+    val consolidationState by vm.consolidationState.collectAsState()
     val memoryZipExporting by vm.memoryZipExporting.collectAsState()
     val memoryZipImporting by vm.memoryZipImporting.collectAsState()
     val pendingUndoAction by vm.pendingUndoAction.collectAsState()
@@ -1059,6 +1060,7 @@ private fun MindRoute(
         memorySearchResults = memorySearchResults,
         memoryEditorState = memoryEditorState,
         zipImportPreviewState = zipImportPreviewState,
+        consolidationState = consolidationState,
         memoryZipExporting = memoryZipExporting,
         memoryZipImporting = memoryZipImporting,
         pendingUndoAction = pendingUndoAction,
@@ -1122,6 +1124,9 @@ private fun MindRoute(
         onInspectMemoryZip = vm::inspectMemoryZip,
         onConfirmMemoryZipImport = vm::confirmMemoryZipImport,
         onDismissMemoryZipPreview = vm::dismissMemoryZipPreview,
+        onStartMemoryConsolidation = vm::startMemoryConsolidation,
+        onDismissMemoryConsolidation = vm::dismissMemoryConsolidation,
+        onApplyMemoryConsolidation = vm::applyMemoryConsolidation,
         onUndoPendingDeletion = vm::undoPendingDeletion,
         onClearPendingUndo = vm::clearPendingUndo,
         onSaveWebDavConfig = vm::saveWebDavConfig,

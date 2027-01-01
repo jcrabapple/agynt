@@ -190,6 +190,7 @@ class AgyntApp : Application() {
                 remoteOrchestrationCoordinator.sendRemoteTaskFollowup(conversationId, prompt, background)
             }
         },
+        conversationStore = conversationStore,
         webResearchEngine = webResearchEngine,
     )
 

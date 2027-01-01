@@ -149,6 +149,7 @@ import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.security.StoredMcpSecret
@@ -312,6 +313,7 @@ fun MindScreen(
     memorySearchResults: List<MemorySearchHit>,
     memoryEditorState: MemoryEditorState = MemoryEditorState.Closed,
     zipImportPreviewState: ZipImportPreviewState = ZipImportPreviewState.Closed,
+    consolidationState: MemoryConsolidationState = MemoryConsolidationState.Idle,
     memoryZipExporting: Boolean = false,
     memoryZipImporting: Boolean = false,
     pendingUndoAction: PendingUndoAction? = null,
@@ -375,6 +377,9 @@ fun MindScreen(
     onInspectMemoryZip: (Uri) -> Unit = {},
     onConfirmMemoryZipImport: () -> Unit = {},
     onDismissMemoryZipPreview: () -> Unit = {},
+    onStartMemoryConsolidation: () -> Unit = {},
+    onDismissMemoryConsolidation: () -> Unit = {},
+    onApplyMemoryConsolidation: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
     onUndoPendingDeletion: (String) -> Unit = {},
     onClearPendingUndo: (String) -> Unit = {},
     onReadPersonaInstructions: suspend (String) -> String = { "" },
@@ -745,18 +750,46 @@ fun MindScreen(
                                         color = colors.inkPrimary,
                                         modifier = Modifier.semantics { heading() },
                                     )
-                                    TextButton(
-                                        onClick = {
-                                            newNoteTitle = ""
-                                            newNoteBody = ""
-                                            sheetInlineError = null
-                                            showNewNoteDialog = true
-                                        },
-                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
-                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("New Note")
+                                        val isConsolidating = consolidationState is MemoryConsolidationState.Loading
+                                        TextButton(
+                                            onClick = onStartMemoryConsolidation,
+                                            enabled = !isConsolidating,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            if (isConsolidating) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            } else {
+                                                Icon(
+                                                    Icons.Rounded.AutoAwesome,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Consolidate", maxLines = 1)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                newNoteTitle = ""
+                                                newNoteBody = ""
+                                                sheetInlineError = null
+                                                showNewNoteDialog = true
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("New Note", maxLines = 1)
+                                        }
                                     }
                                 }
 
@@ -3506,6 +3539,14 @@ fun MindScreen(
             importing = memoryZipImporting,
             onDismiss = onDismissMemoryZipPreview,
             onConfirmImport = onConfirmMemoryZipImport,
+        )
+    }
+
+    if (consolidationState is MemoryConsolidationState.Ready) {
+        MemoryConsolidationReviewSheet(
+            proposal = consolidationState.proposal,
+            onDismiss = onDismissMemoryConsolidation,
+            onApproveSelected = onApplyMemoryConsolidation,
         )
     }
 
