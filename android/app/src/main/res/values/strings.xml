@@ -37,6 +37,8 @@
     <string name="action_save_png">Save PNG</string>
     <string name="action_save_mermaid_png">Save diagram as PNG</string>
     <string name="action_saved">Saved</string>
+    <string name="action_save_failed">Save failed</string>
+    <string name="action_save_mermaid_png_failed">Failed to save diagram as PNG</string>
     <string name="action_wrap_on">Wrap</string>
     <string name="action_wrap_off">No wrap</string>
     <string name="action_toggle_word_wrap">Toggle word wrap</string>

@@ -65,7 +65,7 @@ internal object SandboxedWebViewConfig {
     @Suppress("DEPRECATION")
     fun apply(webView: WebView, allowJavaScript: Boolean) {
         webView.setBackgroundColor(AndroidColor.TRANSPARENT)
-        webView.isVerticalScrollBarEnabled = false
+        webView.isVerticalScrollBarEnabled = !allowJavaScript
         webView.isHorizontalScrollBarEnabled = true
         webView.overScrollMode = WebView.OVER_SCROLL_NEVER
         val s = webView.settings
@@ -176,6 +176,7 @@ internal object SandboxedWebViewPool {
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.webViewClient = WebViewClient()
+        webView.tag = null
         webView.loadUrl("about:blank")
         webView.clearHistory()
         (webView.context as? MutableContextWrapper)?.baseContext = webView.context.applicationContext
@@ -790,6 +791,9 @@ internal fun SandboxedWebViewHost(
 ) {
     val context = LocalContext.current
     var measuredHeightDp by remember(html) { mutableIntStateOf(minHeight.value.toInt()) }
+    val currentHtml by rememberUpdatedState(html)
+    val currentMinHeightDp by rememberUpdatedState(minHeight.value.toInt())
+    val currentMaxHeightDp by rememberUpdatedState(maxHeight.value.toInt())
     val interceptor = remember(context, allowBundledAssets) {
         SandboxedAssetInterceptor(context.applicationContext, allowBundledAssets)
     }
@@ -821,9 +825,22 @@ internal fun SandboxedWebViewHost(
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        if (allowJavaScript && view != null) {
-                            measureWebViewHeight(view, minHeight.value.toInt(), maxHeight.value.toInt()) { h ->
-                                measuredHeightDp = h
+                        if (view == null || view.tag != currentHtml) return
+                        val minDp = currentMinHeightDp
+                        val maxDp = currentMaxHeightDp
+                        if (allowJavaScript) {
+                            measureWebViewHeight(view, minDp, maxDp) { rawHeight, clampedHeight ->
+                                if (view.tag == currentHtml) {
+                                    view.isVerticalScrollBarEnabled = rawHeight > maxDp
+                                    measuredHeightDp = clampedHeight
+                                }
+                            }
+                        } else {
+                            measureNonJsWebViewHeight(view, minDp, maxDp) { clampedHeight ->
+                                if (view.tag == currentHtml) {
+                                    view.isVerticalScrollBarEnabled = true
+                                    measuredHeightDp = clampedHeight
+                                }
                             }
                         }
                     }
@@ -849,20 +866,50 @@ internal fun SandboxedWebViewHost(
     )
 }
 
-private fun measureWebViewHeight(
+internal fun clampWebViewHeightDp(rawHeightDp: Int, minDp: Int, maxDp: Int): Int {
+    if (rawHeightDp <= 0) return minDp
+    return rawHeightDp.coerceIn(minDp, maxDp)
+}
+
+internal fun measureNonJsWebViewHeight(
     webView: WebView,
     minDp: Int,
     maxDp: Int,
     attempt: Int = 0,
     onMeasured: (Int) -> Unit,
 ) {
+    webView.post {
+        val rawHeight = webView.contentHeight
+        if (rawHeight > 0) {
+            webView.isVerticalScrollBarEnabled = true
+            onMeasured(clampWebViewHeightDp(rawHeight, minDp, maxDp))
+        } else if (attempt == 0) {
+            webView.postDelayed(
+                { measureNonJsWebViewHeight(webView, minDp, maxDp, attempt = 1, onMeasured = onMeasured) },
+                120L,
+            )
+        } else {
+            webView.isVerticalScrollBarEnabled = true
+            onMeasured(minDp)
+        }
+    }
+}
+
+private fun measureWebViewHeight(
+    webView: WebView,
+    minDp: Int,
+    maxDp: Int,
+    attempt: Int = 0,
+    onMeasured: (rawHeightDp: Int, clampedHeightDp: Int) -> Unit,
+) {
     webView.evaluateJavascript(
         "(function(){ return Math.ceil(Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)); })();",
     ) { raw ->
         val px = raw?.trim()?.removeSurrounding("\"")?.toFloatOrNull()
         if (px != null && px > 0f) {
-            val h = px.toInt().coerceIn(minDp, maxDp)
-            onMeasured(h)
+            val rawInt = px.toInt()
+            val h = clampWebViewHeightDp(rawInt, minDp, maxDp)
+            onMeasured(rawInt, h)
         }
         // Re-measure briefly after async Mermaid/KaTeX layout completes
         if (attempt < 2) {

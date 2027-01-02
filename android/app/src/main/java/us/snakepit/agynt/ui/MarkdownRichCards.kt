@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,6 +37,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -64,9 +67,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import us.snakepit.agynt.R
 import us.snakepit.agynt.theme.AgyntColors
 import us.snakepit.agynt.theme.AgyntShapes
@@ -80,17 +88,36 @@ internal fun CardActionPill(
     a11yDescription: String,
     colors: AgyntColors,
     highlighted: Boolean = false,
+    error: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val containerColor = when {
+        error -> colors.signalCrimsonDim
+        highlighted -> colors.signalEmeraldDim
+        else -> colors.stratumBase
+    }
+    val borderColor = when {
+        error -> colors.signalCrimson.copy(alpha = 0.45f)
+        highlighted -> colors.signalEmerald.copy(alpha = 0.45f)
+        else -> colors.hairline
+    }
+    val contentColor = when {
+        error -> colors.signalCrimson
+        highlighted -> colors.signalEmerald
+        !enabled -> colors.inkMuted
+        else -> colors.inkSecondary
+    }
     AccessiblePillTarget(
         onClick = onClick,
+        enabled = enabled,
         contentDescription = a11yDescription,
-        liveRegionMode = if (highlighted) LiveRegionMode.Polite else null,
+        liveRegionMode = if (highlighted || error) LiveRegionMode.Polite else null,
         shape = AgyntShapes.pill,
-        containerColor = if (highlighted) colors.signalEmeraldDim else colors.stratumBase,
+        containerColor = containerColor,
         border = BorderStroke(
             width = 1.dp,
-            color = if (highlighted) colors.signalEmerald.copy(alpha = 0.45f) else colors.hairline,
+            color = borderColor,
         ),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -98,13 +125,13 @@ internal fun CardActionPill(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (highlighted) colors.signalEmerald else colors.inkSecondary,
+            tint = contentColor,
             modifier = Modifier.size(14.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (highlighted) colors.signalEmerald else colors.inkSecondary,
+            color = contentColor,
         )
     }
 }
@@ -253,6 +280,62 @@ internal fun MathBlockCard(
     }
 }
 
+internal enum class MermaidPngExportState {
+    IDLE,
+    EXPORTING,
+    SAVED,
+    FAILED,
+}
+
+internal suspend fun decodeAndSaveMermaidPng(
+    context: Context,
+    dataUrl: String?,
+    decoder: (String) -> ByteArray? = DiagramPngExporter::decodePngDataUrl,
+    saver: (Context, ByteArray) -> Boolean = { ctx, bytes -> DiagramPngExporter.savePngBytes(ctx, bytes) },
+): Boolean = withContext(Dispatchers.IO) {
+    val bytes = dataUrl?.let(decoder) ?: return@withContext false
+    saver(context, bytes)
+}
+
+private suspend fun evaluateWebViewJavascript(webView: WebView, script: String): String? =
+    suspendCancellableCoroutine { cont ->
+        webView.evaluateJavascript(script) { value ->
+            if (cont.isActive) {
+                cont.resume(value)
+            }
+        }
+    }
+
+internal suspend fun exportMermaidPngFromWebView(
+    webView: WebView,
+    context: Context,
+): Boolean {
+    val started = evaluateWebViewJavascript(
+        webView,
+        "window.__agyntExportPng && window.__agyntExportPng();",
+    )?.trim()?.removeSurrounding("\"")
+    if (started.isNullOrEmpty() || started == "null" || started == "ERROR") {
+        return false
+    }
+
+    var dataUrl: String? = null
+    for (attempt in 0 until 12) {
+        delay(120L)
+        val candidate = evaluateWebViewJavascript(
+            webView,
+            "window.__agyntPngResult || ''",
+        )?.trim()?.removeSurrounding("\"")
+        if (candidate == "ERROR") {
+            return false
+        }
+        if (!candidate.isNullOrEmpty() && candidate != "null") {
+            dataUrl = candidate
+            break
+        }
+    }
+    return decodeAndSaveMermaidPng(context = context, dataUrl = dataUrl)
+}
+
 /**
  * Mermaid diagram card (` ```mermaid ... ``` `).
  * Matches the approved design mockup with `mermaid` label, segmented Preview/Source
@@ -262,25 +345,32 @@ internal fun MathBlockCard(
 internal fun MermaidCard(
     diagram: String,
     isClosed: Boolean,
+    exportPng: suspend (WebView, Context) -> Boolean = ::exportMermaidPngFromWebView,
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showSource by remember(diagram, isClosed) { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var savedPng by remember(diagram) { mutableStateOf(false) }
+    var exportState by remember(diagram) { mutableStateOf(MermaidPngExportState.IDLE) }
+    var exportJob by remember(diagram) { mutableStateOf<Job?>(null) }
     var saveResetJob by remember(diagram) { mutableStateOf<Job?>(null) }
 
     DisposableEffect(diagram) {
         onDispose {
+            exportJob?.cancel()
+            exportJob = null
             saveResetJob?.cancel()
             saveResetJob = null
         }
     }
 
     val savePngLabel = stringResource(R.string.action_save_png)
+    val savingLabel = stringResource(R.string.action_saving)
     val savedLabel = stringResource(R.string.action_saved)
+    val saveFailedLabel = stringResource(R.string.action_save_failed)
     val savePngA11y = stringResource(R.string.action_save_mermaid_png)
+    val saveFailedA11y = stringResource(R.string.action_save_mermaid_png_failed)
 
     Column(
         modifier = Modifier
@@ -307,44 +397,64 @@ internal fun MermaidCard(
                     showSource = showSource,
                     colors = colors,
                     onSelectPreview = { showSource = false },
-                    onSelectSource = { showSource = true },
-                )
-                CardActionPill(
-                    label = if (savedPng) savedLabel else savePngLabel,
-                    icon = if (savedPng) Icons.Rounded.Check else Icons.Rounded.Download,
-                    a11yDescription = if (savedPng) savedLabel else savePngA11y,
-                    colors = colors,
-                    highlighted = savedPng,
-                    onClick = {
-                        val wv = webViewRef ?: return@CardActionPill
-                        wv.evaluateJavascript("window.__agyntExportPng && window.__agyntExportPng();") {
-                            scope.launch {
-                                // Poll briefly for async SVG -> Canvas PNG data URL
-                                var dataUrl: String? = null
-                                repeat(12) {
-                                    delay(120L)
-                                    var polled: String? = null
-                                    wv.evaluateJavascript("window.__agyntPngResult || ''") { res ->
-                                        polled = res
-                                    }
-                                    delay(60L)
-                                    val candidate = polled?.trim()?.removeSurrounding("\"")
-                                    if (!candidate.isNullOrEmpty() && candidate != "null") {
-                                        dataUrl = candidate
-                                        return@repeat
-                                    }
-                                }
-                                val bytes = dataUrl?.let { DiagramPngExporter.decodePngDataUrl(it) }
-                                if (bytes != null && DiagramPngExporter.savePngBytes(context, bytes)) {
-                                    savedPng = true
-                                    saveResetJob = launchCodeFenceCopyReset(scope, saveResetJob) {
-                                        savedPng = false
-                                    }
-                                }
-                            }
-                        }
+                    onSelectSource = {
+                        showSource = true
+                        exportJob?.cancel()
+                        exportJob = null
+                        saveResetJob?.cancel()
+                        saveResetJob = null
+                        exportState = MermaidPngExportState.IDLE
                     },
                 )
+                if (!showSource) {
+                    val pillLabel = when (exportState) {
+                        MermaidPngExportState.IDLE -> savePngLabel
+                        MermaidPngExportState.EXPORTING -> savingLabel
+                        MermaidPngExportState.SAVED -> savedLabel
+                        MermaidPngExportState.FAILED -> saveFailedLabel
+                    }
+                    val pillIcon = when (exportState) {
+                        MermaidPngExportState.IDLE, MermaidPngExportState.EXPORTING -> Icons.Rounded.Download
+                        MermaidPngExportState.SAVED -> Icons.Rounded.Check
+                        MermaidPngExportState.FAILED -> Icons.Rounded.Warning
+                    }
+                    val pillA11y = when (exportState) {
+                        MermaidPngExportState.IDLE -> savePngA11y
+                        MermaidPngExportState.EXPORTING -> savingLabel
+                        MermaidPngExportState.SAVED -> savedLabel
+                        MermaidPngExportState.FAILED -> saveFailedA11y
+                    }
+                    CardActionPill(
+                        label = pillLabel,
+                        icon = pillIcon,
+                        a11yDescription = pillA11y,
+                        colors = colors,
+                        highlighted = exportState == MermaidPngExportState.SAVED,
+                        error = exportState == MermaidPngExportState.FAILED,
+                        enabled = webViewRef != null && exportState != MermaidPngExportState.EXPORTING,
+                        onClick = {
+                            if (exportState == MermaidPngExportState.EXPORTING) return@CardActionPill
+                            val wv = webViewRef ?: return@CardActionPill
+                            exportState = MermaidPngExportState.EXPORTING
+                            saveResetJob?.cancel()
+                            saveResetJob = null
+                            exportJob?.cancel()
+                            exportJob = scope.launch {
+                                val exported = runCatching { exportPng(wv, context) }.getOrDefault(false)
+                                if (!isActive || showSource || webViewRef !== wv) return@launch
+                                exportState = if (exported) {
+                                    MermaidPngExportState.SAVED
+                                } else {
+                                    MermaidPngExportState.FAILED
+                                }
+                                exportJob = null
+                                saveResetJob = launchCodeFenceCopyReset(scope, saveResetJob) {
+                                    exportState = MermaidPngExportState.IDLE
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
         HorizontalDivider(color = colors.hairline)
@@ -575,17 +685,19 @@ internal fun MarkdownCodeFullScreenReader(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (!wordWrap) {
-                    Column(
-                        modifier = Modifier.widthIn(min = 28.dp),
-                        horizontalAlignment = Alignment.End,
-                    ) {
-                        for (idx in lines.indices) {
-                            Text(
-                                text = (idx + 1).toString(),
-                                style = AgyntTextStyles.monoCode,
-                                color = colors.inkMuted,
-                                textAlign = TextAlign.End,
-                            )
+                    DisableSelection {
+                        Column(
+                            modifier = Modifier.widthIn(min = 28.dp),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            for (idx in lines.indices) {
+                                Text(
+                                    text = (idx + 1).toString(),
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.inkMuted,
+                                    textAlign = TextAlign.End,
+                                )
+                            }
                         }
                     }
                 }
@@ -684,7 +796,11 @@ private fun FullScreenReaderScaffold(
             modifier = Modifier.fillMaxSize(),
             color = colors.stratumWell,
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding(),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
