@@ -565,6 +565,447 @@ class AssistantWorkspaceManager(
         return core + daily + notes
     }
 
+    // ── Sandbox File Browser Operations (/root/agynt) ────────────────────────
+
+    fun guestPathForRelativeDir(relativeDir: String): String {
+        val trimmed = relativeDir.trim()
+        if (trimmed.isEmpty()) return "/root/agynt"
+        val normalized = normalizeRelativePath(trimmed)
+        return "/root/agynt/$normalized"
+    }
+
+    fun listSandboxDirectory(relativeDir: String = ""): List<SandboxFileEntry> {
+        seedIfMissing()
+        val dir = resolveSafeSandboxDir(relativeDir)
+        val normDir = if (relativeDir.trim().isEmpty()) "" else normalizeRelativePath(relativeDir)
+        val children = dir.listFiles() ?: return emptyList()
+        return children
+            .filterNot { child ->
+                child.name.startsWith(".agynt_tmp_") || child.name.startsWith(".agynt_restore_")
+            }
+            .map { child ->
+                val isSym = Files.isSymbolicLink(child.toPath())
+                val isDir = !isSym && child.isDirectory
+                val relPath = if (normDir.isEmpty()) child.name else "$normDir/${child.name}"
+                val isProtected = !isDir && !isSym && relPath in CORE_FILES
+                val itemCount = if (isDir) {
+                    child.listFiles()?.count { grand ->
+                        !grand.name.startsWith(".agynt_tmp_") && !grand.name.startsWith(".agynt_restore_")
+                    } ?: 0
+                } else {
+                    0
+                }
+                val fileType = if (isSym) {
+                    SandboxFileType.BINARY
+                } else {
+                    SandboxFileType.classify(child.name, isDir)
+                }
+                val typeLabel = if (isSym) {
+                    "Symlink"
+                } else {
+                    SandboxFileType.typeLabel(child.name, isDir, isProtected)
+                }
+                SandboxFileEntry(
+                    name = child.name,
+                    relativePath = relPath,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir || isSym) 0L else child.length(),
+                    itemCount = itemCount,
+                    fileType = fileType,
+                    typeLabel = typeLabel,
+                    isProtected = isProtected,
+                    lastModifiedMs = if (isSym) 0L else child.lastModified(),
+                    isSymlink = isSym,
+                )
+            }
+            .sortedWith(
+                compareByDescending<SandboxFileEntry> { it.isDirectory }
+                    .thenBy { it.name.lowercase(Locale.US) },
+            )
+    }
+
+    fun countSandboxEntries(maxCount: Int = 5_000): Int {
+        seedIfMissing()
+        val root = resolveSafeSandboxDir("")
+        val rootCanonical = root.canonicalFile.toPath().normalize()
+        var count = 0
+        fun walk(dir: File) {
+            if (count >= maxCount) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (count >= maxCount) return
+                if (child.name.startsWith(".agynt_tmp_") || child.name.startsWith(".agynt_restore_")) continue
+                val childPath = child.toPath()
+                if (Files.isSymbolicLink(childPath)) continue
+                val canonical = runCatching { child.canonicalFile.toPath().normalize() }.getOrNull() ?: continue
+                if (!canonical.startsWith(rootCanonical)) continue
+                if (child.isDirectory) {
+                    walk(child)
+                } else if (child.isFile) {
+                    count++
+                }
+            }
+        }
+        walk(root)
+        return count
+    }
+
+    fun readSandboxFilePreview(
+        relativePath: String,
+        maxTextBytes: Int = MAX_FILE_BYTES,
+        maxImageBytes: Int = MAX_IMAGE_PREVIEW_BYTES,
+    ): SandboxFilePreview {
+        onFileRead?.invoke(Thread.currentThread())
+        val target = resolveSafeSandboxTarget(relativePath)
+        if (!target.isFile) {
+            throw IOException("Workspace file not found: $relativePath")
+        }
+        val normalized = normalizeRelativePath(relativePath)
+        val size = target.length()
+        val fileType = SandboxFileType.classify(target.name, isDirectory = false)
+        val mimeType = SandboxFileType.mimeTypeFor(target.name)
+
+        if (fileType == SandboxFileType.IMAGE) {
+            if (size > maxImageBytes) {
+                return SandboxFilePreview.TooLarge(
+                    relativePath = normalized,
+                    sizeBytes = size,
+                    maxPreviewBytes = maxImageBytes.toLong(),
+                )
+            }
+            val bytes = target.readBytes()
+            return SandboxFilePreview.Image(
+                relativePath = normalized,
+                bytes = bytes,
+                mimeType = mimeType,
+                sizeBytes = size,
+            )
+        }
+
+        if (fileType == SandboxFileType.BINARY) {
+            return SandboxFilePreview.Binary(
+                relativePath = normalized,
+                sizeBytes = size,
+                mimeType = mimeType,
+            )
+        }
+
+        if (size > maxTextBytes) {
+            return SandboxFilePreview.TooLarge(
+                relativePath = normalized,
+                sizeBytes = size,
+                maxPreviewBytes = maxTextBytes.toLong(),
+            )
+        }
+
+        val bytes = target.readBytes()
+        val sample = if (bytes.size > 4096) bytes.copyOf(4096) else bytes
+        if (looksLikeBinaryBytes(sample)) {
+            return SandboxFilePreview.Binary(
+                relativePath = normalized,
+                sizeBytes = size,
+                mimeType = mimeType,
+            )
+        }
+
+        val text = bytes.toString(Charsets.UTF_8)
+        if (fileType == SandboxFileType.CSV) {
+            return SandboxCsvParser.parse(
+                relativePath = normalized,
+                rawContent = text,
+                sizeBytes = size,
+            )
+        }
+
+        return SandboxFilePreview.Text(
+            relativePath = normalized,
+            content = text,
+            fileType = fileType,
+            languageHint = SandboxFileType.languageHint(target.name),
+            sizeBytes = size,
+        )
+    }
+
+    fun createSandboxDirectory(parentRelativeDir: String, folderName: String): SandboxFileEntry {
+        seedIfMissing()
+        val cleanName = validateSandboxEntryName(folderName, "folder")
+        val parentDir = resolveSafeSandboxDir(parentRelativeDir)
+        val normParent = if (parentRelativeDir.trim().isEmpty()) "" else normalizeRelativePath(parentRelativeDir)
+        val relPath = if (normParent.isEmpty()) cleanName else "$normParent/$cleanName"
+        val target = resolveSafeSandboxTarget(relPath)
+        if (target.exists() || Files.isSymbolicLink(target.toPath())) {
+            throw IOException("An entry named '$cleanName' already exists.")
+        }
+        if (!target.mkdir()) {
+            throw IOException("Could not create folder '$cleanName'.")
+        }
+        return SandboxFileEntry(
+            name = target.name,
+            relativePath = relPath,
+            isDirectory = true,
+            sizeBytes = 0L,
+            itemCount = 0,
+            fileType = SandboxFileType.DIRECTORY,
+            typeLabel = "Folder",
+            isProtected = false,
+            lastModifiedMs = target.lastModified(),
+            isSymlink = false,
+        )
+    }
+
+    fun uploadSandboxFile(
+        parentRelativeDir: String,
+        displayName: String,
+        input: InputStream,
+        maxBytes: Long = MAX_UPLOAD_BYTES,
+    ): SandboxFileEntry {
+        seedIfMissing()
+        val parentDir = resolveSafeSandboxDir(parentRelativeDir)
+        val normParent = if (parentRelativeDir.trim().isEmpty()) "" else normalizeRelativePath(parentRelativeDir)
+        val sanitizedBase = sanitizeUploadFileName(displayName)
+        var candidateName = sanitizedBase
+        var suffix = 2
+        while (File(parentDir, candidateName).exists() || Files.isSymbolicLink(File(parentDir, candidateName).toPath())) {
+            val dot = sanitizedBase.lastIndexOf('.')
+            candidateName = if (dot > 0 && dot < sanitizedBase.length - 1) {
+                "${sanitizedBase.substring(0, dot)}-$suffix${sanitizedBase.substring(dot)}"
+            } else {
+                "$sanitizedBase-$suffix"
+            }
+            suffix++
+        }
+        val relPath = if (normParent.isEmpty()) candidateName else "$normParent/$candidateName"
+        val target = resolveSafeSandboxTarget(relPath)
+        val targetParent = target.parentFile ?: throw IOException("Invalid upload destination.")
+        if (!isContainedHostParent(targetParent)) {
+            throw SecurityException("Upload destination escapes workspace root: $relPath")
+        }
+
+        val temp = File.createTempFile(".agynt_tmp_", ".bin", targetParent)
+        try {
+            var total = 0L
+            val buffer = ByteArray(16 * 1024)
+            temp.outputStream().use { out ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw IOException("Uploaded file exceeds ${maxBytes / (1024 * 1024)} MiB limit.")
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
+        } catch (t: Throwable) {
+            temp.delete()
+            throw t
+        }
+
+        val fileType = SandboxFileType.classify(target.name, isDirectory = false)
+        return SandboxFileEntry(
+            name = target.name,
+            relativePath = relPath,
+            isDirectory = false,
+            sizeBytes = target.length(),
+            itemCount = 0,
+            fileType = fileType,
+            typeLabel = SandboxFileType.typeLabel(target.name, isDirectory = false, isProtected = false),
+            isProtected = false,
+            lastModifiedMs = target.lastModified(),
+            isSymlink = false,
+        )
+    }
+
+    fun exportSandboxFile(relativePath: String, output: OutputStream): Long {
+        val target = resolveSafeSandboxTarget(relativePath)
+        if (!target.isFile) {
+            throw IOException("Workspace file not found: $relativePath")
+        }
+        var total = 0L
+        val buffer = ByteArray(16 * 1024)
+        target.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                total += read
+            }
+        }
+        output.flush()
+        return total
+    }
+
+    fun copySandboxFileToCache(relativePath: String, cacheExportsDir: File): File {
+        val target = resolveSafeSandboxTarget(relativePath)
+        if (!target.isFile) {
+            throw IOException("Workspace file not found: $relativePath")
+        }
+        val shareDir = File(cacheExportsDir, "sandbox")
+        shareDir.mkdirs()
+        val safeName = sanitizeUploadFileName(target.name)
+        val outFile = File(shareDir, safeName)
+        target.inputStream().use { input ->
+            outFile.outputStream().use { out ->
+                input.copyTo(out)
+            }
+        }
+        return outFile
+    }
+
+    fun renameSandboxEntry(relativePath: String, newName: String): SandboxFileEntry {
+        val normalized = normalizeRelativePath(relativePath)
+        if (normalized in CORE_FILES) {
+            throw SecurityException("Core workspace file cannot be renamed: $normalized")
+        }
+        val cleanNewName = validateSandboxEntryName(newName, "name")
+        val source = resolveSafeSandboxTarget(normalized)
+        if (!source.exists()) {
+            throw IOException("Workspace entry not found: $normalized")
+        }
+        val parentRel = normalized.substringBeforeLast('/', "")
+        val destRel = if (parentRel.isEmpty()) cleanNewName else "$parentRel/$cleanNewName"
+        if (destRel in CORE_FILES) {
+            throw SecurityException("Cannot overwrite protected core file: $destRel")
+        }
+        val dest = resolveSafeSandboxTarget(destRel)
+        if (dest.exists() || Files.isSymbolicLink(dest.toPath())) {
+            throw IOException("An entry named '$cleanNewName' already exists.")
+        }
+        if (!source.renameTo(dest)) {
+            throw IOException("Could not rename '${source.name}' to '$cleanNewName'.")
+        }
+        val isDir = dest.isDirectory
+        val itemCount = if (isDir) dest.listFiles()?.size ?: 0 else 0
+        val fileType = SandboxFileType.classify(dest.name, isDir)
+        return SandboxFileEntry(
+            name = dest.name,
+            relativePath = destRel,
+            isDirectory = isDir,
+            sizeBytes = if (isDir) 0L else dest.length(),
+            itemCount = itemCount,
+            fileType = fileType,
+            typeLabel = SandboxFileType.typeLabel(dest.name, isDir, isProtected = false),
+            isProtected = false,
+            lastModifiedMs = dest.lastModified(),
+            isSymlink = false,
+        )
+    }
+
+    fun deleteSandboxEntry(relativePath: String): DeletedSandboxBackup? {
+        val normalized = normalizeRelativePath(relativePath)
+        if (normalized in CORE_FILES) {
+            throw SecurityException("Core workspace file cannot be deleted: $normalized")
+        }
+        val target = resolveSafeSandboxTarget(normalized)
+        if (!target.exists()) {
+            throw IOException("Workspace entry not found: $normalized")
+        }
+        if (target.isFile) {
+            val backup = if (target.length() <= MAX_FILE_BYTES) {
+                runCatching { DeletedSandboxBackup(normalized, target.readBytes()) }.getOrNull()
+            } else {
+                null
+            }
+            val recorder = checkpointRecorder
+            recorder?.capturePreMutation(normalized, target)
+            if (!target.delete()) {
+                throw IOException("Could not delete '$normalized'.")
+            }
+            recorder?.recordPostMutation(normalized, target)
+            return backup
+        }
+        if (target.isDirectory) {
+            val rootCanonical = workspaceDir.canonicalFile.toPath().normalize()
+            target.walkTopDown().forEach { node ->
+                if (Files.isSymbolicLink(node.toPath())) {
+                    throw SecurityException("Refusing to delete directory containing symlink: ${node.name}")
+                }
+                val canonical = node.canonicalFile.toPath().normalize()
+                if (!canonical.startsWith(rootCanonical) || !hasNoSymlinkSegmentsUnder(rootCanonical, canonical)) {
+                    throw SecurityException("Directory entry escapes workspace root: ${node.name}")
+                }
+            }
+            if (!target.deleteRecursively()) {
+                throw IOException("Could not delete folder '$normalized'.")
+            }
+            return null
+        }
+        throw IOException("Unsupported workspace entry: $normalized")
+    }
+
+    fun restoreDeletedSandboxFile(relativePath: String, bytes: ByteArray) {
+        restoreFileFromCheckpoint(relativePath, bytes)
+    }
+
+    private fun resolveSafeSandboxDir(relativeDir: String): File {
+        val rootCanonical = workspaceDir.canonicalFile.toPath().normalize()
+        if (!isContainedHostParent(workspaceDir)) {
+            throw SecurityException("Workspace root failed containment check.")
+        }
+        if (relativeDir.trim().isEmpty()) {
+            val rootFile = rootCanonical.toFile()
+            if (!rootFile.isDirectory) {
+                throw IOException("Workspace directory not found.")
+            }
+            return rootFile
+        }
+        val target = resolveSafeSandboxTarget(relativeDir)
+        if (!target.isDirectory) {
+            throw IOException("Workspace folder not found: $relativeDir")
+        }
+        return target
+    }
+
+    private fun resolveSafeSandboxTarget(relativePath: String): File {
+        val target = resolveSafeFile(relativePath)
+        val parent = target.parentFile ?: throw SecurityException("Invalid workspace path: $relativePath")
+        if (!isContainedHostParent(parent)) {
+            throw SecurityException("Workspace path escapes /root/agynt: $relativePath")
+        }
+        val rootCanonical = workspaceDir.canonicalFile.toPath().normalize()
+        val targetAbs = target.toPath().toAbsolutePath().normalize()
+        if (!targetAbs.startsWith(rootCanonical) || !hasNoSymlinkSegmentsUnder(rootCanonical, targetAbs)) {
+            throw SecurityException("Symlink or path outside /root/agynt cannot be accessed: $relativePath")
+        }
+        if (target.exists()) {
+            val targetCanonical = target.canonicalFile.toPath().normalize()
+            if (!targetCanonical.startsWith(rootCanonical) || !hasNoSymlinkSegmentsUnder(rootCanonical, targetCanonical)) {
+                throw SecurityException("Symlink target outside /root/agynt cannot be accessed: $relativePath")
+            }
+        }
+        return target
+    }
+
+    private fun validateSandboxEntryName(rawName: String, kindLabel: String): String {
+        val clean = rawName.trim()
+        if (clean.isEmpty() ||
+            clean == "." ||
+            clean == ".." ||
+            clean.contains('/') ||
+            clean.contains('\\') ||
+            clean.contains('\u0000')
+        ) {
+            throw IllegalArgumentException("Invalid $kindLabel name: '$rawName'")
+        }
+        if (clean.length > 180) {
+            throw IllegalArgumentException("Invalid $kindLabel name: too long.")
+        }
+        return clean
+    }
+
+    private fun sanitizeUploadFileName(rawName: String): String {
+        val base = rawName.replace('\\', '/').substringAfterLast('/').trim()
+        val stripped = base.replace(Regex("""[\u0000-\u001F]"""), "").trim()
+        if (stripped.isEmpty() || stripped == "." || stripped == "..") {
+            return "uploaded-file"
+        }
+        return stripped.take(180)
+    }
+
     @Volatile
     internal var onFileRead: ((Thread) -> Unit)? = null
 
@@ -1811,6 +2252,8 @@ class AssistantWorkspaceManager(
         const val SKILL_FILENAME = "SKILL.md"
         const val STARTER_SKILL_SLUG = "skill-creator"
         const val MAX_FILE_BYTES = 2 * 1024 * 1024
+        const val MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024
+        const val MAX_UPLOAD_BYTES = 50L * 1024 * 1024
         const val MAX_SKILL_BUNDLE_PREVIEW_BYTES = 256 * 1024
         const val MAX_ZIP_TOTAL_BYTES = 20L * 1024 * 1024
         const val MAX_ZIP_ENTRIES = 500

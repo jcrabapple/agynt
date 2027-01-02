@@ -30,6 +30,9 @@ import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
 import us.snakepit.agynt.memory.PendingMemoryFact
+import us.snakepit.agynt.memory.SandboxFileEntry
+import us.snakepit.agynt.memory.SandboxFilePreview
+import us.snakepit.agynt.memory.SandboxFileType
 import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.memory.DownloadedGitHubSkillBundle
 import us.snakepit.agynt.memory.GitHubRateLimitException
@@ -38,9 +41,12 @@ import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillGitHubImporter
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.ui.KeystrokeIoCoordinator
 import us.snakepit.agynt.ui.MemoryEditorState
 import us.snakepit.agynt.ui.PendingUndoAction
+import us.snakepit.agynt.ui.QuickShellResult
+import us.snakepit.agynt.ui.SandboxBrowserUiState
 import us.snakepit.agynt.ui.SlashPromptBuilder
 import us.snakepit.agynt.ui.ZipImportPreviewState
 import java.io.File
@@ -145,6 +151,12 @@ class MindMemoryCoordinator(
 
     private val _activePersonaSlug = MutableStateFlow(initialPersonaSlug)
     val activePersonaSlug: StateFlow<String> = _activePersonaSlug.asStateFlow()
+
+    private val _sandboxState = MutableStateFlow(SandboxBrowserUiState())
+    val sandboxState: StateFlow<SandboxBrowserUiState> = _sandboxState.asStateFlow()
+    private var sandboxPreviewJob: Job? = null
+    private var sandboxPreviewSeq: Long = 0L
+    private var quickShellJob: Job? = null
 
     fun setMemorySearchResults(results: List<MemorySearchHit>) {
         _memorySearchResults.value = results
@@ -316,6 +328,8 @@ class MindMemoryCoordinator(
         }.getOrElse {
             CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false)
         }
+        val sandboxCount = runCatching { workspaceManager.countSandboxEntries() }.getOrDefault(0)
+        _sandboxState.value = _sandboxState.value.copy(rootFileCount = sandboxCount)
     }
 
     fun distillActiveSessionToDailyLog(silent: Boolean = false) {
@@ -1011,5 +1025,317 @@ class MindMemoryCoordinator(
         if (active != null) {
             onActivePersonaToolGroupsChanged(active.enabledToolGroups)
         }
+    }
+
+    // ── Sandbox File Browser & Quick Shell ───────────────────────────────────
+
+    fun refreshSandboxDirectory(relativeDir: String = _sandboxState.value.currentDir) {
+        scope.launch(ioDispatcher) {
+            refreshSandboxDirectorySync(relativeDir, clearPreview = false)
+        }
+    }
+
+    fun navigateSandboxDirectory(relativeDir: String) {
+        sandboxPreviewJob?.cancel()
+        sandboxPreviewJob = null
+        sandboxPreviewSeq++
+        scope.launch(ioDispatcher) {
+            refreshSandboxDirectorySync(relativeDir, clearPreview = true)
+        }
+    }
+
+    private fun refreshSandboxDirectorySync(relativeDir: String, clearPreview: Boolean) {
+        _sandboxState.value = _sandboxState.value.copy(
+            isLoading = true,
+            errorMessage = null,
+            selectedFilePath = if (clearPreview) null else _sandboxState.value.selectedFilePath,
+            filePreview = if (clearPreview) null else _sandboxState.value.filePreview,
+            previewError = if (clearPreview) null else _sandboxState.value.previewError,
+        )
+        runCatching {
+            val entries = workspaceManager.listSandboxDirectory(relativeDir)
+            val totalCount = workspaceManager.countSandboxEntries()
+            entries to totalCount
+        }.onSuccess { (entries, totalCount) ->
+            val current = _sandboxState.value
+            val keepPreview = !clearPreview && current.selectedFilePath != null &&
+                entries.any { it.relativePath == current.selectedFilePath }
+            _sandboxState.value = current.copy(
+                currentDir = relativeDir.trim(),
+                entries = entries,
+                rootFileCount = totalCount,
+                isLoading = false,
+                errorMessage = null,
+                selectedFilePath = if (keepPreview) current.selectedFilePath else null,
+                filePreview = if (keepPreview) current.filePreview else null,
+                previewError = if (keepPreview) current.previewError else null,
+            )
+        }.onFailure { err ->
+            _sandboxState.value = _sandboxState.value.copy(
+                isLoading = false,
+                errorMessage = err.message?.takeIf { it.isNotBlank() }
+                    ?: "Could not open workspace folder.",
+            )
+        }
+    }
+
+    fun openSandboxFilePreview(entry: SandboxFileEntry) {
+        if (entry.isDirectory) {
+            navigateSandboxDirectory(entry.relativePath)
+            return
+        }
+        val current = _sandboxState.value
+        if (current.selectedFilePath == entry.relativePath && (current.filePreview != null || current.previewError != null)) {
+            closeSandboxFilePreview()
+            return
+        }
+        sandboxPreviewJob?.cancel()
+        val seq = ++sandboxPreviewSeq
+        _sandboxState.value = current.copy(
+            selectedFilePath = entry.relativePath,
+            filePreview = null,
+            previewLoading = true,
+            previewError = null,
+        )
+        sandboxPreviewJob = scope.launch(ioDispatcher) {
+            try {
+                val preview = workspaceManager.readSandboxFilePreview(entry.relativePath)
+                if (sandboxPreviewSeq == seq) {
+                    _sandboxState.value = _sandboxState.value.copy(
+                        filePreview = preview,
+                        previewLoading = false,
+                        previewError = null,
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (sandboxPreviewSeq == seq) {
+                    _sandboxState.value = _sandboxState.value.copy(
+                        filePreview = null,
+                        previewLoading = false,
+                        previewError = t.message?.takeIf { it.isNotBlank() }
+                            ?: "Could not preview ${entry.name}.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeSandboxFilePreview() {
+        sandboxPreviewJob?.cancel()
+        sandboxPreviewJob = null
+        sandboxPreviewSeq++
+        _sandboxState.value = _sandboxState.value.copy(
+            selectedFilePath = null,
+            filePreview = null,
+            previewLoading = false,
+            previewError = null,
+        )
+    }
+
+    fun createSandboxFolder(folderName: String) {
+        val currentDir = _sandboxState.value.currentDir
+        scope.launch(ioDispatcher) {
+            runCatching {
+                val created = workspaceManager.createSandboxDirectory(currentDir, folderName)
+                refreshSandboxDirectorySync(currentDir, clearPreview = false)
+                emitNotice(NoticeScope.MIND, "Created folder ${created.name}", NoticeSeverity.SUCCESS)
+            }.onFailure { err ->
+                emitNotice(NoticeScope.MIND, err.message ?: "Could not create folder.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun uploadSandboxFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val currentDir = _sandboxState.value.currentDir
+        scope.launch(ioDispatcher) {
+            var uploadedCount = 0
+            var lastUploadedName = ""
+            var firstError: String? = null
+            for (uri in uris) {
+                runCatching {
+                    val displayName = queryUriDisplayName(uri)?.takeIf { it.isNotBlank() }
+                        ?: uri.lastPathSegment?.substringAfterLast('/')
+                        ?: "uploaded-file"
+                    val entry = app.contentResolver.openInputStream(uri)?.use { input ->
+                        workspaceManager.uploadSandboxFile(currentDir, displayName, input)
+                    } ?: throw IOException("Could not read selected file.")
+                    uploadedCount++
+                    lastUploadedName = entry.name
+                }.onFailure { err ->
+                    if (firstError == null) {
+                        firstError = err.message ?: "Upload failed."
+                    }
+                }
+            }
+            refreshSandboxDirectorySync(currentDir, clearPreview = false)
+            refreshMemoryFilesSync()
+            if (uploadedCount > 0) {
+                val msg = if (uploadedCount == 1) {
+                    "Uploaded $lastUploadedName"
+                } else {
+                    "Uploaded $uploadedCount files"
+                }
+                emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
+            } else if (firstError != null) {
+                emitNotice(NoticeScope.MIND, firstError, NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun exportSandboxFile(relativePath: String, uri: Uri) {
+        scope.launch(ioDispatcher) {
+            runCatching {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    workspaceManager.exportSandboxFile(relativePath, out)
+                } ?: throw IOException("Could not open export destination.")
+                emitNotice(NoticeScope.MIND, "Exported ${relativePath.substringAfterLast('/')}", NoticeSeverity.SUCCESS)
+            }.onFailure { err ->
+                emitNotice(NoticeScope.MIND, err.message ?: "Export failed.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun prepareSandboxShareFile(
+        relativePath: String,
+        onReady: (File, String) -> Unit,
+    ) {
+        scope.launch(ioDispatcher) {
+            runCatching {
+                val exportsDir = File(app.cacheDir, "exports")
+                val cached = workspaceManager.copySandboxFileToCache(relativePath, exportsDir)
+                val mimeType = SandboxFileType.mimeTypeFor(cached.name)
+                cached to mimeType
+            }.onSuccess { (file, mimeType) ->
+                withContext(Dispatchers.Main) {
+                    onReady(file, mimeType)
+                }
+            }.onFailure { err ->
+                emitNotice(NoticeScope.MIND, err.message ?: "Could not prepare file for sharing.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun renameSandboxEntry(relativePath: String, newName: String) {
+        val currentDir = _sandboxState.value.currentDir
+        scope.launch(ioDispatcher) {
+            runCatching {
+                val renamed = workspaceManager.renameSandboxEntry(relativePath, newName)
+                val wasSelected = _sandboxState.value.selectedFilePath == relativePath
+                refreshSandboxDirectorySync(currentDir, clearPreview = wasSelected)
+                refreshMemoryFilesSync()
+                emitNotice(NoticeScope.MIND, "Renamed to ${renamed.name}", NoticeSeverity.SUCCESS)
+            }.onFailure { err ->
+                emitNotice(NoticeScope.MIND, err.message ?: "Could not rename entry.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun deleteSandboxEntry(relativePath: String) {
+        val currentDir = _sandboxState.value.currentDir
+        scope.launch(ioDispatcher) {
+            runCatching {
+                val backup = workspaceManager.deleteSandboxEntry(relativePath)
+                val wasSelected = _sandboxState.value.selectedFilePath == relativePath
+                refreshSandboxDirectorySync(currentDir, clearPreview = wasSelected)
+                refreshMemoryFilesSync()
+                if (backup != null) {
+                    onPendingUndoAction(
+                        PendingUndoAction.SandboxFile(
+                            relativePath = backup.relativePath,
+                            bytes = backup.bytes,
+                        ),
+                    )
+                } else {
+                    emitNotice(NoticeScope.MIND, "Deleted $relativePath", NoticeSeverity.SUCCESS)
+                }
+            }.onFailure { err ->
+                emitNotice(NoticeScope.MIND, err.message ?: "Could not delete entry.", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun restoreDeletedSandboxFile(relativePath: String, bytes: ByteArray) {
+        workspaceManager.restoreDeletedSandboxFile(relativePath, bytes)
+        refreshSandboxDirectorySync(_sandboxState.value.currentDir, clearPreview = false)
+        refreshMemoryFilesSync()
+        emitNotice(NoticeScope.MIND, "Restored $relativePath", NoticeSeverity.SUCCESS)
+    }
+
+    fun setQuickShellTimeout(timeoutSeconds: Int) {
+        val clamped = timeoutSeconds.coerceIn(5, 120)
+        _sandboxState.value = _sandboxState.value.copy(shellTimeoutSeconds = clamped)
+    }
+
+    fun clearQuickShellOutput() {
+        _sandboxState.value = _sandboxState.value.copy(lastShellResult = null)
+    }
+
+    fun runQuickShellCommand(
+        command: String,
+        timeoutSeconds: Int = _sandboxState.value.shellTimeoutSeconds,
+    ) {
+        val cleanCommand = command.trim()
+        if (cleanCommand.isEmpty()) return
+        val clampedTimeout = timeoutSeconds.coerceIn(5, 120)
+        val currentDir = _sandboxState.value.currentDir
+        val guestCwd = runCatching { workspaceManager.guestPathForRelativeDir(currentDir) }
+            .getOrDefault(AgyCliContract.GUEST_WORKSPACE)
+        val updatedHistory = (listOf(cleanCommand) + _sandboxState.value.shellHistory.filterNot { it == cleanCommand })
+            .take(MAX_SHELL_HISTORY)
+
+        quickShellJob?.cancel()
+        _sandboxState.value = _sandboxState.value.copy(
+            shellRunning = true,
+            shellTimeoutSeconds = clampedTimeout,
+            shellHistory = updatedHistory,
+        )
+
+        quickShellJob = scope.launch(ioDispatcher) {
+            val startedNs = System.nanoTime()
+            val result = try {
+                val procResult = runtimeManager.runProotOneShot(
+                    command = listOf("/bin/sh", "-c", cleanCommand),
+                    guestCwd = guestCwd,
+                    timeoutMs = clampedTimeout * 1000L,
+                )
+                val durationMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                QuickShellResult(
+                    command = cleanCommand,
+                    guestCwd = guestCwd,
+                    exitCode = procResult.exitCode,
+                    durationMs = durationMs,
+                    stdout = SecretRedactor.redact(procResult.stdout).take(MAX_SHELL_DISPLAY_CHARS),
+                    stderr = SecretRedactor.redact(procResult.stderr).take(MAX_SHELL_DISPLAY_CHARS),
+                    timedOut = procResult.timedOut,
+                )
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                val durationMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                QuickShellResult(
+                    command = cleanCommand,
+                    guestCwd = guestCwd,
+                    exitCode = -1,
+                    durationMs = durationMs,
+                    stdout = "",
+                    stderr = SecretRedactor.redact(t.message ?: "Command failed to start."),
+                    timedOut = false,
+                )
+            }
+            _sandboxState.value = _sandboxState.value.copy(
+                shellRunning = false,
+                lastShellResult = result,
+            )
+            refreshSandboxDirectorySync(currentDir, clearPreview = false)
+            refreshMemoryFilesSync()
+        }
+    }
+
+    companion object {
+        private const val MAX_SHELL_HISTORY = 10
+        private const val MAX_SHELL_DISPLAY_CHARS = 64 * 1024
     }
 }

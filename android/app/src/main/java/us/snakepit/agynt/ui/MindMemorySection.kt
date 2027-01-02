@@ -1,7 +1,9 @@
 package us.snakepit.agynt.ui
 
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -74,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -147,6 +150,11 @@ internal fun MindMemorySection(
     var pendingDeleteMemoryPath by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDeleteSkillSlug by rememberSaveable { mutableStateOf<String?>(null) }
 
+    var showSandboxBrowserSheet by rememberSaveable { mutableStateOf(false) }
+    var showQuickShellSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingExportSandboxPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+
     val openMemoryEntry: (MemoryFileEntry) -> Unit = { entry ->
         showDiscardMemoryDialog = false
         saveCoordinator.onClearInlineError()
@@ -208,6 +216,22 @@ internal fun MindMemorySection(
     ) { uri ->
         if (uri != null) {
             actions.onInspectMemoryZip(uri)
+        }
+    }
+    val sandboxUploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            actions.onUploadSandboxFiles(uris)
+        }
+    }
+    val sandboxExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri ->
+        val relPath = pendingExportSandboxPath
+        pendingExportSandboxPath = null
+        if (uri != null && !relPath.isNullOrBlank()) {
+            actions.onExportSandboxFile(relPath, uri)
         }
     }
 
@@ -420,6 +444,21 @@ internal fun MindMemorySection(
                     }
                 }
             }
+        }
+
+        // Sandbox Files section
+        item(key = "sandbox_files_card") {
+            SandboxFilesEntryCard(
+                sandboxState = state.sandboxState,
+                onOpenBrowser = {
+                    actions.onRefreshSandboxDir(state.sandboxState.currentDir)
+                    showSandboxBrowserSheet = true
+                },
+                onOpenQuickShell = {
+                    actions.onRefreshSandboxDir(state.sandboxState.currentDir)
+                    showQuickShellSheet = true
+                },
+            )
         }
 
         // Skills section
@@ -1620,6 +1659,55 @@ internal fun MindMemorySection(
                     Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
                 }
             },
+        )
+    }
+
+    if (showSandboxBrowserSheet) {
+        SandboxFileBrowserModalSheet(
+            state = state.sandboxState,
+            onDismiss = { showSandboxBrowserSheet = false },
+            onNavigateDir = actions.onNavigateSandboxDir,
+            onSelectEntry = actions.onOpenSandboxFilePreview,
+            onUploadClick = { sandboxUploadLauncher.launch(arrayOf("*/*")) },
+            onCreateFolder = actions.onCreateSandboxFolder,
+            onExportFile = { entry ->
+                pendingExportSandboxPath = entry.relativePath
+                sandboxExportLauncher.launch(entry.name)
+            },
+            onShareFile = { entry ->
+                actions.onShareSandboxFile(entry.relativePath) { file, mimeType ->
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            file,
+                        )
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = mimeType
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, entry.name)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Share ${entry.name}"))
+                    }.onFailure { err ->
+                        saveCoordinator.onShowSnackbar(err.message ?: "Could not share file.")
+                    }
+                }
+            },
+            onRenameEntry = actions.onRenameSandboxEntry,
+            onDeleteEntry = actions.onDeleteSandboxEntry,
+            onOpenQuickShell = { showQuickShellSheet = true },
+            onRunQuickShell = actions.onRunQuickShell,
+        )
+    }
+
+    if (showQuickShellSheet) {
+        QuickShellBottomSheet(
+            state = state.sandboxState,
+            onDismiss = { showQuickShellSheet = false },
+            onRunCommand = actions.onRunQuickShell,
+            onSelectTimeout = actions.onSetQuickShellTimeout,
+            onClearOutput = actions.onClearQuickShellOutput,
         )
     }
 }

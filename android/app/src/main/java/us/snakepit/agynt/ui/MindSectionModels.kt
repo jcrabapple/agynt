@@ -27,8 +27,11 @@ import us.snakepit.agynt.mcp.ParsedMcpServer
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
+import us.snakepit.agynt.memory.SandboxFileEntry
+import us.snakepit.agynt.memory.SandboxFilePreview
 import us.snakepit.agynt.memory.SkillBundleFileContent
 import us.snakepit.agynt.memory.SkillEntry
+import java.io.File
 import us.snakepit.agynt.microapp.MicroAppRecord
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.BootstrapState
@@ -38,6 +41,34 @@ import us.snakepit.agynt.security.StoredMcpSecret
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.controllers.NoticeSeverity
+
+@Immutable
+data class QuickShellResult(
+    val command: String,
+    val guestCwd: String,
+    val exitCode: Int,
+    val durationMs: Long,
+    val stdout: String,
+    val stderr: String,
+    val timedOut: Boolean = false,
+)
+
+@Immutable
+data class SandboxBrowserUiState(
+    val currentDir: String = "",
+    val entries: List<SandboxFileEntry> = emptyList(),
+    val rootFileCount: Int = 0,
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+    val selectedFilePath: String? = null,
+    val filePreview: SandboxFilePreview? = null,
+    val previewLoading: Boolean = false,
+    val previewError: String? = null,
+    val shellRunning: Boolean = false,
+    val shellTimeoutSeconds: Int = 30,
+    val lastShellResult: QuickShellResult? = null,
+    val shellHistory: List<String> = emptyList(),
+)
 
 @Immutable
 data class MindMemoryUiState(
@@ -54,6 +85,7 @@ data class MindMemoryUiState(
     val activePersonaSlug: String = BuiltinPersonas.SLUG_AGYNT,
     val modelCatalog: PersonaModelCatalogState = PersonaModelCatalogState(),
     val promptSnippets: List<PromptSnippetRecord> = emptyList(),
+    val sandboxState: SandboxBrowserUiState = SandboxBrowserUiState(),
 )
 
 @Immutable
@@ -104,6 +136,19 @@ data class MindMemoryActions(
     val onImportSkillMarkdown: (String) -> Unit = {},
     val onImportSkillFile: (Uri) -> Unit = {},
     val onImportSkillFromGitHub: (String) -> Unit = {},
+    val onRefreshSandboxDir: (String) -> Unit = {},
+    val onNavigateSandboxDir: (String) -> Unit = {},
+    val onOpenSandboxFilePreview: (SandboxFileEntry) -> Unit = {},
+    val onCloseSandboxFilePreview: () -> Unit = {},
+    val onCreateSandboxFolder: (String) -> Unit = {},
+    val onUploadSandboxFiles: (List<Uri>) -> Unit = {},
+    val onExportSandboxFile: (String, Uri) -> Unit = { _, _ -> },
+    val onShareSandboxFile: (String, (File, String) -> Unit) -> Unit = { _, _ -> },
+    val onRenameSandboxEntry: (String, String) -> Unit = { _, _ -> },
+    val onDeleteSandboxEntry: (String) -> Unit = {},
+    val onRunQuickShell: (String, Int) -> Unit = { _, _ -> },
+    val onSetQuickShellTimeout: (Int) -> Unit = {},
+    val onClearQuickShellOutput: () -> Unit = {},
 )
 
 @Immutable

@@ -1262,6 +1262,7 @@ private fun MindRoute(
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
     val modelCatalog by vm.modelCatalog.collectAsState()
     val promptSnippets by vm.promptSnippets.collectAsState()
+    val sandboxState by vm.sandboxState.collectAsState()
     val mindNotice by vm.mindNotice.collectAsState()
     val statusMessage = mindNotice?.message
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
@@ -1341,6 +1342,7 @@ private fun MindRoute(
             activePersonaSlug = activePersonaSlug,
             modelCatalog = modelCatalog,
             promptSnippets = promptSnippets,
+            sandboxState = sandboxState,
         ),
         memoryActions = MindMemoryActions(
             onSearchMemory = vm::searchMemory,
@@ -1378,6 +1380,19 @@ private fun MindRoute(
             onImportSkillMarkdown = vm::importSkillMarkdown,
             onImportSkillFile = vm::importSkillFile,
             onImportSkillFromGitHub = vm::importSkillFromGitHub,
+            onRefreshSandboxDir = vm::refreshSandboxDirectory,
+            onNavigateSandboxDir = vm::navigateSandboxDirectory,
+            onOpenSandboxFilePreview = vm::openSandboxFilePreview,
+            onCloseSandboxFilePreview = vm::closeSandboxFilePreview,
+            onCreateSandboxFolder = vm::createSandboxFolder,
+            onUploadSandboxFiles = vm::uploadSandboxFiles,
+            onExportSandboxFile = vm::exportSandboxFile,
+            onShareSandboxFile = vm::prepareSandboxShareFile,
+            onRenameSandboxEntry = vm::renameSandboxEntry,
+            onDeleteSandboxEntry = vm::deleteSandboxEntry,
+            onRunQuickShell = vm::runQuickShellCommand,
+            onSetQuickShellTimeout = vm::setQuickShellTimeout,
+            onClearQuickShellOutput = vm::clearQuickShellOutput,
         ),
         inboxState = MindInboxUiState(
             inboxItems = inboxItems,

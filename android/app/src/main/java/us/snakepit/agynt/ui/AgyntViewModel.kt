@@ -1067,6 +1067,7 @@ class AgyntViewModel internal constructor(
     val skillImporting: StateFlow<Boolean> = mindMemoryCoordinator.skillImporting
     val personas: StateFlow<List<PersonaRecord>> = mindMemoryCoordinator.personas
     val activePersonaSlug: StateFlow<String> = mindMemoryCoordinator.activePersonaSlug
+    val sandboxState: StateFlow<SandboxBrowserUiState> = mindMemoryCoordinator.sandboxState
 
     private val _promptSnippets = MutableStateFlow<List<PromptSnippetRecord>>(emptyList())
     val promptSnippets: StateFlow<List<PromptSnippetRecord>> = _promptSnippets.asStateFlow()
@@ -5124,6 +5125,9 @@ class AgyntViewModel internal constructor(
                     is PendingUndoAction.InboxItem -> {
                         routinePushCoordinator.restoreDeletedInboxItem(current.record)
                     }
+                    is PendingUndoAction.SandboxFile -> {
+                        mindMemoryCoordinator.restoreDeletedSandboxFile(current.relativePath, current.bytes)
+                    }
                 }
             }.onFailure { err ->
                 noticeChannel.emit(
@@ -5153,6 +5157,25 @@ class AgyntViewModel internal constructor(
     fun createSkill(name: String, description: String, instructions: String = "") = mindMemoryCoordinator.createSkill(name, description, instructions)
     fun saveSkill(slug: String, markdown: String) = mindMemoryCoordinator.saveSkill(slug, markdown)
     fun setSkillEnabled(slug: String, enabled: Boolean) = mindMemoryCoordinator.setSkillEnabled(slug, enabled)
+    fun refreshSandboxDirectory(relativeDir: String = sandboxState.value.currentDir) =
+        mindMemoryCoordinator.refreshSandboxDirectory(relativeDir)
+    fun navigateSandboxDirectory(relativeDir: String) =
+        mindMemoryCoordinator.navigateSandboxDirectory(relativeDir)
+    fun openSandboxFilePreview(entry: us.snakepit.agynt.memory.SandboxFileEntry) =
+        mindMemoryCoordinator.openSandboxFilePreview(entry)
+    fun closeSandboxFilePreview() = mindMemoryCoordinator.closeSandboxFilePreview()
+    fun createSandboxFolder(folderName: String) = mindMemoryCoordinator.createSandboxFolder(folderName)
+    fun uploadSandboxFiles(uris: List<Uri>) = mindMemoryCoordinator.uploadSandboxFiles(uris)
+    fun exportSandboxFile(relativePath: String, uri: Uri) = mindMemoryCoordinator.exportSandboxFile(relativePath, uri)
+    fun prepareSandboxShareFile(relativePath: String, onReady: (File, String) -> Unit) =
+        mindMemoryCoordinator.prepareSandboxShareFile(relativePath, onReady)
+    fun renameSandboxEntry(relativePath: String, newName: String) =
+        mindMemoryCoordinator.renameSandboxEntry(relativePath, newName)
+    fun deleteSandboxEntry(relativePath: String) = mindMemoryCoordinator.deleteSandboxEntry(relativePath)
+    fun runQuickShellCommand(command: String, timeoutSeconds: Int = sandboxState.value.shellTimeoutSeconds) =
+        mindMemoryCoordinator.runQuickShellCommand(command, timeoutSeconds)
+    fun setQuickShellTimeout(timeoutSeconds: Int) = mindMemoryCoordinator.setQuickShellTimeout(timeoutSeconds)
+    fun clearQuickShellOutput() = mindMemoryCoordinator.clearQuickShellOutput()
     fun deleteSkill(slug: String) = mindMemoryCoordinator.deleteSkill(slug)
     fun importSkillMarkdown(markdown: String) = mindMemoryCoordinator.importSkillMarkdown(markdown)
     fun importSkillFile(uri: Uri) = mindMemoryCoordinator.importSkillFile(uri)
