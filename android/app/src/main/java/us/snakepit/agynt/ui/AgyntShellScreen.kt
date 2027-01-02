@@ -923,6 +923,8 @@ private fun ChatConsoleRoute(
         onSetVoiceMinimized = vm::setVoiceMinimized,
         onSetShowVoicePicker = vm::setShowVoicePicker,
         onSelectVoice = vm::selectVoice,
+        onSelectTtsProvider = vm::setTtsProvider,
+        onOpenVoiceEnginesSettings = vm::openVoiceEnginesSettings,
         onInterruptVoiceSpeaking = vm::interruptVoiceSpeaking,
         onRetryVoiceListening = vm::retryVoiceListening,
         onMarkBriefingRead = vm::markCurrentBriefingRead,
@@ -1323,6 +1325,22 @@ private fun MindRoute(
     val isRecordingUiRecipe by vm.isRecordingUiRecipe.collectAsState()
     val recordedUiRecipeStepCount by vm.recordedUiRecipeStepCount.collectAsState()
     val editingUiRecipe by vm.editingUiRecipe.collectAsState()
+    val ttsProvider by vm.ttsProvider.collectAsState()
+    val ttsModel by vm.ttsModel.collectAsState()
+    val ttsCustomBaseUrl by vm.ttsCustomBaseUrl.collectAsState()
+    val sttProvider by vm.sttProvider.collectAsState()
+    val sttModel by vm.sttModel.collectAsState()
+    val sttCustomBaseUrl by vm.sttCustomBaseUrl.collectAsState()
+    val voiceSystemFallbackEnabled by vm.voiceSystemFallbackEnabled.collectAsState()
+    val configuredVoiceKeyProviders by vm.configuredVoiceKeyProviders.collectAsState()
+    val voiceState by vm.voiceState.collectAsState()
+    val selectedVoiceDisplayName = remember(voiceState.selectedVoiceId, voiceState.availableVoices, ttsProvider) {
+        voiceState.availableVoices
+            .firstOrNull { it.id == voiceState.selectedVoiceId }
+            ?.displayName
+            ?: voiceState.selectedVoiceId?.takeIf { it.isNotBlank() }
+            ?: if (ttsProvider == us.snakepit.agynt.voice.TtsProvider.SYSTEM) "System default" else ttsProvider.defaultVoiceId()?.ifBlank { "Default" } ?: "Default"
+    }
 
     MindScreen(
         selectedSection = selectedMindSection,
@@ -1494,6 +1512,15 @@ private fun MindRoute(
             quotaAutoSyncEnabled = quotaAutoSyncEnabled,
             nextQuotaResetWakeupMs = nextQuotaResetWakeupMs,
             queuedPrompts = queuedPrompts,
+            ttsProvider = ttsProvider,
+            ttsModel = ttsModel,
+            ttsCustomBaseUrl = ttsCustomBaseUrl,
+            sttProvider = sttProvider,
+            sttModel = sttModel,
+            sttCustomBaseUrl = sttCustomBaseUrl,
+            voiceSystemFallbackEnabled = voiceSystemFallbackEnabled,
+            configuredVoiceKeyProviders = configuredVoiceKeyProviders,
+            selectedVoiceDisplayName = selectedVoiceDisplayName,
         ),
         settingsActions = MindSettingsActions(
             onSelectTheme = vm::setThemePreset,
@@ -1531,6 +1558,18 @@ private fun MindRoute(
             onToggleQuotaAutoSync = vm::setQuotaAutoSyncEnabled,
             onRunQueuedPromptNow = vm::runQueuedPromptNow,
             onCancelQueuedPrompt = vm::cancelQueuedPrompt,
+            onSelectTtsProvider = vm::setTtsProvider,
+            onSelectTtsModel = vm::setTtsModel,
+            onSaveTtsCustomBaseUrl = vm::setTtsCustomBaseUrl,
+            onSelectSttProvider = vm::setSttProvider,
+            onSelectSttModel = vm::setSttModel,
+            onSaveSttCustomBaseUrl = vm::setSttCustomBaseUrl,
+            onToggleVoiceSystemFallback = vm::setVoiceSystemFallbackEnabled,
+            onSaveVoiceProviderApiKey = vm::saveVoiceProviderApiKey,
+            onDeleteVoiceProviderApiKey = vm::deleteVoiceProviderApiKey,
+            onTestVoicePlayback = vm::testVoicePlayback,
+            onOpenVoicePicker = { vm.setShowVoicePicker(true) },
+            onRefreshVoiceVaultStatus = vm::refreshVoiceVaultStatus,
         ),
         feedbackState = MindFeedbackUiState(
             statusMessage = statusMessage,
@@ -1543,6 +1582,19 @@ private fun MindRoute(
             onClearPendingUndo = vm::clearPendingUndo,
         ),
     )
+
+    if (voiceState.showVoicePicker) {
+        VoicePickerSheet(
+            voices = voiceState.availableVoices,
+            selectedVoiceId = voiceState.selectedVoiceId,
+            activeTtsProvider = voiceState.ttsProvider,
+            onSelectTtsProvider = vm::setTtsProvider,
+            ttsProviderMissingKey = voiceState.ttsProviderMissingKey,
+            onOpenVoiceSettings = vm::openVoiceEnginesSettings,
+            onSelectVoice = vm::selectVoice,
+            onDismiss = { vm.setShowVoicePicker(false) },
+        )
+    }
 }
 
 internal fun formatUnreadBadgeText(unreadCount: Int): String? = when {

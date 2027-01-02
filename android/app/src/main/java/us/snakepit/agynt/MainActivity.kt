@@ -194,6 +194,8 @@ class MainActivity : ComponentActivity() {
                                 ),
                             )
                         }
+                    } else if (action == VoiceRecoveryAction.OPEN_VOICE_SETTINGS) {
+                        vm.openVoiceEnginesSettings()
                     } else if (mode == VoiceRecoveryMode.DICTATE) {
                         startDictationWithPermission()
                     } else {

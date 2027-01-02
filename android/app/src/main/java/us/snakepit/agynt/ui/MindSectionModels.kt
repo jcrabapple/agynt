@@ -225,6 +225,15 @@ data class MindSettingsUiState(
     val quotaAutoSyncEnabled: Boolean = true,
     val nextQuotaResetWakeupMs: Long? = null,
     val queuedPrompts: List<QueuedPromptRecord> = emptyList(),
+    val ttsProvider: us.snakepit.agynt.voice.TtsProvider = us.snakepit.agynt.voice.TtsProvider.SYSTEM,
+    val ttsModel: String = "",
+    val ttsCustomBaseUrl: String = "",
+    val sttProvider: us.snakepit.agynt.voice.SttProvider = us.snakepit.agynt.voice.SttProvider.SYSTEM,
+    val sttModel: String = "",
+    val sttCustomBaseUrl: String = "",
+    val voiceSystemFallbackEnabled: Boolean = true,
+    val configuredVoiceKeyProviders: Set<String> = emptySet(),
+    val selectedVoiceDisplayName: String = "System default",
 )
 
 @Immutable
@@ -264,6 +273,18 @@ data class MindSettingsActions(
     val onToggleQuotaAutoSync: (Boolean) -> Unit = {},
     val onRunQueuedPromptNow: (String) -> Unit = {},
     val onCancelQueuedPrompt: (String) -> Unit = {},
+    val onSelectTtsProvider: (us.snakepit.agynt.voice.TtsProvider) -> Unit = {},
+    val onSelectTtsModel: (String) -> Unit = {},
+    val onSaveTtsCustomBaseUrl: (String) -> Unit = {},
+    val onSelectSttProvider: (us.snakepit.agynt.voice.SttProvider) -> Unit = {},
+    val onSelectSttModel: (String) -> Unit = {},
+    val onSaveSttCustomBaseUrl: (String) -> Unit = {},
+    val onToggleVoiceSystemFallback: (Boolean) -> Unit = {},
+    val onSaveVoiceProviderApiKey: (String, String) -> Unit = { _, _ -> },
+    val onDeleteVoiceProviderApiKey: (String) -> Unit = {},
+    val onTestVoicePlayback: () -> Unit = {},
+    val onOpenVoicePicker: () -> Unit = {},
+    val onRefreshVoiceVaultStatus: () -> Unit = {},
 )
 
 @Immutable
