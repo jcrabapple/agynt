@@ -207,6 +207,7 @@ fun OnboardingScreen(
     bootstrapLogs: List<String>,
     doctorReport: DoctorReport?,
     doctorRunning: Boolean,
+    doctorLiveProbesEnabled: Boolean = false,
     disableSeccomp: Boolean,
     enabledToolGroups: Set<PhoneToolGroup>,
     backupSoulRestoreCount: Int,
@@ -225,7 +226,11 @@ fun OnboardingScreen(
     onStartSignIn: () -> Unit,
     onSubmitAuthCode: (String) -> Unit,
     onCancelSignIn: () -> Unit,
+    onToggleDoctorLiveProbes: (Boolean) -> Unit = {},
     onRunSystemDoctor: () -> Unit = {},
+    onRefreshLocalSystemDoctor: () -> Unit = onRunSystemDoctor,
+    onCancelSystemDoctor: () -> Unit = {},
+    onRetryDoctorEndpointProbe: (String) -> Unit = { onRunSystemDoctor() },
     onBuildRedactedBundle: () -> String = { "" },
     onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit,
     onImportMemoryZip: (Uri) -> Unit,
@@ -864,6 +869,15 @@ fun OnboardingScreen(
                 logLines = bootstrapLogs.takeLast(24),
                 onRunDoctor = onRunSystemDoctor,
                 onBuildRedactedBundle = onBuildRedactedBundle,
+                liveProbesEnabled = doctorLiveProbesEnabled,
+                onToggleLiveProbes = onToggleDoctorLiveProbes,
+                onRefreshLocalChecks = onRefreshLocalSystemDoctor,
+                onCancelDoctor = onCancelSystemDoctor,
+                onRetryEndpointProbe = onRetryDoctorEndpointProbe,
+                onSignIn = {
+                    showDoctorSheet = false
+                    onStartSignIn()
+                },
             )
         }
     }

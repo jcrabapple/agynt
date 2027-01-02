@@ -87,6 +87,9 @@ class McpAndDiagnosticsCoordinator(
     private val _doctorRunning = MutableStateFlow(false)
     val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
 
+    private val _doctorLiveProbesEnabled = MutableStateFlow(false)
+    val doctorLiveProbesEnabled: StateFlow<Boolean> = _doctorLiveProbesEnabled.asStateFlow()
+
     private val _updatingAgyCli = MutableStateFlow(false)
     val updatingAgyCli: StateFlow<Boolean> = _updatingAgyCli.asStateFlow()
 
@@ -389,24 +392,60 @@ class McpAndDiagnosticsCoordinator(
                 val removed = runtimeManager.pruneOldBackups()
                 refreshStorageUsageIfNeeded(force = true)
                 emitNotice(NoticeScope.MIND, "Pruned $removed old backup file(s).", NoticeSeverity.SUCCESS)
+                if (_doctorReport.value != null) {
+                    runSystemDoctor(includeLiveProbes = false)
+                }
             } finally {
                 _pruningBackups.value = false
             }
         }
     }
 
-    fun runSystemDoctor() {
-        if (_doctorRunning.value) return
+    fun setDoctorLiveProbesEnabled(enabled: Boolean) {
+        _doctorLiveProbesEnabled.value = enabled
+    }
+
+    fun cancelSystemDoctor() {
         doctorJob?.cancel()
-        doctorJob = scope.launch {
+        doctorJob = null
+        _doctorRunning.value = false
+    }
+
+    fun runSystemDoctor(includeLiveProbes: Boolean = _doctorLiveProbesEnabled.value) {
+        doctorJob?.cancel()
+        lateinit var launched: Job
+        launched = scope.launch {
             _doctorRunning.value = true
             try {
                 awaitMcpInit()
-                _doctorReport.value = systemDoctor.runChecks()
+                _doctorReport.value = systemDoctor.runChecks(includeLiveProbes = includeLiveProbes)
             } finally {
-                _doctorRunning.value = false
+                if (doctorJob === launched) {
+                    _doctorRunning.value = false
+                }
             }
         }
+        doctorJob = launched
+    }
+
+    fun retryDoctorEndpointProbe(checkId: String) {
+        val current = _doctorReport.value ?: return
+        doctorJob?.cancel()
+        lateinit var launched: Job
+        launched = scope.launch {
+            _doctorRunning.value = true
+            try {
+                _doctorReport.value = systemDoctor.retryExternalProbe(
+                    currentReport = current,
+                    checkId = checkId,
+                )
+            } finally {
+                if (doctorJob === launched) {
+                    _doctorRunning.value = false
+                }
+            }
+        }
+        doctorJob = launched
     }
 
     fun buildRedactedDiagnosticsBundle(): String {

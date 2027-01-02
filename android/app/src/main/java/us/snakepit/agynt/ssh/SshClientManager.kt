@@ -53,6 +53,14 @@ class MissingSshCredentialsException(
     message: String = "Host or SSH key unavailable.",
 ) : IllegalStateException(message)
 
+data class SshQuickProbeResult(
+    val success: Boolean,
+    val latencyMs: Long? = null,
+    val timedOut: Boolean = false,
+    val summary: String,
+    val detail: String? = null,
+)
+
 /**
  * Pure JVM/Android zero-gateway SSH client built on `com.github.mwiede:jsch`.
  * Handles strict TOFU SHA-256 host key pinning, Ed25519 / imported keys,
@@ -334,7 +342,10 @@ class SshClientManager(
         session.setSocketFactory(
             object : com.jcraft.jsch.SocketFactory {
                 override fun createSocket(h: String, p: Int): java.net.Socket =
-                    java.net.Socket(h, p).apply { tcpNoDelay = true }
+                    java.net.Socket().apply {
+                        tcpNoDelay = true
+                        connect(java.net.InetSocketAddress(h, p), connectTimeoutMs.coerceAtLeast(500))
+                    }
 
                 override fun getInputStream(socket: java.net.Socket): java.io.InputStream =
                     socket.getInputStream()
@@ -585,6 +596,88 @@ class SshClientManager(
             )
         } finally {
             runCatching { session.disconnect() }
+        }
+    }
+
+    /**
+     * Bounded SSH connectivity probe for System Doctor live checks.
+     * Performs a strict host-key-verified SSH handshake without mutating saved
+     * host state or silently trusting unknown fingerprints.
+     */
+    suspend fun probeHostConnectivity(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        timeoutMs: Int = 5_000,
+    ): SshQuickProbeResult = withContext(Dispatchers.IO) {
+        val boundedTimeoutMs = timeoutMs.coerceAtLeast(500)
+        val startNs = System.nanoTime()
+        var session: Session? = null
+        try {
+            val (opened, _) = openSession(
+                host = host,
+                auth = auth,
+                acceptUnknownFingerprint = null,
+                connectTimeoutMs = boundedTimeoutMs,
+            )
+            session = opened
+            val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            recordHostLatency(host, latencyMs)
+            SshQuickProbeResult(
+                success = true,
+                latencyMs = latencyMs,
+                summary = "Connected · ${latencyMs}ms",
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: HostKeyMismatchException) {
+            SshQuickProbeResult(
+                success = false,
+                summary = "Host key changed",
+                detail = "Pinned SSH host key mismatch on ${host.hostname}:${host.port}. Verify the host in Projects before reconnecting.",
+            )
+        } catch (_: HostKeyUnverifiedException) {
+            SshQuickProbeResult(
+                success = false,
+                summary = "Key unverified",
+                detail = "Host key is not pinned for ${host.hostname}:${host.port}. Verify the host in Projects.",
+            )
+        } catch (t: Throwable) {
+            val combined = buildString {
+                var cur: Throwable? = t
+                while (cur != null) {
+                    append(cur::class.java.simpleName)
+                    append(": ")
+                    append(cur.message.orEmpty())
+                    append('\n')
+                    cur = cur.cause
+                }
+            }.lowercase()
+            val isTimeout = "timed out" in combined || "timeout" in combined || "sockettimeoutexception" in combined
+            val summary = if (isTimeout) {
+                val secs = (boundedTimeoutMs / 1000).coerceAtLeast(1)
+                "Timed out (${secs}s)"
+            } else if ("auth fail" in combined || "userauth fail" in combined || "auth cancel" in combined) {
+                "Auth failed"
+            } else if ("connection refused" in combined || "econnrefused" in combined) {
+                "Connection refused"
+            } else if ("unknownhostexception" in combined || "name or service not known" in combined || "nodename nor servname" in combined) {
+                "Host not found"
+            } else {
+                "Unreachable"
+            }
+            val detail = if (isTimeout) {
+                "Host unreachable on port ${host.port}."
+            } else {
+                SecretRedactor.redact(formatSshError(t, host, auth)).take(180)
+            }
+            SshQuickProbeResult(
+                success = false,
+                timedOut = isTimeout,
+                summary = summary,
+                detail = detail,
+            )
+        } finally {
+            runCatching { session?.disconnect() }
         }
     }
 

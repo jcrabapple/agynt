@@ -1080,10 +1080,17 @@ internal fun MindSettingsSection(
                 logLines = state.stderrTail.takeLast(12) + state.bootstrapLogs.takeLast(12),
                 onRunDoctor = actions.onRunSystemDoctor,
                 onBuildRedactedBundle = actions.onBuildRedactedBundle,
+                liveProbesEnabled = state.doctorLiveProbesEnabled,
+                onToggleLiveProbes = actions.onToggleDoctorLiveProbes,
+                onRefreshLocalChecks = actions.onRefreshLocalSystemDoctor,
+                onCancelDoctor = actions.onCancelSystemDoctor,
+                onRetryEndpointProbe = actions.onRetryDoctorEndpointProbe,
+                onPruneBackupsInline = actions.onPruneBackups,
                 onPruneBackups = {
                     showDoctorSheet = false
                     showPruneConfirm = true
                 },
+                onSignIn = actions.onStartGoogleSignIn,
                 onSignOut = {
                     showDoctorSheet = false
                     showSignOutConfirm = true
