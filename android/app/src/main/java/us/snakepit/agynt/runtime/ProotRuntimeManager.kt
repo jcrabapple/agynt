@@ -784,6 +784,29 @@ class ProotRuntimeManager(private val context: Context) {
         onWorkspaceSeeded?.invoke()
     }
 
+    fun startProotProcess(
+        command: List<String>,
+        extraGuestEnv: Map<String, String> = emptyMap(),
+        guestCwd: String = AgyCliContract.GUEST_HOME,
+        extraBindMounts: List<Pair<File, String>> = emptyList(),
+    ): Process {
+        syncResolvConf()
+        processStarterOverride?.let { starter ->
+            return starter(command, guestCwd)
+        }
+        val pb = ProotCommandBuilder.createProcessBuilder(
+            paths = paths,
+            config = ProotLaunchConfig(
+                guestCommand = command,
+                guestCwd = guestCwd,
+                disableSeccomp = disableSeccomp,
+                extraGuestEnv = extraGuestEnv,
+                extraBindMounts = extraBindMounts,
+            ),
+        )
+        return pb.start()
+    }
+
     fun runProotOneShot(
         command: List<String>,
         guestCwd: String = AgyCliContract.GUEST_WORKSPACE,

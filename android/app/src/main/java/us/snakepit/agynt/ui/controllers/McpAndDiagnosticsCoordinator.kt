@@ -186,6 +186,16 @@ class McpAndDiagnosticsCoordinator(
                 }
 
                 val testResult = draft.lastTestResult
+                val resolvedDiscoveredTools = when {
+                    testResult != null && testResult.success && testResult.toolCount != null -> testResult.discoveredTools
+                    draft.discoveredTools.isNotEmpty() -> draft.discoveredTools
+                    else -> existing?.discoveredTools.orEmpty()
+                }
+                val resolvedToolCount = when {
+                    resolvedDiscoveredTools.isNotEmpty() -> resolvedDiscoveredTools.size
+                    testResult != null -> testResult.toolCount
+                    else -> existing?.toolCount
+                }
                 val record = McpServerRecord(
                     serverId = serverId,
                     name = cleanName,
@@ -202,7 +212,9 @@ class McpAndDiagnosticsCoordinator(
                         else -> existing?.lastTestStatus
                     },
                     lastTestMessage = testResult?.message ?: existing?.lastTestMessage,
-                    toolCount = if (testResult != null) testResult.toolCount else existing?.toolCount,
+                    toolCount = resolvedToolCount,
+                    discoveredTools = resolvedDiscoveredTools,
+                    disabledTools = draft.disabledTools,
                     lastTestedAt = if (testResult != null) now else existing?.lastTestedAt,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,
@@ -238,6 +250,42 @@ class McpAndDiagnosticsCoordinator(
             }
             val msg = if (enabled) "Enabled '${existing.name}'." else "Disabled '${existing.name}'."
             emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
+        }
+    }
+
+    fun toggleMcpServerTool(serverId: String, toolName: String, enabled: Boolean) {
+        val cleanTool = toolName.trim()
+        if (cleanTool.isEmpty()) return
+        scope.launch(ioDispatcher) {
+            val existing = mcpServerStore.getServer(serverId) ?: return@launch
+            val updatedDisabled = if (enabled) {
+                existing.disabledTools.filterNot { it == cleanTool }
+            } else {
+                (existing.disabledTools + cleanTool).distinct()
+            }
+            mcpServerStore.updateDisabledTools(serverId, updatedDisabled)
+            syncMcpConfig(emptySet())
+            refreshMcpServersSync()
+            if (isRuntimeAwake()) {
+                _mcpConfigDirty.value = true
+            }
+        }
+    }
+
+    fun setAllMcpServerToolsEnabled(serverId: String, enabled: Boolean) {
+        scope.launch(ioDispatcher) {
+            val existing = mcpServerStore.getServer(serverId) ?: return@launch
+            val updatedDisabled = if (enabled) {
+                emptyList()
+            } else {
+                existing.discoveredTools.map { it.name }.distinct()
+            }
+            mcpServerStore.updateDisabledTools(serverId, updatedDisabled)
+            syncMcpConfig(emptySet())
+            refreshMcpServersSync()
+            if (isRuntimeAwake()) {
+                _mcpConfigDirty.value = true
+            }
         }
     }
 
@@ -281,6 +329,7 @@ class McpAndDiagnosticsCoordinator(
                     status = if (result.success) McpServerRecord.TEST_STATUS_OK else McpServerRecord.TEST_STATUS_ERROR,
                     message = result.message,
                     toolCount = result.toolCount,
+                    discoveredTools = if (result.success && result.toolCount != null) result.discoveredTools else null,
                 )
                 refreshMcpServersSync()
             }
@@ -330,6 +379,8 @@ class McpAndDiagnosticsCoordinator(
                     lastTestStatus = existing?.lastTestStatus,
                     lastTestMessage = existing?.lastTestMessage,
                     toolCount = existing?.toolCount,
+                    discoveredTools = existing?.discoveredTools.orEmpty(),
+                    disabledTools = existing?.disabledTools.orEmpty(),
                     lastTestedAt = existing?.lastTestedAt,
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now,

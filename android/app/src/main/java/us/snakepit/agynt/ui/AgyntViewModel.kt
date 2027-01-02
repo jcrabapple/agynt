@@ -293,6 +293,13 @@ class AgyntViewModel internal constructor(
                 timeoutMs = 10_000L,
             )
         },
+        prootStdioProcessStarter = { command, env ->
+            runtimeManager.startProotProcess(
+                command = command,
+                extraGuestEnv = env,
+                guestCwd = AgyCliContract.GUEST_HOME,
+            )
+        },
     )
     private val sshClient = app.sshClientManager
     private val ntfySubscriber by lazy { app.ntfyPushSubscriber }
@@ -5266,6 +5273,10 @@ class AgyntViewModel internal constructor(
     suspend fun loadMcpServerSecret(serverId: String): StoredMcpSecret = mcpDiagnosticsCoordinator.loadMcpServerSecret(serverId)
     fun saveMcpServer(draft: McpServerDraft) = mcpDiagnosticsCoordinator.saveMcpServer(draft)
     fun toggleMcpServerEnabled(serverId: String, enabled: Boolean) = mcpDiagnosticsCoordinator.toggleMcpServerEnabled(serverId, enabled)
+    fun toggleMcpServerTool(serverId: String, toolName: String, enabled: Boolean) =
+        mcpDiagnosticsCoordinator.toggleMcpServerTool(serverId, toolName, enabled)
+    fun setAllMcpServerToolsEnabled(serverId: String, enabled: Boolean) =
+        mcpDiagnosticsCoordinator.setAllMcpServerToolsEnabled(serverId, enabled)
     fun deleteMcpServer(serverId: String) = mcpDiagnosticsCoordinator.deleteMcpServer(serverId)
     fun testMcpServerConnection(draft: McpServerDraft) = mcpDiagnosticsCoordinator.testMcpServerConnection(draft)
     fun clearMcpTestResult() = mcpDiagnosticsCoordinator.clearMcpTestResult()
@@ -6536,6 +6547,8 @@ data class McpServerDraft(
     val env: Map<String, String> = emptyMap(),
     val enabled: Boolean = true,
     val lastTestResult: McpTestResult? = null,
+    val discoveredTools: List<us.snakepit.agynt.data.McpToolInfo> = emptyList(),
+    val disabledTools: List<String> = emptyList(),
 )
 
 private data class Quad<A, B, C, D>(

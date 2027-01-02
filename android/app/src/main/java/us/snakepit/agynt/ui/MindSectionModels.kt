@@ -188,6 +188,8 @@ data class MindToolsActions(
     val onLoadMcpServerSecret: suspend (String) -> StoredMcpSecret = { StoredMcpSecret(null, emptyMap()) },
     val onSaveMcpServer: (McpServerDraft) -> Unit = {},
     val onToggleMcpServerEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    val onToggleMcpServerTool: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    val onSetAllMcpServerToolsEnabled: (String, Boolean) -> Unit = { _, _ -> },
     val onDeleteMcpServer: (String) -> Unit = {},
     val onTestMcpServerConnection: (McpServerDraft) -> Unit = {},
     val onClearMcpTestResult: () -> Unit = {},

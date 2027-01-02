@@ -26,6 +26,7 @@ data class ManagedMcpServerConfig(
     val bearerToken: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val env: Map<String, String> = emptyMap(),
+    val disabledTools: List<String> = emptyList(),
 )
 
 /**
@@ -191,62 +192,92 @@ object McpConfigRegistrar {
         }
     }
 
-    private fun buildManagedEntry(server: ManagedMcpServerConfig): JsonObject? = when (server.transport) {
-        McpTransport.STREAMABLE_HTTP -> {
-            val url = server.endpointUrl?.trim().orEmpty()
-            if (url.isEmpty()) return null
-            val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
-            buildJsonObject {
-                put("serverUrl", url)
-                if (mergedHeaders.isNotEmpty()) {
-                    put(
-                        "headers",
-                        buildJsonObject {
-                            mergedHeaders.forEach { (k, v) -> put(k, v) }
-                        },
-                    )
+    private fun buildManagedEntry(server: ManagedMcpServerConfig): JsonObject? {
+        val excludedTools = server.disabledTools
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return when (server.transport) {
+            McpTransport.STREAMABLE_HTTP -> {
+                val url = server.endpointUrl?.trim().orEmpty()
+                if (url.isEmpty()) return null
+                val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
+                buildJsonObject {
+                    put("serverUrl", url)
+                    if (mergedHeaders.isNotEmpty()) {
+                        put(
+                            "headers",
+                            buildJsonObject {
+                                mergedHeaders.forEach { (k, v) -> put(k, v) }
+                            },
+                        )
+                    }
+                    if (excludedTools.isNotEmpty()) {
+                        put(
+                            "excludeTools",
+                            buildJsonArray {
+                                excludedTools.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                            },
+                        )
+                    }
                 }
             }
-        }
-        McpTransport.SSE -> {
-            val url = server.endpointUrl?.trim().orEmpty()
-            if (url.isEmpty()) return null
-            val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
-            buildJsonObject {
-                put("serverUrl", url)
-                put("url", url)
-                put("transport", "sse")
-                if (mergedHeaders.isNotEmpty()) {
-                    put(
-                        "headers",
-                        buildJsonObject {
-                            mergedHeaders.forEach { (k, v) -> put(k, v) }
-                        },
-                    )
+            McpTransport.SSE -> {
+                val url = server.endpointUrl?.trim().orEmpty()
+                if (url.isEmpty()) return null
+                val mergedHeaders = resolveHttpHeaders(server.bearerToken, server.headers)
+                buildJsonObject {
+                    put("serverUrl", url)
+                    put("url", url)
+                    put("transport", "sse")
+                    if (mergedHeaders.isNotEmpty()) {
+                        put(
+                            "headers",
+                            buildJsonObject {
+                                mergedHeaders.forEach { (k, v) -> put(k, v) }
+                            },
+                        )
+                    }
+                    if (excludedTools.isNotEmpty()) {
+                        put(
+                            "excludeTools",
+                            buildJsonArray {
+                                excludedTools.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                            },
+                        )
+                    }
                 }
             }
-        }
-        McpTransport.STDIO -> {
-            val cmd = server.command?.trim().orEmpty()
-            if (cmd.isEmpty()) return null
-            buildJsonObject {
-                put("command", cmd)
-                put(
-                    "args",
-                    buildJsonArray {
-                        server.args.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
-                    },
-                )
-                if (server.env.isNotEmpty()) {
+            McpTransport.STDIO -> {
+                val cmd = server.command?.trim().orEmpty()
+                if (cmd.isEmpty()) return null
+                buildJsonObject {
+                    put("command", cmd)
                     put(
-                        "env",
-                        buildJsonObject {
-                            server.env.forEach { (k, v) ->
-                                val key = k.trim()
-                                if (key.isNotEmpty()) put(key, v)
-                            }
+                        "args",
+                        buildJsonArray {
+                            server.args.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
                         },
                     )
+                    if (server.env.isNotEmpty()) {
+                        put(
+                            "env",
+                            buildJsonObject {
+                                server.env.forEach { (k, v) ->
+                                    val key = k.trim()
+                                    if (key.isNotEmpty()) put(key, v)
+                                }
+                            },
+                        )
+                    }
+                    if (excludedTools.isNotEmpty()) {
+                        put(
+                            "excludeTools",
+                            buildJsonArray {
+                                excludedTools.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                            },
+                        )
+                    }
                 }
             }
         }

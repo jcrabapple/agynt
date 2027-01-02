@@ -3,8 +3,49 @@ package us.snakepit.agynt.data
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+/**
+ * Non-secret metadata for a single tool exposed by an external MCP server.
+ * Descriptions are capped at [MAX_DESCRIPTION_CHARS] and catalogs at [MAX_DISCOVERED_TOOLS].
+ */
+@Serializable
+data class McpToolInfo(
+    val name: String,
+    val description: String = "",
+) {
+    companion object {
+        const val MAX_DESCRIPTION_CHARS = 200
+        const val MAX_DISCOVERED_TOOLS = 256
+
+        fun sanitizeCatalog(tools: List<McpToolInfo>): List<McpToolInfo> {
+            val seen = HashSet<String>()
+            val out = ArrayList<McpToolInfo>(minOf(tools.size, MAX_DISCOVERED_TOOLS))
+            for (tool in tools) {
+                if (out.size >= MAX_DISCOVERED_TOOLS) break
+                val cleanName = tool.name.trim()
+                if (cleanName.isEmpty() || !seen.add(cleanName)) continue
+                val cleanDesc = tool.description.trim().take(MAX_DESCRIPTION_CHARS)
+                out.add(McpToolInfo(name = cleanName, description = cleanDesc))
+            }
+            return out
+        }
+
+        fun sanitizeDisabledTools(disabledTools: List<String>): List<String> {
+            val seen = HashSet<String>()
+            val out = ArrayList<String>(minOf(disabledTools.size, MAX_DISCOVERED_TOOLS))
+            for (raw in disabledTools) {
+                if (out.size >= MAX_DISCOVERED_TOOLS) break
+                val clean = raw.trim()
+                if (clean.isEmpty() || !seen.add(clean)) continue
+                out.add(clean)
+            }
+            return out
+        }
+    }
+}
 
 enum class McpTransport(
     val storageValue: String,
@@ -43,10 +84,21 @@ data class McpServerRecord(
     val lastTestStatus: String? = null, // "ok" | "error" | null
     val lastTestMessage: String? = null,
     val toolCount: Int? = null,
+    val discoveredTools: List<McpToolInfo> = emptyList(),
+    val disabledTools: List<String> = emptyList(),
     val lastTestedAt: String? = null,
     val createdAt: String,
     val updatedAt: String,
 ) {
+    val disabledToolSet: Set<String>
+        get() = disabledTools.toSet()
+
+    val enabledToolCount: Int
+        get() {
+            val disabled = disabledToolSet
+            return discoveredTools.count { it.name !in disabled }
+        }
+
     val summaryTarget: String
         get() = when (transport) {
             McpTransport.STDIO -> buildList {
@@ -85,9 +137,14 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
             put("env_keys_json", json.encodeToString(record.envKeys))
             put("vault_key_ref", record.vaultKeyRef)
             put("enabled", if (record.enabled) 1 else 0)
+            val sanitizedTools = McpToolInfo.sanitizeCatalog(record.discoveredTools)
+            val sanitizedDisabled = McpToolInfo.sanitizeDisabledTools(record.disabledTools)
             put("last_test_status", record.lastTestStatus)
             put("last_test_message", record.lastTestMessage)
-            if (record.toolCount != null) put("tool_count", record.toolCount) else putNull("tool_count")
+            val effectiveToolCount = if (sanitizedTools.isNotEmpty()) sanitizedTools.size else record.toolCount
+            if (effectiveToolCount != null) put("tool_count", effectiveToolCount) else putNull("tool_count")
+            put("discovered_tools_json", json.encodeToString(sanitizedTools))
+            put("disabled_tools_json", json.encodeToString(sanitizedDisabled))
             put("last_tested_at", record.lastTestedAt)
             put("created_at", record.createdAt)
             put("updated_at", record.updatedAt)
@@ -142,15 +199,38 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         status: String,
         message: String?,
         toolCount: Int?,
+        discoveredTools: List<McpToolInfo>? = null,
         testedAt: String = ConversationStore.nowIso(),
     ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("last_test_status", status)
             put("last_test_message", message)
-            if (toolCount != null) put("tool_count", toolCount) else putNull("tool_count")
+            if (discoveredTools != null) {
+                val sanitized = McpToolInfo.sanitizeCatalog(discoveredTools)
+                put("discovered_tools_json", json.encodeToString(sanitized))
+                put("tool_count", sanitized.size)
+            } else if (toolCount != null) {
+                put("tool_count", toolCount)
+            } else {
+                putNull("tool_count")
+            }
             put("last_tested_at", testedAt)
             put("updated_at", testedAt)
+        }
+        db.update("mcp_servers", values, "server_id = ?", arrayOf(serverId)) > 0
+    }
+
+    fun updateDisabledTools(
+        serverId: String,
+        disabledTools: List<String>,
+        updatedAt: String = ConversationStore.nowIso(),
+    ): Boolean = withDbLock {
+        val db = dbHelper.writableDatabase
+        val sanitized = McpToolInfo.sanitizeDisabledTools(disabledTools)
+        val values = ContentValues().apply {
+            put("disabled_tools_json", json.encodeToString(sanitized))
+            put("updated_at", updatedAt)
         }
         db.update("mcp_servers", values, "server_id = ?", arrayOf(serverId)) > 0
     }
@@ -174,14 +254,28 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         lastTestStatus = getNullableString("last_test_status"),
         lastTestMessage = getNullableString("last_test_message"),
         toolCount = getNullableInt("tool_count"),
+        discoveredTools = decodeToolList(getOptionalString("discovered_tools_json")),
+        disabledTools = decodeStringList(getOptionalString("disabled_tools_json")),
         lastTestedAt = getNullableString("last_tested_at"),
         createdAt = getString(getColumnIndexOrThrow("created_at")),
         updatedAt = getString(getColumnIndexOrThrow("updated_at")),
     )
 
+    private fun decodeToolList(raw: String?): List<McpToolInfo> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            McpToolInfo.sanitizeCatalog(json.decodeFromString<List<McpToolInfo>>(raw))
+        }.getOrDefault(emptyList())
+    }
+
     private fun decodeStringList(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun Cursor.getOptionalString(col: String): String? {
+        val idx = getColumnIndex(col)
+        return if (idx < 0 || isNull(idx)) null else getString(idx)
     }
 
     private fun Cursor.getNullableString(col: String): String? {

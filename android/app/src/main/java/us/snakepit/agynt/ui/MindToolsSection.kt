@@ -509,6 +509,8 @@ internal fun MindToolsSection(
                 onLoadSecret = actions.onLoadMcpServerSecret,
                 onSaveServer = actions.onSaveMcpServer,
                 onToggleEnabled = actions.onToggleMcpServerEnabled,
+                onToggleTool = actions.onToggleMcpServerTool,
+                onSetAllToolsEnabled = actions.onSetAllMcpServerToolsEnabled,
                 onDeleteServer = actions.onDeleteMcpServer,
                 onTestConnection = actions.onTestMcpServerConnection,
                 onClearTestResult = actions.onClearMcpTestResult,
