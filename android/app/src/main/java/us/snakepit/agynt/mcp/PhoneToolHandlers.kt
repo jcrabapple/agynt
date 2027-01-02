@@ -1192,10 +1192,13 @@ class PhoneToolRegistry(
         )
         when (batchDecision) {
             ActionGuardDecision.ALLOW_ONCE,
+            ActionGuardDecision.ALLOW_SESSION,
             ActionGuardDecision.ALLOW_ALWAYS,
             -> Unit
             ActionGuardDecision.STAGED -> return staged(toolName, headline)
-            ActionGuardDecision.DENY -> return denied()
+            ActionGuardDecision.DENY,
+            ActionGuardDecision.DENY_NEVER,
+            -> return denied()
         }
 
         val completedResults = mutableListOf<String>()
@@ -1483,10 +1486,13 @@ class PhoneToolRegistry(
         )
         return when (decision) {
             ActionGuardDecision.ALLOW_ONCE,
+            ActionGuardDecision.ALLOW_SESSION,
             ActionGuardDecision.ALLOW_ALWAYS,
             -> null
             ActionGuardDecision.STAGED -> staged(toolName, headline)
-            ActionGuardDecision.DENY -> denied()
+            ActionGuardDecision.DENY,
+            ActionGuardDecision.DENY_NEVER,
+            -> denied()
         }
     }
 

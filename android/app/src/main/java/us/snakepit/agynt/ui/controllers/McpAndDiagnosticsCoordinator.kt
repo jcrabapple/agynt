@@ -108,7 +108,7 @@ class McpAndDiagnosticsCoordinator(
     }
 
     fun refreshPermissionRulesSync() {
-        _permissionRules.value = permissionRuleStore.listRules(AgyntApp.MCP_RULE_SCOPE)
+        _permissionRules.value = permissionRuleStore.listActiveRules()
     }
 
     fun revokePermissionRule(ruleId: String) {

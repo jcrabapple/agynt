@@ -31,6 +31,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.data.AcpPermissionPrecheck
+import us.snakepit.agynt.data.AcpPrecheckOutcome
 import us.snakepit.agynt.data.AttachmentStagingManager
 import java.io.IOException
 import java.util.UUID
@@ -55,6 +57,7 @@ class AcpSessionController(
     private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val flushIntervalMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
+    private val permissionEvaluator: ((PendingPermission) -> AcpPermissionPrecheck)? = null,
 ) {
     private enum class TailKind {
         ASSISTANT,
@@ -722,6 +725,10 @@ class AcpSessionController(
         return _state.value.configOptions
     }
 
+    fun peekPendingPermission(requestId: String): PendingPermission? = synchronized(gateLock) {
+        permissionQueue.firstOrNull { it.ui.requestId == requestId }?.ui
+    }
+
     fun resolvePermission(
         requestId: String,
         decision: PermissionDecision,
@@ -955,7 +962,7 @@ class AcpSessionController(
             ?: title
 
         val options = parsePermissionOptions(params["options"])
-        val ui = PendingPermission(
+        val baseUi = PendingPermission(
             requestId = requestId,
             toolCallId = toolCallId,
             title = title,
@@ -964,6 +971,34 @@ class AcpSessionController(
             rawInputJson = rawInput?.toString(),
             options = options,
         )
+        val precheck = runCatching { permissionEvaluator?.invoke(baseUi) }.getOrNull()
+        if (precheck != null) {
+            when (precheck.outcome) {
+                AcpPrecheckOutcome.AUTO_ALLOW -> {
+                    return buildPermissionOutcome(PermissionDecision.ALLOW_ONCE, options, null)
+                }
+                AcpPrecheckOutcome.AUTO_DENY -> {
+                    return buildPermissionOutcome(PermissionDecision.DENY, options, null)
+                }
+                AcpPrecheckOutcome.PROMPT -> Unit
+            }
+        }
+        val ui = if (precheck != null) {
+            baseUi.copy(
+                isDestructive = precheck.isDestructive,
+                canGrantLease = precheck.canGrantLease,
+                approvalStreakCount = precheck.approvalStreakCount,
+                suggestedLeaseLabel = precheck.suggestedLeaseLabel,
+                projectScopeLabel = precheck.projectScopeLabel,
+                canonicalToolName = precheck.canonicalToolName,
+                canonicalMatcherJson = precheck.canonicalMatcherJson,
+                trustScope = precheck.trustScope,
+                scopeKind = precheck.scopeKind,
+                scopeRef = precheck.scopeRef,
+            )
+        } else {
+            baseUi
+        }
         val deferred = CompletableDeferred<JsonObject>()
         val entry = QueuedPermission(ui = ui, options = options, deferred = deferred)
 

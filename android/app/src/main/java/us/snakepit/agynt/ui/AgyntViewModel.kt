@@ -1671,6 +1671,7 @@ class AgyntViewModel internal constructor(
                             commandPreview = SecretRedactor.redact(perm.summary),
                             isRemoteHandoff = false,
                             isRedacted = true,
+                            allowLease = perm.canGrantLease && !perm.isDestructive,
                         )
                     } else {
                         null
@@ -2305,6 +2306,19 @@ class AgyntViewModel internal constructor(
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = app.appScope,
+            permissionEvaluator = { perm ->
+                val convId = _activeConversationId.value ?: "local_assistant"
+                val ws = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE
+                app.trustLeaseEngine.evaluateAcpPermission(
+                    sessionKey = convId,
+                    kind = perm.kind,
+                    title = perm.title,
+                    summary = perm.summary,
+                    rawInputJson = perm.rawInputJson,
+                    workspacePath = ws,
+                    projectLabel = "Local Assistant",
+                )
+            },
         )
 
     internal fun localControllerForTesting(): AcpSessionController = localController
@@ -2553,6 +2567,9 @@ class AgyntViewModel internal constructor(
         decision: PermissionDecision,
     ) {
         orchestrationCoordinator.resolveHandoffPermission(targetConversationId, requestId, decision)
+        if (decision == PermissionDecision.ALLOW_ALWAYS) {
+            viewModelScope.launch(ioDispatcher) { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() }
+        }
         _voiceSupervisionRevision.update { it + 1L }
     }
 
@@ -4735,8 +4752,43 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun resolvePermission(requestId: String, decision: PermissionDecision, optionId: String? = null) {
-        currentController().resolvePermission(requestId, decision, optionId)
+    fun resolvePermission(
+        requestId: String,
+        decision: PermissionDecision,
+        optionId: String? = null,
+        leaseChoice: us.snakepit.agynt.data.TrustLeaseChoice? = null,
+    ) {
+        val ctrl = currentController()
+        val pendingPerm = ctrl.peekPendingPermission(requestId)
+        val effectiveChoice = leaseChoice ?: when (decision) {
+            PermissionDecision.ALLOW_ALWAYS -> us.snakepit.agynt.data.TrustLeaseChoice.LEASE_24H
+            PermissionDecision.ALLOW_ONCE -> us.snakepit.agynt.data.TrustLeaseChoice.ONCE
+            PermissionDecision.DENY -> us.snakepit.agynt.data.TrustLeaseChoice.DENY
+        }
+        val wireDecision = if (effectiveChoice == us.snakepit.agynt.data.TrustLeaseChoice.NEVER_ALLOW) {
+            PermissionDecision.DENY
+        } else {
+            decision
+        }
+        if (pendingPerm != null) {
+            val sessionKey = _activeConversationId.value ?: "local_assistant"
+            val rulesChanged = runCatching {
+                app.trustLeaseEngine.recordAcpDecision(
+                    sessionKey = sessionKey,
+                    canonicalToolName = pendingPerm.canonicalToolName,
+                    canonicalMatcherJson = pendingPerm.canonicalMatcherJson,
+                    trustScope = pendingPerm.trustScope,
+                    scopeKind = pendingPerm.scopeKind,
+                    scopeRef = pendingPerm.scopeRef,
+                    canGrantLease = pendingPerm.canGrantLease && !pendingPerm.isDestructive,
+                    choice = effectiveChoice,
+                )
+            }.getOrDefault(false)
+            if (rulesChanged) {
+                viewModelScope.launch(ioDispatcher) { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() }
+            }
+        }
+        ctrl.resolvePermission(requestId, wireDecision, optionId)
     }
 
     fun resolveQuestion(requestId: String, action: String, content: Map<String, JsonElement>) {
@@ -4745,7 +4797,7 @@ class AgyntViewModel internal constructor(
 
     fun resolveActionGuard(requestId: String, decision: ActionGuardDecision) {
         actionGuardBroker.resolve(requestId, decision)
-        if (decision == ActionGuardDecision.ALLOW_ALWAYS) {
+        if (decision == ActionGuardDecision.ALLOW_ALWAYS || decision == ActionGuardDecision.DENY_NEVER) {
             viewModelScope.launch(ioDispatcher) { mcpDiagnosticsCoordinator.refreshPermissionRulesSync() }
         }
     }

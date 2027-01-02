@@ -206,7 +206,30 @@ class AgyntDbHelper(
                 tool_name            TEXT NOT NULL,
                 matcher_json         TEXT NOT NULL DEFAULT '{}',
                 decision             TEXT NOT NULL,
-                created_at           TEXT NOT NULL
+                created_at           TEXT NOT NULL,
+                expires_at           INTEGER,
+                scope_kind           TEXT NOT NULL DEFAULT 'global',
+                scope_ref            TEXT NOT NULL DEFAULT '',
+                hit_count            INTEGER NOT NULL DEFAULT 0,
+                last_hit_at          TEXT
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_permission_rules_scope_tool
+                ON permission_rules(scope, tool_name, decision)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS approval_streaks (
+                streak_key           TEXT PRIMARY KEY,
+                scope                TEXT NOT NULL,
+                tool_name            TEXT NOT NULL,
+                matcher_json         TEXT NOT NULL,
+                count                INTEGER NOT NULL DEFAULT 0,
+                last_seen_at         TEXT NOT NULL
             )
             """.trimIndent(),
         )
@@ -991,6 +1014,44 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV10(db: SQLiteDatabase) {
+        if (tableExists(db, "permission_rules")) {
+            if (!hasColumn(db, "permission_rules", "expires_at")) {
+                db.execSQL("ALTER TABLE permission_rules ADD COLUMN expires_at INTEGER")
+            }
+            if (!hasColumn(db, "permission_rules", "scope_kind")) {
+                db.execSQL("ALTER TABLE permission_rules ADD COLUMN scope_kind TEXT NOT NULL DEFAULT 'global'")
+            }
+            if (!hasColumn(db, "permission_rules", "scope_ref")) {
+                db.execSQL("ALTER TABLE permission_rules ADD COLUMN scope_ref TEXT NOT NULL DEFAULT ''")
+            }
+            if (!hasColumn(db, "permission_rules", "hit_count")) {
+                db.execSQL("ALTER TABLE permission_rules ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0")
+            }
+            if (!hasColumn(db, "permission_rules", "last_hit_at")) {
+                db.execSQL("ALTER TABLE permission_rules ADD COLUMN last_hit_at TEXT")
+            }
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_permission_rules_scope_tool
+                    ON permission_rules(scope, tool_name, decision)
+                """.trimIndent(),
+            )
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS approval_streaks (
+                streak_key           TEXT PRIMARY KEY,
+                scope                TEXT NOT NULL,
+                tool_name            TEXT NOT NULL,
+                matcher_json         TEXT NOT NULL,
+                count                INTEGER NOT NULL DEFAULT 0,
+                last_seen_at         TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -1016,6 +1077,9 @@ class AgyntDbHelper(
         if (oldVersion < 9) {
             upgradeToV9(db)
         }
+        if (oldVersion < 10) {
+            upgradeToV10(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1025,6 +1089,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 9
+        const val SCHEMA_VERSION = 10
     }
 }

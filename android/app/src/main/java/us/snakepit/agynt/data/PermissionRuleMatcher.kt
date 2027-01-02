@@ -15,6 +15,169 @@ import java.util.Locale
  */
 object PermissionRuleMatcher {
 
+    const val ACP_SHELL_TOOL = "acp_shell"
+    const val ACP_FILE_TOOL = "acp_file"
+    const val ACP_OTHER_TOOL = "acp_tool"
+
+    private val DESTRUCTIVE_ACP_PATTERNS = listOf(
+        "rm -rf", "rm -fr", "rm -r ", "rmdir ",
+        "git reset --hard", "git push --force", "git push -f",
+        "git clean -f", "git clean -d", "git checkout --",
+        "mkfs", "dd if=", "shutdown", "reboot", "poweroff", "halt",
+        "drop table", "drop database", "truncate ", "chmod 777",
+        "chown -r", "sudo ", "su -", "> /dev/", "kill -9", "pkill -9",
+        "systemctl stop", "systemctl disable", "docker rm", "docker rmi",
+        "kubectl delete", "terraform destroy",
+    )
+
+    private val SHELL_CHAINING_TOKENS = listOf(
+        "&&", "||", ";", "|", "`", "$(", "\n", "\r", ">", "<",
+    )
+
+    fun containsShellChaining(commandLine: String): Boolean {
+        if (commandLine.isBlank()) return true
+        return SHELL_CHAINING_TOKENS.any { commandLine.contains(it) }
+    }
+
+    fun isDestructiveAcpCommand(commandLine: String, title: String = ""): Boolean {
+        val combined = "${title.trim()} ${commandLine.trim()}".lowercase(Locale.US)
+        if (DESTRUCTIVE_ACP_PATTERNS.any { combined.contains(it) }) return true
+        // Also fail closed on destructive standalone `rm <target>` commands
+        if (Regex("""(^|\s)rm\s+""").containsMatchIn(commandLine.lowercase(Locale.US))) return true
+        return false
+    }
+
+    /**
+     * Extracts a canonical command prefix (up to 3 whitespace-separated tokens) from a safe
+     * single shell command. Fails closed (returns null) on blank input, shell chaining operators,
+     * or destructive patterns.
+     */
+    fun extractCanonicalCommandPrefix(commandLine: String, title: String = ""): String? {
+        val trimmed = commandLine.trim()
+        if (trimmed.isEmpty()) return null
+        if (containsShellChaining(trimmed)) return null
+        if (isDestructiveAcpCommand(trimmed, title)) return null
+        val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return null
+        val prefixTokens = tokens.take(3)
+        return prefixTokens.joinToString(" ")
+    }
+
+    fun normalizeWorkspacePath(workspacePath: String?): String? {
+        val trimmed = workspacePath?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed.length > 1) trimmed.trimEnd('/') else trimmed
+    }
+
+    /**
+     * Resolves the canonical ACP tool key for permission storage and matching.
+     */
+    fun resolveAcpToolName(kind: String, rawInputJson: String?): String {
+        val parsed = rawInputJson?.takeIf { it.isNotBlank() }?.let { parseObjectOrNull(it) }
+        val hasCommand = parsed?.optTrimmedString("CommandLine") != null ||
+            parsed?.optTrimmedString("command") != null
+        if (hasCommand) return ACP_SHELL_TOOL
+        val hasPath = parsed?.optTrimmedString("path") != null ||
+            parsed?.optTrimmedString("AbsolutePath") != null
+        if (hasPath) return ACP_FILE_TOOL
+        val normKind = kind.trim().lowercase(Locale.US)
+        return when {
+            normKind in setOf("execute", "bash", "shell", "terminal", "command", "run_command") -> ACP_SHELL_TOOL
+            normKind in setOf("edit", "write", "read", "file", "delete") -> ACP_FILE_TOOL
+            normKind.isNotEmpty() -> "acp_$normKind"
+            else -> ACP_OTHER_TOOL
+        }
+    }
+
+    /**
+     * Extracts a canonical non-empty matcher JSON object for an ACP permission request.
+     * Fails closed (returns null) on malformed JSON, blank inputs, shell chaining operators,
+     * or destructive command patterns.
+     */
+    fun extractAcpMatcherJson(
+        kind: String,
+        title: String,
+        summary: String,
+        rawInputJson: String?,
+        workspacePath: String? = null,
+    ): String? {
+        val parsedInput: JSONObject? = if (!rawInputJson.isNullOrBlank()) {
+            parseObjectOrNull(rawInputJson) ?: return null
+        } else {
+            null
+        }
+
+        val commandLine = parsedInput?.optTrimmedString("CommandLine")
+            ?: parsedInput?.optTrimmedString("command")
+            ?: summary.takeIf {
+                val normKind = kind.trim().lowercase(Locale.US)
+                normKind in setOf("execute", "bash", "shell", "terminal", "command", "run_command")
+            }?.trim()?.takeIf { it.isNotEmpty() }
+
+        val filePath = parsedInput?.optTrimmedString("path")
+            ?: parsedInput?.optTrimmedString("AbsolutePath")
+
+        val normalizedWorkspace = normalizeWorkspacePath(workspacePath)
+        val matcher = JSONObject()
+
+        if (commandLine != null) {
+            val prefix = extractCanonicalCommandPrefix(commandLine, title) ?: return null
+            matcher.put("command_prefix", prefix)
+            if (normalizedWorkspace != null) {
+                matcher.put("workspace_path", normalizedWorkspace)
+            }
+            return canonicalizeMatcherJson(matcher.toString(), allowEmpty = false)
+        }
+
+        if (filePath != null) {
+            if (isDestructiveAcpCommand(filePath, title)) return null
+            matcher.put("path", filePath)
+            if (normalizedWorkspace != null) {
+                matcher.put("workspace_path", normalizedWorkspace)
+            }
+            return canonicalizeMatcherJson(matcher.toString(), allowEmpty = false)
+        }
+
+        // Fallback for non-shell, non-file ACP tools: require non-destructive non-blank summary
+        val cleanSummary = summary.trim()
+        if (cleanSummary.isEmpty() || isDestructiveAcpCommand(cleanSummary, title)) return null
+        matcher.put("title", title.trim().ifEmpty { cleanSummary })
+        if (normalizedWorkspace != null) {
+            matcher.put("workspace_path", normalizedWorkspace)
+        }
+        return canonicalizeMatcherJson(matcher.toString(), allowEmpty = false)
+    }
+
+    /**
+     * Builds canonical rawArgsJson for evaluating an ACP request against stored rules.
+     */
+    fun buildAcpEvaluationArgsJson(
+        kind: String,
+        title: String,
+        summary: String,
+        rawInputJson: String?,
+        workspacePath: String? = null,
+    ): String {
+        val parsedInput = rawInputJson?.takeIf { it.isNotBlank() }?.let { parseObjectOrNull(it) }
+        val commandLine = parsedInput?.optTrimmedString("CommandLine")
+            ?: parsedInput?.optTrimmedString("command")
+            ?: summary.takeIf {
+                val normKind = kind.trim().lowercase(Locale.US)
+                normKind in setOf("execute", "bash", "shell", "terminal", "command", "run_command")
+            }?.trim()?.takeIf { it.isNotEmpty() }
+        val filePath = parsedInput?.optTrimmedString("path")
+            ?: parsedInput?.optTrimmedString("AbsolutePath")
+        val normalizedWorkspace = normalizeWorkspacePath(workspacePath)
+
+        return buildJsonObject {
+            if (commandLine != null) put("CommandLine", commandLine)
+            if (filePath != null) put("path", filePath)
+            if (normalizedWorkspace != null) put("workspace_path", normalizedWorkspace)
+            val cleanTitle = title.trim().ifEmpty { summary.trim() }
+            if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
+        }.toString()
+    }
+
     /**
      * Extracts a canonical non-empty matcher JSON object representing the target of a
      * Tier 2 tool call. Returns null when required target fields are missing or invalid.
@@ -136,8 +299,25 @@ object PermissionRuleMatcher {
                         actualTo == expected
                     }
                 }
+                "command_prefix" -> {
+                    val actualCmd = args.optTrimmedString("CommandLine")
+                        ?: args.optTrimmedString("command")
+                        ?: args.optTrimmedString("command_prefix")
+                        ?: return false
+                    if (containsShellChaining(actualCmd)) return false
+                    if (isDestructiveAcpCommand(actualCmd)) return false
+                    val normalizedActual = actualCmd.split(Regex("\\s+")).filter { it.isNotBlank() }.joinToString(" ")
+                    val normalizedExpected = expected.split(Regex("\\s+")).filter { it.isNotBlank() }.joinToString(" ")
+                    normalizedActual == normalizedExpected || normalizedActual.startsWith("$normalizedExpected ")
+                }
+                "workspace_path" -> {
+                    val actualWs = normalizeWorkspacePath(args.optTrimmedString("workspace_path")) ?: return false
+                    val expectedWs = normalizeWorkspacePath(expected) ?: return false
+                    actualWs == expectedWs || actualWs.startsWith("$expectedWs/")
+                }
                 "path" -> {
                     val actualPath = args.optTrimmedString("path")
+                        ?: args.optTrimmedString("AbsolutePath")
                         ?: args.optTrimmedString("relative_path")
                         ?: return false
                     matchesPathPattern(expected, actualPath)
@@ -172,6 +352,7 @@ object PermissionRuleMatcher {
             val value = (matcher.opt(key) as? String)?.trim().orEmpty()
             if (value.isEmpty()) return "Invalid matcher (blocked)"
             val label = when (key) {
+                "command_prefix" -> "cmd"
                 "host_id" -> "host"
                 "workspace_path" -> "workspace"
                 "project_id" -> "project"
@@ -180,6 +361,7 @@ object PermissionRuleMatcher {
                 "to" -> "to"
                 "title" -> "title"
                 "text" -> "text"
+                "path" -> "path"
                 else -> key
             }
             parts.add("$label: $value")

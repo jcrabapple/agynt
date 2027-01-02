@@ -42,9 +42,13 @@ data class VoiceApprovalQueueItem(
     val isMandatoryOneTime: Boolean,
     val isRemoteHandoff: Boolean,
     val createdAtMs: Long = 0L,
+    val isAutoApprovedByLease: Boolean = false,
 ) {
     val requiresOnScreenConfirmation: Boolean
         get() = isDestructive || isMandatoryOneTime
+
+    val shouldSkipVoicePrompt: Boolean
+        get() = isAutoApprovedByLease && !requiresOnScreenConfirmation
 
     val displayCommand: String
         get() = commandPreview.ifBlank { toolTitle }.ifBlank { "Tool execution requested" }
@@ -134,7 +138,8 @@ class VoiceSupervisionQueue {
     private val itemsByKey = LinkedHashMap<String, VoiceApprovalQueueItem>()
 
     fun sync(candidates: List<VoiceApprovalQueueItem>): List<VoiceApprovalQueueItem> {
-        val incomingByKey = candidates.associateBy { it.key }
+        val eligible = candidates.filterNot { it.shouldSkipVoicePrompt }
+        val incomingByKey = eligible.associateBy { it.key }
         // Remove resolved / disappeared items
         val iter = orderedKeys.iterator()
         while (iter.hasNext()) {
@@ -145,7 +150,7 @@ class VoiceSupervisionQueue {
             }
         }
         // Update existing items and append new ones in order
-        for (item in candidates) {
+        for (item in eligible) {
             if (item.key !in itemsByKey) {
                 orderedKeys.addLast(item.key)
             }

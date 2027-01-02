@@ -158,7 +158,7 @@ class NotificationActionHubTest {
         assertFalse("Secrets must be redacted from BigText", bigText.contains("sk-secret-token-99999999"))
 
         val actions = notif.actions.orEmpty()
-        assertEquals(listOf("Deny", "Always", "Allow once"), actions.map { it.title.toString() })
+        assertEquals(listOf("Deny", "Trust 24h", "Allow once"), actions.map { it.title.toString() })
         for (action in actions) {
             val piShadow = shadowOf(action.actionIntent)
             assertTrue(
@@ -197,7 +197,7 @@ class NotificationActionHubTest {
         val service = controller.create().startCommand(0, 1).get()
         val fgNotif = shadowOf(service).lastForegroundNotification
         assertNotNull(fgNotif)
-        assertEquals(listOf("Deny", "Always", "Allow once"), fgNotif.actions.orEmpty().map { it.title.toString() })
+        assertEquals(listOf("Deny", "Trust 24h", "Allow once"), fgNotif.actions.orEmpty().map { it.title.toString() })
     }
 
     @Test
