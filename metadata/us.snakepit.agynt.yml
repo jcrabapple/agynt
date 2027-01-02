@@ -54,8 +54,14 @@ Builds:
     subdir: android/app
     gradle:
       - yes
+  - versionName: 0.2.1
+    versionCode: 3
+    commit: v0.2.1
+    subdir: android/app
+    gradle:
+      - yes
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
-CurrentVersion: 0.2.0
-CurrentVersionCode: 2
+CurrentVersion: 0.2.1
+CurrentVersionCode: 3
