@@ -86,13 +86,10 @@ fun AgyntToggleRow(
     switchColors: SwitchColors? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
     Row(
-        modifier = sizeModifier
+        modifier = modifier
+            .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
             .toggleable(
                 value = checked,
                 enabled = enabled,
@@ -128,13 +125,10 @@ fun AgyntCheckboxRow(
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
     Row(
-        modifier = sizeModifier
+        modifier = modifier
+            .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
             .toggleable(
                 value = checked,
                 enabled = enabled,
@@ -172,26 +166,16 @@ fun AgyntSplitToggleRow(
     switchColors: SwitchColors? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
     Row(
-        modifier = sizeModifier,
+        modifier = modifier.sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight),
         verticalAlignment = verticalAlignment,
         horizontalArrangement = horizontalArrangement,
     ) {
         Row(
             modifier = Modifier
                 .weight(1f)
-                .then(
-                    if (minHeight != Dp.Unspecified) {
-                        Modifier.heightIn(min = minHeight)
-                    } else {
-                        Modifier
-                    },
-                )
+                .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
                 .semantics(mergeDescendants = true) {
                     if (stateDescription != null) {
                         this.stateDescription = stateDescription
@@ -244,6 +228,8 @@ fun AgyntSelectableTabBar(
 
 /**
  * Accessible tab item applying [Modifier.selectable] with [Role.Tab] and merged descendants.
+ * Enforces a non-reducible 48 dp x 48 dp outer touch target while allowing compact inner visual
+ * chrome via [visualModifier].
  */
 @Composable
 fun AgyntSelectableTab(
@@ -251,20 +237,18 @@ fun AgyntSelectableTab(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    minHeight: Dp = 48.dp,
+    minHeight: Dp = AgyntTouchTargets.MinSize,
     contentDescription: String? = null,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    visualModifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
-    Row(
-        modifier = sizeModifier
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
+    Box(
+        modifier = modifier
+            .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
             .semantics(mergeDescendants = true) {
                 if (contentDescription != null) {
                     this.contentDescription = contentDescription
@@ -275,17 +259,23 @@ fun AgyntSelectableTab(
                 enabled = enabled,
                 role = Role.Tab,
                 onClick = onClick,
-            )
-            .padding(contentPadding),
-        verticalAlignment = verticalAlignment,
-        horizontalArrangement = horizontalArrangement,
-        content = content,
-    )
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = visualModifier.padding(contentPadding),
+            verticalAlignment = verticalAlignment,
+            horizontalArrangement = horizontalArrangement,
+            content = content,
+        )
+    }
 }
 
 /**
  * Accessible clickable row applying [Role.Button], optional [onClickLabel], merged descendants,
  * and optional [stateDescription] (e.g., `"Expanded"` / `"Collapsed"` for collapsible headers).
+ * Enforces a non-reducible 48 dp x 48 dp outer touch target while allowing optional compact inner
+ * visual chrome via [visualModifier].
  */
 @Composable
 fun AgyntActionRow(
@@ -295,43 +285,58 @@ fun AgyntActionRow(
     onClickLabel: String? = null,
     contentDescription: String? = null,
     stateDescription: String? = null,
-    minHeight: Dp = 48.dp,
+    minHeight: Dp = AgyntTouchTargets.MinSize,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.Start,
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    visualModifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
-    Row(
-        modifier = sizeModifier
-            .semantics(mergeDescendants = true) {
-                if (contentDescription != null) {
-                    this.contentDescription = contentDescription
-                }
-                if (stateDescription != null) {
-                    this.stateDescription = stateDescription
-                }
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
+    val interactiveModifier = modifier
+        .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
+        .semantics(mergeDescendants = true) {
+            if (contentDescription != null) {
+                this.contentDescription = contentDescription
             }
-            .clickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClickLabel = onClickLabel,
-                onClick = onClick,
+            if (stateDescription != null) {
+                this.stateDescription = stateDescription
+            }
+        }
+        .clickable(
+            enabled = enabled,
+            role = Role.Button,
+            onClickLabel = onClickLabel,
+            onClick = onClick,
+        )
+
+    if (visualModifier == Modifier) {
+        Row(
+            modifier = interactiveModifier.padding(contentPadding),
+            verticalAlignment = verticalAlignment,
+            horizontalArrangement = horizontalArrangement,
+            content = content,
+        )
+    } else {
+        Box(
+            modifier = interactiveModifier,
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Row(
+                modifier = visualModifier.padding(contentPadding),
+                verticalAlignment = verticalAlignment,
+                horizontalArrangement = horizontalArrangement,
+                content = content,
             )
-            .padding(contentPadding),
-        verticalAlignment = verticalAlignment,
-        horizontalArrangement = horizontalArrangement,
-        content = content,
-    )
+        }
+    }
 }
 
 /**
  * Accessible compact action chip/pill applying [Role.Button], merged descendants, optional
  * [onClickLabel], [contentDescription], and [stateDescription].
+ * Enforces a non-reducible 48 dp x 48 dp outer touch target while allowing compact inner visual
+ * chrome via [visualModifier].
  */
 @Composable
 fun AgyntActionChip(
@@ -341,19 +346,17 @@ fun AgyntActionChip(
     onClickLabel: String? = null,
     contentDescription: String? = null,
     stateDescription: String? = null,
-    minHeight: Dp = 48.dp,
+    minHeight: Dp = AgyntTouchTargets.MinSize,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    visualModifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
-    Row(
-        modifier = sizeModifier
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
+    Box(
+        modifier = modifier
+            .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
             .semantics(mergeDescendants = true) {
                 if (contentDescription != null) {
                     this.contentDescription = contentDescription
@@ -367,12 +370,16 @@ fun AgyntActionChip(
                 role = Role.Button,
                 onClickLabel = onClickLabel,
                 onClick = onClick,
-            )
-            .padding(contentPadding),
-        verticalAlignment = verticalAlignment,
-        horizontalArrangement = horizontalArrangement,
-        content = content,
-    )
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = visualModifier.padding(contentPadding),
+            verticalAlignment = verticalAlignment,
+            horizontalArrangement = horizontalArrangement,
+            content = content,
+        )
+    }
 }
 
 /**
@@ -386,19 +393,16 @@ fun AgyntRadioRow(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     contentDescription: String? = null,
-    minHeight: Dp = 48.dp,
+    minHeight: Dp = AgyntTouchTargets.MinSize,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.Start,
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val sizeModifier = if (minHeight != Dp.Unspecified) {
-        modifier.heightIn(min = minHeight)
-    } else {
-        modifier
-    }
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
     Row(
-        modifier = sizeModifier
+        modifier = modifier
+            .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinHeight)
             .semantics(mergeDescendants = true) {
                 if (contentDescription != null) {
                     this.contentDescription = contentDescription
@@ -443,7 +447,7 @@ fun <T> AgyntSelectableChipRow(
     ) {
         items.forEach { item ->
             val selected = isSelected(item)
-            val enforcedMinTouch = chipMinTouchHeight.coerceAtLeast(AgyntTouchTargets.MinSize)
+            val enforcedMinTouch = AgyntTouchTargets.enforceMinSize(chipMinTouchHeight)
             Box(
                 modifier = Modifier
                     .sizeIn(minWidth = AgyntTouchTargets.MinSize, minHeight = enforcedMinTouch)

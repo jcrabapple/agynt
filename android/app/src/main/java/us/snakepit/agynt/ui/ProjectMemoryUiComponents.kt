@@ -707,7 +707,7 @@ fun MemoryConsolidationReviewSheet(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(AgyntTouchTargets.MinSize),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,

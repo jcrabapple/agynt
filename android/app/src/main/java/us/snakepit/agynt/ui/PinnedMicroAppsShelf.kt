@@ -169,7 +169,7 @@ internal fun PinnedMicroAppsShelf(
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier.size(AgyntTouchTargets.MinSize),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,

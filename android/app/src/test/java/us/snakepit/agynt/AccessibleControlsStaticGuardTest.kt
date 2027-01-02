@@ -231,4 +231,142 @@ class AccessibleControlsStaticGuardTest {
             violations.isEmpty(),
         )
     }
+
+    private fun findTouchTargetViolations(fileName: String, source: String): List<String> {
+        val stripped = stripCommentsPreservingLines(source)
+        val violations = mutableListOf<String>()
+
+        // 1. Disallow minHeight/minWidth/minSize/chipMinTouchHeight = Dp.Unspecified or < 48.dp
+        //    on shared accessible primitives.
+        val primitiveCallRegex = Regex(
+            """(?<![A-Za-z0-9_.])(Agynt(?:ToggleRow|CheckboxRow|SplitToggleRow|SelectableTab|ActionRow|ActionChip|RadioRow|SelectableChipRow)|Accessible(?:PillTarget|IconButton|RowTarget))\s*\(""",
+        )
+        val touchParamRegex = Regex(
+            """\b(minHeight|minWidth|minSize|chipMinTouchHeight)\s*=\s*([^,\)\n]+)""",
+        )
+        val dpLiteralRegex = Regex("""(\d+(?:\.\d+)?)\s*\.dp\b""")
+
+        for (match in primitiveCallRegex.findAll(stripped)) {
+            val lineStart = stripped.lastIndexOf('\n', match.range.first).let { if (it < 0) 0 else it + 1 }
+            val linePrefix = stripped.substring(lineStart, match.range.first).trimStart()
+            if (linePrefix.startsWith("fun ") || linePrefix.startsWith("import ")) continue
+
+            val openParenIndex = stripped.indexOf('(', match.range.first)
+            val args = extractBalancedParenContent(stripped, openParenIndex) ?: continue
+            val primitiveName = match.groupValues[1]
+
+            for (paramMatch in touchParamRegex.findAll(args)) {
+                val paramName = paramMatch.groupValues[1]
+                val rawValue = paramMatch.groupValues[2].trim()
+                val violationLine = lineNumberAt(stripped, openParenIndex + 1 + paramMatch.range.first)
+                if (rawValue.contains("Dp.Unspecified")) {
+                    violations += "$fileName:$violationLine: $primitiveName passes `$paramName = $rawValue` (must be >= 48.dp)"
+                } else {
+                    val dpMatch = dpLiteralRegex.find(rawValue)
+                    val dpValue = dpMatch?.groupValues?.get(1)?.toDoubleOrNull()
+                    if (dpValue != null && dpValue < 48.0) {
+                        violations += "$fileName:$violationLine: $primitiveName passes `$paramName = $rawValue` (must be >= 48.dp)"
+                    }
+                }
+            }
+        }
+
+        // 2. Disallow IconButton modifiers shrinking below 48.dp via .size/.width/.height/.requiredSize/.defaultMinSize.
+        val iconButtonRegex = Regex("""(?<![A-Za-z0-9_.])IconButton\s*\(""")
+        val sizeModifierRegex = Regex(
+            """\.(size|width|height|requiredSize|requiredWidth|requiredHeight|defaultMinSize)\s*\(([^)]+)\)""",
+        )
+        for (match in iconButtonRegex.findAll(stripped)) {
+            val lineStart = stripped.lastIndexOf('\n', match.range.first).let { if (it < 0) 0 else it + 1 }
+            val linePrefix = stripped.substring(lineStart, match.range.first).trimStart()
+            if (linePrefix.startsWith("fun ") || linePrefix.startsWith("import ")) continue
+
+            val openParenIndex = stripped.indexOf('(', match.range.first)
+            val args = extractBalancedParenContent(stripped, openParenIndex) ?: continue
+            for (sizeMatch in sizeModifierRegex.findAll(args)) {
+                val dpValues = dpLiteralRegex.findAll(sizeMatch.groupValues[2])
+                    .mapNotNull { it.groupValues[1].toDoubleOrNull() }
+                    .toList()
+                if (dpValues.any { it < 48.0 }) {
+                    val violationLine = lineNumberAt(stripped, openParenIndex + 1 + sizeMatch.range.first)
+                    violations += "$fileName:$violationLine: IconButton shrinks touch target via `${sizeMatch.value}` (must be >= 48.dp)"
+                }
+            }
+        }
+
+        // 3. Disallow Material Button/TextButton/OutlinedButton shrinking height below 48.dp.
+        val materialButtonRegex = Regex("""(?<![A-Za-z0-9_.])(TextButton|OutlinedButton|Button)\s*\(""")
+        val buttonHeightModifierRegex = Regex(
+            """\.(size|height|requiredSize|requiredHeight|defaultMinSize)\s*\(([^)]+)\)""",
+        )
+        for (match in materialButtonRegex.findAll(stripped)) {
+            val lineStart = stripped.lastIndexOf('\n', match.range.first).let { if (it < 0) 0 else it + 1 }
+            val linePrefix = stripped.substring(lineStart, match.range.first).trimStart()
+            if (linePrefix.startsWith("fun ") || linePrefix.startsWith("import ")) continue
+
+            val openParenIndex = stripped.indexOf('(', match.range.first)
+            val args = extractBalancedParenContent(stripped, openParenIndex) ?: continue
+            val buttonName = match.groupValues[1]
+            for (sizeMatch in buttonHeightModifierRegex.findAll(args)) {
+                val dpValues = dpLiteralRegex.findAll(sizeMatch.groupValues[2])
+                    .mapNotNull { it.groupValues[1].toDoubleOrNull() }
+                    .toList()
+                if (dpValues.any { it < 48.0 }) {
+                    val violationLine = lineNumberAt(stripped, openParenIndex + 1 + sizeMatch.range.first)
+                    violations += "$fileName:$violationLine: $buttonName shrinks touch target via `${sizeMatch.value}` (must be >= 48.dp)"
+                }
+            }
+        }
+
+        return violations
+    }
+
+    @Test
+    fun noUiControlsShrinkTouchTargetsBelow48Dp() {
+        val violations = mutableListOf<String>()
+        for (file in collectTargetFiles()) {
+            violations += findTouchTargetViolations(file.name, file.readText())
+        }
+
+        assertTrue(
+            "Found touch target overrides below 48.dp (DESIGN.md / WCAG 2.2 SC 2.5.8):\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun touchTargetStaticGuardRejectsReintroducedOverrides() {
+        val badSample = """
+            @Composable
+            fun Sample() {
+                AgyntActionChip(
+                    onClick = {},
+                    minHeight = Dp.Unspecified,
+                ) {}
+                AgyntActionRow(
+                    onClick = {},
+                    minHeight = 38.dp,
+                ) {}
+                AgyntSelectableTab(
+                    selected = true,
+                    onClick = {},
+                    minHeight = androidx.compose.ui.unit.Dp.Unspecified,
+                ) {}
+                IconButton(
+                    onClick = {},
+                    modifier = Modifier.size(36.dp),
+                ) {}
+                TextButton(
+                    onClick = {},
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 36.dp),
+                ) {}
+            }
+        """.trimIndent()
+
+        val violations = findTouchTargetViolations("Sample.kt", badSample)
+        assertTrue(
+            "Expected 5 touch target violations in synthetic sample, found ${violations.size}: $violations",
+            violations.size == 5,
+        )
+    }
 }

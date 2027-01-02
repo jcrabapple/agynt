@@ -1856,7 +1856,10 @@ internal fun ChatConsoleScreenContent(
                                                             TextButton(
                                                                 onClick = { onUndoToolReceipt(matchedReceipt.receiptId) },
                                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 36.dp),
+                                                                modifier = Modifier.defaultMinSize(
+                                                                    minWidth = AgyntTouchTargets.MinSize,
+                                                                    minHeight = AgyntTouchTargets.MinSize,
+                                                                ),
                                                             ) {
                                                                 Text(
                                                                     text = "Undo",
@@ -2891,7 +2894,7 @@ internal fun ChatConsoleScreenContent(
                                 if (reversibleChanges.size > 3) {
                                     IconButton(
                                         onClick = { listExpanded = !listExpanded },
-                                        modifier = Modifier.size(36.dp),
+                                        modifier = Modifier.size(AgyntTouchTargets.MinSize),
                                     ) {
                                         Icon(
                                             imageVector = if (listExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,

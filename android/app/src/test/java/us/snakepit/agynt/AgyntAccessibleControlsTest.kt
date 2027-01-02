@@ -4,12 +4,25 @@ import android.app.Application
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.Role
@@ -20,6 +33,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -28,10 +44,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
+import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.AgyntActionChip
 import us.snakepit.agynt.ui.AgyntActionRow
@@ -43,18 +61,36 @@ import us.snakepit.agynt.ui.AgyntSelectableTab
 import us.snakepit.agynt.ui.AgyntSelectableTabBar
 import us.snakepit.agynt.ui.AgyntSplitToggleRow
 import us.snakepit.agynt.ui.AgyntToggleRow
+import us.snakepit.agynt.ui.AgyntTouchTargets
 import us.snakepit.agynt.ui.ExternalMcpServersCard
+import us.snakepit.agynt.ui.PreviewSourceSegmentedToggle
 import us.snakepit.agynt.ui.agyntExpandedStateDescription
 
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [34])
 class AgyntAccessibleControlsTest {
 
-    private fun renderAndCollectNodes(
+    private val controllers = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @After
+    fun tearDown() {
+        controllers.forEach { runCatching { it.pause().stop().destroy() } }
+        controllers.clear()
+        ShadowLooper.idleMainLooper()
+    }
+
+    private data class RenderedSemantics(
+        val nodes: List<SemanticsNode>,
+        val density: Float,
+    )
+
+    private fun renderAndCollectWithDensity(
         mergingEnabled: Boolean = true,
         content: @Composable () -> Unit,
-    ): List<SemanticsNode> {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+    ): RenderedSemantics {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val activity = controller.get()
         activity.setContent {
             AgyntTheme {
                 content()
@@ -69,7 +105,31 @@ class AgyntAccessibleControlsTest {
             .filterIsInstance<RootForTest>()
             .firstOrNull()
             ?: error("Expected RootForTest child inside ComposeView")
-        return rootForTest.semanticsOwner.getAllSemanticsNodes(mergingEnabled = mergingEnabled)
+        val density = activity.resources.displayMetrics.density
+        return RenderedSemantics(
+            nodes = rootForTest.semanticsOwner.getAllSemanticsNodes(mergingEnabled = mergingEnabled),
+            density = density,
+        )
+    }
+
+    private fun renderAndCollectNodes(
+        mergingEnabled: Boolean = true,
+        content: @Composable () -> Unit,
+    ): List<SemanticsNode> = renderAndCollectWithDensity(mergingEnabled, content).nodes
+
+    private fun assertMinTouchTarget48Dp(node: SemanticsNode, density: Float, label: String) {
+        val bounds = node.boundsInRoot
+        val widthDp = bounds.width / density
+        val heightDp = bounds.height / density
+        val minDp = AgyntTouchTargets.MinSize.value
+        assertTrue(
+            "Expected $label width >= ${minDp}dp, was ${widthDp}dp (px=${bounds.width}, density=$density)",
+            widthDp >= minDp - 0.5f,
+        )
+        assertTrue(
+            "Expected $label height >= ${minDp}dp, was ${heightDp}dp (px=${bounds.height}, density=$density)",
+            heightDp >= minDp - 0.5f,
+        )
     }
 
     private fun findComposeView(group: ViewGroup): ComposeView? {
@@ -392,5 +452,160 @@ class AgyntAccessibleControlsTest {
                 it.allTextAndDescriptions().any { text -> text.contains("Context7") }
         }
         assertNotNull("Expected MCP server trailing Switch to expose Role.Switch with server name", toggleSwitch)
+    }
+
+    @Test
+    fun hardenedSharedPrimitivesEnforce48DpBoundsEvenIfMinHeightIsUndersizedOrUnspecified() {
+        val rendered = renderAndCollectWithDensity(mergingEnabled = true) {
+            Column {
+                AgyntActionChip(
+                    onClick = {},
+                    minHeight = Dp.Unspecified,
+                    onClickLabel = "Copy snippet",
+                    visualModifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(Color.DarkGray),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("Copy")
+                }
+                AgyntActionRow(
+                    onClick = {},
+                    minHeight = 32.dp,
+                    onClickLabel = "Inspect diff line",
+                    visualModifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .clip(AgyntShapes.pill)
+                        .background(Color.DarkGray),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("Diff line")
+                }
+                AgyntSelectableTabBar {
+                    AgyntSelectableTab(
+                        selected = true,
+                        onClick = {},
+                        minHeight = Dp.Unspecified,
+                        visualModifier = Modifier
+                            .heightIn(min = 26.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(Color.DarkGray),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Preview")
+                    }
+                    AgyntSelectableTab(
+                        selected = false,
+                        onClick = {},
+                        minHeight = 30.dp,
+                    ) {
+                        Text("Source")
+                    }
+                }
+                AgyntToggleRow(
+                    checked = true,
+                    onCheckedChange = {},
+                    minHeight = Dp.Unspecified,
+                ) {
+                    Text("Compact toggle")
+                }
+                AgyntCheckboxRow(
+                    checked = false,
+                    onCheckedChange = {},
+                    minHeight = 28.dp,
+                ) {
+                    Checkbox(checked = false, onCheckedChange = null)
+                    Text("Compact checkbox")
+                }
+                AgyntRadioRow(
+                    selected = true,
+                    onClick = {},
+                    minHeight = Dp.Unspecified,
+                ) {
+                    Text("Compact radio")
+                }
+            }
+        }
+
+        val labelsAndRoles = listOf(
+            "Copy" to Role.Button,
+            "Diff line" to Role.Button,
+            "Preview" to Role.Tab,
+            "Source" to Role.Tab,
+            "Compact toggle" to Role.Switch,
+            "Compact checkbox" to Role.Checkbox,
+            "Compact radio" to Role.RadioButton,
+        )
+
+        labelsAndRoles.forEach { (label, expectedRole) ->
+            val node = rendered.nodes.firstOrNull {
+                it.config.getOrNullCompat(SemanticsProperties.Role) == expectedRole &&
+                    label in it.allTextAndDescriptions()
+            }
+            assertNotNull("Expected $label with role $expectedRole", node)
+            assertMinTouchTarget48Dp(node!!, rendered.density, label)
+        }
+    }
+
+    @Test
+    fun migratedMaterialButtonsAndSegmentedToggleMeet48DpBounds() {
+        val rendered = renderAndCollectWithDensity(mergingEnabled = true) {
+            Column {
+                PreviewSourceSegmentedToggle(
+                    showSource = false,
+                    colors = AgyntTheme.colors,
+                    onSelectPreview = {},
+                    onSelectSource = {},
+                )
+                TextButton(
+                    onClick = {},
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.defaultMinSize(
+                        minWidth = AgyntTouchTargets.MinSize,
+                        minHeight = AgyntTouchTargets.MinSize,
+                    ),
+                ) {
+                    Text("Undo")
+                }
+                IconButton(
+                    onClick = {},
+                    modifier = Modifier.size(AgyntTouchTargets.MinSize),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ExpandMore,
+                        contentDescription = "Show changes",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {},
+                    modifier = Modifier.size(AgyntTouchTargets.MinSize),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close Memory Review",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        val expectedNodes = listOf(
+            "Preview" to Role.Tab,
+            "Source" to Role.Tab,
+            "Undo" to Role.Button,
+            "Show changes" to Role.Button,
+            "Close Memory Review" to Role.Button,
+        )
+
+        expectedNodes.forEach { (label, expectedRole) ->
+            val node = rendered.nodes.firstOrNull {
+                it.config.getOrNullCompat(SemanticsProperties.Role) == expectedRole &&
+                    label in it.allTextAndDescriptions()
+            }
+            assertNotNull("Expected $label with role $expectedRole", node)
+            assertMinTouchTarget48Dp(node!!, rendered.density, label)
+        }
     }
 }
