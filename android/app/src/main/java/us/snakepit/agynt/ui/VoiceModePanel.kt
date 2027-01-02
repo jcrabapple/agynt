@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -93,6 +95,7 @@ import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.ui.controllers.NoticeSeverity
+import us.snakepit.agynt.voice.TtsProvider
 import us.snakepit.agynt.voice.VoiceActiveSessionItem
 import us.snakepit.agynt.voice.VoiceApprovalQueueItem
 import us.snakepit.agynt.voice.VoiceModePhase
@@ -110,17 +113,19 @@ fun VoiceRecoveryBanner(
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
+    val accent = if (banner.isWarning) colors.signalAmber else colors.signalCrimson
+    val container = if (banner.isWarning) colors.signalAmberDim else colors.signalCrimsonDim
     AccessibleStatusBanner(
-        severity = NoticeSeverity.ERROR,
-        containerColor = colors.signalCrimsonDim,
-        borderColor = colors.signalCrimson.copy(alpha = 0.45f),
+        severity = if (banner.isWarning) NoticeSeverity.WARNING else NoticeSeverity.ERROR,
+        containerColor = container,
+        borderColor = accent.copy(alpha = 0.45f),
         contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         modifier = modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         leading = {
             Icon(
-                imageVector = Icons.Rounded.ErrorOutline,
+                imageVector = if (banner.isWarning) Icons.Rounded.WarningAmber else Icons.Rounded.ErrorOutline,
                 contentDescription = null,
-                tint = colors.signalCrimson,
+                tint = accent,
                 modifier = Modifier.size(18.dp),
             )
         },
@@ -130,7 +135,7 @@ fun VoiceRecoveryBanner(
                     onClick = onAction,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(banner.actionLabel, color = colors.signalCrimson)
+                    Text(banner.actionLabel, color = accent)
                 }
                 IconButton(
                     onClick = onDismiss,
@@ -1380,6 +1385,10 @@ fun VoicePickerSheet(
     selectedVoiceId: String?,
     onSelectVoice: (String) -> Unit,
     onDismiss: () -> Unit,
+    activeTtsProvider: TtsProvider = TtsProvider.SYSTEM,
+    onSelectTtsProvider: (TtsProvider) -> Unit = {},
+    ttsProviderMissingKey: Boolean = false,
+    onOpenVoiceSettings: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val sheetState = rememberBottomSheetState(
@@ -1414,9 +1423,71 @@ fun VoicePickerSheet(
                 )
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TtsProvider.displayOrder.forEach { provider ->
+                    AgyntPillFilterChip(
+                        selected = activeTtsProvider == provider,
+                        onClick = { onSelectTtsProvider(provider) },
+                        label = provider.label,
+                    )
+                }
+            }
+
+            if (ttsProviderMissingKey && activeTtsProvider.requiresApiKey) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.signalAmberDim)
+                        .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), AgyntShapes.compactRow)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.signalAmber,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "${activeTtsProvider.label} API key not configured",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.signalAmber,
+                        )
+                    }
+                    Text(
+                        text = "Add your ${activeTtsProvider.label} API key in Voice Engines settings to synthesize speech with this provider.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkPrimary,
+                    )
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenVoiceSettings()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Open Voice Engines settings", color = colors.signalAmber)
+                    }
+                }
+            }
+
             if (voices.isEmpty()) {
                 Text(
-                    text = "Using system default speech voice.",
+                    text = if (activeTtsProvider == TtsProvider.SYSTEM) {
+                        "Using system default speech voice."
+                    } else {
+                        "No voices available for ${activeTtsProvider.label} yet."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.inkMuted,
                     modifier = Modifier.padding(vertical = 12.dp),

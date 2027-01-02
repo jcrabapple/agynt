@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import us.snakepit.agynt.backup.CloudBackupProviderType
 import us.snakepit.agynt.backup.PortablePreferences
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.voice.SttProvider
+import us.snakepit.agynt.voice.TtsProvider
 import java.util.UUID
 
 enum class PhoneToolGroup(
@@ -120,9 +122,23 @@ interface VoicePreferences {
     val voiceSpeed: StateFlow<Float>
     val voiceId: StateFlow<String?>
     val voiceScreenOffCockpitEnabled: StateFlow<Boolean>
+    val ttsProvider: StateFlow<TtsProvider>
+    val ttsModel: StateFlow<String>
+    val ttsCustomBaseUrl: StateFlow<String>
+    val sttProvider: StateFlow<SttProvider>
+    val sttModel: StateFlow<String>
+    val sttCustomBaseUrl: StateFlow<String>
+    val voiceSystemFallbackEnabled: StateFlow<Boolean>
     fun setVoiceSpeed(speed: Float)
     fun setVoiceId(id: String?)
     fun setVoiceScreenOffCockpitEnabled(enabled: Boolean)
+    fun setTtsProvider(provider: TtsProvider)
+    fun setTtsModel(model: String)
+    fun setTtsCustomBaseUrl(baseUrl: String)
+    fun setSttProvider(provider: SttProvider)
+    fun setSttModel(model: String)
+    fun setSttCustomBaseUrl(baseUrl: String)
+    fun setVoiceSystemFallbackEnabled(enabled: Boolean)
 }
 
 interface WebSearchPreferences {
@@ -355,6 +371,62 @@ class AgyntPreferences private constructor(
             return voiceIdFlow
         }
 
+    private val _ttsProvider = MutableStateFlow(TtsProvider.SYSTEM)
+    private val ttsProviderFlow: StateFlow<TtsProvider> = _ttsProvider.asStateFlow()
+    override val ttsProvider: StateFlow<TtsProvider>
+        get() {
+            ensureHydratedIfBackground()
+            return ttsProviderFlow
+        }
+
+    private val _ttsModel = MutableStateFlow("")
+    private val ttsModelFlow: StateFlow<String> = _ttsModel.asStateFlow()
+    override val ttsModel: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return ttsModelFlow
+        }
+
+    private val _ttsCustomBaseUrl = MutableStateFlow("")
+    private val ttsCustomBaseUrlFlow: StateFlow<String> = _ttsCustomBaseUrl.asStateFlow()
+    override val ttsCustomBaseUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return ttsCustomBaseUrlFlow
+        }
+
+    private val _sttProvider = MutableStateFlow(SttProvider.SYSTEM)
+    private val sttProviderFlow: StateFlow<SttProvider> = _sttProvider.asStateFlow()
+    override val sttProvider: StateFlow<SttProvider>
+        get() {
+            ensureHydratedIfBackground()
+            return sttProviderFlow
+        }
+
+    private val _sttModel = MutableStateFlow("")
+    private val sttModelFlow: StateFlow<String> = _sttModel.asStateFlow()
+    override val sttModel: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return sttModelFlow
+        }
+
+    private val _sttCustomBaseUrl = MutableStateFlow("")
+    private val sttCustomBaseUrlFlow: StateFlow<String> = _sttCustomBaseUrl.asStateFlow()
+    override val sttCustomBaseUrl: StateFlow<String>
+        get() {
+            ensureHydratedIfBackground()
+            return sttCustomBaseUrlFlow
+        }
+
+    private val _voiceSystemFallbackEnabled = MutableStateFlow(true)
+    private val voiceSystemFallbackEnabledFlow: StateFlow<Boolean> = _voiceSystemFallbackEnabled.asStateFlow()
+    override val voiceSystemFallbackEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return voiceSystemFallbackEnabledFlow
+        }
+
     private val _hasCompletedPersonalization = MutableStateFlow(false)
     private val hasCompletedPersonalizationFlow: StateFlow<Boolean> = _hasCompletedPersonalization.asStateFlow()
     override val hasCompletedPersonalization: StateFlow<Boolean>
@@ -573,6 +645,27 @@ class AgyntPreferences private constructor(
                 }
                 if (KEY_VOICE_SCREEN_OFF_COCKPIT !in dirtyKeysBeforeHydrate) {
                     _voiceScreenOffCockpitEnabled.value = sp.getBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, true)
+                }
+                if (KEY_VOICE_TTS_PROVIDER !in dirtyKeysBeforeHydrate) {
+                    _ttsProvider.value = TtsProvider.fromStorage(sp.getString(KEY_VOICE_TTS_PROVIDER, null))
+                }
+                if (KEY_VOICE_TTS_MODEL !in dirtyKeysBeforeHydrate) {
+                    _ttsModel.value = sp.getString(KEY_VOICE_TTS_MODEL, "").orEmpty()
+                }
+                if (KEY_VOICE_TTS_CUSTOM_BASE_URL !in dirtyKeysBeforeHydrate) {
+                    _ttsCustomBaseUrl.value = sp.getString(KEY_VOICE_TTS_CUSTOM_BASE_URL, "").orEmpty()
+                }
+                if (KEY_VOICE_STT_PROVIDER !in dirtyKeysBeforeHydrate) {
+                    _sttProvider.value = SttProvider.fromStorage(sp.getString(KEY_VOICE_STT_PROVIDER, null))
+                }
+                if (KEY_VOICE_STT_MODEL !in dirtyKeysBeforeHydrate) {
+                    _sttModel.value = sp.getString(KEY_VOICE_STT_MODEL, "").orEmpty()
+                }
+                if (KEY_VOICE_STT_CUSTOM_BASE_URL !in dirtyKeysBeforeHydrate) {
+                    _sttCustomBaseUrl.value = sp.getString(KEY_VOICE_STT_CUSTOM_BASE_URL, "").orEmpty()
+                }
+                if (KEY_VOICE_SYSTEM_FALLBACK !in dirtyKeysBeforeHydrate) {
+                    _voiceSystemFallbackEnabled.value = sp.getBoolean(KEY_VOICE_SYSTEM_FALLBACK, true)
                 }
                 if (KEY_PERSONALIZATION_COMPLETED !in dirtyKeysBeforeHydrate) {
                     _hasCompletedPersonalization.value = sp.getBoolean(KEY_PERSONALIZATION_COMPLETED, false)
@@ -972,6 +1065,66 @@ class AgyntPreferences private constructor(
             keys = listOf(KEY_VOICE_SCREEN_OFF_COCKPIT),
             inMemoryUpdate = { _voiceScreenOffCockpitEnabled.value = enabled },
             diskWrite = { it.putBoolean(KEY_VOICE_SCREEN_OFF_COCKPIT, enabled) },
+        )
+    }
+
+    override fun setTtsProvider(provider: TtsProvider) {
+        editPrefs(
+            keys = listOf(KEY_VOICE_TTS_PROVIDER),
+            inMemoryUpdate = { _ttsProvider.value = provider },
+            diskWrite = { it.putString(KEY_VOICE_TTS_PROVIDER, provider.storageKey) },
+        )
+    }
+
+    override fun setTtsModel(model: String) {
+        val clean = model.trim()
+        editPrefs(
+            keys = listOf(KEY_VOICE_TTS_MODEL),
+            inMemoryUpdate = { _ttsModel.value = clean },
+            diskWrite = { it.putString(KEY_VOICE_TTS_MODEL, clean) },
+        )
+    }
+
+    override fun setTtsCustomBaseUrl(baseUrl: String) {
+        val clean = baseUrl.trim().trimEnd('/')
+        editPrefs(
+            keys = listOf(KEY_VOICE_TTS_CUSTOM_BASE_URL),
+            inMemoryUpdate = { _ttsCustomBaseUrl.value = clean },
+            diskWrite = { it.putString(KEY_VOICE_TTS_CUSTOM_BASE_URL, clean) },
+        )
+    }
+
+    override fun setSttProvider(provider: SttProvider) {
+        editPrefs(
+            keys = listOf(KEY_VOICE_STT_PROVIDER),
+            inMemoryUpdate = { _sttProvider.value = provider },
+            diskWrite = { it.putString(KEY_VOICE_STT_PROVIDER, provider.storageKey) },
+        )
+    }
+
+    override fun setSttModel(model: String) {
+        val clean = model.trim()
+        editPrefs(
+            keys = listOf(KEY_VOICE_STT_MODEL),
+            inMemoryUpdate = { _sttModel.value = clean },
+            diskWrite = { it.putString(KEY_VOICE_STT_MODEL, clean) },
+        )
+    }
+
+    override fun setSttCustomBaseUrl(baseUrl: String) {
+        val clean = baseUrl.trim().trimEnd('/')
+        editPrefs(
+            keys = listOf(KEY_VOICE_STT_CUSTOM_BASE_URL),
+            inMemoryUpdate = { _sttCustomBaseUrl.value = clean },
+            diskWrite = { it.putString(KEY_VOICE_STT_CUSTOM_BASE_URL, clean) },
+        )
+    }
+
+    override fun setVoiceSystemFallbackEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_VOICE_SYSTEM_FALLBACK),
+            inMemoryUpdate = { _voiceSystemFallbackEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_VOICE_SYSTEM_FALLBACK, enabled) },
         )
     }
 
@@ -1377,6 +1530,13 @@ class AgyntPreferences private constructor(
         private const val KEY_VOICE_SPEED = "voice_speed"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_VOICE_SCREEN_OFF_COCKPIT = "voice_screen_off_cockpit"
+        private const val KEY_VOICE_TTS_PROVIDER = "voice_tts_provider"
+        private const val KEY_VOICE_TTS_MODEL = "voice_tts_model"
+        private const val KEY_VOICE_TTS_CUSTOM_BASE_URL = "voice_tts_custom_base_url"
+        private const val KEY_VOICE_STT_PROVIDER = "voice_stt_provider"
+        private const val KEY_VOICE_STT_MODEL = "voice_stt_model"
+        private const val KEY_VOICE_STT_CUSTOM_BASE_URL = "voice_stt_custom_base_url"
+        private const val KEY_VOICE_SYSTEM_FALLBACK = "voice_system_fallback_enabled"
         private const val KEY_BACKUP_PROVIDER = "backup_provider"
         private const val KEY_WEBDAV_SERVER_URL = "webdav_server_url"
         private const val KEY_WEBDAV_REMOTE_PATH = "webdav_remote_path"

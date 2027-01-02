@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,12 +26,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
@@ -39,6 +42,8 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
@@ -48,6 +53,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -96,6 +103,8 @@ import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.voice.SttProvider
+import us.snakepit.agynt.voice.TtsProvider
 import java.time.Instant
 import java.time.ZoneId
 
@@ -180,6 +189,10 @@ internal fun MindSettingsSection(
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var showDoctorSheet by rememberSaveable { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        actions.onRefreshVoiceVaultStatus()
+    }
 
     var quotaNowMs by remember { mutableLongStateOf(clockMs()) }
     val currentClockMs by rememberUpdatedState(clockMs)
@@ -400,6 +413,14 @@ internal fun MindSettingsSection(
                     }
                 }
             }
+        }
+
+        // 1b. Voice Engines (Cloud TTS & STT with System Fallback)
+        item(key = "voice_engines_card") {
+            VoiceEnginesSettingsCard(
+                state = state,
+                actions = actions,
+            )
         }
 
         // 2. Backup & Sync
@@ -1431,3 +1452,501 @@ private fun StorageRow(label: String, value: String) {
 }
 
 internal fun formatMindMb(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
+
+@Composable
+internal fun VoiceEnginesSettingsCard(
+    state: MindSettingsUiState,
+    actions: MindSettingsActions,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+
+    val ttsProvider = state.ttsProvider
+    val sttProvider = state.sttProvider
+    val hasTtsKey = ttsProvider.vaultKey in state.configuredVoiceKeyProviders
+    val hasSttKey = sttProvider.vaultKey in state.configuredVoiceKeyProviders
+
+    val ttsApiKeyState = remember(ttsProvider.vaultKey) { TextFieldState() }
+    var ttsKeyRevealed by rememberSaveable(ttsProvider.vaultKey) { mutableStateOf(false) }
+    var ttsCustomUrlDraft by rememberSaveable(state.ttsCustomBaseUrl) { mutableStateOf(state.ttsCustomBaseUrl) }
+    var ttsCustomModelDraft by rememberSaveable(ttsProvider, state.ttsModel) {
+        mutableStateOf(state.ttsModel.ifBlank { ttsProvider.defaultModel })
+    }
+
+    val sttApiKeyState = remember(sttProvider.vaultKey) { TextFieldState() }
+    var sttKeyRevealed by rememberSaveable(sttProvider.vaultKey) { mutableStateOf(false) }
+    var sttCustomUrlDraft by rememberSaveable(state.sttCustomBaseUrl) { mutableStateOf(state.sttCustomBaseUrl) }
+    var sttCustomModelDraft by rememberSaveable(sttProvider, state.sttModel) {
+        mutableStateOf(state.sttModel.ifBlank { sttProvider.defaultModel })
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Voice Engines",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = "Choose neural voices and reliable cloud dictation.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkMuted,
+            )
+        }
+
+        // Section 1: Text-to-Speech (TTS)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "Text-to-Speech (TTS)",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.inkPrimary,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TtsProvider.displayOrder.forEach { provider ->
+                    AgyntPillFilterChip(
+                        selected = ttsProvider == provider,
+                        onClick = { actions.onSelectTtsProvider(provider) },
+                        label = provider.label,
+                    )
+                }
+            }
+
+            if (ttsProvider != TtsProvider.SYSTEM) {
+                if (ttsProvider == TtsProvider.CUSTOM) {
+                    OutlinedTextField(
+                        value = ttsCustomUrlDraft,
+                        onValueChange = { ttsCustomUrlDraft = it },
+                        label = { Text("Custom TTS Base URL") },
+                        placeholder = { Text("https://api.example.com/v1") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = ttsCustomModelDraft,
+                        onValueChange = { ttsCustomModelDraft = it },
+                        label = { Text("TTS Model") },
+                        placeholder = { Text("tts-1") },
+                        singleLine = true,
+                        textStyle = AgyntTextStyles.monoCode,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                actions.onSaveTtsCustomBaseUrl(ttsCustomUrlDraft.trim())
+                                actions.onSelectTtsModel(ttsCustomModelDraft.trim())
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Save custom endpoint")
+                        }
+                    }
+                } else {
+                    VoiceModelSelectorRow(
+                        label = "Model",
+                        selectedModel = state.ttsModel.ifBlank { ttsProvider.defaultModel },
+                        presetModels = ttsProvider.availableModels,
+                        onSelectModel = actions.onSelectTtsModel,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Voice",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted,
+                    )
+                    Text(
+                        text = state.selectedVoiceDisplayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(
+                    onClick = actions.onTestVoicePlayback,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Preview", color = colors.signalSky)
+                }
+            }
+
+            if (ttsProvider.requiresApiKey || ttsProvider == TtsProvider.CUSTOM) {
+                VoiceApiKeyEditor(
+                    providerLabel = if (ttsProvider == TtsProvider.CUSTOM) "Custom (optional)" else ttsProvider.label,
+                    vaultKey = ttsProvider.vaultKey,
+                    hasSavedKey = hasTtsKey,
+                    textFieldState = ttsApiKeyState,
+                    revealed = ttsKeyRevealed,
+                    onToggleRevealed = { ttsKeyRevealed = !ttsKeyRevealed },
+                    onSaveKey = { key ->
+                        actions.onSaveVoiceProviderApiKey(ttsProvider.vaultKey, key)
+                        ttsApiKeyState.clearText()
+                    },
+                    onDeleteKey = {
+                        actions.onDeleteVoiceProviderApiKey(ttsProvider.vaultKey)
+                        ttsApiKeyState.clearText()
+                    },
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.hairline)
+
+        // Section 2: Speech-to-Text (STT)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "Speech-to-Text (STT)",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.inkPrimary,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SttProvider.displayOrder.forEach { provider ->
+                    AgyntPillFilterChip(
+                        selected = sttProvider == provider,
+                        onClick = { actions.onSelectSttProvider(provider) },
+                        label = provider.chipLabel,
+                    )
+                }
+            }
+
+            if (sttProvider != SttProvider.SYSTEM) {
+                if (sttProvider == SttProvider.CUSTOM) {
+                    OutlinedTextField(
+                        value = sttCustomUrlDraft,
+                        onValueChange = { sttCustomUrlDraft = it },
+                        label = { Text("Custom STT Base URL") },
+                        placeholder = { Text("https://api.example.com/v1") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = sttCustomModelDraft,
+                        onValueChange = { sttCustomModelDraft = it },
+                        label = { Text("STT Model") },
+                        placeholder = { Text("whisper-1") },
+                        singleLine = true,
+                        textStyle = AgyntTextStyles.monoCode,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                actions.onSaveSttCustomBaseUrl(sttCustomUrlDraft.trim())
+                                actions.onSelectSttModel(sttCustomModelDraft.trim())
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text("Save custom endpoint")
+                        }
+                    }
+                } else {
+                    VoiceModelSelectorRow(
+                        label = "Model",
+                        selectedModel = state.sttModel.ifBlank { sttProvider.defaultModel },
+                        presetModels = sttProvider.availableModels,
+                        onSelectModel = actions.onSelectSttModel,
+                    )
+                }
+
+                if (sttProvider.requiresApiKey || sttProvider == SttProvider.CUSTOM) {
+                    val sharesVaultKeyWithTts = ttsProvider.requiresApiKey && sttProvider.vaultKey == ttsProvider.vaultKey
+                    if (sharesVaultKeyWithTts) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = if (hasSttKey) colors.signalEmerald else colors.inkMuted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = if (hasSttKey) {
+                                    "Shares saved ${sttProvider.label} API key with TTS."
+                                } else {
+                                    "Uses the ${sttProvider.label} API key configured above."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
+                    } else {
+                        VoiceApiKeyEditor(
+                            providerLabel = if (sttProvider == SttProvider.CUSTOM) "Custom STT (optional)" else sttProvider.label,
+                            vaultKey = sttProvider.vaultKey,
+                            hasSavedKey = hasSttKey,
+                            textFieldState = sttApiKeyState,
+                            revealed = sttKeyRevealed,
+                            onToggleRevealed = { sttKeyRevealed = !sttKeyRevealed },
+                            onSaveKey = { key ->
+                                actions.onSaveVoiceProviderApiKey(sttProvider.vaultKey, key)
+                                sttApiKeyState.clearText()
+                            },
+                            onDeleteKey = {
+                                actions.onDeleteVoiceProviderApiKey(sttProvider.vaultKey)
+                                sttApiKeyState.clearText()
+                            },
+                        )
+                    }
+                }
+            }
+
+            AgyntToggleRow(
+                checked = state.voiceSystemFallbackEnabled,
+                onCheckedChange = actions.onToggleVoiceSystemFallback,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Automatic system fallback",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = "Use Android system speech when offline or rate-limited.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkMuted,
+                    )
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Button(
+                onClick = actions.onTestVoicePlayback,
+                shape = AgyntShapes.pill,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalSky,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Test voice")
+            }
+
+            TextButton(
+                onClick = actions.onOpenVoicePicker,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text("Open voice picker", color = colors.signalSky)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceModelSelectorRow(
+    label: String,
+    selectedModel: String,
+    presetModels: List<String>,
+    onSelectModel: (String) -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        AgyntActionRow(
+            onClick = { expanded = true },
+            stateDescription = agyntExpandedStateDescription(expanded),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(AgyntShapes.compactRow)
+                .background(colors.stratumRaised)
+                .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkMuted,
+                )
+                Text(
+                    text = selectedModel,
+                    style = AgyntTextStyles.monoCode,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = colors.stratumRaised,
+        ) {
+            presetModels.forEach { modelId ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = modelId,
+                            style = AgyntTextStyles.monoCode,
+                            color = if (modelId == selectedModel) colors.signalSky else colors.inkPrimary,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectModel(modelId)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceApiKeyEditor(
+    providerLabel: String,
+    vaultKey: String,
+    hasSavedKey: Boolean,
+    textFieldState: TextFieldState,
+    revealed: Boolean,
+    onToggleRevealed: () -> Unit,
+    onSaveKey: (String) -> Unit,
+    onDeleteKey: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val draftText = textFieldState.text.toString().trim()
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedSecureTextField(
+            state = textFieldState,
+            label = {
+                Text(
+                    if (hasSavedKey) {
+                        "$providerLabel API Key (saved securely)"
+                    } else {
+                        "$providerLabel API Key"
+                    },
+                )
+            },
+            textObfuscationMode = if (revealed) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+            trailingIcon = {
+                IconButton(
+                    onClick = onToggleRevealed,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (revealed) "Hide $providerLabel API key" else "Reveal $providerLabel API key",
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = if (hasSavedKey) colors.signalEmerald else colors.inkMuted,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = "Encrypted in Android KeyStore",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkMuted,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = {
+                    if (draftText.isNotEmpty()) {
+                        onSaveKey(draftText)
+                    }
+                },
+                enabled = draftText.isNotEmpty(),
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(if (hasSavedKey) "Update key" else "Save key")
+            }
+            if (hasSavedKey) {
+                TextButton(
+                    onClick = onDeleteKey,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = null,
+                        tint = colors.signalCrimson,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Forget", color = colors.signalCrimson)
+                }
+            }
+        }
+    }
+}
+

@@ -64,6 +64,7 @@ import us.snakepit.agynt.runtime.ProotRuntimeManager
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
+import us.snakepit.agynt.security.VoiceSecretVault
 import us.snakepit.agynt.service.AppForegroundTracker
 import us.snakepit.agynt.service.NtfyPushSubscriber
 import us.snakepit.agynt.service.ReminderBootReceiver
@@ -136,6 +137,10 @@ class AgyntApp : Application() {
         McpSecretVault(File(filesDir, McpSecretVault.DEFAULT_VAULT_FILENAME))
     }
     val mcpSecretVault: McpSecretVault by mcpSecretVaultDelegate
+    private val voiceSecretVaultDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        VoiceSecretVault(File(filesDir, VoiceSecretVault.DEFAULT_VAULT_FILENAME))
+    }
+    val voiceSecretVault: VoiceSecretVault by voiceSecretVaultDelegate
     lateinit var sshClientManager: SshClientManager
         private set
     val workspaceManager: AssistantWorkspaceManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -396,6 +401,9 @@ class AgyntApp : Application() {
 
     internal val isMcpSecretVaultInitialized: Boolean
         get() = mcpSecretVaultDelegate.isInitialized()
+
+    internal val isVoiceSecretVaultInitialized: Boolean
+        get() = voiceSecretVaultDelegate.isInitialized()
 
     internal val isNtfyPushSubscriberInitialized: Boolean
         get() = ntfyPushSubscriberDelegate.isInitialized()

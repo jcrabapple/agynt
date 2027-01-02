@@ -164,6 +164,9 @@ import us.snakepit.agynt.ui.controllers.RoutineAndPushCoordinator
 import us.snakepit.agynt.ui.controllers.ScopedNoticeChannel
 import us.snakepit.agynt.ui.controllers.ScopedUiNotice
 import us.snakepit.agynt.voice.AndroidVoiceEngine
+import us.snakepit.agynt.voice.SttProvider
+import us.snakepit.agynt.voice.TtsProvider
+import us.snakepit.agynt.voice.VoiceEngineConfig
 import us.snakepit.agynt.voice.VoiceActiveSessionItem
 import us.snakepit.agynt.voice.VoiceApprovalQueueItem
 import us.snakepit.agynt.voice.VoiceApprovalSource
@@ -596,7 +599,7 @@ class AgyntViewModel internal constructor(
         onDictationFinal = { finalText -> handleDictationFinal(finalText) },
         onVoiceModeUtterance = { utterance -> handleVoiceUtterance(utterance) },
         onVoiceRecoveryError = { banner ->
-            if (!voiceEngine.state.value.isActive) {
+            if (!voiceEngine.state.value.isActive || banner.isWarning) {
                 _voiceRecoveryBanner.value = banner
             }
         },
@@ -612,6 +615,19 @@ class AgyntViewModel internal constructor(
 
     private val _voiceRecoveryBanner = MutableStateFlow<VoiceRecoveryBannerState?>(null)
     val voiceRecoveryBanner: StateFlow<VoiceRecoveryBannerState?> = _voiceRecoveryBanner.asStateFlow()
+
+    val ttsProvider: StateFlow<TtsProvider> = preferences.ttsProvider
+    val ttsModel: StateFlow<String> = preferences.ttsModel
+    val ttsCustomBaseUrl: StateFlow<String> = preferences.ttsCustomBaseUrl
+    val sttProvider: StateFlow<SttProvider> = preferences.sttProvider
+    val sttModel: StateFlow<String> = preferences.sttModel
+    val sttCustomBaseUrl: StateFlow<String> = preferences.sttCustomBaseUrl
+    val voiceSystemFallbackEnabled: StateFlow<Boolean> = preferences.voiceSystemFallbackEnabled
+
+    private val _configuredVoiceKeyProviders = MutableStateFlow<Set<String>>(emptySet())
+    val configuredVoiceKeyProviders: StateFlow<Set<String>> = _configuredVoiceKeyProviders.asStateFlow()
+
+    private val voiceApiKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     @Volatile
     private var isolatedVoiceConversationId: String? = null
@@ -1347,6 +1363,7 @@ class AgyntViewModel internal constructor(
                         speed = preferences.voiceSpeed.value,
                         voiceId = preferences.voiceId.value,
                     )
+                    syncVoiceEngineConfiguration(loadVaultKeysIfCloud = true)
                 }
             }
         }
@@ -5709,6 +5726,135 @@ class AgyntViewModel internal constructor(
     fun setVoiceMinimized(minimized: Boolean) = voiceEngine.setMinimized(minimized)
     fun setShowVoicePicker(show: Boolean) = voiceEngine.setShowVoicePicker(show)
     fun selectVoice(voiceId: String) = voiceEngine.selectVoice(voiceId)
+
+    fun refreshVoiceVaultStatus() {
+        viewModelScope.launch(ioDispatcher) {
+            val providers = runCatching { app.voiceSecretVault.configuredProviders() }.getOrDefault(emptySet())
+            _configuredVoiceKeyProviders.value = providers
+            providers.forEach { key ->
+                runCatching { app.voiceSecretVault.loadApiKey(key) }.getOrNull()?.let { secret ->
+                    voiceApiKeyCache[key] = secret
+                }
+            }
+            pushVoiceEngineConfigToEngine()
+        }
+    }
+
+    fun setTtsProvider(provider: TtsProvider) {
+        preferences.setTtsProvider(provider)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = true)
+    }
+
+    fun setTtsModel(model: String) {
+        preferences.setTtsModel(model)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = false)
+    }
+
+    fun setTtsCustomBaseUrl(baseUrl: String) {
+        preferences.setTtsCustomBaseUrl(baseUrl)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = false)
+    }
+
+    fun setSttProvider(provider: SttProvider) {
+        preferences.setSttProvider(provider)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = true)
+    }
+
+    fun setSttModel(model: String) {
+        preferences.setSttModel(model)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = false)
+    }
+
+    fun setSttCustomBaseUrl(baseUrl: String) {
+        preferences.setSttCustomBaseUrl(baseUrl)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = false)
+    }
+
+    fun setVoiceSystemFallbackEnabled(enabled: Boolean) {
+        preferences.setVoiceSystemFallbackEnabled(enabled)
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = false)
+    }
+
+    fun saveVoiceProviderApiKey(vaultKey: String, apiKey: String) {
+        val normalizedKey = vaultKey.trim().lowercase(java.util.Locale.US)
+        val trimmedSecret = apiKey.trim()
+        if (normalizedKey.isEmpty() || trimmedSecret.isEmpty()) return
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                app.voiceSecretVault.storeApiKey(normalizedKey, trimmedSecret)
+                voiceApiKeyCache[normalizedKey] = trimmedSecret
+                _configuredVoiceKeyProviders.value = app.voiceSecretVault.configuredProviders()
+                pushVoiceEngineConfigToEngine()
+                noticeChannel.emit(NoticeScope.MIND, "Saved encrypted voice API key.", NoticeSeverity.SUCCESS)
+            }.onFailure { err ->
+                noticeChannel.emit(NoticeScope.MIND, "Failed to save voice API key: ${err.message ?: "vault error"}", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun deleteVoiceProviderApiKey(vaultKey: String) {
+        val normalizedKey = vaultKey.trim().lowercase(java.util.Locale.US)
+        if (normalizedKey.isEmpty()) return
+        viewModelScope.launch(ioDispatcher) {
+            runCatching {
+                app.voiceSecretVault.deleteApiKey(normalizedKey)
+                voiceApiKeyCache.remove(normalizedKey)
+                _configuredVoiceKeyProviders.value = app.voiceSecretVault.configuredProviders()
+                pushVoiceEngineConfigToEngine()
+                noticeChannel.emit(NoticeScope.MIND, "Removed saved voice API key.", NoticeSeverity.INFO)
+            }.onFailure { err ->
+                noticeChannel.emit(NoticeScope.MIND, "Failed to remove voice API key: ${err.message ?: "vault error"}", NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun testVoicePlayback() {
+        syncVoiceEngineConfiguration(loadVaultKeysIfCloud = true)
+        voiceEngine.previewCurrentVoice()
+    }
+
+    fun openVoiceEnginesSettings() {
+        voiceEngine.setShowVoicePicker(false)
+        selectMindSection(MindSection.SETTINGS)
+        selectTab(AgyntTab.MIND)
+        refreshVoiceVaultStatus()
+    }
+
+    private fun currentVoiceEngineConfig(): VoiceEngineConfig = VoiceEngineConfig(
+        ttsProvider = preferences.ttsProvider.value,
+        ttsModel = preferences.ttsModel.value,
+        ttsCustomBaseUrl = preferences.ttsCustomBaseUrl.value,
+        sttProvider = preferences.sttProvider.value,
+        sttModel = preferences.sttModel.value,
+        sttCustomBaseUrl = preferences.sttCustomBaseUrl.value,
+        systemFallbackEnabled = preferences.voiceSystemFallbackEnabled.value,
+    )
+
+    private fun pushVoiceEngineConfigToEngine() {
+        voiceEngine.updateEngineConfig(
+            config = currentVoiceEngineConfig(),
+            apiKeyProvider = { key ->
+                val normalized = key.trim().lowercase(java.util.Locale.US)
+                voiceApiKeyCache[normalized]
+                    ?: runCatching { app.voiceSecretVault.loadApiKey(normalized) }
+                        .getOrNull()
+                        ?.also { voiceApiKeyCache[normalized] = it }
+            },
+        )
+    }
+
+    private fun syncVoiceEngineConfiguration(loadVaultKeysIfCloud: Boolean) {
+        val cfg = currentVoiceEngineConfig()
+        val needsVaultCheck = loadVaultKeysIfCloud && (
+            cfg.ttsProvider != TtsProvider.SYSTEM ||
+                cfg.sttProvider != SttProvider.SYSTEM
+            )
+        if (needsVaultCheck) {
+            refreshVoiceVaultStatus()
+        } else {
+            pushVoiceEngineConfigToEngine()
+        }
+    }
     fun interruptVoiceSpeaking() = voiceEngine.interruptSpeakingAndListen()
     fun retryVoiceListening() = voiceEngine.retryListening()
     fun skipToNextVoiceApproval() {

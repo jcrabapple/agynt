@@ -399,6 +399,7 @@ internal fun computeChatDockLayoutPlan(
     hasProjectMemoryBar: Boolean,
     hasQueuedPromptsBar: Boolean = false,
     hasHandoffFollowUpBar: Boolean = false,
+    allowVoiceRecoveryDuringCall: Boolean = false,
 ): ChatDockLayoutPlan {
     val dockMaxHeightDp = computeChatDockMaxHeightDp(availableBodyHeightDp)
     val hasBlockingGate = hasActionGuard || hasPermissionGate || hasQuestionGate
@@ -426,7 +427,7 @@ internal fun computeChatDockLayoutPlan(
     // Tier 2: Actionable errors & recovery
     if (hasChatRecovery) visible += ChatDockPanel.CHAT_RECOVERY
     if (hasErrorStatus) visible += ChatDockPanel.ERROR_STATUS
-    if (hasVoiceRecovery && !hasVoiceCallActive) {
+    if (hasVoiceRecovery && (!hasVoiceCallActive || allowVoiceRecoveryDuringCall)) {
         if (hasBlockingGate && isCompactHeight) {
             suppressed += ChatDockPanel.VOICE_RECOVERY
         } else {
@@ -812,6 +813,8 @@ internal fun ChatConsoleScreenContent(
     onSetVoiceMinimized: (Boolean) -> Unit,
     onSetShowVoicePicker: (Boolean) -> Unit,
     onSelectVoice: (String) -> Unit,
+    onSelectTtsProvider: (us.snakepit.agynt.voice.TtsProvider) -> Unit = {},
+    onOpenVoiceEnginesSettings: () -> Unit = {},
     onInterruptVoiceSpeaking: () -> Unit,
     onRetryVoiceListening: () -> Unit = {},
     onMarkBriefingRead: () -> Unit = {},
@@ -1542,6 +1545,7 @@ internal fun ChatConsoleScreenContent(
                 hasInfoStatus = !transientInfoBanner.isNullOrBlank(),
                 hasVoiceRecovery = voiceRecoveryBanner != null,
                 hasVoiceCallActive = voiceState.isActive,
+                allowVoiceRecoveryDuringCall = voiceRecoveryBanner?.isWarning == true,
                 hasEditBanner = editingMessage != null,
                 hasQuoteBar = quotedMessage != null,
                 hasSuggestedMemory = pendingMemoryFacts.isNotEmpty(),
@@ -2443,6 +2447,10 @@ internal fun ChatConsoleScreenContent(
         VoicePickerSheet(
             voices = voiceState.availableVoices,
             selectedVoiceId = voiceState.selectedVoiceId,
+            activeTtsProvider = voiceState.ttsProvider,
+            onSelectTtsProvider = onSelectTtsProvider,
+            ttsProviderMissingKey = voiceState.ttsProviderMissingKey,
+            onOpenVoiceSettings = onOpenVoiceEnginesSettings,
             onSelectVoice = onSelectVoice,
             onDismiss = { onSetShowVoicePicker(false) },
         )
