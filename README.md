@@ -2,7 +2,7 @@
 
 A **Hermes-inspired personal AI assistant for Android** powered by **Google Antigravity (`agy`)**—running locally on your phone with zero server setup for everyday assistance, plus a zero-gateway **Project Mode** that connects directly to your remote Linux/macOS `agy` over SSH (or Google's cloud `--remote-agent`) for heavy coding tasks.
 
-> **Status:** `v0.2.1` — Waves 0–6 + Waves 1–5 hardening & 41 PRs merged (772/772 JVM & Robolectric unit tests passing across 118 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
+> **Status:** `v0.2.2` — Waves 0–6 + Waves 1–5 hardening & 41 PRs merged (777/777 JVM & Robolectric unit tests passing across 118 suites, `:app:lintDebug` 0 errors, R8 release build verified)  
 > **Application ID:** `us.snakepit.agynt` (debug suffix `.debug`)  
 > **Sibling Project:** [Gravity Well](https://github.com/jcrabapple/gravity-well) (coding-console & self-hosted gateway for Antigravity)
 
