@@ -37,6 +37,7 @@ import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.accessibility.UiRecipe
 import us.snakepit.agynt.accessibility.UiRecipeSanitizer
+import us.snakepit.agynt.accessibility.UiRecipeShortcutHelper
 import us.snakepit.agynt.network.NetworkStatus
 import us.snakepit.agynt.acp.AcpSessionController
 import us.snakepit.agynt.acp.AcpTransport
@@ -4875,6 +4876,51 @@ class AgyntViewModel internal constructor(
                     NoticeSeverity.ERROR,
                 )
             }
+        }
+    }
+
+    fun runUiRecipe(recipe: UiRecipe) {
+        val sanitized = UiRecipeSanitizer.sanitize(recipe)
+        viewModelScope.launch(ioDispatcher) {
+            val saved = runCatching {
+                val persisted = uiRecipeStore.upsertRecipe(sanitized)
+                _uiRecipes.value = uiRecipeStore.listRecipes()
+                persisted
+            }.getOrElse { sanitized }
+            withContext(Dispatchers.Main) {
+                _editingUiRecipe.value = null
+                runCatching {
+                    val intent = UiRecipeShortcutHelper.buildLaunchIntent(app, saved.recipeId)
+                    app.startActivity(intent)
+                }.onFailure { err ->
+                    noticeChannel.emit(
+                        NoticeScope.MIND,
+                        "Could not launch UI recipe: ${err.message ?: "unknown error"}",
+                        NoticeSeverity.ERROR,
+                    )
+                }
+            }
+        }
+    }
+
+    fun pinUiRecipeToHomeScreen(recipe: UiRecipe) {
+        val sanitized = UiRecipeSanitizer.sanitize(recipe)
+        viewModelScope.launch(ioDispatcher) {
+            val saved = runCatching {
+                val persisted = uiRecipeStore.upsertRecipe(sanitized)
+                _uiRecipes.value = uiRecipeStore.listRecipes()
+                persisted
+            }.getOrElse { sanitized }
+            val requested = withContext(Dispatchers.Main) {
+                UiRecipeShortcutHelper.requestPinShortcut(app, saved)
+            }
+            val msg = if (requested) {
+                "Requested home-screen shortcut for \"${saved.name}\"."
+            } else {
+                "Launcher does not support pinned shortcuts on this device."
+            }
+            val sev = if (requested) NoticeSeverity.SUCCESS else NoticeSeverity.WARNING
+            noticeChannel.emit(NoticeScope.MIND, msg, sev)
         }
     }
 

@@ -53,6 +53,7 @@ import us.snakepit.agynt.mcp.ManagedMcpServerConfig
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.PhoneToolRegistry
 import us.snakepit.agynt.mcp.StagedActionProposal
+import us.snakepit.agynt.mcp.UiRecipeRunner
 import us.snakepit.agynt.mcp.WebResearchEngine
 import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
@@ -193,7 +194,7 @@ class AgyntApp : Application() {
             saveAllowRuleForCall = { toolName, _ ->
                 permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
             },
-            isInteractiveUiAvailable = { isInteractiveChatActive },
+            isInteractiveUiAvailable = { isInteractiveChatActive || isDirectRecipeRunActive },
         )
     }
     val actionGuardBroker: ActionGuardBroker by actionGuardBrokerDelegate
@@ -288,6 +289,16 @@ class AgyntApp : Application() {
             },
         )
     }
+
+    val uiRecipeRunner: UiRecipeRunner by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        UiRecipeRunner(
+            backend = createPhoneToolBackend(),
+            actionGuardBroker = actionGuardBroker,
+        )
+    }
+
+    @Volatile
+    var isDirectRecipeRunActive: Boolean = false
 
     fun effectiveToolGroupsForPersona(personaSlug: String): Set<PhoneToolGroup> {
         val persona = runCatching { personaStore.getPersonaBySlug(personaSlug) }.getOrNull()

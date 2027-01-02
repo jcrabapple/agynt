@@ -29,6 +29,7 @@ import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.mcp.PhoneToolRegistry
+import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.ArrayDeque
 import java.util.UUID
@@ -74,6 +75,7 @@ class AgyntAccessibilityService : AccessibilityService() {
     internal var serviceInfoApplier: (AccessibilityServiceInfo) -> Unit = { info -> setServiceInfo(info) }
 
     internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var sleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) }
 
     internal var ambientCaptureConfigProvider: () -> AmbientCaptureConfig = {
         val app = applicationContext as? AgyntApp
@@ -152,12 +154,40 @@ class AgyntAccessibilityService : AccessibilityService() {
             lastScrollRecordedAtMs = 0L
             lastScrollDirection = null
             _recordedStepCount.value = 0
+            _isPickValueMode.value = false
             _completedRecordingDraft.value = null
             _isRecording.value = true
         }
         applyEventTypes(baselineEventTypes or RECORDING_EXTRA_EVENT_TYPES)
         updateRecorderPill(stepCount = 0)
         return true
+    }
+
+    fun togglePickValueMode(): Boolean {
+        val next: Boolean
+        val count: Int
+        synchronized(recordingLock) {
+            if (!_isRecording.value) {
+                _isPickValueMode.value = false
+                return false
+            }
+            next = !_isPickValueMode.value
+            _isPickValueMode.value = next
+            count = recordedSteps.size
+        }
+        updateRecorderPill(stepCount = count)
+        return next
+    }
+
+    fun setPickValueMode(enabled: Boolean) {
+        val count: Int
+        synchronized(recordingLock) {
+            _isPickValueMode.value = if (_isRecording.value) enabled else false
+            count = recordedSteps.size
+        }
+        if (_isRecording.value) {
+            updateRecorderPill(stepCount = count)
+        }
     }
 
     fun stopRecording(openEditorInApp: Boolean = true): UiRecipe? {
@@ -194,6 +224,7 @@ class AgyntAccessibilityService : AccessibilityService() {
             recordedTargetPackage = ""
             recordedLastAppPackage = ""
             _recordedStepCount.value = 0
+            _isPickValueMode.value = false
         }
         applyEventTypes(baselineEventTypes)
         recorderOverlayController?.dismiss()
@@ -237,8 +268,15 @@ class AgyntAccessibilityService : AccessibilityService() {
         val controller = recorderOverlayController ?: RecipeRecorderOverlayController(
             context = this,
             onStopClicked = { stopRecording(openEditorInApp = true) },
+            onTogglePickValue = { togglePickValueMode() },
         ).also { recorderOverlayController = it }
-        runCatching { controller.showOrUpdate(stepCount = stepCount, themePreset = preset) }
+        runCatching {
+            controller.showOrUpdate(
+                stepCount = stepCount,
+                themePreset = preset,
+                isPickValueMode = _isPickValueMode.value,
+            )
+        }
     }
 
     private fun captureRecordingEvent(event: AccessibilityEvent) {
@@ -307,15 +345,43 @@ class AgyntAccessibilityService : AccessibilityService() {
                 }
                 synchronized(recordingLock) {
                     if (recordedTargetPackage.isBlank()) recordedTargetPackage = eventPkg
-                    val step = UiRecipeStep(
-                        action = UiRecipeActionType.TAP,
-                        label = shownLabel,
-                        targetPackage = eventPkg,
-                        locator = locator,
-                        matchHint = locator.primaryMatchHint(),
-                    )
-                    recordedSteps.add(UiRecipeSanitizer.sanitizeStep(step))
-                    _recordedStepCount.value = recordedSteps.size
+                    val pickMode = _isPickValueMode.value
+                    if (pickMode) {
+                        // Never allow EXTRACT_TEXT to target a password field.
+                        if (!summary.password) {
+                            _isPickValueMode.value = false
+                            val baseKey = suggestOutputKeyFromSummary(summary)
+                            val usedKeys = recordedSteps
+                                .filter { it.action == UiRecipeActionType.EXTRACT_TEXT }
+                                .map { it.effectiveOutputKey() }
+                                .toSet()
+                            val uniqueKey = makeUniqueOutputKey(baseKey, usedKeys)
+                            val extractLabel = summary.contentDescription.takeIf { it.isNotBlank() }
+                                ?: summary.viewIdResourceName.substringAfterLast('/').replace('_', ' ').takeIf { it.isNotBlank() }
+                                ?: summary.text.takeIf { it.isNotBlank() }
+                                ?: controlType
+                            val step = UiRecipeStep(
+                                action = UiRecipeActionType.EXTRACT_TEXT,
+                                label = UiRecipeSanitizer.redactLabel(extractLabel).take(60),
+                                targetPackage = eventPkg,
+                                locator = locator,
+                                matchHint = locator.primaryMatchHint(),
+                                outputKey = uniqueKey,
+                            )
+                            recordedSteps.add(UiRecipeSanitizer.sanitizeStep(step))
+                            _recordedStepCount.value = recordedSteps.size
+                        }
+                    } else {
+                        val step = UiRecipeStep(
+                            action = UiRecipeActionType.TAP,
+                            label = shownLabel,
+                            targetPackage = eventPkg,
+                            locator = locator,
+                            matchHint = locator.primaryMatchHint(),
+                        )
+                        recordedSteps.add(UiRecipeSanitizer.sanitizeStep(step))
+                        _recordedStepCount.value = recordedSteps.size
+                    }
                 }
                 updateRecorderPill(_recordedStepCount.value)
             }
@@ -423,6 +489,23 @@ class AgyntAccessibilityService : AccessibilityService() {
                 updateRecorderPill(_recordedStepCount.value)
             }
         }
+    }
+
+    private fun suggestOutputKeyFromSummary(summary: UiNodeSummary): String {
+        val rawHint = summary.viewIdResourceName.substringAfterLast('/').takeIf { it.isNotBlank() }
+            ?: summary.contentDescription.takeIf { it.isNotBlank() }
+            ?: summary.text.takeIf { it.isNotBlank() }
+            ?: "value"
+        return UiRecipeSanitizer.sanitizeOutputKey(rawHint)
+    }
+
+    private fun makeUniqueOutputKey(base: String, usedKeys: Set<String>): String {
+        if (base !in usedKeys) return base
+        var idx = 2
+        while ("${base}_$idx" in usedKeys) {
+            idx++
+        }
+        return "${base}_$idx"
     }
 
     private fun isSameTargetLocator(a: SemanticNodeLocator?, b: SemanticNodeLocator?): Boolean {
@@ -971,12 +1054,44 @@ class AgyntAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun tapNodeByLocator(locator: SemanticNodeLocator): String {
-        verifyActiveWindowPackage(locator.packageName)
-        val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = false)
-            ?: throw IllegalStateException("Could not find target control (${locator.primaryMatchHint()}) on screen.")
+    fun waitForNodeByLocator(
+        locator: SemanticNodeLocator,
+        timeoutMs: Long = UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS,
+        requireEditable: Boolean = false,
+        pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    ): UiNodeSummary? {
+        val boundedTimeout = timeoutMs.coerceIn(0L, UiRecipeStep.MAX_EXPLICIT_WAIT_TIMEOUT_MS)
+        val match = awaitMatchingLiveNodeBySemanticLocator(
+            locator = locator,
+            requireEditable = requireEditable,
+            timeoutMs = boundedTimeout,
+            pollIntervalMs = pollIntervalMs,
+        ) ?: return null
+        return try {
+            match.liveSummary
+        } finally {
+            safeRecycle(match.node)
+        }
+    }
+
+    fun tapNodeByLocator(
+        locator: SemanticNodeLocator,
+        timeoutMs: Long = UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS,
+        pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    ): String {
+        val boundedTimeout = timeoutMs.coerceIn(0L, UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS)
+        val match = awaitMatchingLiveNodeBySemanticLocator(
+            locator = locator,
+            requireEditable = false,
+            timeoutMs = boundedTimeout,
+            pollIntervalMs = pollIntervalMs,
+        ) ?: run {
+            verifyActiveWindowPackage(locator.packageName)
+            throw IllegalStateException("Could not find target control (${locator.primaryMatchHint()}) on screen after ${boundedTimeout}ms.")
+        }
         val matched = match.node
         try {
+            verifyActiveWindowPackage(locator.packageName)
             var target: AccessibilityNodeInfo? = matched
             var clicked = false
             var depth = 0
@@ -1009,12 +1124,25 @@ class AgyntAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun typeIntoNodeByLocator(locator: SemanticNodeLocator, text: String): String {
-        verifyActiveWindowPackage(locator.packageName)
-        val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = true)
-            ?: throw IllegalStateException("Could not find editable target field (${locator.primaryMatchHint()}) on screen.")
+    fun typeIntoNodeByLocator(
+        locator: SemanticNodeLocator,
+        text: String,
+        timeoutMs: Long = UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS,
+        pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    ): String {
+        val boundedTimeout = timeoutMs.coerceIn(0L, UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS)
+        val match = awaitMatchingLiveNodeBySemanticLocator(
+            locator = locator,
+            requireEditable = true,
+            timeoutMs = boundedTimeout,
+            pollIntervalMs = pollIntervalMs,
+        ) ?: run {
+            verifyActiveWindowPackage(locator.packageName)
+            throw IllegalStateException("Could not find editable target field (${locator.primaryMatchHint()}) on screen after ${boundedTimeout}ms.")
+        }
         val matched = match.node
         try {
+            verifyActiveWindowPackage(locator.packageName)
             matched.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -1027,6 +1155,53 @@ class AgyntAccessibilityService : AccessibilityService() {
             return "Entered $label into field."
         } finally {
             safeRecycle(matched)
+        }
+    }
+
+    fun extractTextByLocator(
+        locator: SemanticNodeLocator,
+        timeoutMs: Long = UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS,
+        pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    ): String {
+        if (locator.password) {
+            throw IllegalStateException("Refused to extract text from a password field.")
+        }
+        val boundedTimeout = timeoutMs.coerceIn(0L, UiRecipeStep.IMPLICIT_WAIT_TIMEOUT_MS)
+        val match = awaitMatchingLiveNodeBySemanticLocator(
+            locator = locator,
+            requireEditable = false,
+            timeoutMs = boundedTimeout,
+            pollIntervalMs = pollIntervalMs,
+        ) ?: run {
+            verifyActiveWindowPackage(locator.packageName)
+            throw IllegalStateException("Could not find target text node (${locator.primaryMatchHint()}) on screen after ${boundedTimeout}ms.")
+        }
+        try {
+            verifyActiveWindowPackage(locator.packageName)
+            if (match.liveSummary.password || match.node.isPassword) {
+                throw IllegalStateException("Refused to extract text from a password field.")
+            }
+            val rawValue = match.liveSummary.text.ifBlank { match.liveSummary.contentDescription }.trim()
+            return SecretRedactor.redact(rawValue)
+        } finally {
+            safeRecycle(match.node)
+        }
+    }
+
+    private fun awaitMatchingLiveNodeBySemanticLocator(
+        locator: SemanticNodeLocator,
+        requireEditable: Boolean,
+        timeoutMs: Long,
+        pollIntervalMs: Long,
+    ): LiveNodeMatch? {
+        val safeInterval = pollIntervalMs.coerceIn(10L, 500L)
+        val deadline = clockMs() + timeoutMs.coerceAtLeast(0L)
+        while (true) {
+            val match = findMatchingLiveNodeBySemanticLocator(locator, requireEditable = requireEditable)
+            if (match != null) return match
+            val remaining = deadline - clockMs()
+            if (remaining <= 0L) return null
+            sleepMs(minOf(safeInterval, remaining))
         }
     }
 
@@ -1245,6 +1420,7 @@ class AgyntAccessibilityService : AccessibilityService() {
 
     companion object {
         internal const val AMBIENT_CONTENT_DEBOUNCE_MS = 400L
+        internal const val DEFAULT_POLL_INTERVAL_MS = 120L
 
         const val DEFAULT_EVENT_TYPES =
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -1266,6 +1442,9 @@ class AgyntAccessibilityService : AccessibilityService() {
 
         private val _recordedStepCount = MutableStateFlow(0)
         val recordedStepCount: StateFlow<Int> = _recordedStepCount.asStateFlow()
+
+        private val _isPickValueMode = MutableStateFlow(false)
+        val isPickValueMode: StateFlow<Boolean> = _isPickValueMode.asStateFlow()
 
         private val _completedRecordingDraft = MutableStateFlow<UiRecipe?>(null)
         val completedRecordingDraft: StateFlow<UiRecipe?> = _completedRecordingDraft.asStateFlow()

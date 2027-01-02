@@ -28,9 +28,11 @@ internal class RecipeRecorderOverlayController(
     private val onStopClicked: () -> Unit,
     private val windowManager: WindowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager,
+    private val onTogglePickValue: () -> Unit = {},
 ) {
     private var pillRootView: View? = null
     private var stepCountView: TextView? = null
+    private var pickValueButton: TextView? = null
     private var activeThemePreset: AgyntThemePreset? = null
 
     val isShowing: Boolean
@@ -39,17 +41,19 @@ internal class RecipeRecorderOverlayController(
     fun showOrUpdate(
         stepCount: Int,
         themePreset: AgyntThemePreset,
+        isPickValueMode: Boolean = false,
     ): Boolean {
         val existingRoot = pillRootView
         if (existingRoot != null && activeThemePreset == themePreset) {
             stepCountView?.text = formatStepLabel(stepCount)
+            pickValueButton?.let { applyPickValueStyle(it, themePreset.colors(), isPickValueMode) }
             return true
         }
 
         dismiss()
 
         val colors = themePreset.colors()
-        val view = buildPillView(stepCount, colors)
+        val view = buildPillView(stepCount, colors, isPickValueMode)
         val params = createPillLayoutParams()
         val attached = runCatching {
             windowManager.addView(view, params)
@@ -61,6 +65,7 @@ internal class RecipeRecorderOverlayController(
             activeThemePreset = themePreset
         } else {
             stepCountView = null
+            pickValueButton = null
         }
         return attached
     }
@@ -69,6 +74,7 @@ internal class RecipeRecorderOverlayController(
         val view = pillRootView ?: return
         pillRootView = null
         stepCountView = null
+        pickValueButton = null
         activeThemePreset = null
         runCatching { windowManager.removeViewImmediate(view) }
             .onFailure { runCatching { windowManager.removeView(view) } }
@@ -77,6 +83,7 @@ internal class RecipeRecorderOverlayController(
     private fun buildPillView(
         stepCount: Int,
         colors: AgyntColors,
+        isPickValueMode: Boolean,
     ): View {
         val crimsonArgb = colors.signalCrimson.toArgb()
 
@@ -121,6 +128,30 @@ internal class RecipeRecorderOverlayController(
         }
         stepCountView = label
         pill.addView(label)
+
+        val pickButton = TextView(context).apply {
+            tag = TAG_RECORDER_PICK_VALUE_BTN
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            minWidth = dp(48)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            isClickable = true
+            isFocusable = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                onTogglePickValue()
+            }
+        }
+        applyPickValueStyle(pickButton, colors, isPickValueMode)
+        pickValueButton = pickButton
+        pill.addView(pickButton)
 
         val stopButton = TextView(context).apply {
             tag = TAG_RECORDER_STOP_BTN
@@ -176,6 +207,40 @@ internal class RecipeRecorderOverlayController(
             }
         }
 
+    private fun applyPickValueStyle(
+        button: TextView,
+        colors: AgyntColors,
+        isActive: Boolean,
+    ) {
+        val emeraldArgb = colors.signalEmerald.toArgb()
+        val fillColor = if (isActive) emeraldArgb else colors.stratumRaised.toArgb()
+        val textColor = if (isActive) colors.inkInverse.toArgb() else colors.signalEmerald.toArgb()
+        val strokeColor = if (isActive) emeraldArgb else colors.signalEmerald.copy(alpha = 0.45f).toArgb()
+        button.text = if (isActive) "Tap value…" else "Pick value"
+        button.contentDescription = if (isActive) {
+            "Pick value mode active. Tap a value on screen to extract text, or tap to cancel."
+        } else {
+            "Pick value on screen to extract text"
+        }
+        button.setTextColor(textColor)
+        val fill = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpFloat(999)
+            setColor(fillColor)
+            setStroke(dp(1f), strokeColor)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpFloat(999)
+            setColor(android.graphics.Color.WHITE)
+        }
+        button.background = RippleDrawable(
+            ColorStateList.valueOf(Color.White.copy(alpha = 0.20f).toArgb()),
+            fill,
+            mask,
+        )
+    }
+
     private fun formatStepLabel(stepCount: Int): String =
         if (stepCount == 1) "REC · 1 step" else "REC · $stepCount steps"
 
@@ -201,6 +266,7 @@ internal class RecipeRecorderOverlayController(
         const val TAG_RECORDER_PILL_ROOT = "agynt_recipe_recorder_pill"
         const val TAG_RECORDER_DOT = "agynt_recipe_recorder_dot"
         const val TAG_RECORDER_STEP_COUNT = "agynt_recipe_recorder_step_count"
+        const val TAG_RECORDER_PICK_VALUE_BTN = "agynt_recipe_recorder_pick_value"
         const val TAG_RECORDER_STOP_BTN = "agynt_recipe_recorder_stop"
     }
 }

@@ -177,6 +177,8 @@ data class MindToolsActions(
     val onDismissUiRecipeEditor: () -> Unit = {},
     val onSaveUiRecipe: (UiRecipe) -> Unit = {},
     val onDeleteUiRecipe: (String) -> Unit = {},
+    val onRunUiRecipe: (UiRecipe) -> Unit = {},
+    val onPinUiRecipeToHomeScreen: (UiRecipe) -> Unit = {},
     val onSaveWebSearchConfig: (WebSearchProvider, String?, String, Boolean) -> Unit = { _, _, _, _ -> },
     val onTestWebSearchConnection: (WebSearchProvider, String?, String) -> Unit = { _, _, _ -> },
     val onClearWebSearchTestResult: () -> Unit = {},

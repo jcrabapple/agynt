@@ -1448,6 +1448,8 @@ private fun MindRoute(
             onDismissUiRecipeEditor = vm::dismissUiRecipeEditor,
             onSaveUiRecipe = vm::saveUiRecipe,
             onDeleteUiRecipe = vm::deleteUiRecipe,
+            onRunUiRecipe = vm::runUiRecipe,
+            onPinUiRecipeToHomeScreen = vm::pinUiRecipeToHomeScreen,
             onSaveWebSearchConfig = vm::saveWebSearchConfig,
             onTestWebSearchConnection = vm::testWebSearchConnection,
             onClearWebSearchTestResult = vm::clearWebSearchTestResult,
