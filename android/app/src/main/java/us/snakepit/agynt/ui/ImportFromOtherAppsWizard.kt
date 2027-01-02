@@ -215,7 +215,7 @@ internal fun ImportFromOtherAppsWizardContent(
                         .size(48.dp)
                         .clip(CircleShape)
                         .background(colors.stratumBase)
-                        .border(1.dp, colors.hairline, CircleShape),
+                        .border(1.dp, colors.controlOutline, CircleShape),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -678,7 +678,7 @@ private fun ImportReviewStep(
                         modifier = Modifier
                             .clip(AgyntShapes.pill)
                             .background(colors.stratumBase)
-                            .border(1.dp, colors.hairline, AgyntShapes.pill)
+                            .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                             .padding(4.dp)
                             .selectableGroup(),
                         verticalAlignment = Alignment.CenterVertically,

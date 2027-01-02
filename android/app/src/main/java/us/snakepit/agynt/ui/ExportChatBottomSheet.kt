@@ -207,7 +207,7 @@ private fun ExportFormatOptionRow(
 ) {
     val colors = AgyntTheme.colors
     val containerColor = if (selected) colors.signalSkyDim else colors.stratumWell
-    val borderColor = if (selected) colors.signalSky else colors.hairline
+    val borderColor = if (selected) colors.signalSky else colors.controlOutline
 
     Row(
         modifier = Modifier

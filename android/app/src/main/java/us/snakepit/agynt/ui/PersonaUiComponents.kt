@@ -650,7 +650,7 @@ fun PersonaEditorDialog(
                     .padding(horizontal = 16.dp, vertical = 6.dp)
                     .clip(AgyntShapes.pill)
                     .background(colors.stratumBase)
-                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                    .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -766,7 +766,7 @@ fun PersonaEditorDialog(
                                             .background(visual.badgeBg)
                                             .border(
                                                 width = if (selected) 2.dp else 1.dp,
-                                                color = if (selected) colors.signalSky else colors.hairline,
+                                                color = if (selected) colors.signalSky else colors.controlOutline,
                                                 shape = CircleShape,
                                             ),
                                         horizontalArrangement = Arrangement.Center,
@@ -1025,7 +1025,7 @@ fun PersonaEditorDialog(
                                             .heightIn(min = 48.dp)
                                             .clip(AgyntShapes.compactRow)
                                             .background(colors.stratumWell)
-                                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                            .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
                                             .semantics {
                                                 contentDescription = "Insert ${spec.label} (${spec.token})"
                                             }
@@ -1312,7 +1312,7 @@ fun PersonaModelPickerSheet(
                     .background(colors.stratumRaised)
                     .border(
                         width = if (isCliDefault) 1.5.dp else 1.dp,
-                        color = if (isCliDefault) colors.signalSky else colors.hairline,
+                        color = if (isCliDefault) colors.signalSky else colors.controlOutline,
                         shape = AgyntShapes.compactRow,
                     )
                     .clickable(role = Role.RadioButton) { onSelectModel(null) }
@@ -1355,7 +1355,7 @@ fun PersonaModelPickerSheet(
                                 .background(colors.stratumRaised)
                                 .border(
                                     width = if (isSelected) 1.5.dp else 1.dp,
-                                    color = if (isSelected) colors.signalSky else colors.hairline,
+                                    color = if (isSelected) colors.signalSky else colors.controlOutline,
                                     shape = AgyntShapes.compactRow,
                                 )
                                 .clickable(role = Role.RadioButton) { onSelectModel(choice.value) }

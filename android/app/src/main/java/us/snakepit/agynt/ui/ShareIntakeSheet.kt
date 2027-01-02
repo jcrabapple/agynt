@@ -242,7 +242,7 @@ fun ShareIntakeSheetContent(
                     enabled = enabled && hasSaveableContent,
                     shape = AgyntShapes.pill,
                     containerColor = colors.stratumWell,
-                    border = BorderStroke(1.dp, colors.hairline),
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -631,7 +631,7 @@ private fun ChatDestinationToggle(
             .selectableGroup()
             .clip(AgyntShapes.pill)
             .background(colors.stratumWell)
-            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .border(1.dp, colors.controlOutline, AgyntShapes.pill)
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {

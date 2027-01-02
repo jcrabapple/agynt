@@ -90,7 +90,7 @@ internal fun CardActionPill(
         containerColor = if (highlighted) colors.signalEmeraldDim else colors.stratumBase,
         border = BorderStroke(
             width = 1.dp,
-            color = if (highlighted) colors.signalEmerald.copy(alpha = 0.45f) else colors.hairline,
+            color = if (highlighted) colors.signalEmerald.copy(alpha = 0.45f) else colors.controlOutline,
         ),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -127,7 +127,7 @@ internal fun PreviewSourceSegmentedToggle(
             modifier = Modifier
                 .clip(AgyntShapes.pill)
                 .background(colors.stratumWell)
-                .border(1.dp, colors.hairline, AgyntShapes.pill)
+                .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                 .padding(2.dp),
             horizontalArrangement = Arrangement.spacedBy(0.dp),
             verticalAlignment = Alignment.CenterVertically,

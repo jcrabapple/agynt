@@ -156,7 +156,7 @@ fun UiRecipesCard(
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
                 shape = AgyntShapes.pill,
-                border = if (!accessibilityReady) BorderStroke(1.dp, colors.hairline) else null,
+                border = if (!accessibilityReady) BorderStroke(1.dp, colors.controlOutline) else null,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.signalSky,
                     contentColor = colors.inkInverse,
@@ -421,7 +421,7 @@ fun UiRecipeEditorScreen(
                             focusedContainerColor = colors.stratumWell,
                             unfocusedContainerColor = colors.stratumWell,
                             focusedBorderColor = colors.signalSky,
-                            unfocusedBorderColor = colors.hairline,
+                            unfocusedBorderColor = colors.controlOutline,
                             focusedTextColor = colors.inkPrimary,
                             unfocusedTextColor = colors.inkPrimary,
                         ),
@@ -792,7 +792,7 @@ private fun RecipeEditorStepRow(
                             .background(if (isParamActive) colors.stratumRaised else colors.stratumWell)
                             .border(
                                 1.dp,
-                                if (isParamActive) colors.signalSky else colors.hairline,
+                                if (isParamActive) colors.signalSky else colors.controlOutline,
                                 CircleShape,
                             )
                             .clickable(enabled = !isSecret, role = Role.Button, onClick = onToggleParameter)

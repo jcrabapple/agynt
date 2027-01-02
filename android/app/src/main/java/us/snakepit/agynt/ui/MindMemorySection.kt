@@ -1953,7 +1953,7 @@ internal fun SkillEditorSheetContent(
                     .fillMaxWidth()
                     .clip(AgyntShapes.pill)
                     .background(colors.stratumWell)
-                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                    .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
