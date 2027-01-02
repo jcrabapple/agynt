@@ -117,7 +117,7 @@ internal fun MicroAppRunnerScreen(
         ) {
             IconButton(
                 onClick = onClose,
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(AgyntTouchTargets.MinSize),
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -152,7 +152,7 @@ internal fun MicroAppRunnerScreen(
             if (session.isPinned) {
                 IconButton(
                     onClick = onAddHomeShortcut,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(AgyntTouchTargets.MinSize),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.AddToHomeScreen,

@@ -41,6 +41,13 @@ import us.snakepit.agynt.theme.AgyntShapes
  */
 object AgyntTouchTargets {
     val MinSize: Dp = 48.dp
+
+    /**
+     * Clamps [size] to at least [MinSize] (48 dp), treating [Dp.Unspecified] / `NaN` as [MinSize]
+     * so callers can never shrink or disable the minimum touch target.
+     */
+    fun enforceMinSize(size: Dp): Dp =
+        if (size == Dp.Unspecified || size.value.isNaN()) MinSize else size.coerceAtLeast(MinSize)
 }
 
 /**
@@ -77,8 +84,8 @@ fun AccessiblePillTarget(
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val enforcedMinWidth = minWidth.coerceAtLeast(AgyntTouchTargets.MinSize)
-    val enforcedMinHeight = minHeight.coerceAtLeast(AgyntTouchTargets.MinSize)
+    val enforcedMinWidth = AgyntTouchTargets.enforceMinSize(minWidth)
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
 
     val interactionModifier = if (selected != null) {
         Modifier.selectable(
@@ -155,7 +162,7 @@ fun AccessibleIconButton(
     containerColor: Color = Color.Transparent,
     minSize: Dp = AgyntTouchTargets.MinSize,
 ) {
-    val enforcedMinSize = minSize.coerceAtLeast(AgyntTouchTargets.MinSize)
+    val enforcedMinSize = AgyntTouchTargets.enforceMinSize(minSize)
     IconButton(
         onClick = onClick,
         enabled = enabled,
@@ -194,8 +201,8 @@ fun AccessibleRowTarget(
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val enforcedMinWidth = minWidth.coerceAtLeast(AgyntTouchTargets.MinSize)
-    val enforcedMinHeight = minHeight.coerceAtLeast(AgyntTouchTargets.MinSize)
+    val enforcedMinWidth = AgyntTouchTargets.enforceMinSize(minWidth)
+    val enforcedMinHeight = AgyntTouchTargets.enforceMinSize(minHeight)
 
     Row(
         modifier = modifier
