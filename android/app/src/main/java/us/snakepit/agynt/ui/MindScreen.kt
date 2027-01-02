@@ -421,7 +421,7 @@ private fun MindSegmentedPillBar(
             .fillMaxWidth()
             .clip(AgyntShapes.pill)
             .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .border(1.dp, colors.controlOutline, AgyntShapes.pill)
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,

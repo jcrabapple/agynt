@@ -114,7 +114,7 @@ fun ProjectMemoryContextChipBar(
             .background(if (enabled) colors.stratumBase else colors.stratumWell)
             .border(
                 width = 1.dp,
-                color = if (enabled) colors.signalSky.copy(alpha = 0.35f) else colors.hairline,
+                color = if (enabled) colors.signalSky.copy(alpha = 0.35f) else colors.controlOutline,
                 shape = AgyntShapes.pill,
             ),
         verticalAlignment = Alignment.CenterVertically,

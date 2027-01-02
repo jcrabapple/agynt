@@ -80,7 +80,7 @@ object WarmDaylightPalette {
 
     val InkPrimary = Color(0xFF1C1B19)
     val InkSecondary = Color(0xFF524F4A)
-    val InkMuted = Color(0xFF66625C)
+    val InkMuted = Color(0xFF605C56)
     val InkInverse = Color(0xFFFCFBFA)
 
     val SignalSky = Color(0xFF0B57D0)
@@ -183,11 +183,31 @@ val WarmDaylightAgyntColors = AgyntColors(
     isLight = true,
 )
 
+private val ScrimBlack = Color(0xFF000000)
+
+private object FixedAccentTokens {
+    val PrimaryFixed = WarmDaylightPalette.SignalSkyDim
+    val PrimaryFixedDim = ObsidianPalette.SignalSky
+    val OnPrimaryFixed = Color(0xFF041E49)
+    val OnPrimaryFixedVariant = Color(0xFF073A8C)
+
+    val SecondaryFixed = WarmDaylightPalette.SignalAmberDim
+    val SecondaryFixedDim = ObsidianPalette.SignalAmber
+    val OnSecondaryFixed = ObsidianPalette.SignalAmberDim
+    val OnSecondaryFixedVariant = Color(0xFF5E3D00)
+
+    val TertiaryFixed = WarmDaylightPalette.SignalVioletDim
+    val TertiaryFixedDim = ObsidianPalette.SignalViolet
+    val OnTertiaryFixed = ObsidianPalette.SignalVioletDim
+    val OnTertiaryFixedVariant = Color(0xFF4F1582)
+}
+
 val ObsidianDarkColorScheme: ColorScheme = darkColorScheme(
     primary = ObsidianPalette.SignalSky,
     onPrimary = ObsidianPalette.InkInverse,
     primaryContainer = ObsidianPalette.SignalSkyDim,
     onPrimaryContainer = ObsidianPalette.SignalSky,
+    inversePrimary = WarmDaylightPalette.SignalSky,
     secondary = ObsidianPalette.SignalAmber,
     onSecondary = ObsidianPalette.InkInverse,
     secondaryContainer = ObsidianPalette.SignalSkyDim,
@@ -202,17 +222,34 @@ val ObsidianDarkColorScheme: ColorScheme = darkColorScheme(
     onSurface = ObsidianPalette.InkPrimary,
     surfaceVariant = ObsidianPalette.StratumRaised,
     onSurfaceVariant = ObsidianPalette.InkSecondary,
+    inverseSurface = WarmDaylightPalette.Surface,
+    inverseOnSurface = ObsidianPalette.StratumBase,
+    surfaceDim = ObsidianPalette.ChassisVoid,
+    surfaceBright = ObsidianPalette.StratumElevated,
     surfaceContainerLowest = ObsidianPalette.ChassisVoid,
-    surfaceContainerLow = ObsidianPalette.StratumBase,
+    surfaceContainerLow = ObsidianPalette.StratumWell,
     surfaceContainer = ObsidianPalette.StratumBase,
     surfaceContainerHigh = ObsidianPalette.StratumRaised,
     surfaceContainerHighest = ObsidianPalette.StratumElevated,
     outline = ObsidianPalette.ControlOutline,
     outlineVariant = ObsidianPalette.Hairline,
+    scrim = ScrimBlack,
     error = ObsidianPalette.SignalCrimson,
     onError = ObsidianPalette.InkInverse,
     errorContainer = ObsidianPalette.SignalCrimsonDim,
     onErrorContainer = ObsidianPalette.SignalCrimson,
+    primaryFixed = FixedAccentTokens.PrimaryFixed,
+    primaryFixedDim = FixedAccentTokens.PrimaryFixedDim,
+    onPrimaryFixed = FixedAccentTokens.OnPrimaryFixed,
+    onPrimaryFixedVariant = FixedAccentTokens.OnPrimaryFixedVariant,
+    secondaryFixed = FixedAccentTokens.SecondaryFixed,
+    secondaryFixedDim = FixedAccentTokens.SecondaryFixedDim,
+    onSecondaryFixed = FixedAccentTokens.OnSecondaryFixed,
+    onSecondaryFixedVariant = FixedAccentTokens.OnSecondaryFixedVariant,
+    tertiaryFixed = FixedAccentTokens.TertiaryFixed,
+    tertiaryFixedDim = FixedAccentTokens.TertiaryFixedDim,
+    onTertiaryFixed = FixedAccentTokens.OnTertiaryFixed,
+    onTertiaryFixedVariant = FixedAccentTokens.OnTertiaryFixedVariant,
 )
 
 val WarmDaylightColorScheme: ColorScheme = lightColorScheme(
@@ -220,6 +257,7 @@ val WarmDaylightColorScheme: ColorScheme = lightColorScheme(
     onPrimary = WarmDaylightPalette.InkInverse,
     primaryContainer = WarmDaylightPalette.SignalSkyDim,
     onPrimaryContainer = WarmDaylightPalette.SignalSky,
+    inversePrimary = ObsidianPalette.SignalSky,
     secondary = WarmDaylightPalette.SignalAmber,
     onSecondary = WarmDaylightPalette.InkInverse,
     secondaryContainer = WarmDaylightPalette.SignalSkyDim,
@@ -234,17 +272,34 @@ val WarmDaylightColorScheme: ColorScheme = lightColorScheme(
     onSurface = WarmDaylightPalette.InkPrimary,
     surfaceVariant = WarmDaylightPalette.Raised,
     onSurfaceVariant = WarmDaylightPalette.InkSecondary,
+    inverseSurface = ObsidianPalette.StratumRaised,
+    inverseOnSurface = WarmDaylightPalette.Canvas,
+    surfaceDim = WarmDaylightPalette.Elevated,
+    surfaceBright = WarmDaylightPalette.Canvas,
     surfaceContainerLowest = WarmDaylightPalette.Canvas,
-    surfaceContainerLow = WarmDaylightPalette.Surface,
+    surfaceContainerLow = WarmDaylightPalette.Well,
     surfaceContainer = WarmDaylightPalette.Surface,
     surfaceContainerHigh = WarmDaylightPalette.Raised,
     surfaceContainerHighest = WarmDaylightPalette.Elevated,
     outline = WarmDaylightPalette.ControlOutline,
     outlineVariant = WarmDaylightPalette.Hairline,
+    scrim = ScrimBlack,
     error = WarmDaylightPalette.SignalCrimson,
     onError = WarmDaylightPalette.InkInverse,
     errorContainer = WarmDaylightPalette.SignalCrimsonDim,
     onErrorContainer = WarmDaylightPalette.SignalCrimson,
+    primaryFixed = FixedAccentTokens.PrimaryFixed,
+    primaryFixedDim = FixedAccentTokens.PrimaryFixedDim,
+    onPrimaryFixed = FixedAccentTokens.OnPrimaryFixed,
+    onPrimaryFixedVariant = FixedAccentTokens.OnPrimaryFixedVariant,
+    secondaryFixed = FixedAccentTokens.SecondaryFixed,
+    secondaryFixedDim = FixedAccentTokens.SecondaryFixedDim,
+    onSecondaryFixed = FixedAccentTokens.OnSecondaryFixed,
+    onSecondaryFixedVariant = FixedAccentTokens.OnSecondaryFixedVariant,
+    tertiaryFixed = FixedAccentTokens.TertiaryFixed,
+    tertiaryFixedDim = FixedAccentTokens.TertiaryFixedDim,
+    onTertiaryFixed = FixedAccentTokens.OnTertiaryFixed,
+    onTertiaryFixedVariant = FixedAccentTokens.OnTertiaryFixedVariant,
 )
 
 val LocalAgyntColors = staticCompositionLocalOf { ObsidianAgyntColors }

@@ -866,7 +866,7 @@ fun RoutineEditorSheet(
                                         .background(if (isSelected) colors.signalSkyDim else colors.stratumRaised)
                                         .border(
                                             width = if (isSelected) 1.5.dp else 1.dp,
-                                            color = if (isSelected) colors.signalSky else colors.hairline,
+                                            color = if (isSelected) colors.signalSky else colors.controlOutline,
                                             shape = AgyntShapes.compactRow,
                                         )
                                         .selectable(
@@ -1054,7 +1054,7 @@ fun RoutineEditorSheet(
                                     .background(if (selected) colors.signalSky else colors.stratumRaised)
                                     .border(
                                         width = 1.dp,
-                                        color = if (selected) colors.signalSky else colors.hairline,
+                                        color = if (selected) colors.signalSky else colors.controlOutline,
                                         shape = AgyntShapes.pill,
                                     ),
                                 contentPadding = PaddingValues(horizontal = 16.dp),
@@ -1410,7 +1410,7 @@ fun RoutineEditorSheet(
                                             .background(if (selected) colors.signalSkyDim else colors.stratumRaised)
                                             .border(
                                                 width = 1.dp,
-                                                color = if (selected) colors.signalSky else colors.hairline,
+                                                color = if (selected) colors.signalSky else colors.controlOutline,
                                                 shape = AgyntShapes.compactRow,
                                             )
                                             .selectable(
@@ -1703,7 +1703,7 @@ fun RoutineEditorSheet(
                                     .fillMaxWidth()
                                     .clip(AgyntShapes.pill)
                                     .background(colors.stratumRaised)
-                                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                    .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                                     .padding(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -2213,7 +2213,7 @@ fun RoutineEditorSheet(
                                     .background(if (isSelected) colors.signalSkyDim else colors.stratumBase)
                                     .border(
                                         width = 1.dp,
-                                        color = if (isSelected) colors.signalSky else colors.hairline,
+                                        color = if (isSelected) colors.signalSky else colors.controlOutline,
                                         shape = AgyntShapes.compactRow,
                                     )
                                     .clickable(role = Role.RadioButton) {
@@ -2325,7 +2325,7 @@ private fun RoutineTargetCard(
             .background(if (selected) colors.signalSkyDim else colors.stratumRaised)
             .border(
                 width = 1.dp,
-                color = if (selected) colors.signalSky else colors.hairline,
+                color = if (selected) colors.signalSky else colors.controlOutline,
                 shape = AgyntShapes.compactRow,
             )
             .selectable(

@@ -452,7 +452,7 @@ fun SystemDoctorSheet(
                     containerColor = colors.stratumRaised,
                     contentColor = colors.inkPrimary,
                 ),
-                border = BorderStroke(1.dp, colors.hairline),
+                border = BorderStroke(1.dp, colors.controlOutline),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp),
@@ -499,7 +499,7 @@ fun SystemDoctorSheet(
                     OutlinedButton(
                         onClick = onPruneBackups,
                         shape = AgyntShapes.pill,
-                        border = BorderStroke(1.dp, colors.hairline),
+                        border = BorderStroke(1.dp, colors.controlOutline),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),

@@ -253,7 +253,7 @@ fun ChatsHubScreen(
                 .background(colors.stratumBase)
                 .border(
                     width = 1.dp,
-                    color = if (isSearching) colors.signalSky else colors.hairline,
+                    color = if (isSearching) colors.signalSky else colors.controlOutline,
                     shape = AgyntShapes.pill,
                 )
                 .padding(start = 16.dp, end = 4.dp),
@@ -324,7 +324,7 @@ fun ChatsHubScreen(
                             .background(if (selected) colors.signalSkyDim else colors.stratumBase)
                             .border(
                                 width = 1.dp,
-                                color = if (selected) colors.signalSky else colors.hairline,
+                                color = if (selected) colors.signalSky else colors.controlOutline,
                                 shape = AgyntShapes.pill,
                             )
                             .padding(horizontal = 16.dp, vertical = 6.dp),

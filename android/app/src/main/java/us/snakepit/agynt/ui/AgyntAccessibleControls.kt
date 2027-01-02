@@ -460,7 +460,7 @@ fun <T> AgyntSelectableChipRow(
                     color = if (selected) colors.signalSkyDim else colors.stratumWell,
                     border = BorderStroke(
                         width = 1.dp,
-                        color = if (selected) colors.signalSky.copy(alpha = 0.6f) else colors.hairline,
+                        color = if (selected) colors.signalSky.copy(alpha = 0.6f) else colors.controlOutline,
                     ),
                     modifier = Modifier.heightIn(min = chipVisualMinHeight),
                 ) {
@@ -562,7 +562,7 @@ fun AgyntPillSearchField(
             .background(containerColor)
             .border(
                 width = 1.dp,
-                color = if (value.isNotEmpty()) colors.signalSky else colors.hairline,
+                color = if (value.isNotEmpty()) colors.signalSky else colors.controlOutline,
                 shape = AgyntShapes.pill,
             )
             .padding(start = 16.dp, end = if (value.isNotEmpty()) 4.dp else 16.dp),
@@ -638,7 +638,7 @@ fun AgyntPillFilterChip(
         border = FilterChipDefaults.filterChipBorder(
             enabled = true,
             selected = selected,
-            borderColor = colors.hairline,
+            borderColor = colors.controlOutline,
             selectedBorderColor = colors.signalSky,
         ),
         label = { Text(label, maxLines = 1) },

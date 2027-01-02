@@ -565,7 +565,7 @@ fun VoiceModeCallPanel(
                             label = "Skip",
                             contentColor = colors.inkPrimary,
                             containerColor = colors.stratumRaised,
-                            borderColor = colors.hairline,
+                            borderColor = colors.controlOutline,
                             onClick = onSkipBriefing,
                             modifier = Modifier.weight(1f),
                         )
@@ -832,7 +832,7 @@ fun PriorScreenContextChip(
             .testTag("prior_screen_context_chip")
             .clip(AgyntShapes.pill)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .border(1.dp, colors.controlOutline, AgyntShapes.pill)
             .padding(start = 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -991,7 +991,7 @@ private fun VoiceScreenOffCockpitRow(
             checkedTrackColor = colors.signalEmerald,
             uncheckedThumbColor = colors.inkSecondary,
             uncheckedTrackColor = colors.stratumBase,
-            uncheckedBorderColor = colors.hairline,
+            uncheckedBorderColor = colors.controlOutline,
         ),
     ) {
         Column(
@@ -1110,7 +1110,7 @@ private fun VoiceApprovalQueueCard(
                 label = stringResource(R.string.permission_deny),
                 contentColor = colors.inkPrimary,
                 containerColor = colors.stratumBase,
-                borderColor = colors.hairline,
+                borderColor = colors.controlOutline,
                 onClick = onDeny,
                 modifier = Modifier.weight(1f),
             )

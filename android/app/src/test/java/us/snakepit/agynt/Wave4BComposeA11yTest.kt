@@ -189,6 +189,104 @@ class Wave4BComposeA11yTest {
         }
     }
 
+    @Test
+    fun textInksMeetWcag4Point5To1AcrossAllFiveSurfaceStrata() {
+        for (preset in AgyntThemePreset.entries) {
+            val colors = preset.colors()
+            val inks = listOf(
+                "inkPrimary" to colors.inkPrimary,
+                "inkSecondary" to colors.inkSecondary,
+                "inkMuted" to colors.inkMuted,
+            )
+            val surfaces = listOf(
+                "chassisVoid" to colors.chassisVoid,
+                "stratumWell" to colors.stratumWell,
+                "stratumBase" to colors.stratumBase,
+                "stratumRaised" to colors.stratumRaised,
+                "stratumElevated" to colors.stratumElevated,
+            )
+            for ((inkName, inkColor) in inks) {
+                for ((surfaceName, surfaceColor) in surfaces) {
+                    val ratio = wcagContrastRatio(inkColor, surfaceColor)
+                    assertTrue(
+                        "${preset.storageValue} $inkName vs $surfaceName was ${"%.2f".format(Locale.US, ratio)}:1 (< 4.5:1)",
+                        ratio >= 4.5,
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun materialColorSchemesProvideDistinctSurfaceContainersInverseAndFixedRoles() {
+        for (preset in AgyntThemePreset.entries) {
+            val colors = preset.colors()
+            val scheme = preset.materialColorScheme()
+
+            // Surface container ladder must map to all five distinct strata (never collapsing low == base).
+            assertEquals(colors.chassisVoid, scheme.surfaceContainerLowest)
+            assertEquals(colors.stratumWell, scheme.surfaceContainerLow)
+            assertEquals(colors.stratumBase, scheme.surfaceContainer)
+            assertEquals(colors.stratumRaised, scheme.surfaceContainerHigh)
+            assertEquals(colors.stratumElevated, scheme.surfaceContainerHighest)
+            assertTrue(
+                "${preset.storageValue} surfaceContainerLow must differ from surfaceContainer",
+                scheme.surfaceContainerLow != scheme.surfaceContainer,
+            )
+            val surfaceTiers = listOf(
+                scheme.surfaceContainerLowest,
+                scheme.surfaceContainerLow,
+                scheme.surfaceContainer,
+                scheme.surfaceContainerHigh,
+                scheme.surfaceContainerHighest,
+            )
+            assertEquals(
+                "${preset.storageValue} must define 5 distinct surfaceContainer tiers",
+                5,
+                surfaceTiers.toSet().size,
+            )
+            assertTrue(
+                "${preset.storageValue} surfaceDim must differ from surfaceBright",
+                scheme.surfaceDim != scheme.surfaceBright,
+            )
+
+            // Inverse surface contrast must meet WCAG AA >= 4.5:1.
+            val inverseOnSurfaceRatio = wcagContrastRatio(scheme.inverseOnSurface, scheme.inverseSurface)
+            val inversePrimaryRatio = wcagContrastRatio(scheme.inversePrimary, scheme.inverseSurface)
+            assertTrue(
+                "${preset.storageValue} inverseOnSurface vs inverseSurface was ${"%.2f".format(Locale.US, inverseOnSurfaceRatio)}:1 (< 4.5:1)",
+                inverseOnSurfaceRatio >= 4.5,
+            )
+            assertTrue(
+                "${preset.storageValue} inversePrimary vs inverseSurface was ${"%.2f".format(Locale.US, inversePrimaryRatio)}:1 (< 4.5:1)",
+                inversePrimaryRatio >= 4.5,
+            )
+
+            // Fixed accent roles must be explicit and readable (>= 4.5:1) on both Fixed and FixedDim containers.
+            val fixedPairs = listOf(
+                "onPrimaryFixed/primaryFixed" to (scheme.onPrimaryFixed to scheme.primaryFixed),
+                "onPrimaryFixed/primaryFixedDim" to (scheme.onPrimaryFixed to scheme.primaryFixedDim),
+                "onPrimaryFixedVariant/primaryFixed" to (scheme.onPrimaryFixedVariant to scheme.primaryFixed),
+                "onPrimaryFixedVariant/primaryFixedDim" to (scheme.onPrimaryFixedVariant to scheme.primaryFixedDim),
+                "onSecondaryFixed/secondaryFixed" to (scheme.onSecondaryFixed to scheme.secondaryFixed),
+                "onSecondaryFixed/secondaryFixedDim" to (scheme.onSecondaryFixed to scheme.secondaryFixedDim),
+                "onSecondaryFixedVariant/secondaryFixed" to (scheme.onSecondaryFixedVariant to scheme.secondaryFixed),
+                "onSecondaryFixedVariant/secondaryFixedDim" to (scheme.onSecondaryFixedVariant to scheme.secondaryFixedDim),
+                "onTertiaryFixed/tertiaryFixed" to (scheme.onTertiaryFixed to scheme.tertiaryFixed),
+                "onTertiaryFixed/tertiaryFixedDim" to (scheme.onTertiaryFixed to scheme.tertiaryFixedDim),
+                "onTertiaryFixedVariant/tertiaryFixed" to (scheme.onTertiaryFixedVariant to scheme.tertiaryFixed),
+                "onTertiaryFixedVariant/tertiaryFixedDim" to (scheme.onTertiaryFixedVariant to scheme.tertiaryFixedDim),
+            )
+            for ((label, pair) in fixedPairs) {
+                val ratio = wcagContrastRatio(pair.first, pair.second)
+                assertTrue(
+                    "${preset.storageValue} $label was ${"%.2f".format(Locale.US, ratio)}:1 (< 4.5:1)",
+                    ratio >= 4.5,
+                )
+            }
+        }
+    }
+
     // --- HIGH-24: Dock height cap & panel prioritization ---
 
     @Test

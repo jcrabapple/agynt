@@ -3766,7 +3766,7 @@ internal fun QueuedPromptsSheet(
                             shape = AgyntShapes.pill,
                             modifier = Modifier.heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                            border = BorderStroke(1.dp, colors.hairline),
+                            border = BorderStroke(1.dp, colors.controlOutline),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = colors.stratumElevated,
                                 contentColor = colors.inkPrimary,
@@ -4660,7 +4660,7 @@ internal fun HandoffLinkCard(
                             .weight(1f)
                             .heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        border = BorderStroke(1.dp, colors.hairline),
+                        border = BorderStroke(1.dp, colors.controlOutline),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = colors.stratumElevated,
                             contentColor = colors.inkPrimary,
@@ -4675,7 +4675,7 @@ internal fun HandoffLinkCard(
                             .weight(1f)
                             .heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        border = BorderStroke(1.dp, colors.hairline),
+                        border = BorderStroke(1.dp, colors.controlOutline),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = colors.stratumElevated,
                             contentColor = colors.inkPrimary,
@@ -4722,7 +4722,7 @@ internal fun HandoffLinkCard(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
-                    border = BorderStroke(1.dp, colors.hairline),
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = colors.stratumElevated,
                         contentColor = colors.inkPrimary,
@@ -4754,7 +4754,7 @@ internal fun HandoffLinkCard(
                     onClick = onFollowUp,
                     shape = AgyntShapes.pill,
                     modifier = Modifier.heightIn(min = 48.dp),
-                    border = BorderStroke(1.dp, colors.hairline),
+                    border = BorderStroke(1.dp, colors.controlOutline),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = colors.stratumElevated,
                         contentColor = colors.inkPrimary,
@@ -4836,7 +4836,7 @@ private fun OrchestrationBatchCard(
                         checkedTrackColor = colors.signalEmerald,
                         uncheckedThumbColor = colors.inkSecondary,
                         uncheckedTrackColor = colors.stratumElevated,
-                        uncheckedBorderColor = colors.hairline,
+                        uncheckedBorderColor = colors.controlOutline,
                     ),
                 )
             }
@@ -5003,7 +5003,7 @@ private fun OrchestrationBatchCard(
                             onClick = { onResolveApproval(card.targetConversationId, pendingReqId, PermissionDecision.DENY) },
                             shape = AgyntShapes.pill,
                             modifier = Modifier.heightIn(min = 40.dp),
-                            border = BorderStroke(1.dp, colors.hairline),
+                            border = BorderStroke(1.dp, colors.controlOutline),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = colors.stratumElevated,
                                 contentColor = colors.inkPrimary,
@@ -5347,7 +5347,7 @@ private fun StagedAttachmentChip(
         modifier = Modifier
             .clip(AgyntShapes.pill)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .border(1.dp, colors.controlOutline, AgyntShapes.pill)
             .padding(start = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -6592,7 +6592,7 @@ private fun DockedSlashPickerPanel(
                             modifier = Modifier
                                 .clip(AgyntShapes.pill)
                                 .background(badgeBg)
-                                .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                .border(1.dp, colors.controlOutline, AgyntShapes.pill)
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
                             Text(
@@ -6742,7 +6742,7 @@ internal fun PreFlightQuotaGuardCard(
             OutlinedButton(
                 onClick = onQueueForReset,
                 shape = AgyntShapes.pill,
-                border = BorderStroke(1.dp, colors.hairline),
+                border = BorderStroke(1.dp, colors.controlOutline),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = colors.stratumRaised,
                     contentColor = colors.inkPrimary,
@@ -7279,7 +7279,7 @@ internal fun ParentThreadBackPill(
         onClick = onClick,
         shape = AgyntShapes.pill,
         containerColor = colors.stratumRaised,
-        border = BorderStroke(1.dp, colors.hairline),
+        border = BorderStroke(1.dp, colors.controlOutline),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
