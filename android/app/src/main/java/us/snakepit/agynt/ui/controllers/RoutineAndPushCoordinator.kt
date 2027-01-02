@@ -34,6 +34,7 @@ import us.snakepit.agynt.service.QuotaSyncCoordinator
 import us.snakepit.agynt.service.RoutineRunnerService
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduler
+import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.service.UnifiedPushDistributor
 import us.snakepit.agynt.service.UnifiedPushManager
 import us.snakepit.agynt.ui.PendingUndoAction
@@ -150,13 +151,16 @@ class RoutineAndPushCoordinator(
         }
     }
 
-    fun saveRoutine(draft: RoutineDraft) {
+    fun saveRoutine(
+        draft: RoutineDraft,
+        noticeScope: NoticeScope = NoticeScope.MIND,
+    ) {
         val cleanTitle = draft.title.trim().ifEmpty {
-            emitNotice(NoticeScope.MIND, "Enter a routine title.", NoticeSeverity.ERROR)
+            emitNotice(noticeScope, "Enter a routine title.", NoticeSeverity.ERROR)
             return
         }
         val cleanPrompt = draft.prompt.trim().ifEmpty {
-            emitNotice(NoticeScope.MIND, "Enter instructions for this routine.", NoticeSeverity.ERROR)
+            emitNotice(noticeScope, "Enter instructions for this routine.", NoticeSeverity.ERROR)
             return
         }
         val triggerKind = draft.triggerKind.trim().ifEmpty { RoutineRecord.TRIGGER_KIND_SCHEDULE }
@@ -164,7 +168,7 @@ class RoutineAndPushCoordinator(
             val s = draft.schedule.trim()
             val validationError = RoutineSchedule.validate(s)
             if (validationError != null) {
-                emitNotice(NoticeScope.MIND, validationError, NoticeSeverity.ERROR)
+                emitNotice(noticeScope, validationError, NoticeSeverity.ERROR)
                 return
             }
             s
@@ -174,6 +178,10 @@ class RoutineAndPushCoordinator(
         val cleanTriggerFilter = when (triggerKind) {
             RoutineRecord.TRIGGER_KIND_DEVICE_STATE ->
                 draft.triggerFilter.trim().ifEmpty { RoutineRecord.DEVICE_STATE_WIFI_CONNECTED }
+            RoutineRecord.TRIGGER_KIND_REMOTE_TASK_FINISHED -> {
+                val parsed = RoutineTriggerDispatcher.parseRemoteTaskFilter(draft.triggerFilter)
+                RoutineTriggerDispatcher.serializeRemoteTaskFilter(parsed.outcome, parsed.targetFilter)
+            }
             RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
             RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
             -> draft.triggerFilter.trim()
@@ -189,13 +197,13 @@ class RoutineAndPushCoordinator(
         val cleanProjectId = when (draft.targetMode) {
             ConversationRecord.MODE_PROJECT_SSH -> {
                 draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-                    emitNotice(NoticeScope.MIND, "Select a pinned SSH project for remote routines.", NoticeSeverity.ERROR)
+                    emitNotice(noticeScope, "Select a pinned SSH project for remote routines.", NoticeSeverity.ERROR)
                     return
                 }
             }
             ConversationRecord.MODE_PROJECT_CLOUD -> {
                 draft.projectId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-                    emitNotice(NoticeScope.MIND, "Select a pinned Cloud Agent project for cloud routines.", NoticeSeverity.ERROR)
+                    emitNotice(noticeScope, "Select a pinned Cloud Agent project for cloud routines.", NoticeSeverity.ERROR)
                     return
                 }
             }
@@ -204,12 +212,12 @@ class RoutineAndPushCoordinator(
         val cleanPersonaSlug = draft.personaSlug.trim().ifEmpty { us.snakepit.agynt.data.BuiltinPersonas.SLUG_AGYNT }
         val cleanTimezoneId = draft.timezoneId?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanTimezoneId != null && runCatching { ZoneId.of(cleanTimezoneId) }.isFailure) {
-            emitNotice(NoticeScope.MIND, "Invalid IANA timezone \"$cleanTimezoneId\".", NoticeSeverity.ERROR)
+            emitNotice(noticeScope, "Invalid IANA timezone \"$cleanTimezoneId\".", NoticeSeverity.ERROR)
             return
         }
         val cleanMaxRuns = draft.maxRuns
         if (cleanMaxRuns != null && cleanMaxRuns < 1) {
-            emitNotice(NoticeScope.MIND, "Repeat limit must be at least 1.", NoticeSeverity.ERROR)
+            emitNotice(noticeScope, "Repeat limit must be at least 1.", NoticeSeverity.ERROR)
             return
         }
         val cleanDeliveryTarget = when (draft.deliveryTarget) {
@@ -222,7 +230,7 @@ class RoutineAndPushCoordinator(
         }
         val cleanDeliveryConversationId = if (cleanDeliveryTarget == RoutineRecord.DELIVERY_CONVERSATION) {
             draft.deliveryConversationId?.trim()?.takeIf { it.isNotEmpty() } ?: run {
-                emitNotice(NoticeScope.MIND, "Select a target chat for \"Append to chat\" delivery.", NoticeSeverity.ERROR)
+                emitNotice(noticeScope, "Select a target chat for \"Append to chat\" delivery.", NoticeSeverity.ERROR)
                 return
             }
         } else {
@@ -280,9 +288,9 @@ class RoutineAndPushCoordinator(
                     triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE -> "Scheduled \"$cleanTitle\"."
                     else -> "Saved \"$cleanTitle\"."
                 }
-                emitNotice(NoticeScope.MIND, msg, NoticeSeverity.SUCCESS)
+                emitNotice(noticeScope, msg, NoticeSeverity.SUCCESS)
             }.onFailure { t ->
-                emitNotice(NoticeScope.MIND, t.message ?: "Could not save routine.", NoticeSeverity.ERROR)
+                emitNotice(noticeScope, t.message ?: "Could not save routine.", NoticeSeverity.ERROR)
             }
         }
     }

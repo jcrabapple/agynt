@@ -65,6 +65,13 @@ class DetachedSshTurnCoordinator(
         status: String,
         state: SessionUiState,
     ) -> Unit = { convId, _, status, _ -> onUpdateHandoffCardStatus(convId, status) },
+    private val onRemoteTaskFinished: (
+        conversationId: String,
+        hostLabel: String,
+        workspacePath: String,
+        outcome: String,
+        summary: String,
+    ) -> Unit = { _, _, _, _, _ -> },
     private val detachedTurnExecutor: suspend (
         host: RemoteHostRecord,
         auth: SshAuthConfig,
@@ -473,14 +480,26 @@ class DetachedSshTurnCoordinator(
                     finalState,
                 )
                 onRefreshAfterHandoff()
-            } else if (!sid.isNullOrBlank()) {
-                conversationStore.getConversation(conversationId)?.let { existing ->
-                    if (existing.acpSessionId != sid) {
-                        conversationStore.upsertConversation(
-                            existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
-                        )
+            } else {
+                if (!sid.isNullOrBlank()) {
+                    conversationStore.getConversation(conversationId)?.let { existing ->
+                        if (existing.acpSessionId != sid) {
+                            conversationStore.upsertConversation(
+                                existing.copy(acpSessionId = sid, updatedAt = ConversationStore.nowIso()),
+                            )
+                        }
                     }
                 }
+                val outcomeStatus = if (finalStatus == "error") "error" else "completed"
+                val summaryText = errorMessage
+                    ?: textCoalescer.snapshot().trim().take(400).ifBlank { "Detached SSH task finished." }
+                onRemoteTaskFinished(
+                    conversationId,
+                    host.label,
+                    workspace,
+                    outcomeStatus,
+                    summaryText,
+                )
             }
         }
         if (hasOutput && finalStatus != "error" && onShouldDistill(conversationId)) {

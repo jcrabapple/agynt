@@ -39,6 +39,8 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.memory.CompiledInlineSkills
 import us.snakepit.agynt.memory.InlineSkillCompiler
+import us.snakepit.agynt.memory.PromptVariableContext
+import us.snakepit.agynt.memory.PromptVariableEngine
 import us.snakepit.agynt.memory.SessionDistillationEngine
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.AgyQuotaParser
@@ -495,6 +497,17 @@ class RoutineRunnerService : Service() {
         return true
     }
 
+    internal fun interpolateRoutinePrompt(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        now: Instant = Instant.now(),
+    ): String = interpolateRoutinePrompt(
+        app = app,
+        routine = routine,
+        now = now,
+        zoneId = RoutineScheduler.resolveZoneId(routine.timezoneId),
+    )
+
     private suspend fun runRoutineAndRecord(
         app: AgyntApp,
         routine: RoutineRecord,
@@ -519,8 +532,9 @@ class RoutineRunnerService : Service() {
         } else {
             null
         }
+        val interpolatedPrompt = interpolateRoutinePrompt(app, routine)
         val promptWithEvent = RoutineEventContextFormatter.buildPromptWithEventContext(
-            basePrompt = routine.prompt,
+            basePrompt = interpolatedPrompt,
             eventContext = eventContext,
         )
         val effectivePrompt = RoutineCommandBuilder.buildEffectivePrompt(
@@ -1773,6 +1787,33 @@ class RoutineRunnerService : Service() {
 
         @Volatile
         internal var executeRoutineOverride: (suspend (AgyntApp, RoutineRecord, String) -> RoutineExecOutput)? = null
+
+        internal fun interpolateRoutinePrompt(
+            app: AgyntApp,
+            routine: RoutineRecord,
+            now: Instant = Instant.now(),
+            zoneId: java.time.ZoneId = RoutineScheduler.resolveZoneId(routine.timezoneId),
+        ): String {
+            if (!routine.prompt.contains("{{")) return routine.prompt
+            val boundSlug = routine.personaSlug.trim().ifEmpty { BuiltinPersonas.SLUG_AGYNT }
+            val persona = runCatching { app.personaStore.getPersonaBySlug(boundSlug) }.getOrNull()
+                ?: runCatching { app.personaStore.getPersonaBySlug(BuiltinPersonas.SLUG_AGYNT) }.getOrNull()
+            val variableContext = if (persona != null) {
+                PromptVariableContext.forPersona(
+                    persona = persona,
+                    activeModelId = persona.defaultModelId,
+                    now = now,
+                    zoneId = zoneId,
+                )
+            } else {
+                PromptVariableContext(
+                    now = now,
+                    zoneId = zoneId,
+                    personaName = boundSlug.ifBlank { "Agynt" },
+                )
+            }
+            return PromptVariableEngine.interpolate(routine.prompt, variableContext)
+        }
 
         @Volatile
         internal var executeQueuedPromptOverride: (suspend (AgyntApp, QueuedPromptRecord) -> RoutineExecOutput)? = null

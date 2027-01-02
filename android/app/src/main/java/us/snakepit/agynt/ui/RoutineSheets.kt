@@ -84,7 +84,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.R
@@ -96,10 +98,12 @@ import us.snakepit.agynt.data.PersonaToolScope
 import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
+import us.snakepit.agynt.memory.PromptVariableEngine
 import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduleSpec
 import us.snakepit.agynt.service.RoutineScheduler
+import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -140,9 +144,16 @@ data class RoutineDraft(
 
 private val triggerKindOptions: List<Pair<String, String>> = listOf(
     RoutineRecord.TRIGGER_KIND_SCHEDULE to "Schedule",
+    RoutineRecord.TRIGGER_KIND_REMOTE_TASK_FINISHED to "Remote task finish",
     RoutineRecord.TRIGGER_KIND_PUSH_ALERT to "Push alert",
     RoutineRecord.TRIGGER_KIND_REMINDER_DUE to "Reminder",
     RoutineRecord.TRIGGER_KIND_DEVICE_STATE to "Device state",
+)
+
+private val remoteTaskOutcomeOptions: List<Pair<String, String>> = listOf(
+    RoutineRecord.REMOTE_TASK_OUTCOME_ANY to "Completed or Error",
+    RoutineRecord.REMOTE_TASK_OUTCOME_COMPLETED to "Completed",
+    RoutineRecord.REMOTE_TASK_OUTCOME_ERROR to "Error",
 )
 
 private val deviceStateFilterOptions: List<Pair<String, String>> = listOf(
@@ -324,23 +335,33 @@ fun RoutineEditorSheet(
     personas: List<PersonaRecord> = emptyList(),
     externalMcpServers: List<McpServerRecord> = emptyList(),
     onEditPersona: ((PersonaRecord) -> Unit)? = null,
+    initialDraft: RoutineDraft? = null,
+    headerTitle: String? = null,
+    contextBadgeLabel: String? = null,
+    personaBadgeLabel: String? = null,
+    topModeToggle: (@Composable () -> Unit)? = null,
+    saveButtonLabel: String? = null,
 ) {
     val colors = AgyntTheme.colors
-    val draftKey = editingRoutine?.routineId ?: "__new__"
+    val seedDraft = if (editingRoutine == null) initialDraft else null
+    val draftKey = editingRoutine?.routineId
+        ?: seedDraft?.let { "seed_${it.title.hashCode()}_${it.prompt.hashCode()}_${it.triggerKind}_${it.triggerFilter.hashCode()}" }
+        ?: "__new__"
     val sshProjects = remember(pinnedProjects) {
         pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH }
     }
     val cloudProjects = remember(pinnedProjects) {
         pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT }
     }
-    val initialSpec = remember(editingRoutine) {
-        editingRoutine?.cronOrSchedule?.let { RoutineSchedule.parseOrNull(it) }
+    val initialSpec = remember(editingRoutine, seedDraft) {
+        val rawSchedule = editingRoutine?.cronOrSchedule ?: seedDraft?.schedule
+        rawSchedule?.let { RoutineSchedule.parseOrNull(it) }
             ?: RoutineScheduleSpec.Daily(7, 30)
     }
 
-    val initialTitle = remember(editingRoutine) { editingRoutine?.title.orEmpty() }
-    val initialPrompt = remember(editingRoutine) { editingRoutine?.prompt.orEmpty() }
-    val initialFrequency = remember(editingRoutine, initialSpec) {
+    val initialTitle = remember(editingRoutine, seedDraft) { editingRoutine?.title ?: seedDraft?.title.orEmpty() }
+    val initialPrompt = remember(editingRoutine, seedDraft) { editingRoutine?.prompt ?: seedDraft?.prompt.orEmpty() }
+    val initialFrequency = remember(editingRoutine, seedDraft, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.Daily -> ScheduleFrequencyTab.DAILY
             is RoutineScheduleSpec.Weekdays -> ScheduleFrequencyTab.WEEKDAYS
@@ -350,15 +371,15 @@ fun RoutineEditorSheet(
             is RoutineScheduleSpec.Cron -> ScheduleFrequencyTab.CRON
         }
     }
-    val initialTimezoneId = remember(editingRoutine) { editingRoutine?.timezoneId }
+    val initialTimezoneId = remember(editingRoutine, seedDraft) { editingRoutine?.timezoneId ?: seedDraft?.timezoneId }
     val initialZone = remember(initialTimezoneId) { RoutineScheduler.resolveZoneId(initialTimezoneId) }
-    val defaultOneShotMs = remember(editingRoutine, initialSpec) {
+    val defaultOneShotMs = remember(editingRoutine, seedDraft, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.OneShot -> initialSpec.triggerAtEpochMs
             else -> System.currentTimeMillis() + 3_600_000L
         }
     }
-    val initialHour = remember(editingRoutine, initialSpec, initialZone) {
+    val initialHour = remember(editingRoutine, seedDraft, initialSpec, initialZone) {
         when (initialSpec) {
             is RoutineScheduleSpec.Daily -> initialSpec.hour
             is RoutineScheduleSpec.Weekdays -> initialSpec.hour
@@ -368,7 +389,7 @@ fun RoutineEditorSheet(
             is RoutineScheduleSpec.EveryHours, is RoutineScheduleSpec.Cron -> 8
         }
     }
-    val initialMinute = remember(editingRoutine, initialSpec, initialZone) {
+    val initialMinute = remember(editingRoutine, seedDraft, initialSpec, initialZone) {
         when (initialSpec) {
             is RoutineScheduleSpec.Daily -> initialSpec.minute
             is RoutineScheduleSpec.Weekdays -> initialSpec.minute
@@ -378,78 +399,98 @@ fun RoutineEditorSheet(
             is RoutineScheduleSpec.EveryHours, is RoutineScheduleSpec.Cron -> 30
         }
     }
-    val initialDays = remember(editingRoutine, initialSpec) {
+    val initialDays = remember(editingRoutine, seedDraft, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.CustomDays -> initialSpec.days
             else -> setOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY, DayOfWeek.FRIDAY)
         }
     }
-    val initialIntervalHours = remember(editingRoutine, initialSpec) {
+    val initialIntervalHours = remember(editingRoutine, seedDraft, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.EveryHours -> initialSpec.hours
             else -> 6
         }
     }
-    val initialCronExpression = remember(editingRoutine, initialSpec) {
+    val initialCronExpression = remember(editingRoutine, seedDraft, initialSpec) {
         when (initialSpec) {
             is RoutineScheduleSpec.Cron -> initialSpec.expression
             else -> "0 9 * * 1"
         }
     }
-    val initialTargetMode = remember(editingRoutine) {
-        editingRoutine?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL
+    val initialTargetMode = remember(editingRoutine, seedDraft) {
+        editingRoutine?.targetMode ?: seedDraft?.targetMode ?: ConversationRecord.MODE_ASSISTANT_LOCAL
     }
-    val initialProjectId = remember(editingRoutine) { editingRoutine?.projectId }
-    val initialPersonaSlug = remember(editingRoutine) {
-        editingRoutine?.personaSlug?.takeIf { it.isNotBlank() } ?: BuiltinPersonas.SLUG_AGYNT
+    val initialProjectId = remember(editingRoutine, seedDraft) { editingRoutine?.projectId ?: seedDraft?.projectId }
+    val initialPersonaSlug = remember(editingRoutine, seedDraft) {
+        (editingRoutine?.personaSlug ?: seedDraft?.personaSlug)?.takeIf { it.isNotBlank() }
+            ?: BuiltinPersonas.SLUG_AGYNT
     }
-    val initialRequireWifi = remember(editingRoutine) { editingRoutine?.requireWifi ?: false }
-    val initialRequireCharging = remember(editingRoutine) { editingRoutine?.requireCharging ?: false }
-    val initialSilentUnlessNotable = remember(editingRoutine) { editingRoutine?.silentUnlessNotable ?: false }
-    val initialProtectQuota = remember(editingRoutine) { editingRoutine?.protectsQuota ?: true }
-    val initialSkillSlugs = remember(editingRoutine) { editingRoutine?.skillSlugs.orEmpty() }
+    val initialRequireWifi = remember(editingRoutine, seedDraft) { editingRoutine?.requireWifi ?: seedDraft?.requireWifi ?: false }
+    val initialRequireCharging = remember(editingRoutine, seedDraft) { editingRoutine?.requireCharging ?: seedDraft?.requireCharging ?: false }
+    val initialSilentUnlessNotable = remember(editingRoutine, seedDraft) { editingRoutine?.silentUnlessNotable ?: seedDraft?.silentUnlessNotable ?: false }
+    val initialProtectQuota = remember(editingRoutine, seedDraft) { editingRoutine?.protectsQuota ?: seedDraft?.protectQuota ?: true }
+    val initialSkillSlugs = remember(editingRoutine, seedDraft) { editingRoutine?.skillSlugs ?: seedDraft?.skillSlugs.orEmpty() }
     val enabledSkills = remember(availableSkills) { availableSkills.filter { it.enabled } }
-    val initialTriggerKind = remember(editingRoutine) {
-        editingRoutine?.triggerKind ?: RoutineRecord.TRIGGER_KIND_SCHEDULE
+    val initialTriggerKind = remember(editingRoutine, seedDraft) {
+        editingRoutine?.triggerKind ?: seedDraft?.triggerKind ?: RoutineRecord.TRIGGER_KIND_SCHEDULE
     }
-    val initialKeywordFilter = remember(editingRoutine) {
-        if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ||
-            editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE
+    val initialRawTriggerFilter = remember(editingRoutine, seedDraft) {
+        editingRoutine?.triggerFilter ?: seedDraft?.triggerFilter.orEmpty()
+    }
+    val initialKeywordFilter = remember(initialTriggerKind, initialRawTriggerFilter) {
+        if (initialTriggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ||
+            initialTriggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE
         ) {
-            editingRoutine.triggerFilter
+            initialRawTriggerFilter
         } else {
             ""
         }
     }
-    val initialDeviceStateFilter = remember(editingRoutine) {
-        if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE &&
-            editingRoutine.triggerFilter.isNotBlank()
+    val initialDeviceStateFilter = remember(initialTriggerKind, initialRawTriggerFilter) {
+        if (initialTriggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE &&
+            initialRawTriggerFilter.isNotBlank()
         ) {
-            editingRoutine.triggerFilter
+            initialRawTriggerFilter
         } else {
             RoutineRecord.DEVICE_STATE_WIFI_CONNECTED
         }
     }
-    val initialConstraintPolicy = remember(editingRoutine) {
-        editingRoutine?.constraintPolicy ?: RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET
+    val initialRemoteTaskFilter = remember(initialTriggerKind, initialRawTriggerFilter) {
+        if (initialTriggerKind == RoutineRecord.TRIGGER_KIND_REMOTE_TASK_FINISHED) {
+            RoutineTriggerDispatcher.parseRemoteTaskFilter(initialRawTriggerFilter)
+        } else {
+            us.snakepit.agynt.service.RemoteTaskTriggerFilter()
+        }
     }
-    val initialExpiryMinutes = remember(editingRoutine) {
-        editingRoutine?.expiryMinutes ?: RoutineRecord.DEFAULT_EXPIRY_MINUTES
+    val initialRemoteOutcomeFilter = initialRemoteTaskFilter.outcome
+    val initialRemoteTargetFilter = initialRemoteTaskFilter.targetFilter
+    val initialConstraintPolicy = remember(editingRoutine, seedDraft) {
+        editingRoutine?.constraintPolicy ?: seedDraft?.constraintPolicy ?: RoutineRecord.CONSTRAINT_POLICY_WAIT_UNTIL_MET
     }
-    val initialCooldownMinutes = remember(editingRoutine) {
-        editingRoutine?.cooldownMinutes ?: RoutineRecord.DEFAULT_COOLDOWN_MINUTES
+    val initialExpiryMinutes = remember(editingRoutine, seedDraft) {
+        editingRoutine?.expiryMinutes ?: seedDraft?.expiryMinutes ?: RoutineRecord.DEFAULT_EXPIRY_MINUTES
     }
-    val initialMaxRuns = remember(editingRoutine) { editingRoutine?.maxRuns }
-    val initialDeliveryTarget = remember(editingRoutine) {
-        editingRoutine?.deliveryTarget ?: RoutineRecord.DELIVERY_INBOX_NOTIFY
+    val initialCooldownMinutes = remember(editingRoutine, seedDraft) {
+        editingRoutine?.cooldownMinutes ?: seedDraft?.cooldownMinutes ?: RoutineRecord.DEFAULT_COOLDOWN_MINUTES
     }
-    val initialDeliveryConversationId = remember(editingRoutine) { editingRoutine?.deliveryConversationId }
+    val initialMaxRuns = remember(editingRoutine, seedDraft) { editingRoutine?.maxRuns ?: seedDraft?.maxRuns }
+    val initialDeliveryTarget = remember(editingRoutine, seedDraft) {
+        editingRoutine?.deliveryTarget ?: seedDraft?.deliveryTarget ?: RoutineRecord.DELIVERY_INBOX_NOTIFY
+    }
+    val initialDeliveryConversationId = remember(editingRoutine, seedDraft) {
+        editingRoutine?.deliveryConversationId ?: seedDraft?.deliveryConversationId
+    }
 
     var title by rememberSaveable(draftKey) { mutableStateOf(initialTitle) }
     var prompt by rememberSaveable(draftKey) { mutableStateOf(initialPrompt) }
+    var promptFieldValue by remember(draftKey) {
+        mutableStateOf(TextFieldValue(text = prompt, selection = TextRange(prompt.length)))
+    }
     var triggerKind by rememberSaveable(draftKey) { mutableStateOf(initialTriggerKind) }
     var keywordFilter by rememberSaveable(draftKey) { mutableStateOf(initialKeywordFilter) }
     var deviceStateFilter by rememberSaveable(draftKey) { mutableStateOf(initialDeviceStateFilter) }
+    var remoteOutcomeFilter by rememberSaveable(draftKey) { mutableStateOf(initialRemoteOutcomeFilter) }
+    var remoteTargetFilter by rememberSaveable(draftKey) { mutableStateOf(initialRemoteTargetFilter) }
     var constraintPolicy by rememberSaveable(draftKey) { mutableStateOf(initialConstraintPolicy) }
     var expiryMinutes by rememberSaveable(draftKey) { mutableIntStateOf(initialExpiryMinutes) }
     var cooldownMinutes by rememberSaveable(draftKey) { mutableIntStateOf(initialCooldownMinutes) }
@@ -508,6 +549,8 @@ fun RoutineEditorSheet(
         triggerKind != initialTriggerKind ||
         keywordFilter != initialKeywordFilter ||
         deviceStateFilter != initialDeviceStateFilter ||
+        remoteOutcomeFilter != initialRemoteOutcomeFilter ||
+        remoteTargetFilter != initialRemoteTargetFilter ||
         constraintPolicy != initialConstraintPolicy ||
         expiryMinutes != initialExpiryMinutes ||
         cooldownMinutes != initialCooldownMinutes ||
@@ -657,7 +700,7 @@ fun RoutineEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (editingRoutine != null) "Edit Routine" else "New Proactive Routine",
+                    text = headerTitle ?: if (editingRoutine != null) "Edit Routine" else "New Proactive Routine",
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
                     modifier = Modifier.semantics { heading() },
@@ -692,7 +735,16 @@ fun RoutineEditorSheet(
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                // Trigger selector (Schedule / Push alert / Reminder / Device state)
+                topModeToggle?.invoke()
+
+                if (!contextBadgeLabel.isNullOrBlank()) {
+                    GraduationContextStrip(
+                        contextBadgeLabel = contextBadgeLabel,
+                        personaLabel = personaBadgeLabel,
+                    )
+                }
+
+                // Trigger selector (Schedule / Remote task finish / Push alert / Reminder / Device state)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "Trigger",
@@ -716,14 +768,16 @@ fun RoutineEditorSheet(
                     }
                 }
 
-                // Quick templates for new scheduled routines
-                if (editingRoutine == null && triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
+                // Quick templates for new scheduled routines (skip when pre-filled from Chat)
+                if (editingRoutine == null && seedDraft == null && triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = title == "Morning Briefing",
                             onClick = {
                                 title = "Morning Briefing"
-                                prompt = "Summarize today's calendar events, reminders, and recent notes concisely."
+                                val nextPrompt = "Summarize today's calendar events, reminders, and recent notes concisely."
+                                prompt = nextPrompt
+                                promptFieldValue = TextFieldValue(nextPrompt, TextRange(nextPrompt.length))
                                 frequencyName = ScheduleFrequencyTab.DAILY.name
                                 selectedHour = 7
                                 selectedMinute = 30
@@ -736,7 +790,9 @@ fun RoutineEditorSheet(
                             selected = title == "Evening Tidy",
                             onClick = {
                                 title = "Evening Tidy"
-                                prompt = "Review unfinished tasks from today and suggest a calm plan for tomorrow."
+                                val nextPrompt = "Review unfinished tasks from today and suggest a calm plan for tomorrow."
+                                prompt = nextPrompt
+                                promptFieldValue = TextFieldValue(nextPrompt, TextRange(nextPrompt.length))
                                 frequencyName = ScheduleFrequencyTab.DAILY.name
                                 selectedHour = 21
                                 selectedMinute = 0
@@ -821,25 +877,125 @@ fun RoutineEditorSheet(
                             color = colors.signalEmerald,
                         )
                     }
+                } else if (triggerKind == RoutineRecord.TRIGGER_KIND_REMOTE_TASK_FINISHED) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Remote task outcome",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.inkSecondary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            remoteTaskOutcomeOptions.forEach { (outcomeKey, label) ->
+                                FilterChip(
+                                    selected = remoteOutcomeFilter == outcomeKey,
+                                    onClick = { remoteOutcomeFilter = outcomeKey },
+                                    label = { Text(label) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = remoteTargetFilter,
+                            onValueChange = { remoteTargetFilter = it },
+                            label = { Text("Host or project filter (optional)") },
+                            placeholder = { Text("workstation, my-app") },
+                            singleLine = true,
+                            shape = AgyntShapes.compactRow,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        // Compact inline filter summary strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(AgyntShapes.compactRow)
+                                .background(colors.stratumWell)
+                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val outcomeSummary = RoutineTriggerDispatcher.formatRemoteTaskOutcomeLabel(remoteOutcomeFilter)
+                            val targetSummary = remoteTargetFilter.trim().ifEmpty { "Any host or project" }
+                            Text(
+                                text = "Outcome: $outcomeSummary · Project: $targetSummary",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
 
-                // Prompt
+                // Prompt with inline {{variable}} highlighting and tap-to-insert variable chips
                 val showPromptError = (promptTouched || attemptedSave) && validation.promptError != null
-                OutlinedTextField(
-                    value = prompt,
-                    onValueChange = {
-                        prompt = it
-                        promptTouched = true
-                    },
-                    label = { Text("Prompt") },
-                    isError = showPromptError,
-                    supportingText = validation.promptError?.takeIf { showPromptError }?.let { msg ->
-                        { Text(msg, color = colors.signalCrimson) }
-                    },
-                    minLines = 3,
-                    shape = AgyntShapes.compactRow,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                val promptVariableHighlight = remember(colors.signalSky, colors.signalSkyDim) {
+                    PromptVariableVisualTransformation(
+                        tokenColor = colors.signalSky,
+                        tokenBackground = colors.signalSkyDim,
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = promptFieldValue,
+                        onValueChange = { next ->
+                            promptFieldValue = next
+                            prompt = next.text
+                            promptTouched = true
+                        },
+                        label = { Text("Prompt") },
+                        isError = showPromptError,
+                        supportingText = validation.promptError?.takeIf { showPromptError }?.let { msg ->
+                            { Text(msg, color = colors.signalCrimson) }
+                        },
+                        visualTransformation = promptVariableHighlight,
+                        minLines = 3,
+                        shape = AgyntShapes.compactRow,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PromptVariableEngine.BUILTIN_VARIABLES.forEach { spec ->
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(AgyntShapes.pill)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                    .semantics {
+                                        contentDescription = "Insert ${spec.label} (${spec.token})"
+                                    }
+                                    .clickable(role = Role.Button) {
+                                        val updated = insertPromptVariableAtCursor(
+                                            current = promptFieldValue,
+                                            token = spec.token,
+                                        )
+                                        promptFieldValue = updated
+                                        prompt = updated.text
+                                        promptTouched = true
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+ ${spec.token}",
+                                    style = AgyntTextStyles.monoCode,
+                                    color = colors.signalSky,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Persona selector section
                 if (personas.isNotEmpty()) {
@@ -1870,6 +2026,11 @@ fun RoutineEditorSheet(
                             }
                             val finalFilter = when (triggerKind) {
                                 RoutineRecord.TRIGGER_KIND_DEVICE_STATE -> deviceStateFilter
+                                RoutineRecord.TRIGGER_KIND_REMOTE_TASK_FINISHED ->
+                                    RoutineTriggerDispatcher.serializeRemoteTaskFilter(
+                                        outcome = remoteOutcomeFilter,
+                                        targetFilter = remoteTargetFilter,
+                                    )
                                 RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
                                 RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
                                 -> keywordFilter.trim()
@@ -1919,8 +2080,11 @@ fun RoutineEditorSheet(
                             .heightIn(min = 48.dp),
                     ) {
                         Text(
-                            if (isSaving) stringResource(R.string.action_saving)
-                            else stringResource(R.string.routine_save_action),
+                            when {
+                                isSaving -> stringResource(R.string.action_saving)
+                                !saveButtonLabel.isNullOrBlank() -> saveButtonLabel
+                                else -> stringResource(R.string.routine_save_action)
+                            },
                         )
                     }
                 }

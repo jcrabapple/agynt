@@ -691,13 +691,18 @@ class MindMemoryCoordinator(
             }
     }
 
-    fun createSkill(name: String, description: String, instructions: String = "") {
+    fun createSkill(
+        name: String,
+        description: String,
+        instructions: String = "",
+        noticeScope: NoticeScope = NoticeScope.MIND,
+    ) {
         scope.launch(ioDispatcher) {
             runCatching {
                 val created = workspaceManager.createSkill(name, description, instructions)
                 syncSkillsList()
-                emitNotice(NoticeScope.MIND, "Created skill /${created.slug}", NoticeSeverity.SUCCESS)
-            }.onFailure { emitNotice(NoticeScope.MIND, it.message ?: "Could not create skill.", NoticeSeverity.ERROR) }
+                emitNotice(noticeScope, "Created skill /${created.slug}", NoticeSeverity.SUCCESS)
+            }.onFailure { emitNotice(noticeScope, it.message ?: "Could not create skill.", NoticeSeverity.ERROR) }
         }
     }
 

@@ -219,7 +219,7 @@ internal fun insertPromptVariableAtCursor(
 }
 
 @Suppress("DEPRECATION")
-private class PromptVariableVisualTransformation(
+internal class PromptVariableVisualTransformation(
     private val tokenColor: Color,
     private val tokenBackground: Color,
 ) : VisualTransformation {

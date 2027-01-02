@@ -211,6 +211,7 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
+import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.OrchestrationBatchRecord
 import us.snakepit.agynt.data.PersonaModelCatalogState
 import us.snakepit.agynt.data.PersonaModelWarning
@@ -866,6 +867,10 @@ internal fun ChatConsoleScreenContent(
     onSwitchWorkspace: (PinnedProjectRecord) -> Unit = {},
     onSwitchToHostWorkspace: (RemoteHostRecord, String) -> Unit = { _, _ -> },
     onOpenProjects: () -> Unit = {},
+    availableSkills: List<us.snakepit.agynt.memory.SkillEntry> = emptyList(),
+    conversations: List<ConversationRecord> = emptyList(),
+    onSaveRoutine: (RoutineDraft) -> Unit = {},
+    onCreateSkill: (String, String, String) -> Unit = { _, _, _ -> },
     composer: @Composable (
         isStreaming: Boolean,
         voiceActive: Boolean,
@@ -905,6 +910,85 @@ internal fun ChatConsoleScreenContent(
     }
     var draftBeforeEdit by rememberSaveable(conversationId) { mutableStateOf("") }
     var saveToMemoryText by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var graduationTabName by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    var graduationRoutineSeed by remember(conversationId) { mutableStateOf<RoutineDraft?>(null) }
+    var graduationSkillSeed by remember(conversationId) { mutableStateOf<SkillDraft?>(null) }
+    var graduationContextBadge by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
+    val activeConversationMode = remember(isProjectMode, isCloudMode) {
+        when {
+            isCloudMode -> ConversationRecord.MODE_PROJECT_CLOUD
+            isProjectMode -> ConversationRecord.MODE_PROJECT_SSH
+            else -> ConversationRecord.MODE_ASSISTANT_LOCAL
+        }
+    }
+    val activePersonaDisplayName = remember(personas, activePersonaSlug) {
+        personas.firstOrNull { it.slug == activePersonaSlug }?.displayName?.takeIf { it.isNotBlank() }
+            ?: activePersonaSlug.replaceFirstChar { it.uppercaseChar() }
+    }
+    val openMessageGraduation: (String, AutomationGraduationTab) -> Unit = { rawText, tab ->
+        val matchedProjectId = AutomationGraduationHelper.findMatchingPinnedProjectId(
+            pinnedProjects = pinnedProjects,
+            conversationMode = activeConversationMode,
+            hostLabel = projectHostLabel,
+            workspacePath = projectWorkspacePath,
+        )
+        val activeSkillSlugs = availableSkills
+            .filter { it.enabled }
+            .map { it.slug }
+            .filter { slug -> rawText.contains("/$slug", ignoreCase = true) }
+        graduationRoutineSeed = AutomationGraduationHelper.seedRoutineFromMessage(
+            messageText = rawText,
+            conversationMode = activeConversationMode,
+            projectId = matchedProjectId,
+            personaSlug = activePersonaSlug,
+            skillSlugs = activeSkillSlugs,
+            hostLabel = projectHostLabel,
+            workspacePath = projectWorkspacePath,
+        )
+        graduationSkillSeed = AutomationGraduationHelper.seedSkillFromMessage(
+            messageText = rawText,
+            fallbackLabel = projectHostLabel ?: sessionState.title,
+        )
+        graduationContextBadge = AutomationGraduationHelper.buildContextBadgeLabel(
+            conversationMode = activeConversationMode,
+            hostLabel = projectHostLabel,
+            workspacePath = projectWorkspacePath,
+        )
+        graduationTabName = tab.name
+    }
+    val openBatchGraduation: (List<TimelineItem.HandoffCard>, OrchestrationBatchRecord?) -> Unit = { batchCards, record ->
+        val routineSeed = AutomationGraduationHelper.seedRoutineFromBatch(
+            cards = batchCards,
+            batchRecord = record,
+            pinnedProjects = pinnedProjects,
+            personaSlug = activePersonaSlug,
+        )
+        graduationRoutineSeed = routineSeed
+        graduationSkillSeed = AutomationGraduationHelper.seedSkillFromMessage(
+            messageText = routineSeed.prompt,
+            fallbackLabel = batchCards.firstOrNull()?.hostLabel ?: "batch-skill",
+        )
+        val primaryCard = batchCards.firstOrNull()
+        graduationContextBadge = if (primaryCard != null) {
+            val mode = if (primaryCard.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT) {
+                ConversationRecord.MODE_PROJECT_CLOUD
+            } else {
+                ConversationRecord.MODE_PROJECT_SSH
+            }
+            AutomationGraduationHelper.buildContextBadgeLabel(
+                conversationMode = mode,
+                hostLabel = primaryCard.hostLabel,
+                workspacePath = primaryCard.workspacePath,
+            )
+        } else {
+            AutomationGraduationHelper.buildContextBadgeLabel(
+                conversationMode = activeConversationMode,
+                hostLabel = projectHostLabel,
+                workspacePath = projectWorkspacePath,
+            )
+        }
+        graduationTabName = AutomationGraduationTab.ROUTINE.name
+    }
     var pendingTruncateAction by remember(conversationId) { mutableStateOf<PendingTruncateAction?>(null) }
     var pendingDeleteMessageId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     val pendingDeleteMessage = pendingDeleteMessageId?.let { id -> sessionState.items.firstOrNull { it.id == id } }
@@ -1654,6 +1738,9 @@ internal fun ChatConsoleScreenContent(
                                         onResolveApproval = onResolveHandoffPermission,
                                         onToggleAutoSynthesize = onToggleBatchAutoSynthesize,
                                         onSynthesizeNow = onSynthesizeBatchNow,
+                                        onSaveAsRoutine = {
+                                            openBatchGraduation(entry.cards, orchestrationBatches[entry.batchId])
+                                        },
                                     )
                                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
                                         is TimelineItem.UserMessage -> ChatUserBubble(
@@ -2749,6 +2836,14 @@ internal fun ChatConsoleScreenContent(
                     actionSheetItemId = null
                     saveToMemoryText = itemText
                 },
+                onPromoteToRoutine = {
+                    actionSheetItemId = null
+                    openMessageGraduation(itemText, AutomationGraduationTab.ROUTINE)
+                },
+                onSaveAsSkill = {
+                    actionSheetItemId = null
+                    openMessageGraduation(itemText, AutomationGraduationTab.SKILL)
+                },
                 onToggleReadAloud = {
                     actionSheetItemId = null
                     if (isSpeakingThis) {
@@ -2764,6 +2859,64 @@ internal fun ChatConsoleScreenContent(
                     }
                 },
             )
+        }
+    }
+
+    val activeGraduationTab = graduationTabName?.let { name ->
+        AutomationGraduationTab.entries.firstOrNull { it.name == name }
+    }
+    if (activeGraduationTab != null) {
+        val closeGraduation = {
+            graduationTabName = null
+            graduationRoutineSeed = null
+            graduationSkillSeed = null
+            graduationContextBadge = null
+        }
+        val modeToggle: @Composable () -> Unit = {
+            AutomationModeToggle(
+                selectedTab = activeGraduationTab,
+                onSelectTab = { nextTab -> graduationTabName = nextTab.name },
+            )
+        }
+        when (activeGraduationTab) {
+            AutomationGraduationTab.ROUTINE -> {
+                RoutineEditorSheet(
+                    editingRoutine = null,
+                    runCount = 0,
+                    pinnedProjects = pinnedProjects,
+                    conversations = conversations,
+                    availableSkills = availableSkills,
+                    personas = personas,
+                    externalMcpServers = externalMcpServers,
+                    initialDraft = graduationRoutineSeed,
+                    headerTitle = "Promote to Automation",
+                    contextBadgeLabel = graduationContextBadge,
+                    personaBadgeLabel = activePersonaDisplayName,
+                    topModeToggle = modeToggle,
+                    saveButtonLabel = "Save Routine",
+                    onDismiss = closeGraduation,
+                    onOpenHistory = {},
+                    onSave = { draft ->
+                        onSaveRoutine(draft)
+                        closeGraduation()
+                    },
+                )
+            }
+            AutomationGraduationTab.SKILL -> {
+                SkillCreationSheet(
+                    initialDraft = graduationSkillSeed,
+                    headerTitle = "Promote to Automation",
+                    saveButtonLabel = "Save Portable Skill",
+                    contextBadgeLabel = graduationContextBadge,
+                    personaBadgeLabel = activePersonaDisplayName,
+                    topModeToggle = modeToggle,
+                    onDismiss = closeGraduation,
+                    onCreateSkill = { name, description, instructions ->
+                        onCreateSkill(name, description, instructions)
+                        closeGraduation()
+                    },
+                )
+            }
         }
     }
 
@@ -3355,7 +3508,7 @@ private fun AssistantMessageActionRow(
 }
 
 @Composable
-private fun MessageActionsBottomSheetContent(
+internal fun MessageActionsBottomSheetContent(
     item: TimelineItem,
     isStreaming: Boolean,
     isSpeaking: Boolean,
@@ -3365,6 +3518,8 @@ private fun MessageActionsBottomSheetContent(
     onRegenerate: () -> Unit,
     onFork: () -> Unit,
     onSaveToMemory: () -> Unit,
+    onPromoteToRoutine: () -> Unit = {},
+    onSaveAsSkill: () -> Unit = {},
     onToggleReadAloud: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -3372,6 +3527,7 @@ private fun MessageActionsBottomSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -3420,6 +3576,18 @@ private fun MessageActionsBottomSheetContent(
             label = "Save to memory",
             iconTint = colors.signalSky,
             onClick = onSaveToMemory,
+        )
+        MessageActionSheetRow(
+            icon = Icons.Rounded.Schedule,
+            label = "Promote to routine",
+            iconTint = colors.signalSky,
+            onClick = onPromoteToRoutine,
+        )
+        MessageActionSheetRow(
+            icon = Icons.Rounded.Code,
+            label = "Save as skill",
+            iconTint = colors.signalEmerald,
+            onClick = onSaveAsSkill,
         )
         MessageActionSheetRow(
             icon = if (isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
@@ -4767,8 +4935,9 @@ internal fun HandoffLinkCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OrchestrationBatchCard(
+internal fun OrchestrationBatchCard(
     batchId: String,
     cards: List<TimelineItem.HandoffCard>,
     batchRecord: OrchestrationBatchRecord?,
@@ -4777,6 +4946,7 @@ private fun OrchestrationBatchCard(
     onResolveApproval: (String, String, PermissionDecision) -> Unit,
     onToggleAutoSynthesize: (String, Boolean) -> Unit,
     onSynthesizeNow: (String) -> Unit,
+    onSaveAsRoutine: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val hostWord = if (cards.size == 1) "host" else "hosts"
@@ -5023,17 +5193,17 @@ private fun OrchestrationBatchCard(
                 .height(1.dp)
                 .background(colors.hairline),
         )
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (cards.isNotEmpty()) {
                 TextButton(
                     onClick = { onOpenHost(cards.first().targetConversationId) },
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Inspect hosts",
@@ -5046,7 +5216,9 @@ private fun OrchestrationBatchCard(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 8.dp),
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
@@ -5064,7 +5236,7 @@ private fun OrchestrationBatchCard(
                 TextButton(
                     onClick = { onSynthesizeNow(batchId) },
                     enabled = hasCompletedAny || !allTerminal,
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Synthesize now",
@@ -5073,11 +5245,20 @@ private fun OrchestrationBatchCard(
                     )
                 }
             }
-            Spacer(Modifier.weight(1f))
             if (cards.isNotEmpty()) {
                 TextButton(
+                    onClick = onSaveAsRoutine,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = "Save as routine",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalSky,
+                    )
+                }
+                TextButton(
                     onClick = { onFollowUp(cards.last()) },
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Run follow-up",

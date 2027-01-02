@@ -792,6 +792,8 @@ private fun ChatConsoleRoute(
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
+    val skills by vm.skills.collectAsState()
+    val conversations by vm.conversations.collectAsState()
     val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
     val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
 
@@ -979,6 +981,10 @@ private fun ChatConsoleRoute(
             { host, path -> vm.startHostChat(host, path, RemoteAttachMode.ACP_DIRECT) }
         },
         onOpenProjects = onOpenProjects,
+        availableSkills = skills,
+        conversations = conversations,
+        onSaveRoutine = vm::saveRoutineFromChat,
+        onCreateSkill = vm::createSkillFromChat,
         composer = { isStreaming, voiceActive, isEditing, onOpenRemoteFilePicker, onSubmitDraft ->
             ChatComposerRoute(
                 vm = vm,
