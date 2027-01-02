@@ -864,28 +864,46 @@ class BackupSyncCoordinator(
                     addedMcpServers = diff.addedMcpServers,
                     changedEndpoints = diff.changedEndpoints,
                     onConfirmKeepLocal = {
-                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
-                        scope.launch {
-                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
-                                backupManager.restoreFromBytesWithReport(
-                                    rawBytes = bytes,
-                                    passphrase = passphrase,
-                                    mode = mode,
-                                    applySecurityWidening = false,
+                        if (!_backupUiState.value.busy) {
+                            val label = "Restoring $sourceLabel..."
+                            _backupUiState.update {
+                                it.copy(
+                                    busy = true,
+                                    busyLabel = label,
+                                    pendingSecurityReview = null,
                                 )
+                            }
+                            scope.launch {
+                                runWorkspaceRestoreLocked(label) {
+                                    backupManager.restoreFromBytesWithReport(
+                                        rawBytes = bytes,
+                                        passphrase = passphrase,
+                                        mode = mode,
+                                        applySecurityWidening = false,
+                                    )
+                                }
                             }
                         }
                     },
                     onConfirmApplySecurity = {
-                        _backupUiState.value = _backupUiState.value.copy(pendingSecurityReview = null)
-                        scope.launch {
-                            runWorkspaceRestoreLocked("Restoring $sourceLabel...") {
-                                backupManager.restoreFromBytesWithReport(
-                                    rawBytes = bytes,
-                                    passphrase = passphrase,
-                                    mode = mode,
-                                    applySecurityWidening = true,
+                        if (!_backupUiState.value.busy) {
+                            val label = "Restoring $sourceLabel..."
+                            _backupUiState.update {
+                                it.copy(
+                                    busy = true,
+                                    busyLabel = label,
+                                    pendingSecurityReview = null,
                                 )
+                            }
+                            scope.launch {
+                                runWorkspaceRestoreLocked(label) {
+                                    backupManager.restoreFromBytesWithReport(
+                                        rawBytes = bytes,
+                                        passphrase = passphrase,
+                                        mode = mode,
+                                        applySecurityWidening = true,
+                                    )
+                                }
                             }
                         }
                     },

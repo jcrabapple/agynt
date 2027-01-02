@@ -76,6 +76,7 @@ class MindMemoryCoordinator(
     private val activeHostLabelProvider: () -> String?,
     private val activeWorkspacePathProvider: () -> String?,
     private val onPendingUndoAction: (PendingUndoAction) -> Unit = {},
+    private val isRestoreInProgress: () -> Boolean = { false },
     private val emitNotice: (NoticeScope, String, NoticeSeverity?) -> Unit,
 ) {
     private val _memoryFiles = MutableStateFlow<List<MemoryFileEntry>>(emptyList())
@@ -604,6 +605,14 @@ class MindMemoryCoordinator(
     }
 
     fun completePersonalization() {
+        if (isRestoreInProgress()) {
+            emitNotice(
+                NoticeScope.GLOBAL,
+                "Wait for workspace restore to finish before completing setup.",
+                NoticeSeverity.WARNING,
+            )
+            return
+        }
         preferences.setPersonalizationCompleted(true)
         onPersonalizationCompleted()
     }
@@ -613,7 +622,23 @@ class MindMemoryCoordinator(
         tone: AssistantTone,
         preserveRestoredSoul: Boolean = false,
     ) {
+        if (isRestoreInProgress()) {
+            emitNotice(
+                NoticeScope.GLOBAL,
+                "Wait for workspace restore to finish before completing setup.",
+                NoticeSeverity.WARNING,
+            )
+            return
+        }
         scope.launch(ioDispatcher) {
+            if (isRestoreInProgress()) {
+                emitNotice(
+                    NoticeScope.GLOBAL,
+                    "Wait for workspace restore to finish before completing setup.",
+                    NoticeSeverity.WARNING,
+                )
+                return@launch
+            }
             val saved = if (preserveRestoredSoul) {
                 true
             } else {

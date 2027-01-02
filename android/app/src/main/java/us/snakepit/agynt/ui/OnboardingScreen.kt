@@ -61,11 +61,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -85,6 +87,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -944,6 +947,7 @@ private fun MakeItYoursStep(
         backupSoulRestoreCount = backupSoulRestoreCount,
         hasEditedPersonaAfterRestore = hasEditedPersonaAfterRestore,
     )
+    val restoreInProgress = isOnboardingRestoreInProgress(backupUiState)
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -1027,12 +1031,13 @@ private fun MakeItYoursStep(
             }
             TextButton(
                 onClick = onSkip,
+                enabled = !restoreInProgress,
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(
                     text = "Skip",
                     style = MaterialTheme.typography.labelLarge,
-                    color = colors.inkSecondary,
+                    color = if (restoreInProgress) colors.inkMuted else colors.inkSecondary,
                 )
             }
         }
@@ -1308,6 +1313,31 @@ private fun MakeItYoursStep(
                     color = colors.inkPrimary,
                 )
 
+                if (backupUiState.busy) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.signalSkyDim)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.signalSky,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = backupUiState.busyLabel ?: "Working...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.signalSky,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
                 SetupActionRow(
                     icon = Icons.Rounded.FolderZip,
                     title = "Import from Other Apps",
@@ -1325,6 +1355,7 @@ private fun MakeItYoursStep(
                         "Restore local .agyntbak, legacy .zip, or cloud backup"
                     },
                     highlightSubtitle = preserveRestoredSoul,
+                    enabled = !restoreInProgress,
                     onClick = { showRestoreSheet = true },
                 )
 
@@ -1355,6 +1386,7 @@ private fun MakeItYoursStep(
                 onClick = {
                     onApplyPersonalization(assistantName, selectedTone, preserveRestoredSoul)
                 },
+                enabled = !restoreInProgress,
                 shape = AgyntShapes.pill,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1364,10 +1396,25 @@ private fun MakeItYoursStep(
                     contentColor = colors.inkInverse,
                 ),
             ) {
-                Text(
-                    text = "Finish Setup",
-                    style = MaterialTheme.typography.labelLarge,
-                )
+                if (backupUiState.busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = backupUiState.busyLabel ?: "Working...",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(
+                        text = "Finish Setup",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
             }
         }
     }
@@ -1505,17 +1552,22 @@ private fun MakeItYoursStep(
     }
 }
 
+internal fun isOnboardingRestoreInProgress(backupUiState: BackupUiState): Boolean =
+    backupUiState.busy || backupUiState.pendingSecurityReview != null
+
 @Composable
 private fun SetupActionRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
     highlightSubtitle: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = AgyntShapes.compactRow,
         color = colors.stratumWell,
         modifier = Modifier
@@ -1526,6 +1578,7 @@ private fun SetupActionRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .alpha(if (enabled) 1f else 0.55f)
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),

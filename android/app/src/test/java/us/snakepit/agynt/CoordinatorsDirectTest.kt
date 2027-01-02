@@ -32,6 +32,7 @@ import us.snakepit.agynt.data.BuiltinPersonas
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.SkillEntry
@@ -53,6 +54,10 @@ import us.snakepit.agynt.ui.controllers.NoticeScope
 import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AgyntRobolectricTestRunner::class)
 @Config(application = AgyntApp::class, sdk = [34])
@@ -133,6 +138,7 @@ class CoordinatorsDirectTest {
 
     private fun createBackupCoordinator(
         onSyncSchedule: () -> Unit = {},
+        prepareForWorkspaceRestore: suspend () -> Unit = {},
     ): BackupSyncCoordinator = BackupSyncCoordinator(
         app = app,
         scope = scope,
@@ -147,13 +153,15 @@ class CoordinatorsDirectTest {
         attachmentStagingManager = attachmentStagingManager,
         queryUriDisplayName = { null },
         syncBackupSchedule = onSyncSchedule,
-        prepareForWorkspaceRestore = {},
+        prepareForWorkspaceRestore = prepareForWorkspaceRestore,
         onWorkspaceRestored = { 0 },
         emitNotice = { noticeScope, msg, sev -> notices.add(Triple(noticeScope, msg, sev)) },
     )
 
     private fun createMindCoordinator(
         onPendingUndo: (PendingUndoAction) -> Unit = {},
+        onPersonalizationCompleted: () -> Unit = {},
+        isRestoreInProgress: () -> Boolean = { false },
     ): MindMemoryCoordinator {
         val keystroke = KeystrokeIoCoordinator(
             scope = scope,
@@ -184,12 +192,13 @@ class CoordinatorsDirectTest {
             onSwitchPersonaRequested = {},
             onEnsureLocalPersonaController = {},
             onSoulRestoredFromImport = {},
-            onPersonalizationCompleted = {},
+            onPersonalizationCompleted = onPersonalizationCompleted,
             activeSessionSnapshot = { Triple("Chat", "assistant_local", emptyList()) },
             activeConversationIdProvider = { "conv_1" },
             activeHostLabelProvider = { null },
             activeWorkspacePathProvider = { null },
             onPendingUndoAction = onPendingUndo,
+            isRestoreInProgress = isRestoreInProgress,
             emitNotice = { noticeScope, msg, sev -> notices.add(Triple(noticeScope, msg, sev)) },
         )
     }
@@ -443,5 +452,111 @@ class CoordinatorsDirectTest {
         )
         waitUntil { notices.any { it.first == NoticeScope.MIND && it.third == NoticeSeverity.ERROR } }
         assertEquals(initialPersonaCount, coord.personas.value.size)
+    }
+
+    @Test
+    fun mindMemoryCoordinatorGuardsPersonalizationWhileRestoreInProgress() {
+        val restoreActive = AtomicBoolean(true)
+        val completedCount = AtomicInteger(0)
+        val coord = createMindCoordinator(
+            onPersonalizationCompleted = { completedCount.incrementAndGet() },
+            isRestoreInProgress = { restoreActive.get() },
+        )
+        val originalSoul = "# Restored Companion\n\nPreserve me while restore is running.\n"
+        workspaceManager.writeFile("SOUL.md", originalSoul)
+
+        // completePersonalization is blocked while restore is active.
+        notices.clear()
+        coord.completePersonalization()
+        assertFalse(preferences.hasCompletedPersonalization.value)
+        assertEquals(0, completedCount.get())
+        assertTrue(notices.any { it.first == NoticeScope.GLOBAL && it.third == NoticeSeverity.WARNING })
+
+        // applyPersonalization is blocked before launch while restore is active.
+        notices.clear()
+        coord.applyPersonalization("Atlas", AssistantTone.WARM_FRIENDLY, preserveRestoredSoul = false)
+        assertFalse(preferences.hasCompletedPersonalization.value)
+        assertEquals(0, completedCount.get())
+        assertEquals(originalSoul, workspaceManager.readFile("SOUL.md"))
+        assertTrue(notices.any { it.first == NoticeScope.GLOBAL && it.third == NoticeSeverity.WARNING })
+
+        // applyPersonalization also guards inside ioDispatcher if restore begins after launch.
+        notices.clear()
+        val checkCalls = AtomicInteger(0)
+        val raceCoord = createMindCoordinator(
+            onPersonalizationCompleted = { completedCount.incrementAndGet() },
+            isRestoreInProgress = { checkCalls.incrementAndGet() >= 2 },
+        )
+        raceCoord.applyPersonalization("Atlas", AssistantTone.WARM_FRIENDLY, preserveRestoredSoul = false)
+        waitUntil { notices.any { it.first == NoticeScope.GLOBAL && it.third == NoticeSeverity.WARNING } }
+        assertFalse(preferences.hasCompletedPersonalization.value)
+        assertEquals(0, completedCount.get())
+        assertEquals(originalSoul, workspaceManager.readFile("SOUL.md"))
+
+        // Once restore finishes, applyPersonalization writes SOUL.md and completes onboarding.
+        notices.clear()
+        restoreActive.set(false)
+        coord.applyPersonalization("Atlas", AssistantTone.WARM_FRIENDLY, preserveRestoredSoul = false)
+        waitUntil { preferences.hasCompletedPersonalization.value && completedCount.get() == 1 }
+        assertTrue(workspaceManager.readFile("SOUL.md").contains("Atlas"))
+
+        // completePersonalization also succeeds once restore is inactive.
+        preferences.setPersonalizationCompleted(false)
+        coord.completePersonalization()
+        assertTrue(preferences.hasCompletedPersonalization.value)
+        assertEquals(2, completedCount.get())
+    }
+
+    @Test
+    fun backupSyncCoordinatorSecurityReviewConfirmKeepsBusyTrueWithoutGap() = runBlocking {
+        var restoreGate = CountDownLatch(1)
+        val coord = createBackupCoordinator(
+            prepareForWorkspaceRestore = {
+                restoreGate.await(5, TimeUnit.SECONDS)
+            },
+        )
+
+        // Confirming "Keep Local" atomically sets busy=true + busyLabel while clearing pendingSecurityReview.
+        coord.handleInspectedRestore(
+            bytes = byteArrayOf(1, 2, 3),
+            passphrase = "pass",
+            mode = RestoreMode.MERGE,
+            sourceLabel = "remote.agyntbak",
+            diff = BackupSecurityDiff(addedAllowRules = listOf("screen_tap")),
+        )
+        val keepLocalReview = coord.backupUiState.value.pendingSecurityReview
+        assertNotNull(keepLocalReview)
+        assertFalse(coord.backupUiState.value.busy)
+
+        keepLocalReview!!.onConfirmKeepLocal()
+        assertNull(coord.backupUiState.value.pendingSecurityReview)
+        assertTrue(coord.backupUiState.value.busy)
+        assertEquals("Restoring remote.agyntbak...", coord.backupUiState.value.busyLabel)
+
+        restoreGate.countDown()
+        waitUntil { !coord.backupUiState.value.busy }
+        assertNull(coord.backupUiState.value.busyLabel)
+
+        // Confirming "Apply Security" also atomically sets busy=true + busyLabel without a false gap.
+        restoreGate = CountDownLatch(1)
+        coord.handleInspectedRestore(
+            bytes = byteArrayOf(1, 2, 3),
+            passphrase = "pass",
+            mode = RestoreMode.OVERWRITE,
+            sourceLabel = "remote-apply.agyntbak",
+            diff = BackupSecurityDiff(addedMcpServers = listOf("extra-mcp")),
+        )
+        val applyReview = coord.backupUiState.value.pendingSecurityReview
+        assertNotNull(applyReview)
+        assertFalse(coord.backupUiState.value.busy)
+
+        applyReview!!.onConfirmApplySecurity()
+        assertNull(coord.backupUiState.value.pendingSecurityReview)
+        assertTrue(coord.backupUiState.value.busy)
+        assertEquals("Restoring remote-apply.agyntbak...", coord.backupUiState.value.busyLabel)
+
+        restoreGate.countDown()
+        waitUntil { !coord.backupUiState.value.busy }
+        assertNull(coord.backupUiState.value.busyLabel)
     }
 }
