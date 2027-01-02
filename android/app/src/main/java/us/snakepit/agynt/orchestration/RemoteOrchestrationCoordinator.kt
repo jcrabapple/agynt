@@ -33,6 +33,8 @@ import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
+import us.snakepit.agynt.data.TrustLeaseChoice
+import us.snakepit.agynt.data.TrustLeaseEngine
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.runtime.AgyCliContract
@@ -115,6 +117,7 @@ internal class RemoteOrchestrationCoordinator(
     private val onSessionActiveChanged: (Boolean) -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     maxHandles: Int = RemoteSessionPool.DEFAULT_MAX_HANDLES,
+    private val trustLeaseEngine: TrustLeaseEngine? = null,
 ) {
     val pool: RemoteSessionPool = RemoteSessionPool(maxHandles = maxHandles)
 
@@ -877,12 +880,29 @@ internal class RemoteOrchestrationCoordinator(
             thoughtLevel = thoughtLevel,
         )
         val attachMode = uiBridge?.activeAttachMode ?: RemoteAttachMode.ACP_DIRECT
+        val projectIdForConv = runCatching { conversationStore.getConversation(conversationId)?.projectId }.getOrNull()
         val ctrl = AcpSessionController(
             transport = transport,
             target = ExecutionTarget.RemoteSsh(host.hostId, workspace, attachMode),
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = appScope,
+            permissionEvaluator = trustLeaseEngine?.let { engine ->
+                { perm ->
+                    val currentWs = (transport as? SshExecAcpTransport)?.resolvedWorkspacePath ?: workspace
+                    engine.evaluateAcpPermission(
+                        sessionKey = conversationId,
+                        kind = perm.kind,
+                        title = perm.title,
+                        summary = perm.summary,
+                        rawInputJson = perm.rawInputJson,
+                        projectId = projectIdForConv,
+                        hostId = host.hostId,
+                        workspacePath = currentWs,
+                        projectLabel = host.label,
+                    )
+                }
+            },
         )
         if (cachedItems != null || cachedTitle != null) {
             ctrl.restoreCachedView(
@@ -971,6 +991,20 @@ internal class RemoteOrchestrationCoordinator(
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = appScope,
+            permissionEvaluator = trustLeaseEngine?.let { engine ->
+                { perm ->
+                    engine.evaluateAcpPermission(
+                        sessionKey = conversationId,
+                        kind = perm.kind,
+                        title = perm.title,
+                        summary = perm.summary,
+                        rawInputJson = perm.rawInputJson,
+                        projectId = projectId,
+                        cloudProjectName = projectName,
+                        projectLabel = targetLabel ?: projectName,
+                    )
+                }
+            },
         )
         if (cachedItems != null || cachedTitle != null) {
             ctrl.restoreCachedView(
@@ -1029,6 +1063,7 @@ internal class RemoteOrchestrationCoordinator(
         targetConversationId: String,
         requestId: String,
         decision: PermissionDecision,
+        leaseChoice: TrustLeaseChoice? = null,
     ) {
         val handle = pool.get(targetConversationId)
         val ctrl = handle?.controller
@@ -1070,7 +1105,33 @@ internal class RemoteOrchestrationCoordinator(
             }
             return
         }
-        ctrl.resolvePermission(requestId, decision)
+        val pendingPerm = ctrl.peekPendingPermission(requestId)
+        val effectiveChoice = leaseChoice ?: when (decision) {
+            PermissionDecision.ALLOW_ALWAYS -> TrustLeaseChoice.LEASE_24H
+            PermissionDecision.ALLOW_ONCE -> TrustLeaseChoice.ONCE
+            PermissionDecision.DENY -> TrustLeaseChoice.DENY
+        }
+        val wireDecision = if (effectiveChoice == TrustLeaseChoice.NEVER_ALLOW) {
+            PermissionDecision.DENY
+        } else {
+            decision
+        }
+        val engine = trustLeaseEngine
+        if (pendingPerm != null && engine != null) {
+            runCatching {
+                engine.recordAcpDecision(
+                    sessionKey = targetConversationId,
+                    canonicalToolName = pendingPerm.canonicalToolName,
+                    canonicalMatcherJson = pendingPerm.canonicalMatcherJson,
+                    trustScope = pendingPerm.trustScope,
+                    scopeKind = pendingPerm.scopeKind,
+                    scopeRef = pendingPerm.scopeRef,
+                    canGrantLease = pendingPerm.canGrantLease && !pendingPerm.isDestructive,
+                    choice = effectiveChoice,
+                )
+            }
+        }
+        ctrl.resolvePermission(requestId, wireDecision)
         AgyntNotifications.cancel(
             context,
             AgyntNotifications.acpApprovalNotificationId(targetConversationId, requestId),
@@ -1412,6 +1473,7 @@ internal class RemoteOrchestrationCoordinator(
                     commandPreview = SecretRedactor.redact(pendingPerm.summary),
                     isRemoteHandoff = true,
                     isRedacted = true,
+                    allowLease = pendingPerm.canGrantLease && !pendingPerm.isDestructive,
                 )
                 AgyntNotifications.safeNotify(
                     context = context,

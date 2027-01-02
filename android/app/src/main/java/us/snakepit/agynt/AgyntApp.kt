@@ -35,6 +35,7 @@ import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpServerStore
 import us.snakepit.agynt.data.OrchestrationBatchStore
 import us.snakepit.agynt.data.PermissionRuleStore
+import us.snakepit.agynt.data.TrustLeaseEngine
 import us.snakepit.agynt.data.PersonaRecord
 import us.snakepit.agynt.data.PersonaStore
 import us.snakepit.agynt.data.PersonaToolScope
@@ -90,6 +91,8 @@ class AgyntApp : Application() {
     lateinit var conversationStore: ConversationStore
         private set
     lateinit var permissionRuleStore: PermissionRuleStore
+        private set
+    lateinit var trustLeaseEngine: TrustLeaseEngine
         private set
     lateinit var personaStore: PersonaStore
         private set
@@ -188,12 +191,30 @@ class AgyntApp : Application() {
     private val actionGuardBrokerDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         ActionGuardBroker(
             hasAllowRuleForCall = { toolName, rawArgsJson ->
-                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
+                trustLeaseEngine.hasMcpAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
-            saveAllowRuleForCall = { toolName, _ ->
-                permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
+            saveAllowRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpScopedLease24h(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
             isInteractiveUiAvailable = { isInteractiveChatActive },
+            hasDenyRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.hasMcpDenyRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            saveDenyRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpDenyGuardrail(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            hasSessionAllowForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.hasMcpSessionAllow(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            saveSessionAllowForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpSessionAllow(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            getApprovalStreakForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.getMcpApprovalStreak(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            recordAllowOnceForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.recordMcpAllowOnce(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
         )
     }
     val actionGuardBroker: ActionGuardBroker by actionGuardBrokerDelegate
@@ -315,13 +336,31 @@ class AgyntApp : Application() {
     ): AgyntAndroidMcpServer {
         val scopedBroker = ActionGuardBroker(
             hasAllowRuleForCall = { toolName, rawArgsJson ->
-                permissionRuleStore.hasAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
+                trustLeaseEngine.hasMcpAllowRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
-            saveAllowRuleForCall = { toolName, _ ->
-                permissionRuleStore.upsertAllowRule(MCP_RULE_SCOPE, toolName)
+            saveAllowRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpScopedLease24h(MCP_RULE_SCOPE, toolName, rawArgsJson)
             },
             isInteractiveUiAvailable = { allowInteractiveUi && isInteractiveChatActive },
             onStageAction = onStageAction,
+            hasDenyRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.hasMcpDenyRule(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            saveDenyRuleForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpDenyGuardrail(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            hasSessionAllowForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.hasMcpSessionAllow(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            saveSessionAllowForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.saveMcpSessionAllow(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            getApprovalStreakForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.getMcpApprovalStreak(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
+            recordAllowOnceForCall = { toolName, rawArgsJson ->
+                trustLeaseEngine.recordMcpAllowOnce(MCP_RULE_SCOPE, toolName, rawArgsJson)
+            },
         )
         val scopedRegistry = PhoneToolRegistry(
             backend = createPhoneToolBackend(),
@@ -495,6 +534,7 @@ class AgyntApp : Application() {
         testOnDbAccessHook?.let { hook -> dbHelper.onDbAccess = hook }
         conversationStore = ConversationStore(dbHelper)
         permissionRuleStore = PermissionRuleStore(dbHelper)
+        trustLeaseEngine = TrustLeaseEngine(permissionRuleStore)
         personaStore = PersonaStore(dbHelper)
         promptSnippetStore = PromptSnippetStore(dbHelper)
         reminderStore = ReminderStore(dbHelper)
@@ -527,6 +567,7 @@ class AgyntApp : Application() {
             onSyncMcpConfig = { syncMcpConfig() },
             onInboxChanged = { onInboxChanged?.invoke() },
             onSessionActiveChanged = { active -> isSessionActive = active },
+            trustLeaseEngine = trustLeaseEngine,
         )
         remoteTaskDispatcher = { hostId, workspacePath, projectId, prompt, background ->
             remoteOrchestrationCoordinator.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background)

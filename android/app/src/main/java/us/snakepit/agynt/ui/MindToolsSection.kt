@@ -413,21 +413,42 @@ internal fun MindToolsSection(
                 if (state.permissionRules.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "Saved Allow Rules",
+                            text = "Trust Leases & Guardrails",
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.inkSecondary,
+                            modifier = Modifier.semantics { heading() },
                         )
                         state.permissionRules.forEach { rule ->
                             val matcherSummary = remember(rule.matcherJson) {
                                 PermissionRuleMatcher.formatMatcherSummary(rule.matcherJson)
                             }
-                            val scopeDetail = remember(rule.scope, matcherSummary) {
-                                if (rule.scope.isBlank() || rule.scope == "*") {
-                                    matcherSummary
-                                } else {
-                                    "$matcherSummary · ${rule.scope}"
+                            val ruleTypeLabel = when (rule.decision) {
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_DENY -> "DENY"
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_ALWAYS_ASK -> "ASK"
+                                else -> "ALLOW"
+                            }
+                            val badgeColor = when (rule.decision) {
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_DENY -> colors.signalCrimson
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_ALWAYS_ASK -> colors.signalSky
+                                else -> colors.signalEmerald
+                            }
+                            val badgeBg = when (rule.decision) {
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_DENY -> colors.signalCrimsonDim
+                                us.snakepit.agynt.data.PermissionRuleRecord.DECISION_ALWAYS_ASK -> colors.stratumWell
+                                else -> colors.signalEmeraldDim
+                            }
+                            val ttlLabel = remember(rule.expiresAt) {
+                                us.snakepit.agynt.data.TrustLeaseEngine.formatRemainingTtl(rule.expiresAt)
+                            }
+                            val hitsLabel = if (rule.hitCount == 1) "1 hit" else "${rule.hitCount} hits"
+                            val scopeLabel = remember(rule.scopeKind, rule.scopeRef, rule.scope) {
+                                when {
+                                    rule.scopeRef.isNotBlank() -> "${rule.scopeKind} · ${rule.scopeRef}"
+                                    rule.scope.isNotBlank() && rule.scope != "*" -> rule.scope
+                                    else -> rule.scopeKind
                                 }
                             }
+                            val auditMeta = "$scopeLabel · $ttlLabel · $hitsLabel"
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -439,19 +460,40 @@ internal fun MindToolsSection(
                             ) {
                                 Column(
                                     modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = ruleTypeLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = badgeColor,
+                                            modifier = Modifier
+                                                .clip(AgyntShapes.pill)
+                                                .background(badgeBg)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                        Text(
+                                            text = rule.toolName,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                     Text(
-                                        text = rule.toolName,
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.inkPrimary,
-                                        maxLines = 1,
+                                        text = matcherSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkSecondary,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = scopeDetail,
+                                        text = auditMeta,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = colors.inkSecondary,
+                                        color = colors.inkMuted,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )

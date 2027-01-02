@@ -627,7 +627,7 @@ class RemoteOrchestrationCoordinatorTest {
 
     @Test
     fun sqliteSchemaVersion9CreatesOrchestrationBatchTables() {
-        assertEquals(9, AgyntDbHelper.SCHEMA_VERSION)
+        assertTrue(AgyntDbHelper.SCHEMA_VERSION >= 9)
         val db: SQLiteDatabase = app.dbHelper.readableDatabase
         val tables = mutableSetOf<String>()
         db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { cursor ->

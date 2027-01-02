@@ -907,7 +907,12 @@ private fun ChatConsoleRoute(
         onFetchRemoteFiles = vm::fetchRemoteFiles,
         onRefreshRemoteFiles = { query -> vm.fetchRemoteFiles(query = query, forceRefresh = true) },
         onSelectConfigOption = vm::selectConfigOption,
-        onResolvePermission = vm::resolvePermission,
+        onResolvePermission = { reqId, decision, optionId ->
+            vm.resolvePermission(reqId, decision, optionId)
+        },
+        onResolvePermissionWithLease = { reqId, decision, optionId, leaseChoice ->
+            vm.resolvePermission(reqId, decision, optionId, leaseChoice)
+        },
         onResolveHandoffPermission = vm::resolveHandoffPermission,
         onReconnectHandoff = vm::reconnectHandoffConversation,
         onFollowUpHandoff = onFollowUpHandoff,

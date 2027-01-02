@@ -35,6 +35,7 @@ data class InlineAcpPermissionPrompt(
     val commandPreview: String,
     val isRemoteHandoff: Boolean = false,
     val isRedacted: Boolean = false,
+    val allowLease: Boolean = true,
 )
 
 object AgyntNotifications {
@@ -406,7 +407,7 @@ object AgyntNotifications {
             commandPreview = prompt.commandPreview,
             isRedacted = prompt.isRedacted,
         )
-        return NotificationCompat.Builder(context, CHANNEL_ATTENTION)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ATTENTION)
             .setSmallIcon(R.drawable.ic_splash)
             .setContentTitle(notifTitle)
             .setContentText(safeToolTitle)
@@ -436,9 +437,10 @@ object AgyntNotifications {
                     requestCodeOffset = 1,
                 ),
             )
-            .addAction(
+        if (prompt.allowLease) {
+            builder.addAction(
                 0,
-                "Always",
+                "Trust 24h",
                 NotificationActionReceiver.createAcpApprovalPendingIntent(
                     context = context,
                     conversationId = prompt.conversationId,
@@ -449,20 +451,21 @@ object AgyntNotifications {
                     requestCodeOffset = 2,
                 ),
             )
-            .addAction(
-                0,
-                "Allow once",
-                NotificationActionReceiver.createAcpApprovalPendingIntent(
-                    context = context,
-                    conversationId = prompt.conversationId,
-                    requestId = prompt.requestId,
-                    decision = PermissionDecision.ALLOW_ONCE,
-                    isRemoteHandoff = prompt.isRemoteHandoff,
-                    notificationId = notificationId,
-                    requestCodeOffset = 3,
-                ),
-            )
-            .build()
+        }
+        builder.addAction(
+            0,
+            "Allow once",
+            NotificationActionReceiver.createAcpApprovalPendingIntent(
+                context = context,
+                conversationId = prompt.conversationId,
+                requestId = prompt.requestId,
+                decision = PermissionDecision.ALLOW_ONCE,
+                isRemoteHandoff = prompt.isRemoteHandoff,
+                notificationId = notificationId,
+                requestCodeOffset = 3,
+            ),
+        )
+        return builder.build()
     }
 
     fun buildOngoingNotification(
@@ -547,7 +550,7 @@ object AgyntNotifications {
             if (!inlineGuard.isSensitive) {
                 builder.addAction(
                     0,
-                    "Always",
+                    "Trust 24h",
                     ActionGuardNotificationReceiver.createPendingIntent(
                         context = context,
                         requestId = inlineGuard.requestId,
@@ -589,19 +592,21 @@ object AgyntNotifications {
                     requestCodeOffset = 1,
                 ),
             )
-            builder.addAction(
-                0,
-                "Always",
-                NotificationActionReceiver.createAcpApprovalPendingIntent(
-                    context = context,
-                    conversationId = inlineAcpPermission.conversationId,
-                    requestId = inlineAcpPermission.requestId,
-                    decision = PermissionDecision.ALLOW_ALWAYS,
-                    isRemoteHandoff = inlineAcpPermission.isRemoteHandoff,
-                    notificationId = NOTIF_ID_ONGOING,
-                    requestCodeOffset = 2,
-                ),
-            )
+            if (inlineAcpPermission.allowLease) {
+                builder.addAction(
+                    0,
+                    "Trust 24h",
+                    NotificationActionReceiver.createAcpApprovalPendingIntent(
+                        context = context,
+                        conversationId = inlineAcpPermission.conversationId,
+                        requestId = inlineAcpPermission.requestId,
+                        decision = PermissionDecision.ALLOW_ALWAYS,
+                        isRemoteHandoff = inlineAcpPermission.isRemoteHandoff,
+                        notificationId = NOTIF_ID_ONGOING,
+                        requestCodeOffset = 2,
+                    ),
+                )
+            }
             builder.addAction(
                 0,
                 "Allow once",

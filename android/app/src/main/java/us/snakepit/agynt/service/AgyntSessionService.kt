@@ -84,6 +84,7 @@ class AgyntSessionService : Service() {
                     commandPreview = if (alreadyRedacted) rawCommandPreview else SecretRedactor.redact(rawCommandPreview),
                     isRemoteHandoff = intent.getBooleanExtra(EXTRA_ACP_IS_REMOTE, false),
                     isRedacted = true,
+                    allowLease = intent.getBooleanExtra(EXTRA_ACP_ALLOW_LEASE, true),
                 )
             }
         val conversationId = intent?.getStringExtra(EXTRA_CONVERSATION_ID)
@@ -306,6 +307,7 @@ class AgyntSessionService : Service() {
         private const val EXTRA_ACP_TOOL_TITLE = "acp_tool_title"
         private const val EXTRA_ACP_COMMAND_PREVIEW = "acp_command_preview"
         private const val EXTRA_ACP_IS_REMOTE = "acp_is_remote"
+        private const val EXTRA_ACP_ALLOW_LEASE = "acp_allow_lease"
         internal const val EXTRA_ACP_ALREADY_REDACTED = "acp_already_redacted"
         private const val EXTRA_CONVERSATION_ID = "conversation_id"
 
@@ -423,6 +425,7 @@ class AgyntSessionService : Service() {
                     putExtra(EXTRA_ACP_TOOL_TITLE, safeToolTitle)
                     putExtra(EXTRA_ACP_COMMAND_PREVIEW, safeCommandPreview)
                     putExtra(EXTRA_ACP_IS_REMOTE, inlineAcpPermission.isRemoteHandoff)
+                    putExtra(EXTRA_ACP_ALLOW_LEASE, inlineAcpPermission.allowLease)
                     putExtra(EXTRA_ACP_ALREADY_REDACTED, true)
                 }
                 if (!conversationId.isNullOrBlank()) {

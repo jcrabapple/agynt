@@ -29,6 +29,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
@@ -797,6 +798,7 @@ internal fun ChatConsoleScreenContent(
     onRefreshRemoteFiles: (String) -> Unit = { onFetchRemoteFiles(it) },
     onSelectConfigOption: (String, String) -> Unit,
     onResolvePermission: (String, PermissionDecision, String?) -> Unit,
+    onResolvePermissionWithLease: ((String, PermissionDecision, String?, us.snakepit.agynt.data.TrustLeaseChoice?) -> Unit)? = null,
     onResolveHandoffPermission: (String, String, PermissionDecision) -> Unit = { _, _, _ -> },
     onReconnectHandoff: (String) -> Unit = onOpenConversation,
     onFollowUpHandoff: (TimelineItem.HandoffCard) -> Unit = {},
@@ -2052,8 +2054,13 @@ internal fun ChatConsoleScreenContent(
                             ChatDockPanel.PERMISSION_GATE -> sessionState.pendingPermission?.let { perm ->
                                 ChatPermissionGateCard(
                                     permission = perm,
-                                    onResolve = { decision, optionId ->
-                                        onResolvePermission(perm.requestId, decision, optionId)
+                                    onCopyCommand = copyToClipboard,
+                                    onResolve = { decision, optionId, leaseChoice ->
+                                        if (onResolvePermissionWithLease != null) {
+                                            onResolvePermissionWithLease(perm.requestId, decision, optionId, leaseChoice)
+                                        } else {
+                                            onResolvePermission(perm.requestId, decision, optionId)
+                                        }
                                     },
                                 )
                             }
@@ -6036,13 +6043,87 @@ internal fun ChatStatusBanner(
 }
 
 @Composable
+private fun TrustLeaseScopeChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    accentDim: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val borderColor = if (selected) accent else colors.hairline
+    val bgColor = if (selected) accentDim else colors.stratumRaised
+    val textColor = if (selected) colors.inkPrimary else colors.inkSecondary
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.pill)
+            .background(bgColor)
+            .border(1.dp, borderColor, AgyntShapes.pill)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = textColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun AdaptiveGraduationBanner(
+    text: String,
+    selected: Boolean,
+    onSelectLease: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(AgyntShapes.compactRow)
+            .background(colors.signalAmberDim)
+            .border(
+                1.dp,
+                if (selected) colors.signalAmber else colors.signalAmber.copy(alpha = 0.45f),
+                AgyntShapes.compactRow,
+            )
+            .clickable(role = Role.Button, onClick = onSelectLease)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.CheckCircle,
+            contentDescription = null,
+            tint = colors.signalAmber,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.inkPrimary,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun ActionGuardGateCard(
     guard: PendingActionGuard,
     onResolve: (ActionGuardDecision) -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var showRaw by remember(guard.requestId) { mutableStateOf(false) }
-    val accent = if (guard.isSensitive) colors.signalCrimson else colors.signalAmber
+    var showDetails by remember(guard.requestId) { mutableStateOf(false) }
+    var neverAllowChecked by remember(guard.requestId) { mutableStateOf(false) }
+    var selectedScope by remember(guard.requestId) { mutableStateOf("once") }
+    val canLease = guard.canGrantLease && guard.allowAlways && !guard.isSensitive && !guard.isBatchApproval
+    val accent = if (guard.isSensitive || neverAllowChecked) colors.signalCrimson else colors.signalAmber
 
     Column(
         modifier = Modifier
@@ -6060,13 +6141,24 @@ private fun ActionGuardGateCard(
         }
         AccessibleGateAnnouncement(
             announcement = "$guardHeader. ${guard.headline}",
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = guardHeader,
-                style = MaterialTheme.typography.labelLarge,
-                color = accent,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accent),
+                )
+                Text(
+                    text = guardHeader,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                )
+            }
             Text(
                 text = guard.headline,
                 style = MaterialTheme.typography.titleMedium,
@@ -6083,7 +6175,7 @@ private fun ActionGuardGateCard(
                 .background(colors.stratumWell)
                 .padding(10.dp),
         ) {
-            if (showRaw) {
+            if (showDetails) {
                 Text(
                     text = guard.rawArgsJson,
                     style = AgyntTextStyles.monoCode,
@@ -6137,49 +6229,136 @@ private fun ActionGuardGateCard(
                 }
             }
         }
-        TextButton(
-            onClick = { showRaw = !showRaw },
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) {
-            Text(
-                stringResource(if (showRaw) R.string.action_hide_details else R.string.action_details),
+        if (canLease && !guard.suggestedLeaseLabel.isNullOrBlank()) {
+            AdaptiveGraduationBanner(
+                text = guard.suggestedLeaseLabel,
+                selected = selectedScope == "24h" && !neverAllowChecked,
+                onSelectLease = {
+                    neverAllowChecked = false
+                    selectedScope = "24h"
+                },
             )
+        }
+        if (canLease) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TrustLeaseScopeChip(
+                    label = "Once",
+                    selected = !neverAllowChecked && selectedScope == "once",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "once"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TrustLeaseScopeChip(
+                    label = "Session",
+                    selected = !neverAllowChecked && selectedScope == "session",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "session"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TrustLeaseScopeChip(
+                    label = "Target · 24h",
+                    selected = !neverAllowChecked && selectedScope == "24h",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "24h"
+                    },
+                    modifier = Modifier.weight(1.25f),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            TextButton(
+                onClick = { showDetails = !showDetails },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    stringResource(if (showDetails) R.string.action_hide_details else R.string.action_details),
+                )
+            }
+            if (showDetails && !guard.isBatchApproval) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(AgyntShapes.pill)
+                        .clickable(role = Role.Checkbox) { neverAllowChecked = !neverAllowChecked }
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Checkbox(
+                        checked = neverAllowChecked,
+                        onCheckedChange = null,
+                    )
+                    Text(
+                        text = "Never allow",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalCrimson,
+                    )
+                }
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(
-                onClick = { onResolve(ActionGuardDecision.DENY) },
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.permission_deny), color = colors.signalCrimson)
-            }
-            if (guard.allowAlways && !guard.isSensitive) {
-                OutlinedButton(
-                    onClick = { onResolve(ActionGuardDecision.ALLOW_ALWAYS) },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(stringResource(R.string.permission_always))
-                }
-            }
-            Button(
-                onClick = { onResolve(ActionGuardDecision.ALLOW_ONCE) },
+                onClick = {
+                    onResolve(
+                        if (neverAllowChecked) ActionGuardDecision.DENY_NEVER else ActionGuardDecision.DENY,
+                    )
+                },
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accent,
-                    contentColor = colors.inkInverse,
-                ),
             ) {
                 Text(
-                    if (guard.isBatchApproval) {
-                        "Approve batch"
-                    } else {
-                        stringResource(R.string.permission_allow_once)
-                    },
+                    text = if (neverAllowChecked) "Never allow" else stringResource(R.string.permission_deny),
+                    color = colors.signalCrimson,
                 )
+            }
+            if (!neverAllowChecked) {
+                val primaryLabel = when {
+                    guard.isBatchApproval -> "Approve batch"
+                    canLease && selectedScope == "24h" -> "Allow for 24h"
+                    canLease && selectedScope == "session" -> "Allow for session"
+                    else -> stringResource(R.string.permission_allow_once)
+                }
+                val primaryDecision = when {
+                    canLease && selectedScope == "24h" -> ActionGuardDecision.ALLOW_ALWAYS
+                    canLease && selectedScope == "session" -> ActionGuardDecision.ALLOW_SESSION
+                    else -> ActionGuardDecision.ALLOW_ONCE
+                }
+                Button(
+                    onClick = { onResolve(primaryDecision) },
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text(primaryLabel)
+                }
             }
         }
     }
@@ -6188,30 +6367,50 @@ private fun ActionGuardGateCard(
 @Composable
 private fun ChatPermissionGateCard(
     permission: PendingPermission,
-    onResolve: (PermissionDecision, String?) -> Unit,
+    onCopyCommand: (String) -> Unit = {},
+    onResolve: (PermissionDecision, String?, us.snakepit.agynt.data.TrustLeaseChoice?) -> Unit,
 ) {
     val colors = AgyntTheme.colors
-    var showRaw by remember { mutableStateOf(false) }
+    var showDetails by remember(permission.requestId) { mutableStateOf(false) }
+    var neverAllowChecked by remember(permission.requestId) { mutableStateOf(false) }
+    var selectedScope by remember(permission.requestId) { mutableStateOf("once") }
+    val canLease = permission.canGrantLease && !permission.isDestructive
+    val accent = if (permission.isDestructive || neverAllowChecked) colors.signalCrimson else colors.signalAmber
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.cardExpressive)
             .background(colors.stratumBase)
-            .border(1.dp, colors.signalAmber, AgyntShapes.cardExpressive)
+            .border(1.dp, accent, AgyntShapes.cardExpressive)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        val permissionHeader = stringResource(R.string.permission_acp_header)
+        val permissionHeader = if (permission.isDestructive) {
+            "Destructive command · one-time confirmation"
+        } else {
+            stringResource(R.string.permission_acp_header)
+        }
         AccessibleGateAnnouncement(
             announcement = "$permissionHeader. ${permission.title}",
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = permissionHeader,
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.signalAmber,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accent),
+                )
+                Text(
+                    text = permissionHeader,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                )
+            }
             Text(
                 text = permission.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -6219,33 +6418,128 @@ private fun ChatPermissionGateCard(
                 modifier = Modifier.semantics { heading() },
             )
         }
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 120.dp)
-                .verticalScroll(rememberScrollState())
                 .clip(AgyntShapes.compactRow)
                 .background(colors.stratumWell)
-                .padding(10.dp),
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = if (showRaw && !permission.rawInputJson.isNullOrBlank()) {
-                    permission.rawInputJson
-                } else {
-                    permission.summary
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = if (showDetails && !permission.rawInputJson.isNullOrBlank()) {
+                        permission.rawInputJson
+                    } else {
+                        permission.summary
+                    },
+                    style = AgyntTextStyles.monoCode,
+                    color = colors.inkPrimary,
+                )
+            }
+            IconButton(
+                onClick = { onCopyCommand(permission.summary) },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = "Copy command",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        if (canLease && !permission.suggestedLeaseLabel.isNullOrBlank()) {
+            AdaptiveGraduationBanner(
+                text = permission.suggestedLeaseLabel,
+                selected = selectedScope == "24h" && !neverAllowChecked,
+                onSelectLease = {
+                    neverAllowChecked = false
+                    selectedScope = "24h"
                 },
-                style = AgyntTextStyles.monoCode,
-                color = colors.inkSecondary,
             )
         }
-        if (!permission.rawInputJson.isNullOrBlank()) {
+        if (canLease) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TrustLeaseScopeChip(
+                    label = "Once",
+                    selected = !neverAllowChecked && selectedScope == "once",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "once"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TrustLeaseScopeChip(
+                    label = "Session",
+                    selected = !neverAllowChecked && selectedScope == "session",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "session"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TrustLeaseScopeChip(
+                    label = "Project · 24h",
+                    selected = !neverAllowChecked && selectedScope == "24h",
+                    accent = colors.signalAmber,
+                    accentDim = colors.signalAmberDim,
+                    onClick = {
+                        neverAllowChecked = false
+                        selectedScope = "24h"
+                    },
+                    modifier = Modifier.weight(1.25f),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             TextButton(
-                onClick = { showRaw = !showRaw },
+                onClick = { showDetails = !showDetails },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(
-                    stringResource(if (showRaw) R.string.action_hide_details else R.string.action_details),
+                    stringResource(if (showDetails) R.string.action_hide_details else R.string.action_details),
                 )
+            }
+            if (showDetails) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(AgyntShapes.pill)
+                        .clickable(role = Role.Checkbox) { neverAllowChecked = !neverAllowChecked }
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Checkbox(
+                        checked = neverAllowChecked,
+                        onCheckedChange = null,
+                    )
+                    Text(
+                        text = "Never allow",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalCrimson,
+                    )
+                }
             }
         }
         Row(
@@ -6253,21 +6547,51 @@ private fun ChatPermissionGateCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(
-                onClick = { onResolve(PermissionDecision.DENY, null) },
-                modifier = Modifier.heightIn(min = 48.dp),
+                onClick = {
+                    val choice = if (neverAllowChecked) {
+                        us.snakepit.agynt.data.TrustLeaseChoice.NEVER_ALLOW
+                    } else {
+                        us.snakepit.agynt.data.TrustLeaseChoice.DENY
+                    }
+                    onResolve(PermissionDecision.DENY, null, choice)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
             ) {
-                Text(stringResource(R.string.permission_deny), color = colors.signalCrimson)
+                Text(
+                    text = if (neverAllowChecked) "Never allow" else stringResource(R.string.permission_deny),
+                    color = colors.signalCrimson,
+                )
             }
-            Spacer(Modifier.weight(1f))
-            Button(
-                onClick = { onResolve(PermissionDecision.ALLOW_ONCE, null) },
-                modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.signalAmber,
-                    contentColor = colors.inkInverse,
-                ),
-            ) {
-                Text(stringResource(R.string.permission_allow_once))
+            if (!neverAllowChecked) {
+                val primaryLabel = when {
+                    canLease && selectedScope == "24h" -> "Allow for 24h"
+                    canLease && selectedScope == "session" -> "Allow for session"
+                    else -> stringResource(R.string.permission_allow_once)
+                }
+                val primaryChoice = when {
+                    canLease && selectedScope == "24h" -> us.snakepit.agynt.data.TrustLeaseChoice.LEASE_24H
+                    canLease && selectedScope == "session" -> us.snakepit.agynt.data.TrustLeaseChoice.SESSION
+                    else -> us.snakepit.agynt.data.TrustLeaseChoice.ONCE
+                }
+                val wireDecision = if (canLease && selectedScope == "24h") {
+                    PermissionDecision.ALLOW_ALWAYS
+                } else {
+                    PermissionDecision.ALLOW_ONCE
+                }
+                Button(
+                    onClick = { onResolve(wireDecision, null, primaryChoice) },
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text(primaryLabel)
+                }
             }
         }
     }

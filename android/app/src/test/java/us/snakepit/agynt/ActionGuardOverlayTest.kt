@@ -328,7 +328,7 @@ class ActionGuardOverlayTest {
         val sensitiveTitles = sensitiveNotif.actions.map { it.title.toString() }
         assertEquals(listOf("Deny", "Allow once"), sensitiveTitles)
 
-        // Non-sensitive notification includes Always action
+        // Non-sensitive notification includes Trust 24h action
         val normalNotif = AgyntNotifications.buildOngoingNotification(
             context = app,
             title = "Agynt",
@@ -342,7 +342,7 @@ class ActionGuardOverlayTest {
             ),
         )
         val normalTitles = normalNotif.actions.map { it.title.toString() }
-        assertEquals(listOf("Deny", "Always", "Allow once"), normalTitles)
+        assertEquals(listOf("Deny", "Trust 24h", "Allow once"), normalTitles)
 
         // BroadcastReceiver resolves broker directly without starting MainActivity
         val deferred = async(Dispatchers.Default) {

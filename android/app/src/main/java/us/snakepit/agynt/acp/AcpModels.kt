@@ -66,6 +66,16 @@ data class PendingPermission(
     val summary: String,
     val rawInputJson: String?,
     val options: List<PermissionOption>,
+    val isDestructive: Boolean = false,
+    val canGrantLease: Boolean = false,
+    val approvalStreakCount: Int = 0,
+    val suggestedLeaseLabel: String? = null,
+    val projectScopeLabel: String? = null,
+    val canonicalToolName: String = "acp_tool",
+    val canonicalMatcherJson: String? = null,
+    val trustScope: String? = null,
+    val scopeKind: String = "project",
+    val scopeRef: String = "",
 )
 
 data class QuestionField(
