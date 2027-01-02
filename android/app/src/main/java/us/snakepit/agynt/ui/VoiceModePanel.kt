@@ -1,5 +1,6 @@
 package us.snakepit.agynt.ui
 
+import android.graphics.BitmapFactory
 import android.provider.Settings
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,12 +44,14 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -72,7 +76,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -218,6 +224,8 @@ fun VoiceModeCallPanel(
     onMarkBriefingRead: () -> Unit = {},
     onSkipBriefing: () -> Unit = {},
     onFollowUpBriefing: () -> Unit = {},
+    attachedPriorScreenIncludeImage: Boolean = true,
+    onTogglePriorScreenIncludeImage: (Boolean) -> Unit = {},
     onDismissPriorScreenContext: () -> Unit = {},
     onToggleScreenOffCockpit: (Boolean) -> Unit = {},
     onResolveQueuedApproval: (VoiceApprovalQueueItem, Boolean) -> Unit = { _, _ -> },
@@ -594,6 +602,7 @@ fun VoiceModeCallPanel(
                             PriorScreenContextChip(
                                 snapshot = attachedPriorScreen,
                                 ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
+                                includeImage = attachedPriorScreenIncludeImage,
                                 onInspect = { showPriorScreenInspectSheet = true },
                                 onDismiss = onDismissPriorScreenContext,
                             )
@@ -808,6 +817,8 @@ fun VoiceModeCallPanel(
         PriorScreenContextInspectSheet(
             snapshot = attachedPriorScreen,
             ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
+            includeImage = attachedPriorScreenIncludeImage,
+            onToggleIncludeImage = onTogglePriorScreenIncludeImage,
             onRemove = {
                 showPriorScreenInspectSheet = false
                 onDismissPriorScreenContext()
@@ -821,28 +832,73 @@ fun VoiceModeCallPanel(
 fun PriorScreenContextChip(
     snapshot: PriorScreenSnapshot,
     ageSeconds: Long,
+    includeImage: Boolean = true,
     onInspect: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
     val ageLabel = AmbientScreenContextFormatter.formatAgeLabel(ageSeconds)
+    val showVisualBadge = snapshot.hasScreenshot && includeImage
+    val thumbBitmap = remember(snapshot.screenshotJpeg, showVisualBadge) {
+        if (!showVisualBadge) {
+            null
+        } else {
+            snapshot.screenshotJpeg?.let { bytes ->
+                runCatching {
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }.getOrNull()
+            }
+        }
+    }
     Row(
         modifier = modifier
             .testTag("prior_screen_context_chip")
             .clip(AgyntShapes.pill)
             .background(colors.stratumRaised)
             .border(1.dp, colors.hairline, AgyntShapes.pill)
-            .padding(start = 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+            .padding(start = if (showVisualBadge) 5.dp else 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(
-            imageVector = Icons.Rounded.Smartphone,
-            contentDescription = null,
-            tint = colors.inkSecondary,
-            modifier = Modifier.size(14.dp),
-        )
+        if (showVisualBadge) {
+            if (thumbBitmap != null) {
+                Image(
+                    bitmap = thumbBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .testTag("prior_screen_context_thumb")
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .border(1.dp, colors.hairline, CircleShape),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .testTag("prior_screen_context_thumb")
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalSkyDim)
+                        .border(1.dp, colors.signalSky.copy(alpha = 0.4f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Smartphone,
+                contentDescription = null,
+                tint = colors.inkSecondary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
         Text(
             text = "${snapshot.appLabel} · $ageLabel",
             style = MaterialTheme.typography.labelSmall,
@@ -892,6 +948,8 @@ fun PriorScreenContextChip(
 fun PriorScreenContextInspectSheet(
     snapshot: PriorScreenSnapshot,
     ageSeconds: Long,
+    includeImage: Boolean = true,
+    onToggleIncludeImage: (Boolean) -> Unit = {},
     onRemove: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -901,6 +959,13 @@ fun PriorScreenContextInspectSheet(
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
     )
     val ageLabel = AmbientScreenContextFormatter.formatAgeLabel(ageSeconds)
+    val previewBitmap = remember(snapshot.screenshotJpeg) {
+        snapshot.screenshotJpeg?.let { bytes ->
+            runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -913,37 +978,184 @@ fun PriorScreenContextInspectSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = "${snapshot.appLabel} screen context",
                     style = MaterialTheme.typography.titleLarge,
                     color = colors.inkPrimary,
                     modifier = Modifier.semantics { heading() },
                 )
-                Text(
-                    text = "${snapshot.packageName} · Captured $ageLabel · Passwords & secrets redacted",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.inkSecondary,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Security,
+                        contentDescription = null,
+                        tint = colors.signalSky,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "Captured $ageLabel · Passwords & secrets redacted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
-            Box(
+            if (snapshot.hasScreenshot && includeImage) {
+                Box(
+                    modifier = Modifier
+                        .testTag("prior_screen_screenshot_preview")
+                        .fillMaxWidth()
+                        .height(176.dp)
+                        .clip(AgyntShapes.cardRow)
+                        .background(colors.stratumWell)
+                        .border(1.dp, colors.hairline, AgyntShapes.cardRow),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (previewBitmap != null) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "Screenshot preview from ${snapshot.appLabel}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().height(176.dp),
+                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = colors.signalSky,
+                                modifier = Modifier.size(28.dp),
+                            )
+                            Text(
+                                text = "Ephemeral screenshot attached (${snapshot.screenshotWidth}×${snapshot.screenshotHeight})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (snapshot.hasScreenshot) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.pill)
+                        .background(colors.stratumWell)
+                        .border(1.dp, colors.hairline, AgyntShapes.pill)
+                        .padding(4.dp)
+                        .selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val textImageSelected = includeImage
+                    Box(
+                        modifier = Modifier
+                            .testTag("prior_screen_mode_text_image")
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(if (textImageSelected) colors.signalSkyDim else Color.Transparent)
+                            .border(
+                                1.dp,
+                                if (textImageSelected) colors.signalSky.copy(alpha = 0.6f) else Color.Transparent,
+                                AgyntShapes.pill,
+                            )
+                            .semantics {
+                                role = Role.Tab
+                                selected = textImageSelected
+                            }
+                            .clickable(role = Role.Tab) { onToggleIncludeImage(true) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Text + image",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (textImageSelected) colors.signalSky else colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                    val textOnlySelected = !includeImage
+                    Box(
+                        modifier = Modifier
+                            .testTag("prior_screen_mode_text_only")
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(AgyntShapes.pill)
+                            .background(if (textOnlySelected) colors.signalSkyDim else Color.Transparent)
+                            .border(
+                                1.dp,
+                                if (textOnlySelected) colors.signalSky.copy(alpha = 0.6f) else Color.Transparent,
+                                AgyntShapes.pill,
+                            )
+                            .semantics {
+                                role = Role.Tab
+                                selected = textOnlySelected
+                            }
+                            .clickable(role = Role.Tab) { onToggleIncludeImage(false) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Text only",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (textOnlySelected) colors.signalSky else colors.inkSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 120.dp, max = 300.dp)
-                    .clip(AgyntShapes.compactRow)
-                    .background(colors.stratumRaised)
-                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp),
+                    .clip(AgyntShapes.cardRow)
+                    .background(colors.stratumWell)
+                    .border(1.dp, colors.hairline, AgyntShapes.cardRow)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = snapshot.formattedTree,
-                    style = AgyntTextStyles.monoMicro,
-                    color = colors.inkPrimary,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "ACCESSIBILITY TREE",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkMuted,
+                    )
+                    Text(
+                        text = "${snapshot.nodeCount} ${if (snapshot.nodeCount == 1) "node" else "nodes"}",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.signalSky,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 72.dp, max = 220.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = if (snapshot.visualOnly || snapshot.formattedTree.isBlank()) {
+                            "No accessibility text nodes detected on this screen."
+                        } else {
+                            snapshot.formattedTree
+                        },
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                    )
+                }
             }
 
             Row(
@@ -953,7 +1165,9 @@ fun PriorScreenContextInspectSheet(
             ) {
                 TextButton(
                     onClick = onRemove,
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier
+                        .testTag("prior_screen_remove_context")
+                        .heightIn(min = 48.dp),
                 ) {
                     Text("Remove context", color = colors.signalCrimson)
                 }

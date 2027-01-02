@@ -404,10 +404,16 @@ class AcpSessionController(
         return freshId
     }
 
+    data class EphemeralImageBlock(
+        val jpegBytes: ByteArray,
+        val mimeType: String = "image/jpeg",
+    )
+
     suspend fun sendPrompt(
         text: String,
         wirePromptText: String = text,
         attachments: List<ComposerAttachment> = emptyList(),
+        ephemeralImages: List<EphemeralImageBlock> = emptyList(),
         assistantVersionMeta: AssistantVersionMeta? = null,
         imageEncoder: (ComposerAttachment) -> Pair<String, String>? = { att ->
             AttachmentStagingManager.encodeImageToBase64(att.localPath)
@@ -418,7 +424,7 @@ class AcpSessionController(
     ) {
         val trimmed = text.trim()
         val wireTrimmed = wirePromptText.trim().ifEmpty { trimmed }
-        if (trimmed.isEmpty() && wireTrimmed.isEmpty() && attachments.isEmpty()) return
+        if (trimmed.isEmpty() && wireTrimmed.isEmpty() && attachments.isEmpty() && ephemeralImages.isEmpty()) return
 
         val expectedGen = promptGeneration.get()
         promptMutex.withLock {
@@ -440,11 +446,11 @@ class AcpSessionController(
             }
             _state.update { it.copy(status = "streaming", errorMessage = null) }
 
-            val structuredBlocks = if (attachments.isEmpty()) {
-                buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
+            val structuredBlocks = if (attachments.isEmpty() && ephemeralImages.isEmpty()) {
+                buildPromptBlocks(wireTrimmed, attachments, ephemeralImages, imageEncoder)
             } else {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    buildPromptBlocks(wireTrimmed, attachments, imageEncoder)
+                    buildPromptBlocks(wireTrimmed, attachments, ephemeralImages, imageEncoder)
                 }
             }
 
@@ -467,9 +473,9 @@ class AcpSessionController(
                         onSent = markDispatched,
                     ) as? JsonObject
                 } catch (rpc: AcpRpcException) {
-                    if (attachments.isEmpty() || !isMultimodalRejection(rpc)) throw rpc
+                    if ((attachments.isEmpty() && ephemeralImages.isEmpty()) || !isMultimodalRejection(rpc)) throw rpc
                     // Older agents that reject multimodal content blocks fall back to a
-                    // plain text prompt referencing the staged `/root/agynt/incoming/` files.
+                    // plain text prompt referencing any staged `/root/agynt/incoming/` files.
                     val fallbackPrompt = buildFallbackPromptBlocks(wireTrimmed, attachments)
                     sendRequest(
                         method = "session/prompt",
@@ -558,6 +564,7 @@ class AcpSessionController(
     private fun buildPromptBlocks(
         trimmedText: String,
         attachments: List<ComposerAttachment>,
+        ephemeralImages: List<EphemeralImageBlock>,
         imageEncoder: (ComposerAttachment) -> Pair<String, String>?,
     ): JsonArray = buildJsonArray {
         if (trimmedText.isNotEmpty()) {
@@ -587,6 +594,19 @@ class AcpSessionController(
                 add(buildResourceLinkBlock(att))
             }
         }
+        ephemeralImages.forEach { img ->
+            val encoded = AttachmentStagingManager.encodeJpegBytesToBase64(img.jpegBytes, img.mimeType)
+            if (encoded != null) {
+                val (b64, encodedMime) = encoded
+                add(
+                    buildJsonObject {
+                        put("type", "image")
+                        put("data", b64)
+                        put("mimeType", encodedMime)
+                    },
+                )
+            }
+        }
     }
 
     private fun buildResourceLinkBlock(att: ComposerAttachment): JsonObject = buildJsonObject {
@@ -603,11 +623,13 @@ class AcpSessionController(
         val combined = buildString {
             if (trimmedText.isNotEmpty()) {
                 appendLine(trimmedText)
-                appendLine()
             }
-            appendLine("Attached files staged in workspace:")
-            attachments.forEach { att ->
-                appendLine("- ${att.displayName} (${att.mimeType}): ${att.guestPath}")
+            if (attachments.isNotEmpty()) {
+                if (trimmedText.isNotEmpty()) appendLine()
+                appendLine("Attached files staged in workspace:")
+                attachments.forEach { att ->
+                    appendLine("- ${att.displayName} (${att.mimeType}): ${att.guestPath}")
+                }
             }
         }.trim()
         add(

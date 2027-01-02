@@ -109,6 +109,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -169,6 +170,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -817,6 +819,8 @@ internal fun ChatConsoleScreenContent(
     onMarkBriefingRead: () -> Unit = {},
     onSkipBriefing: () -> Unit = {},
     onFollowUpBriefing: () -> Unit = {},
+    attachedPriorScreenIncludeImage: Boolean = true,
+    onTogglePriorScreenIncludeImage: (Boolean) -> Unit = {},
     onDismissPriorScreenContext: () -> Unit = {},
     onToggleVoiceScreenOffCockpit: (Boolean) -> Unit = {},
     onResolveVoiceQueuedApproval: (us.snakepit.agynt.voice.VoiceApprovalQueueItem, Boolean) -> Unit = { _, _ -> },
@@ -2104,6 +2108,8 @@ internal fun ChatConsoleScreenContent(
                                 onMarkBriefingRead = onMarkBriefingRead,
                                 onSkipBriefing = onSkipBriefing,
                                 onFollowUpBriefing = onFollowUpBriefing,
+                                attachedPriorScreenIncludeImage = attachedPriorScreenIncludeImage,
+                                onTogglePriorScreenIncludeImage = onTogglePriorScreenIncludeImage,
                                 onDismissPriorScreenContext = onDismissPriorScreenContext,
                                 onToggleScreenOffCockpit = onToggleVoiceScreenOffCockpit,
                                 onResolveQueuedApproval = onResolveVoiceQueuedApproval,
@@ -3846,6 +3852,9 @@ private fun InlineEditBanner(
 internal fun ChatComposerBar(
     draftText: String,
     stagedAttachments: List<ComposerAttachment> = emptyList(),
+    attachedPriorScreen: us.snakepit.agynt.accessibility.PriorScreenSnapshot? = null,
+    attachedPriorScreenAgeSeconds: Long = 0L,
+    attachedPriorScreenIncludeImage: Boolean = true,
     composerNotice: String? = null,
     skills: List<SkillEntry> = emptyList(),
     stackedSkills: List<SkillEntry> = emptyList(),
@@ -3875,11 +3884,15 @@ internal fun ChatComposerBar(
     onAddStackedSkill: (SkillEntry) -> Unit = {},
     onRemoveStackedSkill: (String) -> Unit = {},
     onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onTogglePriorScreenIncludeImage: (Boolean) -> Unit = {},
+    onDismissPriorScreenContext: () -> Unit = {},
+    onAttachLastScreen: () -> Unit = {},
     onOpenMind: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
     var showComposerSheet by rememberSaveable { mutableStateOf(false) }
+    var showPriorScreenInspectSheet by remember { mutableStateOf(false) }
     var showQuickNoteDialog by rememberSaveable { mutableStateOf(false) }
     var manualSlashPickerOpen by rememberSaveable { mutableStateOf(false) }
     var quickNoteTitle by rememberSaveable { mutableStateOf("") }
@@ -3984,6 +3997,12 @@ internal fun ChatComposerBar(
     }
     val activeStackedSkills = if (!isEditing) stackedSkills else emptyList()
     val visibleAttachments = if (isEditing) emptyList() else stagedAttachments
+    val visiblePriorScreen = if (isEditing) null else attachedPriorScreen
+    LaunchedEffect(visiblePriorScreen) {
+        if (visiblePriorScreen == null) {
+            showPriorScreenInspectSheet = false
+        }
+    }
     val canSend = if (isEditing) {
         draftText.isNotBlank()
     } else {
@@ -4103,12 +4122,24 @@ internal fun ChatComposerBar(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (visibleAttachments.isNotEmpty()) {
+            if (visiblePriorScreen != null || visibleAttachments.isNotEmpty()) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (visiblePriorScreen != null) {
+                        item(key = "prior_screen_context") {
+                            PriorScreenContextChip(
+                                snapshot = visiblePriorScreen,
+                                ageSeconds = attachedPriorScreenAgeSeconds,
+                                includeImage = attachedPriorScreenIncludeImage,
+                                onInspect = { showPriorScreenInspectSheet = true },
+                                onDismiss = onDismissPriorScreenContext,
+                            )
+                        }
+                    }
                     items(visibleAttachments, key = { it.id }) { attachment ->
                         StagedAttachmentChip(
                             attachment = attachment,
@@ -4320,8 +4351,26 @@ internal fun ChatComposerBar(
                     showComposerSheet = false
                     onOpenRemoteFilePicker()
                 },
+                onAttachLastScreen = {
+                    showComposerSheet = false
+                    onAttachLastScreen()
+                },
             )
         }
+    }
+
+    if (showPriorScreenInspectSheet && visiblePriorScreen != null) {
+        PriorScreenContextInspectSheet(
+            snapshot = visiblePriorScreen,
+            ageSeconds = attachedPriorScreenAgeSeconds,
+            includeImage = attachedPriorScreenIncludeImage,
+            onToggleIncludeImage = onTogglePriorScreenIncludeImage,
+            onRemove = {
+                showPriorScreenInspectSheet = false
+                onDismissPriorScreenContext()
+            },
+            onDismiss = { showPriorScreenInspectSheet = false },
+        )
     }
 
     if (showQuickNoteDialog) {
@@ -5491,6 +5540,7 @@ private fun ComposerActionsSheet(
     onQuickNote: () -> Unit,
     onSlashCommands: () -> Unit,
     onProjectAtFile: () -> Unit,
+    onAttachLastScreen: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val slashPreview = remember(availableCommands) {
@@ -5563,6 +5613,22 @@ private fun ComposerActionsSheet(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ComposerActionTile(
+                icon = Icons.Rounded.Smartphone,
+                label = "Attach last screen",
+                subtitle = "Prior app screen context",
+                tint = colors.signalSky,
+                onClick = onAttachLastScreen,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("composer_action_attach_last_screen"),
+            )
         }
 
         Spacer(Modifier.height(12.dp))

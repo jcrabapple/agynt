@@ -3,6 +3,7 @@ package us.snakepit.agynt.mcp
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -59,9 +60,15 @@ data class SideEffectRecordInput(
     val toolCallId: String? = null,
 )
 
+data class PhoneToolImageBlock(
+    val base64Data: String,
+    val mimeType: String = "image/jpeg",
+)
+
 data class PhoneToolResult(
     val text: String,
     val isError: Boolean = false,
+    val images: List<PhoneToolImageBlock> = emptyList(),
 )
 
 data class PhoneToolDefinition(
@@ -127,6 +134,10 @@ interface PhoneToolBackend {
     fun remoteTaskFollowup(conversationId: String, prompt: String, background: Boolean = false): String =
         throw UnsupportedOperationException("remoteTaskFollowup not implemented")
     fun screenReadTree(maxNodes: Int): String
+    suspend fun screenReadTreeWithScreenshot(
+        maxNodes: Int,
+        includeScreenshot: Boolean,
+    ): PhoneToolResult = PhoneToolResult(screenReadTree(maxNodes))
     fun screenDescribeNode(nodeId: String): UiNodeSummary?
     fun screenTap(nodeId: String): String
     fun screenType(nodeId: String, text: String): String
@@ -398,9 +409,10 @@ class PhoneToolRegistry(
             name = "screen_read_tree",
             group = PhoneToolGroup.ACCESSIBILITY,
             isTier2 = false,
-            description = "Read the active screen's accessible UI nodes on demand (passwords are redacted).",
+            description = "Read the active screen's accessible UI nodes on demand (passwords are redacted). Optionally attach an ephemeral screenshot on Android 11+ when privacy policy permits.",
             inputSchema = objectSchema(
                 "max_nodes" to buildJsonObject { put("type", "integer"); put("description", "Maximum nodes to return (default 80, max 200)") },
+                "include_screenshot" to buildJsonObject { put("type", "boolean"); put("description", "When true, also attach a downscaled ephemeral JPEG screenshot if allowed by accessibility privacy policy (default false)") },
             ),
         ),
         PhoneToolDefinition(
@@ -687,7 +699,12 @@ class PhoneToolRegistry(
                 }
                 "screen_read_tree" -> {
                     val maxNodes = (args["max_nodes"]?.jsonPrimitive?.intOrNull ?: 80).coerceIn(1, 200)
-                    PhoneToolResult(backend.screenReadTree(maxNodes))
+                    val includeScreenshot = args["include_screenshot"]?.jsonPrimitive?.booleanOrNull ?: false
+                    if (includeScreenshot) {
+                        backend.screenReadTreeWithScreenshot(maxNodes, includeScreenshot = true)
+                    } else {
+                        PhoneToolResult(backend.screenReadTree(maxNodes))
+                    }
                 }
                 "screen_tap" -> {
                     val nodeId = args.reqString("node_id")

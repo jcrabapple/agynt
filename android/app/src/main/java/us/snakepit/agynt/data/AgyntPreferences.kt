@@ -73,9 +73,11 @@ interface RuntimePreferences {
 interface ToolGroupPreferences {
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>>
     val ambientScreenCaptureEnabled: StateFlow<Boolean>
+    val ambientVisualCaptureEnabled: StateFlow<Boolean>
     val ambientExcludedPackages: StateFlow<Set<String>>
     fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean)
     fun setAmbientScreenCaptureEnabled(enabled: Boolean)
+    fun setAmbientVisualCaptureEnabled(enabled: Boolean)
     fun addAmbientExcludedPackage(packageName: String): Boolean
     fun removeAmbientExcludedPackage(packageName: String)
 }
@@ -215,6 +217,14 @@ class AgyntPreferences private constructor(
         get() {
             ensureHydratedIfBackground()
             return ambientScreenCaptureEnabledFlow
+        }
+
+    private val _ambientVisualCaptureEnabled = MutableStateFlow(true)
+    private val ambientVisualCaptureEnabledFlow: StateFlow<Boolean> = _ambientVisualCaptureEnabled.asStateFlow()
+    override val ambientVisualCaptureEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return ambientVisualCaptureEnabledFlow
         }
 
     private val _ambientExcludedPackages = MutableStateFlow<Set<String>>(emptySet())
@@ -516,6 +526,9 @@ class AgyntPreferences private constructor(
                 if (KEY_AMBIENT_SCREEN_CAPTURE_ENABLED !in dirtyKeysBeforeHydrate) {
                     _ambientScreenCaptureEnabled.value = sp.getBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, true)
                 }
+                if (KEY_AMBIENT_VISUAL_CAPTURE_ENABLED !in dirtyKeysBeforeHydrate) {
+                    _ambientVisualCaptureEnabled.value = sp.getBoolean(KEY_AMBIENT_VISUAL_CAPTURE_ENABLED, true)
+                }
                 if (KEY_AMBIENT_EXCLUDED_PACKAGES !in dirtyKeysBeforeHydrate) {
                     _ambientExcludedPackages.value = readAmbientExcludedPackages(sp)
                 }
@@ -718,6 +731,14 @@ class AgyntPreferences private constructor(
             keys = listOf(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED),
             inMemoryUpdate = { _ambientScreenCaptureEnabled.value = enabled },
             diskWrite = { it.putBoolean(KEY_AMBIENT_SCREEN_CAPTURE_ENABLED, enabled) },
+        )
+    }
+
+    override fun setAmbientVisualCaptureEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_AMBIENT_VISUAL_CAPTURE_ENABLED),
+            inMemoryUpdate = { _ambientVisualCaptureEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_AMBIENT_VISUAL_CAPTURE_ENABLED, enabled) },
         )
     }
 
@@ -1357,6 +1378,7 @@ class AgyntPreferences private constructor(
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"
         private const val KEY_AMBIENT_SCREEN_CAPTURE_ENABLED = "ambient_screen_capture_enabled"
+        private const val KEY_AMBIENT_VISUAL_CAPTURE_ENABLED = "ambient_visual_capture_enabled"
         private const val KEY_AMBIENT_EXCLUDED_PACKAGES = "ambient_excluded_packages"
         private const val KEY_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
         private const val KEY_PERSONALIZATION_COMPLETED = "has_completed_personalization"

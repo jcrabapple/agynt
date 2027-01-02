@@ -7,12 +7,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CoroutineScope
@@ -24,8 +26,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.MainActivity
+import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.mcp.PhoneToolRegistry
@@ -33,6 +38,11 @@ import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 /**
  * Strictly opt-in Tier 3 AccessibilityService (disabled by default).
@@ -70,8 +80,22 @@ class AgyntAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastAmbientCapturePackage: String? = null
 
+    @Volatile
+    private var lastAmbientScreenshotElapsedMs: Long = Long.MIN_VALUE
+
+    @Volatile
+    private var lastAmbientScreenshotPackage: String? = null
+
+    private val ambientCaptureGeneration = AtomicLong(0L)
+    private val screenshotInFlight = AtomicBoolean(false)
+    private val screenshotExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "agynt-a11y-screenshot").apply { isDaemon = true }
+    }
+
     internal var rootInActiveWindowProvider: () -> AccessibilityNodeInfo? = { rootInActiveWindow }
     internal var serviceInfoApplier: (AccessibilityServiceInfo) -> Unit = { info -> setServiceInfo(info) }
+    internal var sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT }
+    internal var screenshotCapturer: ((onResult: (AttachmentStagingManager.EncodedJpeg?) -> Unit) -> Unit)? = null
 
     internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
 
@@ -80,6 +104,7 @@ class AgyntAccessibilityService : AccessibilityService() {
         if (app != null) {
             AmbientCaptureConfig(
                 enabled = app.preferences.ambientScreenCaptureEnabled.value,
+                visualCaptureEnabled = app.preferences.ambientVisualCaptureEnabled.value,
                 excludedPackages = app.preferences.ambientExcludedPackages.value,
             )
         } else {
@@ -137,6 +162,7 @@ class AgyntAccessibilityService : AccessibilityService() {
         cachedNodes.clear()
         cachedSnapshotPackage = null
         clearPriorScreenSnapshot()
+        screenshotExecutor.shutdownNow()
         if (instance === this) {
             instance = null
         }
@@ -696,22 +722,217 @@ class AgyntAccessibilityService : AccessibilityService() {
             )
         }.getOrNull() ?: return
 
-        if (treeSnapshot.nodes.isEmpty()) return
+        val isVisualOnlyCandidate = treeSnapshot.nodes.isEmpty()
+        val canAttemptScreenshot = config.visualCaptureEnabled &&
+            (screenshotCapturer != null || sdkIntProvider() >= Build.VERSION_CODES.R)
+        if (isVisualOnlyCandidate && !canAttemptScreenshot) return
 
         val label = appLabelResolver(rootPkg).ifBlank {
             AmbientScreenSnapshotPolicy.fallbackAppLabel(rootPkg)
         }
-        val prior = PriorScreenSnapshot(
+        val captureGen = ambientCaptureGeneration.incrementAndGet()
+
+        val shouldCaptureScreenshot = canAttemptScreenshot && shouldTriggerAmbientScreenshot(
+            eventType = eventType,
             packageName = rootPkg,
-            appLabel = label,
-            formattedTree = treeSnapshot.formattedTree,
-            nodeCount = treeSnapshot.nodes.size,
-            capturedAtElapsedMs = now,
+            nowElapsedMs = now,
         )
-        synchronized(ambientSnapshotLock) {
-            retainedPriorScreen = prior
-            lastAmbientCaptureElapsedMs = now
-            lastAmbientCapturePackage = rootPkg
+
+        if (!isVisualOnlyCandidate) {
+            // Preserve existing screenshot for the same package if this event is throttled
+            // so rapid content updates don't strip a fresh screenshot.
+            val existingSamePkg = synchronized(ambientSnapshotLock) {
+                retainedPriorScreen?.takeIf {
+                    !shouldCaptureScreenshot &&
+                        it.packageName == rootPkg &&
+                        it.hasScreenshot &&
+                        it.isFresh(now)
+                }
+            }
+            val prior = PriorScreenSnapshot(
+                packageName = rootPkg,
+                appLabel = label,
+                formattedTree = treeSnapshot.formattedTree,
+                nodeCount = treeSnapshot.nodes.size,
+                capturedAtElapsedMs = now,
+                screenshotJpeg = existingSamePkg?.screenshotJpeg,
+                screenshotWidth = existingSamePkg?.screenshotWidth ?: 0,
+                screenshotHeight = existingSamePkg?.screenshotHeight ?: 0,
+                visualOnly = false,
+            )
+            synchronized(ambientSnapshotLock) {
+                retainedPriorScreen = prior
+                lastAmbientCaptureElapsedMs = now
+                lastAmbientCapturePackage = rootPkg
+            }
+        }
+
+        if (shouldCaptureScreenshot) {
+            synchronized(ambientSnapshotLock) {
+                lastAmbientScreenshotElapsedMs = now
+                lastAmbientScreenshotPackage = rootPkg
+            }
+            requestEphemeralScreenshot { encoded ->
+                if (encoded == null) return@requestEphemeralScreenshot
+                val currentConfig = ambientCaptureConfigProvider()
+                if (!currentConfig.enabled || !currentConfig.visualCaptureEnabled) return@requestEphemeralScreenshot
+                val currentDisposition = AmbientScreenSnapshotPolicy.evaluate(
+                    packageName = rootPkg,
+                    selfPackage = selfPkg,
+                    launcherPackages = launcherPackagesProvider(),
+                    userExcludedPackages = currentConfig.excludedPackages,
+                )
+                if (currentDisposition != AmbientCaptureDisposition.CAPTURE) return@requestEphemeralScreenshot
+                synchronized(ambientSnapshotLock) {
+                    if (ambientCaptureGeneration.get() != captureGen) return@requestEphemeralScreenshot
+                    val capturedAt = clockMs()
+                    retainedPriorScreen = PriorScreenSnapshot(
+                        packageName = rootPkg,
+                        appLabel = label,
+                        formattedTree = if (isVisualOnlyCandidate) "" else treeSnapshot.formattedTree,
+                        nodeCount = treeSnapshot.nodes.size,
+                        capturedAtElapsedMs = capturedAt,
+                        screenshotJpeg = encoded.bytes,
+                        screenshotWidth = encoded.width,
+                        screenshotHeight = encoded.height,
+                        visualOnly = isVisualOnlyCandidate,
+                    )
+                    lastAmbientCaptureElapsedMs = capturedAt
+                    lastAmbientCapturePackage = rootPkg
+                }
+            }
+        }
+    }
+
+    private fun shouldTriggerAmbientScreenshot(
+        eventType: Int,
+        packageName: String,
+        nowElapsedMs: Long,
+    ): Boolean {
+        val lastPkg = lastAmbientScreenshotPackage
+        val lastMs = lastAmbientScreenshotElapsedMs
+        val isForegroundTransition = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            packageName != lastPkg
+        if (isForegroundTransition) return true
+        if (lastMs == Long.MIN_VALUE) return true
+        return (nowElapsedMs - lastMs) !in 0L until AMBIENT_SCREENSHOT_THROTTLE_MS
+    }
+
+    private fun requestEphemeralScreenshot(
+        onResult: (AttachmentStagingManager.EncodedJpeg?) -> Unit,
+    ) {
+        if (sdkIntProvider() < Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        val customCapturer = screenshotCapturer
+        if (customCapturer != null) {
+            runCatching { customCapturer(onResult) }
+            return
+        }
+        if (!screenshotInFlight.compareAndSet(false, true)) {
+            onResult(null)
+            return
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    screenshotExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val encoded = try {
+                                val buffer = screenshot.hardwareBuffer
+                                val colorSpace = screenshot.colorSpace
+                                val hwBitmap = try {
+                                    Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                                } finally {
+                                    runCatching { buffer.close() }
+                                }
+                                if (hwBitmap == null) {
+                                    null
+                                } else {
+                                    val swBitmap = try {
+                                        hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        hwBitmap.recycle()
+                                    }
+                                    if (swBitmap == null) {
+                                        null
+                                    } else {
+                                        try {
+                                            if (AttachmentStagingManager.isBlankScreenshot(swBitmap)) {
+                                                null
+                                            } else {
+                                                AttachmentStagingManager.encodeBitmapToJpegBytes(
+                                                    bitmap = swBitmap,
+                                                    maxDimensionPx = PriorScreenSnapshot.MAX_SCREENSHOT_DIM_PX,
+                                                    maxBytes = PriorScreenSnapshot.MAX_SCREENSHOT_BYTES,
+                                                )
+                                            }
+                                        } finally {
+                                            swBitmap.recycle()
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                screenshotInFlight.set(false)
+                            }
+                            onResult(encoded)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            // Cleanly ignore FLAG_SECURE (ERROR_TAKE_SCREENSHOT_SECURE_WINDOW),
+                            // rate-limit errors, or transient failures without crashing or toasting.
+                            screenshotInFlight.set(false)
+                            onResult(null)
+                        }
+                    },
+                )
+            } else {
+                screenshotInFlight.set(false)
+                onResult(null)
+            }
+        } catch (_: Throwable) {
+            screenshotInFlight.set(false)
+            onResult(null)
+        }
+    }
+
+    /**
+     * Captures an ephemeral downscaled JPEG screenshot of the currently active screen on demand
+     * (e.g., for MCP `screen_read_tree` with `include_screenshot=true`), enforcing
+     * [AmbientScreenSnapshotPolicy] before invoking `takeScreenshot()`.
+     */
+    suspend fun captureActiveScreenScreenshot(
+        targetPackage: String? = null,
+        timeoutMs: Long = 3_000L,
+    ): AttachmentStagingManager.EncodedJpeg? {
+        val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: getActiveWindowPackage()
+        val config = ambientCaptureConfigProvider()
+        val disposition = AmbientScreenSnapshotPolicy.evaluate(
+            packageName = pkg,
+            selfPackage = packageName.orEmpty(),
+            launcherPackages = launcherPackagesProvider(),
+            userExcludedPackages = config.excludedPackages,
+        )
+        if (disposition == AmbientCaptureDisposition.DENY_AND_CLEAR) {
+            clearPriorScreenSnapshot()
+            return null
+        }
+        if (screenshotCapturer == null && sdkIntProvider() < Build.VERSION_CODES.R) {
+            return null
+        }
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                requestEphemeralScreenshot { encoded ->
+                    if (cont.isActive) {
+                        cont.resume(encoded)
+                    }
+                }
+            }
         }
     }
 
@@ -765,10 +986,13 @@ class AgyntAccessibilityService : AccessibilityService() {
     }
 
     fun clearPriorScreenSnapshot() {
+        ambientCaptureGeneration.incrementAndGet()
         synchronized(ambientSnapshotLock) {
             retainedPriorScreen = null
             lastAmbientCaptureElapsedMs = Long.MIN_VALUE
             lastAmbientCapturePackage = null
+            lastAmbientScreenshotElapsedMs = Long.MIN_VALUE
+            lastAmbientScreenshotPackage = null
         }
     }
 
@@ -777,9 +1001,12 @@ class AgyntAccessibilityService : AccessibilityService() {
         if (clean.isEmpty()) return
         synchronized(ambientSnapshotLock) {
             if (retainedPriorScreen?.packageName.equals(clean, ignoreCase = true)) {
+                ambientCaptureGeneration.incrementAndGet()
                 retainedPriorScreen = null
                 lastAmbientCapturePackage = null
                 lastAmbientCaptureElapsedMs = Long.MIN_VALUE
+                lastAmbientScreenshotElapsedMs = Long.MIN_VALUE
+                lastAmbientScreenshotPackage = null
             }
         }
     }
@@ -1245,6 +1472,7 @@ class AgyntAccessibilityService : AccessibilityService() {
 
     companion object {
         internal const val AMBIENT_CONTENT_DEBOUNCE_MS = 400L
+        internal const val AMBIENT_SCREENSHOT_THROTTLE_MS = 2_000L
 
         const val DEFAULT_EVENT_TYPES =
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or

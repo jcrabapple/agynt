@@ -529,7 +529,20 @@ class AgyntViewModel internal constructor(
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
     val ambientScreenCaptureEnabled: StateFlow<Boolean> = preferences.ambientScreenCaptureEnabled
+    val ambientVisualCaptureEnabled: StateFlow<Boolean> = preferences.ambientVisualCaptureEnabled
     val ambientExcludedPackages: StateFlow<Set<String>> = preferences.ambientExcludedPackages
+
+    private val _attachedPriorScreen = MutableStateFlow<us.snakepit.agynt.accessibility.PriorScreenSnapshot?>(null)
+    val attachedPriorScreen: StateFlow<us.snakepit.agynt.accessibility.PriorScreenSnapshot?> = _attachedPriorScreen.asStateFlow()
+    private val _attachedPriorScreenAgeSeconds = MutableStateFlow(0L)
+    val attachedPriorScreenAgeSeconds: StateFlow<Long> = _attachedPriorScreenAgeSeconds.asStateFlow()
+    private val _attachedPriorScreenIncludeImage = MutableStateFlow(true)
+    val attachedPriorScreenIncludeImage: StateFlow<Boolean> = _attachedPriorScreenIncludeImage.asStateFlow()
+    private var priorScreenTickerJob: Job? = null
+    internal var priorScreenClockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    internal var priorScreenSnapshotPeeker: () -> us.snakepit.agynt.accessibility.PriorScreenSnapshot? = {
+        us.snakepit.agynt.accessibility.AgyntAccessibilityService.peekFreshPriorScreenSnapshot()
+    }
     val webSearchProvider: StateFlow<WebSearchProvider> = preferences.webSearchProvider
     val webSearchSearxngUrl: StateFlow<String> = preferences.webSearchSearxngUrl
     private val _webSearchSavedKeyProviders = MutableStateFlow<Set<WebSearchProvider>>(emptySet())
@@ -3576,29 +3589,41 @@ class AgyntViewModel internal constructor(
         _composerNotice.value = null
         _chatRecoveryState.value = null
 
+        val consumedPrior = consumeAttachedPriorScreenForPrompt()
+        val attachedPriorScreen = consumedPrior?.first
+        val priorEphemeralImages = if (
+            consumedPrior != null &&
+            consumedPrior.second &&
+            consumedPrior.first.hasScreenshot
+        ) {
+            listOf(AcpSessionController.EphemeralImageBlock(consumedPrior.first.screenshotJpeg!!))
+        } else {
+            emptyList()
+        }
+
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_SSH) {
-            sendRemotePrompt(activeId, outboundPrompt, attachments, selectedSkills)
+            sendRemotePrompt(
+                conversationId = activeId,
+                prompt = outboundPrompt,
+                attachments = attachments,
+                selectedSkills = selectedSkills,
+                attachedPriorScreen = attachedPriorScreen,
+                ephemeralImages = priorEphemeralImages,
+            )
             return
         }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
-            sendCloudPrompt(activeId, outboundPrompt, selectedSkills)
+            sendCloudPrompt(
+                conversationId = activeId,
+                prompt = outboundPrompt,
+                selectedSkills = selectedSkills,
+                attachedPriorScreen = attachedPriorScreen,
+                ephemeralImages = priorEphemeralImages,
+            )
             return
         }
 
         val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(outboundPrompt, selectedSkills)
-        val baseAssembledPrompt = SlashPromptBuilder.assemblePrompt(outboundPrompt, selectedSkills)
-        val attachedPriorScreen = voiceEngine.consumeAttachedPriorScreenIfFresh()
-        if (attachedPriorScreen != null) {
-            us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
-        }
-        val assembledPrompt = if (attachedPriorScreen != null) {
-            us.snakepit.agynt.accessibility.AmbientScreenContextFormatter.prependToPrompt(
-                prompt = baseAssembledPrompt,
-                snapshot = attachedPriorScreen,
-            )
-        } else {
-            baseAssembledPrompt
-        }
         orchestrationCoordinator.beginParentTurn(activeId)
         viewModelScope.launch {
             val record = withContext(ioDispatcher) { conversationStore.getConversation(activeId) }
@@ -3608,7 +3633,15 @@ class AgyntViewModel internal constructor(
                     snippet.enabled &&
                     (snippet.personaSlug == null || snippet.personaSlug == resolvedSlug)
             }
-            val assembledPrompt = SlashPromptBuilder.assemblePrompt(trimmed, selectedSkills, activeInstructionCards)
+            val baseAssembledPrompt = SlashPromptBuilder.assemblePrompt(outboundPrompt, selectedSkills, activeInstructionCards)
+            val assembledPrompt = if (attachedPriorScreen != null) {
+                us.snakepit.agynt.accessibility.AmbientScreenContextFormatter.prependToPrompt(
+                    prompt = baseAssembledPrompt,
+                    snapshot = attachedPriorScreen,
+                )
+            } else {
+                baseAssembledPrompt
+            }
             withContext(ioDispatcher) {
                 val persona = personas.value.firstOrNull { it.slug == resolvedSlug }
                     ?: personaStore.getPersonaBySlug(resolvedSlug)
@@ -3670,6 +3703,7 @@ class AgyntViewModel internal constructor(
                         text = displayPrompt,
                         wirePromptText = wirePrompt,
                         attachments = attachments,
+                        ephemeralImages = priorEphemeralImages,
                         onDispatched = { clearDraftAfterDispatch(activeId, trimmed, attachments, selectedSkills) },
                         onUserMessageCreated = { userItemId ->
                             turnMessageId = userItemId
@@ -4178,6 +4212,8 @@ class AgyntViewModel internal constructor(
         prompt: String,
         attachments: List<ComposerAttachment> = emptyList(),
         selectedSkills: List<SkillEntry> = emptyList(),
+        attachedPriorScreen: us.snakepit.agynt.accessibility.PriorScreenSnapshot? = null,
+        ephemeralImages: List<AcpSessionController.EphemeralImageBlock> = emptyList(),
     ) {
         val hostId = _activeHostId.value ?: return
         val workspace = _activeWorkspacePath.value ?: "~"
@@ -4235,12 +4271,20 @@ class AgyntViewModel internal constructor(
                 _composerNotice.value = warning
             }
             val promptWithSkills = SlashPromptBuilder.assembleInlinePrompt(prompt, compiledSkills)
-            if (promptWithSkills.isBlank() && attachments.isEmpty()) {
+            if (promptWithSkills.isBlank() && attachments.isEmpty() && ephemeralImages.isEmpty()) {
                 return@launch
+            }
+            val promptWithPriorScreen = if (attachedPriorScreen != null) {
+                us.snakepit.agynt.accessibility.AmbientScreenContextFormatter.prependToPrompt(
+                    prompt = promptWithSkills,
+                    snapshot = attachedPriorScreen,
+                )
+            } else {
+                promptWithSkills
             }
             val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(prompt, selectedSkills)
             val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                rawPrompt = promptWithSkills,
+                rawPrompt = promptWithPriorScreen,
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
@@ -4326,6 +4370,7 @@ class AgyntViewModel internal constructor(
                     text = displayPrompt,
                     wirePromptText = wirePrompt,
                     attachments = attachments,
+                    ephemeralImages = ephemeralImages,
                     onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments, selectedSkills) },
                 )
                 if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
@@ -4756,7 +4801,24 @@ class AgyntViewModel internal constructor(
         preferences.setAmbientScreenCaptureEnabled(enabled)
         if (!enabled) {
             us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
-            voiceEngine.setAttachedPriorScreen(null)
+            setAttachedPriorScreenState(null)
+        }
+    }
+
+    fun setAmbientVisualCaptureEnabled(enabled: Boolean) {
+        preferences.setAmbientVisualCaptureEnabled(enabled)
+        if (!enabled) {
+            val current = _attachedPriorScreen.value
+            if (current != null && current.hasScreenshot) {
+                if (current.visualOnly) {
+                    setAttachedPriorScreenState(null)
+                    us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+                } else {
+                    setAttachedPriorScreenState(
+                        current.copy(screenshotJpeg = null, screenshotWidth = 0, screenshotHeight = 0),
+                    )
+                }
+            }
         }
     }
 
@@ -4765,8 +4827,10 @@ class AgyntViewModel internal constructor(
         if (added) {
             val clean = packageName.trim()
             us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshotIfPackageMatches(clean)
-            if (voiceEngine.state.value.attachedPriorScreen?.packageName.equals(clean, ignoreCase = true)) {
-                voiceEngine.setAttachedPriorScreen(null)
+            if (_attachedPriorScreen.value?.packageName.equals(clean, ignoreCase = true) ||
+                voiceEngine.state.value.attachedPriorScreen?.packageName.equals(clean, ignoreCase = true)
+            ) {
+                setAttachedPriorScreenState(null)
             }
         }
         return added
@@ -4776,9 +4840,93 @@ class AgyntViewModel internal constructor(
         preferences.removeAmbientExcludedPackage(packageName)
     }
 
+    fun setAttachedPriorScreenIncludeImage(includeImage: Boolean) {
+        _attachedPriorScreenIncludeImage.value = includeImage
+    }
+
     fun dismissAttachedPriorScreen() {
-        voiceEngine.setAttachedPriorScreen(null)
+        setAttachedPriorScreenState(null)
         us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+    }
+
+    fun attachPriorScreenIfFresh(forceReplace: Boolean = false): Boolean {
+        if (!preferences.ambientScreenCaptureEnabled.value) {
+            setAttachedPriorScreenState(null)
+            return false
+        }
+        val nowMs = priorScreenClockMs()
+        val existing = _attachedPriorScreen.value
+        if (existing != null && !existing.isFresh(nowMs)) {
+            setAttachedPriorScreenState(null)
+        }
+        val candidate = priorScreenSnapshotPeeker()?.takeIf { it.isFresh(nowMs) }
+            ?: return _attachedPriorScreen.value != null
+        val current = _attachedPriorScreen.value
+        if (forceReplace || current == null || candidate.capturedAtElapsedMs > current.capturedAtElapsedMs) {
+            setAttachedPriorScreenState(candidate)
+            return true
+        }
+        _attachedPriorScreenAgeSeconds.value = current.ageSeconds(nowMs)
+        return true
+    }
+
+    fun attachLastScreenManually() {
+        if (!preferences.ambientScreenCaptureEnabled.value) {
+            _composerNotice.value = "Ambient screen context is disabled in Mind → Tools."
+            return
+        }
+        val attached = attachPriorScreenIfFresh(forceReplace = true)
+        if (!attached) {
+            _composerNotice.value = "No recent screen snapshot available (snapshots expire after 30s)."
+        } else {
+            _composerNotice.value = null
+        }
+    }
+
+    internal fun setAttachedPriorScreenState(snapshot: us.snakepit.agynt.accessibility.PriorScreenSnapshot?) {
+        val nowMs = priorScreenClockMs()
+        val fresh = snapshot?.takeIf { it.isFresh(nowMs) }
+        _attachedPriorScreen.value = fresh
+        _attachedPriorScreenAgeSeconds.value = fresh?.ageSeconds(nowMs) ?: 0L
+        if (fresh != null) {
+            _attachedPriorScreenIncludeImage.value = fresh.hasScreenshot && preferences.ambientVisualCaptureEnabled.value
+            startPriorScreenAgeTicker()
+        } else {
+            _attachedPriorScreenIncludeImage.value = true
+            priorScreenTickerJob?.cancel()
+            priorScreenTickerJob = null
+        }
+        voiceEngine.setAttachedPriorScreen(fresh)
+    }
+
+    internal fun consumeAttachedPriorScreenForPrompt(): Pair<us.snakepit.agynt.accessibility.PriorScreenSnapshot, Boolean>? {
+        val nowMs = priorScreenClockMs()
+        val includeImage = _attachedPriorScreenIncludeImage.value
+        val vmSnap = _attachedPriorScreen.value?.takeIf { it.isFresh(nowMs) }
+        val voiceSnap = voiceEngine.consumeAttachedPriorScreenIfFresh()
+        val resolved = vmSnap ?: voiceSnap
+        setAttachedPriorScreenState(null)
+        if (resolved != null) {
+            us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshot()
+            return resolved to (includeImage && resolved.hasScreenshot)
+        }
+        return null
+    }
+
+    private fun startPriorScreenAgeTicker() {
+        priorScreenTickerJob?.cancel()
+        priorScreenTickerJob = viewModelScope.launch {
+            while (true) {
+                delay(1_000L)
+                val current = _attachedPriorScreen.value ?: break
+                val nowMs = priorScreenClockMs()
+                if (!current.isFresh(nowMs)) {
+                    setAttachedPriorScreenState(null)
+                    break
+                }
+                _attachedPriorScreenAgeSeconds.value = current.ageSeconds(nowMs)
+            }
+        }
     }
     fun refreshUiRecipes() {
         viewModelScope.launch(ioDispatcher) {
@@ -5313,6 +5461,8 @@ class AgyntViewModel internal constructor(
         conversationId: String,
         prompt: String,
         selectedSkills: List<SkillEntry> = emptyList(),
+        attachedPriorScreen: us.snakepit.agynt.accessibility.PriorScreenSnapshot? = null,
+        ephemeralImages: List<AcpSessionController.EphemeralImageBlock> = emptyList(),
     ) {
         val projectName = _activeWorkspacePath.value?.takeUnless { it == "default" || it.isBlank() }
         viewModelScope.launch {
@@ -5343,12 +5493,20 @@ class AgyntViewModel internal constructor(
                 _composerNotice.value = warning
             }
             val promptWithSkills = SlashPromptBuilder.assembleInlinePrompt(prompt, compiledSkills)
-            if (promptWithSkills.isBlank()) {
+            if (promptWithSkills.isBlank() && ephemeralImages.isEmpty()) {
                 return@launch
+            }
+            val promptWithPriorScreen = if (attachedPriorScreen != null) {
+                us.snakepit.agynt.accessibility.AmbientScreenContextFormatter.prependToPrompt(
+                    prompt = promptWithSkills,
+                    snapshot = attachedPriorScreen,
+                )
+            } else {
+                promptWithSkills
             }
             val displayPrompt = SlashPromptBuilder.formatDisplayPrompt(prompt, selectedSkills)
             val baseWirePrompt = ProjectMemoryPromptAssembler.prependBriefIfNeeded(
-                rawPrompt = promptWithSkills,
+                rawPrompt = promptWithPriorScreen,
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
@@ -5380,9 +5538,14 @@ class AgyntViewModel internal constructor(
                     }
                 }
                 try {
-                    ctrl.sendPrompt(displayPrompt, wirePrompt) {
-                        clearDraftAfterDispatch(conversationId, prompt, sentSkills = selectedSkills)
-                    }
+                    ctrl.sendPrompt(
+                        text = displayPrompt,
+                        wirePromptText = wirePrompt,
+                        ephemeralImages = ephemeralImages,
+                        onDispatched = {
+                            clearDraftAfterDispatch(conversationId, prompt, sentSkills = selectedSkills)
+                        },
+                    )
                 } finally {
                     val updatedSid = ctrl.state.value.sessionId
                     if (!updatedSid.isNullOrBlank() && updatedSid != sid) {
@@ -5478,8 +5641,14 @@ class AgyntViewModel internal constructor(
         attachPriorScreenContext: Boolean = false,
     ) {
         _voiceRecoveryBanner.value = null
-        val snapshotToAttach = if (attachPriorScreenContext && preferences.ambientScreenCaptureEnabled.value) {
-            priorScreenSnapshotConsumer()
+        val nowMs = priorScreenClockMs()
+        val snapshotToAttach = if (preferences.ambientScreenCaptureEnabled.value) {
+            val existing = _attachedPriorScreen.value?.takeIf { it.isFresh(nowMs) }
+            if (attachPriorScreenContext) {
+                priorScreenSnapshotConsumer()?.takeIf { it.isFresh(nowMs) } ?: existing
+            } else {
+                existing ?: priorScreenSnapshotPeeker()?.takeIf { it.isFresh(nowMs) }
+            }
         } else {
             null
         }
@@ -5501,7 +5670,7 @@ class AgyntViewModel internal constructor(
             val (scope, label) = resolveVoiceSessionScope()
             voiceEngine.setSessionScope(scope, label)
         }
-        voiceEngine.setAttachedPriorScreen(snapshotToAttach)
+        setAttachedPriorScreenState(snapshotToAttach)
         voiceEngine.startVoiceMode(
             allowPlaybackOnly = allowPlaybackOnly,
             forcePlaybackOnly = forcePlaybackOnly,
@@ -5649,6 +5818,10 @@ class AgyntViewModel internal constructor(
 
     private fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun onAppForegrounded() {
+        attachPriorScreenIfFresh(forceReplace = false)
+    }
 
     fun onAppBackgrounded() {
         val voiceSt = voiceEngine.state.value

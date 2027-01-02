@@ -928,6 +928,8 @@ private fun ChatConsoleRoute(
         onMarkBriefingRead = vm::markCurrentBriefingRead,
         onSkipBriefing = vm::skipBriefing,
         onFollowUpBriefing = vm::followUpCurrentBriefing,
+        attachedPriorScreenIncludeImage = vm.attachedPriorScreenIncludeImage.collectAsState().value,
+        onTogglePriorScreenIncludeImage = vm::setAttachedPriorScreenIncludeImage,
         onDismissPriorScreenContext = vm::dismissAttachedPriorScreen,
         onToggleVoiceScreenOffCockpit = vm::setVoiceScreenOffCockpitEnabled,
         onResolveVoiceQueuedApproval = vm::resolveVoiceApprovalOnScreen,
@@ -1017,6 +1019,9 @@ private fun ChatComposerRoute(
 ) {
     val activeDraft by vm.activeDraft.collectAsState()
     val stagedAttachments by vm.activeAttachments.collectAsState()
+    val attachedPriorScreen by vm.attachedPriorScreen.collectAsState()
+    val attachedPriorScreenAgeSeconds by vm.attachedPriorScreenAgeSeconds.collectAsState()
+    val attachedPriorScreenIncludeImage by vm.attachedPriorScreenIncludeImage.collectAsState()
     val composerNotice by vm.composerNotice.collectAsState()
     val skills by vm.skills.collectAsState()
     val stackedSkills by vm.stackedSkills.collectAsState()
@@ -1032,6 +1037,9 @@ private fun ChatComposerRoute(
     ChatComposerBar(
         draftText = activeDraft,
         stagedAttachments = stagedAttachments,
+        attachedPriorScreen = attachedPriorScreen,
+        attachedPriorScreenAgeSeconds = attachedPriorScreenAgeSeconds,
+        attachedPriorScreenIncludeImage = attachedPriorScreenIncludeImage,
         composerNotice = composerNotice,
         skills = skills,
         stackedSkills = stackedSkills,
@@ -1061,6 +1069,9 @@ private fun ChatComposerRoute(
         onAddStackedSkill = vm::addStackedSkill,
         onRemoveStackedSkill = vm::removeStackedSkill,
         onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
+        onTogglePriorScreenIncludeImage = vm::setAttachedPriorScreenIncludeImage,
+        onDismissPriorScreenContext = vm::dismissAttachedPriorScreen,
+        onAttachLastScreen = vm::attachLastScreenManually,
         onOpenMind = onOpenMind,
     )
 }
@@ -1276,6 +1287,7 @@ private fun MindRoute(
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
     val ambientScreenCaptureEnabled by vm.ambientScreenCaptureEnabled.collectAsState()
+    val ambientVisualCaptureEnabled by vm.ambientVisualCaptureEnabled.collectAsState()
     val ambientExcludedPackages by vm.ambientExcludedPackages.collectAsState()
     val webSearchProvider by vm.webSearchProvider.collectAsState()
     val webSearchSearxngUrl by vm.webSearchSearxngUrl.collectAsState()
@@ -1420,6 +1432,7 @@ private fun MindRoute(
             mcpPort = vm.mcpPort,
             enabledToolGroups = enabledToolGroups,
             ambientScreenCaptureEnabled = ambientScreenCaptureEnabled,
+            ambientVisualCaptureEnabled = ambientVisualCaptureEnabled,
             ambientExcludedPackages = ambientExcludedPackages,
             uiRecipes = uiRecipes,
             isRecordingUiRecipe = isRecordingUiRecipe,
@@ -1440,6 +1453,7 @@ private fun MindRoute(
         toolsActions = MindToolsActions(
             onToggleToolGroup = vm::setToolGroupEnabled,
             onToggleAmbientScreenCapture = vm::setAmbientScreenCaptureEnabled,
+            onToggleAmbientVisualCapture = vm::setAmbientVisualCaptureEnabled,
             onAddAmbientExcludedPackage = vm::addAmbientExcludedPackage,
             onRemoveAmbientExcludedPackage = vm::removeAmbientExcludedPackage,
             onStartUiRecipeRecording = vm::startUiRecipeRecording,

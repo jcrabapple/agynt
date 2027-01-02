@@ -147,6 +147,7 @@ data class MindToolsUiState(
     val mcpPort: Int = 0,
     val enabledToolGroups: Set<PhoneToolGroup> = emptySet(),
     val ambientScreenCaptureEnabled: Boolean = true,
+    val ambientVisualCaptureEnabled: Boolean = true,
     val ambientExcludedPackages: Set<String> = emptySet(),
     val uiRecipes: List<UiRecipe> = emptyList(),
     val isRecordingUiRecipe: Boolean = false,
@@ -169,6 +170,7 @@ data class MindToolsUiState(
 data class MindToolsActions(
     val onToggleToolGroup: (PhoneToolGroup, Boolean) -> Unit = { _, _ -> },
     val onToggleAmbientScreenCapture: (Boolean) -> Unit = {},
+    val onToggleAmbientVisualCapture: (Boolean) -> Unit = {},
     val onAddAmbientExcludedPackage: (String) -> Boolean = { false },
     val onRemoveAmbientExcludedPackage: (String) -> Unit = {},
     val onStartUiRecipeRecording: () -> Unit = {},
