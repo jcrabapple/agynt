@@ -786,6 +786,7 @@ private fun ChatConsoleRoute(
     val projectMemoryBrief by vm.projectMemoryBrief.collectAsState()
     val autoDistillProjectSessions by vm.autoDistillProjectSessions.collectAsState()
     val isDistillingSession by vm.isDistillingSession.collectAsState()
+    val isCompressingConversation by vm.isCompressingConversation.collectAsState()
     val pendingMemoryFacts by vm.pendingMemoryFacts.collectAsState()
     val preFlightQuotaGuard by vm.preFlightQuotaGuard.collectAsState()
     val pendingHandoffFollowUp by vm.pendingHandoffFollowUp.collectAsState()
@@ -949,12 +950,14 @@ private fun ChatConsoleRoute(
         projectMemoryBrief = projectMemoryBrief,
         autoDistillProjectSessions = autoDistillProjectSessions,
         isDistillingSession = isDistillingSession,
+        isCompressingConversation = isCompressingConversation,
         pendingMemoryFacts = pendingMemoryFacts,
         onSetProjectMemoryEnabled = vm::setProjectMemoryEnabled,
         onToggleProjectMemoryFile = vm::toggleProjectMemoryFile,
         onRefreshProjectMemoryBrief = vm::refreshProjectMemoryBrief,
         onReadRedactedMemoryPreview = vm::readRedactedMemoryPreview,
         onDistillSessionToDailyLog = remember(vm) { { vm.distillActiveSessionToDailyLog(silent = false) } },
+        onCompressToNewChat = remember(vm) { { vm.compressConversationToNewChat() } },
         onSetAutoDistillProjectSessions = vm::setAutoDistillProjectSessions,
         onApprovePendingMemoryFact = vm::approvePendingMemoryFact,
         onDismissPendingMemoryFact = vm::dismissPendingMemoryFact,
@@ -989,10 +992,14 @@ private fun ChatConsoleRoute(
                 isEditing = isEditing,
                 isOffline = !networkStatus.isOnline,
                 hasQueuedPrompts = activeOfflineQueuedPrompts.isNotEmpty(),
+                contextUsage = sessionState.usage,
+                hasConversationTurns = ContextUsageHelper.hasCompressibleTurns(sessionState.items),
+                isCompressing = isCompressingConversation,
                 onSubmitDraft = onSubmitDraft,
                 onStartVoiceMode = onStartVoiceMode,
                 onStartDictation = onStartDictation,
                 onOpenRemoteFilePicker = onOpenRemoteFilePicker,
+                onCompressToNewChat = remember(vm) { { vm.compressConversationToNewChat() } },
                 onOpenMind = onOpenMind,
             )
         },
@@ -1009,10 +1016,14 @@ private fun ChatComposerRoute(
     isEditing: Boolean,
     isOffline: Boolean = false,
     hasQueuedPrompts: Boolean = false,
+    contextUsage: us.snakepit.agynt.acp.TokenUsage = us.snakepit.agynt.acp.TokenUsage(),
+    hasConversationTurns: Boolean = false,
+    isCompressing: Boolean = false,
     onSubmitDraft: (String) -> Unit,
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
     onOpenRemoteFilePicker: () -> Unit,
+    onCompressToNewChat: () -> Unit = {},
     onOpenMind: () -> Unit,
 ) {
     val activeDraft by vm.activeDraft.collectAsState()
@@ -1046,6 +1057,9 @@ private fun ChatComposerRoute(
         isEditing = isEditing,
         isOffline = isOffline,
         hasQueuedPrompts = hasQueuedPrompts,
+        contextUsage = contextUsage,
+        hasConversationTurns = hasConversationTurns,
+        isCompressing = isCompressing,
         onDraftChange = vm::onDraftChange,
         onSendPrompt = onSubmitDraft,
         onCancelTurn = vm::cancelTurn,
@@ -1061,6 +1075,7 @@ private fun ChatComposerRoute(
         onAddStackedSkill = vm::addStackedSkill,
         onRemoveStackedSkill = vm::removeStackedSkill,
         onTogglePromptSnippetEnabled = vm::togglePromptSnippetEnabled,
+        onCompressToNewChat = onCompressToNewChat,
         onOpenMind = onOpenMind,
     )
 }

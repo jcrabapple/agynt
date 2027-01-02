@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -79,6 +80,7 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CloudQueue
@@ -208,6 +210,7 @@ import us.snakepit.agynt.acp.PendingPermission
 import us.snakepit.agynt.acp.PendingQuestion
 import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
+import us.snakepit.agynt.acp.TokenUsage
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
@@ -838,12 +841,14 @@ internal fun ChatConsoleScreenContent(
     projectMemoryBrief: CompiledMemoryBrief = CompiledMemoryBrief("", emptyList(), 0, AssistantWorkspaceManager.DEFAULT_MEMORY_BRIEF_MAX_CHARS, false),
     autoDistillProjectSessions: Boolean = false,
     isDistillingSession: Boolean = false,
+    isCompressingConversation: Boolean = false,
     pendingMemoryFacts: List<PendingMemoryFact> = emptyList(),
     onSetProjectMemoryEnabled: (Boolean) -> Unit = {},
     onToggleProjectMemoryFile: (String) -> Unit = {},
     onRefreshProjectMemoryBrief: () -> Unit = {},
     onReadRedactedMemoryPreview: suspend (String) -> String = { "" },
     onDistillSessionToDailyLog: () -> Unit = {},
+    onCompressToNewChat: () -> Unit = {},
     onSetAutoDistillProjectSessions: (Boolean) -> Unit = {},
     onApprovePendingMemoryFact: (String, String) -> Unit = { _, _ -> },
     onDismissPendingMemoryFact: (String) -> Unit = {},
@@ -1382,12 +1387,15 @@ internal fun ChatConsoleScreenContent(
                         isCloudMode = isCloudMode,
                         projectAttachMode = projectAttachMode,
                         isDistillingSession = isDistillingSession,
+                        isStreaming = isStreaming,
+                        isCompressing = isCompressingConversation,
                         hasConversationTurns = sessionState.items.any {
                             it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
                         },
                         onDismiss = { showMenu = false },
                         onFind = { showFindBar = true },
                         onExportChat = onExportChat,
+                        onCompressToNewChat = onCompressToNewChat,
                         onShowModelSheet = { showModelSheet = true },
                         onShowHandOffSheet = { showHandOffSheet = true },
                         onShowSwitchWorkspaceSheet = { showSwitchWorkspaceSheet = true },
@@ -3860,6 +3868,9 @@ internal fun ChatComposerBar(
     isEditing: Boolean = false,
     isOffline: Boolean = false,
     hasQueuedPrompts: Boolean = false,
+    contextUsage: TokenUsage = TokenUsage(),
+    hasConversationTurns: Boolean = false,
+    isCompressing: Boolean = false,
     onDraftChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onCancelTurn: () -> Unit,
@@ -3875,6 +3886,7 @@ internal fun ChatComposerBar(
     onAddStackedSkill: (SkillEntry) -> Unit = {},
     onRemoveStackedSkill: (String) -> Unit = {},
     onTogglePromptSnippetEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onCompressToNewChat: () -> Unit = {},
     onOpenMind: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
@@ -3882,6 +3894,7 @@ internal fun ChatComposerBar(
     var showComposerSheet by rememberSaveable { mutableStateOf(false) }
     var showQuickNoteDialog by rememberSaveable { mutableStateOf(false) }
     var manualSlashPickerOpen by rememberSaveable { mutableStateOf(false) }
+    var showContextUsageCard by rememberSaveable { mutableStateOf(false) }
     var quickNoteTitle by rememberSaveable { mutableStateOf("") }
     var quickNoteBody by rememberSaveable { mutableStateOf("") }
     var quickNoteError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -3979,6 +3992,7 @@ internal fun ChatComposerBar(
                 includeLocalSkills = true,
                 quickPhrases = quickPhraseSnippets,
                 instructionCards = instructionCardSnippets,
+                includeBuiltInCommands = true,
             )
         }
     }
@@ -4088,6 +4102,40 @@ internal fun ChatComposerBar(
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
             }
+        }
+
+        val showContextPill = !isEditing && ContextUsageHelper.isVisible(contextUsage)
+        LaunchedEffect(showContextPill) {
+            if (!showContextPill) {
+                showContextUsageCard = false
+            }
+        }
+        val canCompressNow = !isStreaming && hasConversationTurns && !isCompressing
+        AnimatedVisibility(visible = showContextPill && showContextUsageCard) {
+            ContextUsageDetailCard(
+                usage = contextUsage,
+                canCompress = canCompressNow,
+                isStreaming = isStreaming,
+                hasConversationTurns = hasConversationTurns,
+                isCompressing = isCompressing,
+                onDismiss = { showContextUsageCard = false },
+                onCompressToNewChat = {
+                    showContextUsageCard = false
+                    onCompressToNewChat()
+                },
+            )
+        }
+        if (showContextPill) {
+            ContextUsagePill(
+                usage = contextUsage,
+                canCompress = canCompressNow,
+                isCompressing = isCompressing,
+                onPillClick = { showContextUsageCard = !showContextUsageCard },
+                onCompressClick = {
+                    showContextUsageCard = false
+                    onCompressToNewChat()
+                },
+            )
         }
 
         Column(
@@ -6540,7 +6588,7 @@ private fun DockedSlashPickerPanel(
                         is SlashPickerItem.Skill -> colors.signalSky
                         is SlashPickerItem.QuickPhrase -> colors.signalAmber
                         is SlashPickerItem.InstructionCard -> if (item.isActive) colors.signalEmerald else colors.signalViolet
-                        is SlashPickerItem.Command -> colors.inkSecondary
+                        is SlashPickerItem.Command -> colors.signalSky
                     }
                     val badgeBg = when (item) {
                         is SlashPickerItem.InstructionCard -> if (item.isActive) colors.signalEmeraldDim else colors.stratumElevated
@@ -6793,15 +6841,283 @@ private fun ChatOverflowMenuSectionHeader(title: String) {
 }
 
 @Composable
+internal fun ContextUsagePill(
+    usage: TokenUsage,
+    canCompress: Boolean,
+    isCompressing: Boolean = false,
+    onPillClick: () -> Unit,
+    onCompressClick: () -> Unit,
+) {
+    if (!ContextUsageHelper.isVisible(usage)) return
+    val colors = AgyntTheme.colors
+    val percent = ContextUsageHelper.computeUsagePercent(usage)
+    val fraction = ContextUsageHelper.computeUsageFraction(usage)
+    val tone = ContextUsageHelper.resolveTone(percent)
+    val summary = ContextUsageHelper.formatPillSummary(usage)
+    val (accentColor, containerColor) = when (tone) {
+        ContextUsageTone.CRITICAL -> colors.signalCrimson to colors.signalCrimsonDim
+        ContextUsageTone.WARNING -> colors.signalAmber to colors.signalAmberDim
+        ContextUsageTone.NORMAL -> colors.signalSky to colors.signalSkyDim
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.pill)
+            .background(containerColor)
+            .border(1.dp, accentColor.copy(alpha = 0.42f), AgyntShapes.pill)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Inspect context window usage",
+                onClick = onPillClick,
+            )
+            .heightIn(min = 44.dp)
+            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+            .semantics {
+                contentDescription = "Context window $summary"
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(64.dp)
+                    .height(6.dp)
+                    .clip(AgyntShapes.pill)
+                    .background(colors.stratumElevated),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .clip(AgyntShapes.pill)
+                        .background(accentColor),
+                )
+            }
+            Text(
+                text = summary,
+                style = AgyntTextStyles.monoMicro,
+                color = colors.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Surface(
+            onClick = onCompressClick,
+            enabled = canCompress,
+            shape = AgyntShapes.pill,
+            color = if (canCompress) colors.stratumRaised else colors.stratumBase.copy(alpha = 0.6f),
+            border = BorderStroke(1.dp, colors.hairline),
+            modifier = Modifier.heightIn(min = 34.dp),
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (isCompressing) "Compressing…" else "Compress",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (canCompress) colors.inkPrimary else colors.inkMuted,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ContextUsageDetailCard(
+    usage: TokenUsage,
+    canCompress: Boolean,
+    isStreaming: Boolean = false,
+    hasConversationTurns: Boolean = true,
+    isCompressing: Boolean = false,
+    onDismiss: () -> Unit,
+    onCompressToNewChat: () -> Unit,
+) {
+    if (!ContextUsageHelper.isVisible(usage)) return
+    val colors = AgyntTheme.colors
+    val percent = ContextUsageHelper.computeUsagePercent(usage)
+    val fraction = ContextUsageHelper.computeUsageFraction(usage)
+    val remaining = ContextUsageHelper.computeRemainingTokens(usage)
+    val tone = ContextUsageHelper.resolveTone(percent)
+    val (accentColor, accentDim) = when (tone) {
+        ContextUsageTone.CRITICAL -> colors.signalCrimson to colors.signalCrimsonDim
+        ContextUsageTone.WARNING -> colors.signalAmber to colors.signalAmberDim
+        ContextUsageTone.NORMAL -> colors.signalSky to colors.signalSkyDim
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .border(1.dp, accentColor.copy(alpha = 0.42f), AgyntShapes.cardExpressive)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Context window",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(AgyntShapes.pill)
+                        .background(accentDim)
+                        .border(1.dp, accentColor.copy(alpha = 0.35f), AgyntShapes.pill)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "$percent%",
+                        style = AgyntTextStyles.monoMicro,
+                        color = accentColor,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss context usage",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 8.dp)
+                .height(6.dp)
+                .clip(AgyntShapes.pill)
+                .background(colors.stratumElevated),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .fillMaxHeight()
+                    .clip(AgyntShapes.pill)
+                    .background(accentColor),
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Used tokens",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
+                Text(
+                    text = "${ContextUsageHelper.formatExactTokens(usage.used)} / ${ContextUsageHelper.formatExactTokens(usage.size)}",
+                    style = AgyntTextStyles.monoCode,
+                    color = colors.inkPrimary,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Remaining",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
+                Text(
+                    text = "${ContextUsageHelper.formatExactTokens(remaining)} tokens",
+                    style = AgyntTextStyles.monoCode,
+                    color = accentColor,
+                )
+            }
+        }
+
+        if (!canCompress && !isCompressing) {
+            val disabledHint = when {
+                isStreaming -> "Wait for the current turn to finish before compressing."
+                !hasConversationTurns -> "Send a message before compressing into a new chat."
+                else -> null
+            }
+            if (disabledHint != null) {
+                Text(
+                    text = disabledHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkMuted,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+            }
+        }
+
+        Button(
+            onClick = onCompressToNewChat,
+            enabled = canCompress,
+            shape = AgyntShapes.pill,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = accentColor,
+                contentColor = colors.inkInverse,
+                disabledContainerColor = colors.stratumRaised,
+                disabledContentColor = colors.inkMuted,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 8.dp)
+                .heightIn(min = 48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Compress,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (isCompressing) "Compressing…" else "Compress to new chat",
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+    }
+}
+
+@Composable
 internal fun ChatOverflowMenuItems(
     isProjectMode: Boolean,
     isCloudMode: Boolean,
     projectAttachMode: RemoteAttachMode,
     isDistillingSession: Boolean = false,
+    isStreaming: Boolean = false,
+    isCompressing: Boolean = false,
     hasConversationTurns: Boolean = false,
     onDismiss: () -> Unit = {},
     onFind: () -> Unit = {},
     onExportChat: () -> Unit = {},
+    onCompressToNewChat: () -> Unit = {},
     onShowModelSheet: () -> Unit = {},
     onShowHandOffSheet: () -> Unit = {},
     onShowSwitchWorkspaceSheet: () -> Unit = {},
@@ -6835,6 +7151,17 @@ internal fun ChatOverflowMenuItems(
             onExportChat()
         },
     )
+    if (hasConversationTurns) {
+        DropdownMenuItem(
+            text = { Text(if (isCompressing) "Compressing…" else "Compress to new chat") },
+            leadingIcon = { Icon(Icons.Rounded.Compress, contentDescription = null) },
+            enabled = !isStreaming && !isCompressing,
+            onClick = {
+                onDismiss()
+                onCompressToNewChat()
+            },
+        )
+    }
     DropdownMenuItem(
         text = { Text(stringResource(R.string.chat_menu_new_chat)) },
         leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
