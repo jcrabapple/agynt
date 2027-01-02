@@ -37,4 +37,9 @@ sealed class PendingUndoAction(
     class InboxItem(
         val record: InboxItemRecord,
     ) : PendingUndoAction(message = "Deleted ${record.title}")
+
+    class SandboxFile(
+        val relativePath: String,
+        val bytes: ByteArray,
+    ) : PendingUndoAction(message = "Deleted $relativePath")
 }
