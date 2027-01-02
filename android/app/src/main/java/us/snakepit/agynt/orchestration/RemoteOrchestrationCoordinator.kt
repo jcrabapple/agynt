@@ -43,6 +43,7 @@ import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.InlineAcpPermissionPrompt
 import us.snakepit.agynt.service.RoutineCommandBuilder
+import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.ssh.RemoteAttachMode
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshClientManager
@@ -1426,6 +1427,24 @@ internal class RemoteOrchestrationCoordinator(
         }
         onInboxChanged()
         uiBridge?.onRefreshConversationsAndInbox()
+
+        if (isTerminal) {
+            val triggerSource = if (targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT) {
+                "cloud_agent"
+            } else {
+                "remote_ssh"
+            }
+            RoutineTriggerDispatcher.dispatchRemoteTaskFinished(
+                context = context,
+                routineStore = routineStore,
+                source = triggerSource,
+                outcome = status,
+                targetLabel = targetLabel,
+                summary = inboxSummary,
+                projectLabel = childRecord.workspacePath,
+                conversationId = childConversationId,
+            )
+        }
 
         if (isTerminal && updatedBatch != null && updatedBatch.canAutoSynthesize) {
             var launchImmediately = false

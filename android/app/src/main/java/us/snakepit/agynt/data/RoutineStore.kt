@@ -55,6 +55,11 @@ data class RoutineRecord(
         const val TRIGGER_KIND_PUSH_ALERT = "push_alert"
         const val TRIGGER_KIND_REMINDER_DUE = "reminder_due"
         const val TRIGGER_KIND_DEVICE_STATE = "device_state"
+        const val TRIGGER_KIND_REMOTE_TASK_FINISHED = "remote_task_finished"
+
+        const val REMOTE_TASK_OUTCOME_ANY = "any"
+        const val REMOTE_TASK_OUTCOME_COMPLETED = "completed"
+        const val REMOTE_TASK_OUTCOME_ERROR = "error"
 
         const val DEVICE_STATE_WIFI_CONNECTED = "wifi_connected"
         const val DEVICE_STATE_CHARGING_CONNECTED = "charging_connected"

@@ -849,82 +849,29 @@ internal fun MindMemorySection(
 
     if (showNewSkillDialog) {
         val isSavingNewSkill = saveCoordinator.pendingSave == PendingMindSave.NEW_SKILL
-        AlertDialog(
-            onDismissRequest = {
+        SkillCreationSheet(
+            initialDraft = SkillDraft(
+                name = newSkillName,
+                description = newSkillDescription,
+                instructions = newSkillInstructions,
+            ),
+            headerTitle = "New Skill",
+            isSaving = isSavingNewSkill,
+            externalError = saveCoordinator.inlineError,
+            onClearError = saveCoordinator.onClearInlineError,
+            onDismiss = {
                 if (!isSavingNewSkill) {
                     showNewSkillDialog = false
                     saveCoordinator.onClearInlineError()
                 }
             },
-            containerColor = colors.stratumRaised,
-            title = { Text("New Skill", color = colors.inkPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Creates a portable SKILL.md bundle with guided YAML frontmatter.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkSecondary,
-                    )
-                    OutlinedTextField(
-                        value = newSkillName,
-                        onValueChange = {
-                            newSkillName = it
-                            saveCoordinator.onClearInlineError()
-                        },
-                        label = { Text("Skill name (e.g. meeting-notes)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = newSkillDescription,
-                        onValueChange = {
-                            newSkillDescription = it
-                            saveCoordinator.onClearInlineError()
-                        },
-                        label = { Text("Short description") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = newSkillInstructions,
-                        onValueChange = { newSkillInstructions = it },
-                        label = { Text("Instructions (optional)") },
-                        minLines = 3,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    saveCoordinator.inlineError?.takeIf { it.isNotBlank() }?.let { errText ->
-                        Text(
-                            text = errText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.signalCrimson,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        saveCoordinator.onClearInlineError()
-                        saveCoordinator.onBeginSave(PendingMindSave.NEW_SKILL)
-                        actions.onCreateSkill(newSkillName, newSkillDescription, newSkillInstructions)
-                    },
-                    enabled = !isSavingNewSkill && newSkillName.isNotBlank() && newSkillDescription.isNotBlank(),
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(stringResource(if (isSavingNewSkill) R.string.action_creating else R.string.action_create), color = colors.signalSky)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showNewSkillDialog = false
-                        saveCoordinator.onClearInlineError()
-                    },
-                    enabled = !isSavingNewSkill,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(stringResource(R.string.action_cancel), color = colors.inkSecondary)
-                }
+            onCreateSkill = { name, description, instructions ->
+                newSkillName = name
+                newSkillDescription = description
+                newSkillInstructions = instructions
+                saveCoordinator.onClearInlineError()
+                saveCoordinator.onBeginSave(PendingMindSave.NEW_SKILL)
+                actions.onCreateSkill(name, description, instructions)
             },
         )
     }

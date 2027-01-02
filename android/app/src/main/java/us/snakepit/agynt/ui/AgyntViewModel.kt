@@ -1026,6 +1026,18 @@ class AgyntViewModel internal constructor(
                 state = state,
             )
         },
+        onRemoteTaskFinished = { convId, hostLabel, workspacePath, outcome, summary ->
+            us.snakepit.agynt.service.RoutineTriggerDispatcher.dispatchRemoteTaskFinished(
+                context = app,
+                routineStore = routineStore,
+                source = "detached_ssh",
+                outcome = outcome,
+                targetLabel = hostLabel,
+                summary = summary,
+                projectLabel = workspacePath,
+                conversationId = convId,
+            )
+        },
     )
 
     // Exposed coordinator StateFlows
@@ -5151,6 +5163,8 @@ class AgyntViewModel internal constructor(
     suspend fun readSkillBundleFile(slug: String, relativePath: String): SkillBundleFileContent =
         mindMemoryCoordinator.readSkillBundleFile(slug, relativePath)
     fun createSkill(name: String, description: String, instructions: String = "") = mindMemoryCoordinator.createSkill(name, description, instructions)
+    fun createSkillFromChat(name: String, description: String, instructions: String = "") =
+        mindMemoryCoordinator.createSkill(name, description, instructions, NoticeScope.CHAT)
     fun saveSkill(slug: String, markdown: String) = mindMemoryCoordinator.saveSkill(slug, markdown)
     fun setSkillEnabled(slug: String, enabled: Boolean) = mindMemoryCoordinator.setSkillEnabled(slug, enabled)
     fun deleteSkill(slug: String) = mindMemoryCoordinator.deleteSkill(slug)
@@ -6088,6 +6102,7 @@ class AgyntViewModel internal constructor(
 
     // Routines, Inbox, Push & Quota (Delegated)
     fun saveRoutine(draft: RoutineDraft) = routinePushCoordinator.saveRoutine(draft)
+    fun saveRoutineFromChat(draft: RoutineDraft) = routinePushCoordinator.saveRoutine(draft, NoticeScope.CHAT)
     fun loadRoutineRuns(routineId: String) = routinePushCoordinator.loadRoutineRuns(routineId)
     fun clearRoutineRunsHistory() = routinePushCoordinator.clearRoutineRunsHistory()
     fun toggleRoutineEnabled(routineId: String, enabled: Boolean) = routinePushCoordinator.toggleRoutineEnabled(routineId, enabled)
