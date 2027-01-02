@@ -46,8 +46,46 @@ sealed interface SlashPickerItem {
     }
 }
 
+enum class BuiltInClientCommand {
+    COMPRESS,
+    USAGE,
+}
+
+data class ParsedClientCommand(
+    val command: BuiltInClientCommand,
+    val argument: String = "",
+)
+
 object SlashPromptBuilder {
     const val MAX_STACKED_SKILLS = 5
+
+    val BUILT_IN_CLIENT_COMMANDS: List<AvailableCommand> = listOf(
+        AvailableCommand(
+            name = "compress",
+            description = "Summarize and fork into a clean chat",
+        ),
+        AvailableCommand(
+            name = "usage",
+            description = "Show current context token counts",
+        ),
+    )
+
+    /**
+     * Parses a built-in client slash command (`/usage` or `/compress`) from [rawPrompt].
+     * Returns null for normal prompts or unknown slash commands.
+     */
+    fun parseBuiltInClientCommand(rawPrompt: String): ParsedClientCommand? {
+        val trimmed = rawPrompt.trim()
+        if (!trimmed.startsWith("/")) return null
+        val firstSpace = trimmed.indexOfFirst { it.isWhitespace() }
+        val commandToken = if (firstSpace < 0) trimmed else trimmed.substring(0, firstSpace)
+        val arg = if (firstSpace < 0) "" else trimmed.substring(firstSpace + 1).trim()
+        return when (commandToken.lowercase()) {
+            "/usage" -> if (arg.isEmpty()) ParsedClientCommand(BuiltInClientCommand.USAGE) else null
+            "/compress" -> ParsedClientCommand(BuiltInClientCommand.COMPRESS, arg)
+            else -> null
+        }
+    }
 
     /**
      * Returns the filter query when the composer starts with `/` and has not yet
@@ -61,6 +99,7 @@ object SlashPromptBuilder {
 
     /**
      * Merges enabled local skills, quick phrases, toggleable instruction cards,
+     * built-in client commands (when [includeBuiltInCommands] is true),
      * and ACP `availableCommands` and filters by [query].
      * Disabled skills and disabled quick phrases are never exposed; instruction cards
      * are always exposed so users can toggle them on or off from the slash picker.
@@ -73,6 +112,7 @@ object SlashPromptBuilder {
         quickPhrases: List<PromptSnippetRecord> = emptyList(),
         instructionCards: List<PromptSnippetRecord> = emptyList(),
         activeInstructionCardIds: Set<String> = emptySet(),
+        includeBuiltInCommands: Boolean = false,
     ): List<SlashPickerItem> {
         val needle = query.trim().removePrefix("/")
         val needleLower = needle.lowercase()
@@ -154,7 +194,26 @@ object SlashPromptBuilder {
         }
 
         val skillSlugs = skillItems.mapTo(HashSet()) { it.entry.slug.lowercase() }
-        val matchingCommands = commands.asSequence()
+        val effectiveCommands = if (includeBuiltInCommands) {
+            val seen = HashSet<String>()
+            buildList {
+                BUILT_IN_CLIENT_COMMANDS.forEach { cmd ->
+                    val clean = cmd.name.trim().removePrefix("/").lowercase()
+                    if (clean.isNotEmpty() && seen.add(clean)) {
+                        add(cmd)
+                    }
+                }
+                commands.forEach { cmd ->
+                    val clean = cmd.name.trim().removePrefix("/").lowercase()
+                    if (clean.isNotEmpty() && seen.add(clean)) {
+                        add(cmd)
+                    }
+                }
+            }
+        } else {
+            commands
+        }
+        val matchingCommands = effectiveCommands.asSequence()
             .filter { cmd ->
                 val cleanName = cmd.name.trim().removePrefix("/")
                 cleanName.isNotEmpty() && cleanName.lowercase() !in skillSlugs

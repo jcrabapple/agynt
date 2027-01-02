@@ -654,6 +654,9 @@ class AgyntViewModel internal constructor(
     private val _sessionState = MutableStateFlow(localController.state.value)
     val sessionState: StateFlow<SessionUiState> = _sessionState.asStateFlow()
 
+    private val _isCompressingConversation = MutableStateFlow(false)
+    val isCompressingConversation: StateFlow<Boolean> = _isCompressingConversation.asStateFlow()
+
     private val systemDoctor: SystemDoctor by lazy {
         SystemDoctor(
             AndroidSystemDoctorProbe(
@@ -3523,6 +3526,28 @@ class AgyntViewModel internal constructor(
         val attachments = _activeAttachments.value
         val selectedSkills = stackedSkills.value
         if (trimmed.isEmpty() && attachments.isEmpty() && selectedSkills.isEmpty()) return
+
+        if (attachments.isEmpty() && selectedSkills.isEmpty()) {
+            when (val clientCmd = SlashPromptBuilder.parseBuiltInClientCommand(trimmed)) {
+                null -> Unit
+                else -> when (clientCmd.command) {
+                    BuiltInClientCommand.USAGE -> {
+                        onDraftChange("")
+                        _composerNotice.value = null
+                        insertLocalUsageNotice()
+                        return
+                    }
+                    BuiltInClientCommand.COMPRESS -> {
+                        onDraftChange("")
+                        _composerNotice.value = null
+                        compressConversationToNewChat(
+                            focusHint = clientCmd.argument.takeIf { it.isNotBlank() },
+                        )
+                        return
+                    }
+                }
+            }
+        }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD && attachments.isNotEmpty()) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode. Remove attachments to send."
             return
@@ -4134,6 +4159,123 @@ class AgyntViewModel internal constructor(
             }
             openConversation(newConvId)
             noticeChannel.emit(NoticeScope.CHAT, "Forked to new chat.", NoticeSeverity.SUCCESS)
+        }
+    }
+
+    fun insertLocalUsageNotice() {
+        val currentState = _sessionState.value
+        val noticeText = ContextUsageHelper.formatUsageNotice(currentState.usage)
+        val notice = TimelineItem.SystemNotice(
+            id = "sys_usage_${UUID.randomUUID().toString().take(8)}",
+            message = noticeText,
+        )
+        val activeId = _activeConversationId.value
+        val mode = _activeConversationMode.value
+        if (activeId != null && (mode == ConversationRecord.MODE_PROJECT_SSH || mode == ConversationRecord.MODE_PROJECT_CLOUD)) {
+            val remoteCtrl = remoteSessionPool.get(activeId)?.controller
+            if (remoteCtrl != null) {
+                remoteCtrl.appendExternalItem(notice)
+                _sessionState.value = remoteCtrl.state.value
+            } else {
+                _sessionState.update { it.copy(items = it.items + notice) }
+            }
+        } else {
+            localController.appendExternalItem(notice)
+            _sessionState.value = localController.state.value
+        }
+        if (activeId != null) {
+            persistActiveConversation(activeId, _sessionState.value)
+        }
+    }
+
+    fun compressConversationToNewChat(focusHint: String? = null) {
+        if (_isCompressingConversation.value) return
+        val currentState = _sessionState.value
+        if (currentState.status == "streaming" || currentState.status == "connecting") {
+            noticeChannel.emit(
+                NoticeScope.CHAT,
+                "Wait for the current turn to finish before compressing.",
+                NoticeSeverity.WARNING,
+            )
+            return
+        }
+        if (!ContextUsageHelper.hasCompressibleTurns(currentState.items)) {
+            noticeChannel.emit(
+                NoticeScope.CHAT,
+                "Send at least one message before compressing into a new chat.",
+                NoticeSeverity.WARNING,
+            )
+            return
+        }
+        val activeId = _activeConversationId.value ?: return
+        val currentTitle = currentState.title
+        val currentItems = currentState.items
+        val currentUsage = currentState.usage
+        val currentMode = _activeConversationMode.value
+        val currentHostId = _activeHostId.value
+        val currentWorkspace = _activeWorkspacePath.value ?: AgyCliContract.GUEST_WORKSPACE
+
+        _isCompressingConversation.value = true
+        viewModelScope.launch {
+            try {
+                val newConvId = withContext(ioDispatcher) {
+                    val existing = conversationStore.getConversation(activeId)
+                    val resolvedTitle = existing?.title?.takeIf { it.isNotBlank() } ?: currentTitle
+                    val idPrefix = when (existing?.mode ?: currentMode) {
+                        ConversationRecord.MODE_PROJECT_SSH -> "pconv"
+                        ConversationRecord.MODE_PROJECT_CLOUD -> "cconv"
+                        else -> "conv"
+                    }
+                    val compressedId = "${idPrefix}_${UUID.randomUUID().toString().take(12)}"
+                    val now = ConversationStore.nowIso()
+                    val summaryMarkdown = ContextUsageHelper.buildCompressedHandoffSummary(
+                        title = resolvedTitle,
+                        items = currentItems,
+                        usage = currentUsage,
+                        focusHint = focusHint,
+                    )
+                    val turnCount = currentItems.count {
+                        it is TimelineItem.UserMessage || it is TimelineItem.AssistantMessage
+                    }
+                    val seededItems = listOf(
+                        TimelineItem.SystemNotice(
+                            id = "sys_compress_${UUID.randomUUID().toString().take(8)}",
+                            message = "Compressed from \"$resolvedTitle\" ($turnCount turns). Original thread kept intact.",
+                        ),
+                        TimelineItem.AssistantMessage(
+                            id = "asst_compress_${UUID.randomUUID().toString().take(8)}",
+                            text = summaryMarkdown,
+                        ),
+                    )
+                    val preview = AgyntMarkdownParser.toPlainPreview(summaryMarkdown, 140)
+                    val compressedRecord = ConversationRecord(
+                        conversationId = compressedId,
+                        mode = existing?.mode ?: currentMode,
+                        hostId = existing?.hostId ?: currentHostId,
+                        projectId = existing?.projectId,
+                        acpSessionId = null,
+                        workspacePath = existing?.workspacePath ?: currentWorkspace,
+                        title = ContextUsageHelper.deriveCompressedTitle(resolvedTitle),
+                        preview = preview,
+                        status = "idle",
+                        modelId = existing?.modelId,
+                        thoughtLevel = existing?.thoughtLevel,
+                        agentId = existing?.agentId,
+                        parentConversationId = activeId,
+                        isPinned = false,
+                        updatedAt = now,
+                        createdAt = now,
+                    )
+                    conversationStore.upsertConversation(compressedRecord)
+                    conversationStore.replaceMessages(compressedId, seededItems)
+                    refreshAllData()
+                    compressedId
+                }
+                openConversation(newConvId)
+                noticeChannel.emit(NoticeScope.CHAT, "Compressed to new chat.", NoticeSeverity.SUCCESS)
+            } finally {
+                _isCompressingConversation.value = false
+            }
         }
     }
 
