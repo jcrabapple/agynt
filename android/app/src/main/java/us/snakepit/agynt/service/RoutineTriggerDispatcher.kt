@@ -99,6 +99,41 @@ object RoutineEventContextFormatter {
     }
 }
 
+@Serializable
+data class NotificationTriggerFilter(
+    val packages: List<String> = emptyList(),
+    val keywords: List<String> = emptyList(),
+) {
+    fun encode(): String {
+        val cleanPackages = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase(Locale.US) }
+        val cleanKeywords = keywords.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+        if (cleanPackages.isEmpty() && cleanKeywords.isEmpty()) return ""
+        return json.encodeToString(NotificationTriggerFilter(packages = cleanPackages, keywords = cleanKeywords))
+    }
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        fun parse(raw: String): NotificationTriggerFilter {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return NotificationTriggerFilter()
+            if (trimmed.startsWith("{")) {
+                val parsed = runCatching { json.decodeFromString<NotificationTriggerFilter>(trimmed) }.getOrNull()
+                if (parsed != null) {
+                    return NotificationTriggerFilter(
+                        packages = parsed.packages.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase(Locale.US) },
+                        keywords = parsed.keywords.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct(),
+                    )
+                }
+            }
+            return NotificationTriggerFilter(
+                packages = emptyList(),
+                keywords = RoutineTriggerDispatcher.parseKeywords(trimmed),
+            )
+        }
+    }
+}
+
 data class TriggerDispatchResult(
     val matchedCount: Int,
     val triggeredCount: Int,
@@ -185,6 +220,38 @@ object RoutineTriggerDispatcher {
         return false
     }
 
+    fun matchesNotificationFilter(
+        filter: String,
+        packageName: String,
+        appLabel: String,
+        title: String,
+        text: String,
+    ): Boolean {
+        val parsed = NotificationTriggerFilter.parse(filter)
+        if (parsed.packages.isNotEmpty()) {
+            val pkgLower = packageName.trim().lowercase(Locale.US)
+            val labelLower = appLabel.trim().lowercase(Locale.US)
+            val appMatched = parsed.packages.any { target ->
+                val cleanTarget = target.trim().lowercase(Locale.US)
+                cleanTarget.isNotEmpty() && (pkgLower == cleanTarget || labelLower == cleanTarget)
+            }
+            if (!appMatched) return false
+        }
+        if (parsed.keywords.isNotEmpty()) {
+            val haystack = buildString {
+                append(title)
+                append('\n')
+                append(text)
+                if (appLabel.isNotBlank()) {
+                    append('\n')
+                    append(appLabel)
+                }
+            }.lowercase(Locale.US)
+            if (parsed.keywords.none { haystack.contains(it) }) return false
+        }
+        return true
+    }
+
     fun formatTriggerLabel(routine: RoutineRecord): String = when (routine.triggerKind) {
         RoutineRecord.TRIGGER_KIND_PUSH_ALERT -> {
             val kw = parseKeywords(routine.triggerFilter)
@@ -199,6 +266,15 @@ object RoutineTriggerDispatcher {
         RoutineRecord.TRIGGER_KIND_DEVICE_STATE -> {
             val stateLabel = formatDeviceStateLabel(routine.triggerFilter)
             "Device state · $stateLabel · ${routine.cooldownMinutes}m"
+        }
+        RoutineRecord.TRIGGER_KIND_NOTIFICATION -> {
+            val parsed = NotificationTriggerFilter.parse(routine.triggerFilter)
+            val parts = buildList {
+                if (parsed.packages.isNotEmpty()) add(parsed.packages.take(2).joinToString(", "))
+                if (parsed.keywords.isNotEmpty()) add(parsed.keywords.take(2).joinToString(", "))
+            }
+            val filterPart = if (parts.isEmpty()) "All apps" else parts.joinToString(" · ")
+            "Notification · $filterPart · ${routine.cooldownMinutes}m"
         }
         else -> RoutineSchedule.formatScheduleLabel(routine.cronOrSchedule)
     }
@@ -304,6 +380,60 @@ object RoutineTriggerDispatcher {
             matched = matched,
             eventContext = eventContext,
             dedupePayloadKey = null,
+            nowMs = nowMs,
+        )
+    }
+
+    fun dispatchNotification(
+        context: Context,
+        routineStore: RoutineStore,
+        packageName: String,
+        appLabel: String,
+        title: String,
+        text: String,
+        nowMs: Long = clockMs(),
+    ): TriggerDispatchResult {
+        val candidates = routineStore.listEnabledByTriggerKind(RoutineRecord.TRIGGER_KIND_NOTIFICATION)
+        val matched = candidates.filter {
+            matchesNotificationFilter(
+                filter = it.triggerFilter,
+                packageName = packageName,
+                appLabel = appLabel,
+                title = title,
+                text = text,
+            )
+        }
+        if (matched.isEmpty()) {
+            return TriggerDispatchResult(0, 0, 0, 0)
+        }
+
+        val cleanPkg = packageName.trim()
+        val cleanLabel = appLabel.trim().ifEmpty { cleanPkg }
+        val topicLabel = if (cleanPkg.isNotEmpty() && !cleanLabel.equals(cleanPkg, ignoreCase = true)) {
+            "$cleanLabel ($cleanPkg)"
+        } else {
+            cleanLabel
+        }
+        val eventContext = RoutineEventContext(
+            triggerKind = RoutineRecord.TRIGGER_KIND_NOTIFICATION,
+            source = "notification",
+            title = title,
+            body = text,
+            topic = topicLabel,
+            occurredAtMs = nowMs,
+        )
+        val payloadKey = buildPushPayloadKey(
+            title = title,
+            message = text,
+            topic = cleanPkg.lowercase(Locale.US),
+            messageId = null,
+        )
+        return dispatchMatchedRoutines(
+            context = context,
+            routineStore = routineStore,
+            matched = matched,
+            eventContext = eventContext,
+            dedupePayloadKey = payloadKey,
             nowMs = nowMs,
         )
     }

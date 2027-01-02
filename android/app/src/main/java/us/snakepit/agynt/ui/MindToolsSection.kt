@@ -47,6 +47,7 @@ import us.snakepit.agynt.R
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
 import us.snakepit.agynt.data.PermissionRuleMatcher
 import us.snakepit.agynt.data.PhoneToolGroup
+import us.snakepit.agynt.service.AgyntNotificationListenerService
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -93,12 +94,56 @@ internal fun resolveAccessibilityStatusBanner(
     }
 }
 
+internal data class NotificationAccessStatusBannerState(
+    val visible: Boolean,
+    val isReady: Boolean,
+    val message: String,
+    val actionLabel: String = "Open Settings",
+)
+
+internal fun resolveNotificationAccessStatusBanner(
+    appToggleEnabled: Boolean,
+    listenerConnected: Boolean,
+    listenerEnabledInSettings: Boolean,
+): NotificationAccessStatusBannerState {
+    val osEnabled = listenerConnected || listenerEnabledInSettings
+    return when {
+        appToggleEnabled && listenerConnected -> NotificationAccessStatusBannerState(
+            visible = true,
+            isReady = true,
+            message = "Notification access active · In-memory only, sensitive apps excluded",
+        )
+        appToggleEnabled && listenerEnabledInSettings -> NotificationAccessStatusBannerState(
+            visible = true,
+            isReady = true,
+            message = "Notification access enabled — waiting for system bind",
+        )
+        appToggleEnabled -> NotificationAccessStatusBannerState(
+            visible = true,
+            isReady = false,
+            message = "Grant Agynt notification access in Android Settings",
+        )
+        osEnabled -> NotificationAccessStatusBannerState(
+            visible = true,
+            isReady = false,
+            message = "Notification access is off in Agynt, but still enabled in Android Settings. Open Settings to revoke.",
+        )
+        else -> NotificationAccessStatusBannerState(
+            visible = false,
+            isReady = false,
+            message = "",
+        )
+    }
+}
+
 @Composable
 internal fun MindToolsSection(
     state: MindToolsUiState,
     actions: MindToolsActions,
     accessibilityConnected: Boolean,
     accessibilityEnabledInSettings: Boolean,
+    notificationListenerConnected: Boolean = false,
+    notificationListenerEnabledInSettings: Boolean = false,
     calendarLevel: CalendarPermissionLevel,
     onCalendarLevelChanged: (CalendarPermissionLevel) -> Unit,
     statusMessage: String?,
@@ -110,6 +155,7 @@ internal fun MindToolsSection(
     val context = LocalContext.current
     var calendarDeniedNotice by rememberSaveable { mutableStateOf(false) }
     var showAccessibilityExplainer by rememberSaveable { mutableStateOf(false) }
+    var showNotificationAccessExplainer by rememberSaveable { mutableStateOf(false) }
 
     val calendarPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -188,6 +234,9 @@ internal fun MindToolsSection(
                                         ),
                                     )
                                 }
+                                group == PhoneToolGroup.NOTIFICATIONS && wantEnable -> {
+                                    showNotificationAccessExplainer = true
+                                }
                                 group == PhoneToolGroup.ACCESSIBILITY && wantEnable -> {
                                     showAccessibilityExplainer = true
                                 }
@@ -254,6 +303,44 @@ internal fun MindToolsSection(
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
                                     Text(stringResource(R.string.action_open_settings), color = colors.signalAmber)
+                                }
+                            }
+                        }
+                    }
+                    if (group == PhoneToolGroup.NOTIFICATIONS) {
+                        val notifBanner = resolveNotificationAccessStatusBanner(
+                            appToggleEnabled = checked,
+                            listenerConnected = notificationListenerConnected,
+                            listenerEnabledInSettings = notificationListenerEnabledInSettings,
+                        )
+                        if (notifBanner.visible) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(if (notifBanner.isReady) colors.signalEmeraldDim else colors.signalAmberDim)
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = notifBanner.message,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (notifBanner.isReady) colors.signalEmerald else colors.signalAmber,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(
+                                        notifBanner.actionLabel,
+                                        color = if (notifBanner.isReady) colors.signalEmerald else colors.signalAmber,
+                                    )
                                 }
                             }
                         }
@@ -332,7 +419,7 @@ internal fun MindToolsSection(
                         color = colors.inkSecondary,
                     )
                     Text(
-                        text = "System UI, launchers, password managers, and banking apps are always excluded.",
+                        text = "Applies to Ambient screen context and Notification access. System UI, launchers, password managers, OTP authenticators, and banking apps are always excluded.",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.inkMuted,
                     )
@@ -528,6 +615,45 @@ internal fun MindToolsSection(
             onRecordAgain = {
                 actions.onDismissUiRecipeEditor()
                 actions.onStartUiRecipeRecording()
+            },
+        )
+    }
+
+    if (showNotificationAccessExplainer) {
+        AlertDialog(
+            onDismissRequest = { showNotificationAccessExplainer = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Enable Notification access?", color = colors.inkPrimary) },
+            text = {
+                Text(
+                    "Optional notification access lets Agynt read recent incoming alerts in Assistant/Voice Mode and trigger proactive routines on matching notifications.\n\n" +
+                        "Privacy guarantees:\n" +
+                        "• Strictly in-memory only (max 100 items, 24-hour expiration, never written to disk or SQLite)\n" +
+                        "• Password managers, OTP authenticators, banking apps, ongoing alerts, and Excluded apps are always ignored\n" +
+                        "• Tokens and credentials are automatically redacted before buffering\n" +
+                        "• Turning this off immediately clears the in-memory buffer",
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showNotificationAccessExplainer = false
+                        actions.onToggleToolGroup(PhoneToolGroup.NOTIFICATIONS, true)
+                        if (!AgyntNotificationListenerService.isEnabledInSettings(context)) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            }
+                        }
+                    },
+                ) {
+                    Text("Enable", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNotificationAccessExplainer = false }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
             },
         )
     }

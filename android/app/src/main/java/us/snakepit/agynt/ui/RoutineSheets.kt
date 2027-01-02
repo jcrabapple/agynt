@@ -1,5 +1,7 @@
 package us.snakepit.agynt.ui
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -43,6 +46,7 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -78,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -97,9 +102,11 @@ import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.memory.SkillEntry
+import us.snakepit.agynt.service.NotificationTriggerFilter
 import us.snakepit.agynt.service.RoutineSchedule
 import us.snakepit.agynt.service.RoutineScheduleSpec
 import us.snakepit.agynt.service.RoutineScheduler
+import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -143,6 +150,7 @@ private val triggerKindOptions: List<Pair<String, String>> = listOf(
     RoutineRecord.TRIGGER_KIND_PUSH_ALERT to "Push alert",
     RoutineRecord.TRIGGER_KIND_REMINDER_DUE to "Reminder",
     RoutineRecord.TRIGGER_KIND_DEVICE_STATE to "Device state",
+    RoutineRecord.TRIGGER_KIND_NOTIFICATION to "Notification",
 )
 
 private val deviceStateFilterOptions: List<Pair<String, String>> = listOf(
@@ -323,9 +331,12 @@ fun RoutineEditorSheet(
     externalError: String? = null,
     personas: List<PersonaRecord> = emptyList(),
     externalMcpServers: List<McpServerRecord> = emptyList(),
+    notificationAccessAppEnabled: Boolean = false,
+    notificationListenerReady: Boolean = false,
     onEditPersona: ((PersonaRecord) -> Unit)? = null,
 ) {
     val colors = AgyntTheme.colors
+    val context = LocalContext.current
     val draftKey = editingRoutine?.routineId ?: "__new__"
     val sshProjects = remember(pinnedProjects) {
         pinnedProjects.filter { it.targetType == PinnedProjectRecord.TARGET_REMOTE_SSH }
@@ -421,6 +432,17 @@ fun RoutineEditorSheet(
             ""
         }
     }
+    val initialNotificationFilter = remember(editingRoutine) {
+        if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_NOTIFICATION) {
+            NotificationTriggerFilter.parse(editingRoutine.triggerFilter)
+        } else {
+            NotificationTriggerFilter()
+        }
+    }
+    val initialNotificationApps = remember(initialNotificationFilter) { initialNotificationFilter.packages }
+    val initialNotificationKeywords = remember(initialNotificationFilter) {
+        initialNotificationFilter.keywords.joinToString(", ")
+    }
     val initialDeviceStateFilter = remember(editingRoutine) {
         if (editingRoutine?.triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE &&
             editingRoutine.triggerFilter.isNotBlank()
@@ -449,6 +471,18 @@ fun RoutineEditorSheet(
     var prompt by rememberSaveable(draftKey) { mutableStateOf(initialPrompt) }
     var triggerKind by rememberSaveable(draftKey) { mutableStateOf(initialTriggerKind) }
     var keywordFilter by rememberSaveable(draftKey) { mutableStateOf(initialKeywordFilter) }
+    var notificationAppsRaw by rememberSaveable(draftKey) {
+        mutableStateOf(initialNotificationApps.joinToString("\n"))
+    }
+    val notificationApps = remember(notificationAppsRaw) {
+        notificationAppsRaw.split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+    }
+    var notificationKeywords by rememberSaveable(draftKey) { mutableStateOf(initialNotificationKeywords) }
+    var showAddWatchedAppDialog by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var addWatchedAppInput by rememberSaveable(draftKey) { mutableStateOf("") }
     var deviceStateFilter by rememberSaveable(draftKey) { mutableStateOf(initialDeviceStateFilter) }
     var constraintPolicy by rememberSaveable(draftKey) { mutableStateOf(initialConstraintPolicy) }
     var expiryMinutes by rememberSaveable(draftKey) { mutableIntStateOf(initialExpiryMinutes) }
@@ -507,6 +541,8 @@ fun RoutineEditorSheet(
         prompt != initialPrompt ||
         triggerKind != initialTriggerKind ||
         keywordFilter != initialKeywordFilter ||
+        notificationApps != initialNotificationApps ||
+        notificationKeywords != initialNotificationKeywords ||
         deviceStateFilter != initialDeviceStateFilter ||
         constraintPolicy != initialConstraintPolicy ||
         expiryMinutes != initialExpiryMinutes ||
@@ -792,6 +828,159 @@ fun RoutineEditorSheet(
                             style = AgyntTextStyles.monoMicro,
                             color = colors.signalEmerald,
                         )
+                    }
+                } else if (triggerKind == RoutineRecord.TRIGGER_KIND_NOTIFICATION) {
+                    val notificationAccessActive = notificationAccessAppEnabled && notificationListenerReady
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // Status strip (emerald active strip or amber warning banner with Open Settings)
+                        if (notificationAccessActive) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalEmeraldDim)
+                                    .border(1.dp, colors.signalEmerald.copy(alpha = 0.30f), AgyntShapes.compactRow)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.signalEmerald),
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = colors.signalEmerald,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Notification access active · In-memory only, sensitive apps excluded",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalEmerald,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.signalAmberDim)
+                                    .border(1.dp, colors.signalAmber.copy(alpha = 0.35f), AgyntShapes.compactRow)
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (!notificationAccessAppEnabled) {
+                                        "Notification access is disabled. Enable Notification access in Mind → Tools and grant Android permission so this routine can trigger."
+                                    } else {
+                                        "Grant Agynt notification access in Android Settings so this routine can trigger."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalAmber,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_open_settings), color = colors.signalAmber)
+                                }
+                            }
+                        }
+
+                        // Apps to watch (optional)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Apps to watch (optional)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkSecondary,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                notificationApps.forEach { appEntry ->
+                                    Row(
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(AgyntShapes.pill)
+                                            .background(colors.stratumRaised)
+                                            .border(1.dp, colors.hairline, AgyntShapes.pill)
+                                            .padding(start = 14.dp, end = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = appEntry,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                notificationAppsRaw = notificationApps
+                                                    .filterNot { it.equals(appEntry, ignoreCase = true) }
+                                                    .joinToString("\n")
+                                            },
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Remove $appEntry",
+                                                tint = colors.inkSecondary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        addWatchedAppInput = ""
+                                        showAddWatchedAppDialog = true
+                                    },
+                                    shape = AgyntShapes.pill,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Add app")
+                                }
+                            }
+                        }
+
+                        // Match keywords (optional)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = notificationKeywords,
+                                onValueChange = { notificationKeywords = it },
+                                label = { Text("Match keywords (optional)") },
+                                placeholder = { Text("outage, sev1, alert, failed") },
+                                singleLine = true,
+                                shape = AgyntShapes.compactRow,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                text = "Runs on matching Android notifications · ${cooldownMinutes}m cooldown",
+                                style = AgyntTextStyles.monoMicro,
+                                color = colors.signalEmerald,
+                            )
+                        }
                     }
                 } else if (triggerKind == RoutineRecord.TRIGGER_KIND_DEVICE_STATE) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1873,6 +2062,10 @@ fun RoutineEditorSheet(
                                 RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
                                 RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
                                 -> keywordFilter.trim()
+                                RoutineRecord.TRIGGER_KIND_NOTIFICATION -> NotificationTriggerFilter(
+                                    packages = notificationApps,
+                                    keywords = RoutineTriggerDispatcher.parseKeywords(notificationKeywords),
+                                ).encode()
                                 else -> ""
                             }
                             onSave(
@@ -1926,6 +2119,51 @@ fun RoutineEditorSheet(
                 }
             }
         }
+    }
+
+    if (showAddWatchedAppDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddWatchedAppDialog = false },
+            containerColor = colors.stratumRaised,
+            title = { Text("Add app to watch", color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter an app name (e.g. Slack, PagerDuty) or Android package name (e.g. com.Slack). Leave empty to watch all allowed apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                    OutlinedTextField(
+                        value = addWatchedAppInput,
+                        onValueChange = { addWatchedAppInput = it },
+                        label = { Text("App or package name") },
+                        placeholder = { Text("com.Slack or Slack") },
+                        singleLine = true,
+                        shape = AgyntShapes.compactRow,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val clean = addWatchedAppInput.trim()
+                        if (clean.isNotEmpty() && notificationApps.none { it.equals(clean, ignoreCase = true) }) {
+                            notificationAppsRaw = (notificationApps + clean).joinToString("\n")
+                        }
+                        showAddWatchedAppDialog = false
+                    },
+                    enabled = addWatchedAppInput.trim().isNotEmpty(),
+                ) {
+                    Text("Add", color = colors.signalSky)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddWatchedAppDialog = false }) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     if (showDiscardDialog) {

@@ -1179,7 +1179,9 @@ private fun MakeItYoursStep(
                     )
                 }
 
-                PhoneToolGroup.entries.filter { it != PhoneToolGroup.ACCESSIBILITY }.forEach { group ->
+                PhoneToolGroup.entries.filter {
+                    it != PhoneToolGroup.ACCESSIBILITY && it != PhoneToolGroup.NOTIFICATIONS
+                }.forEach { group ->
                     val checked = group in enabledToolGroups
                     AgyntToggleRow(
                         checked = checked,

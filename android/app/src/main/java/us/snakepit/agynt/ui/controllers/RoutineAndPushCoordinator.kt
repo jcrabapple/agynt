@@ -176,6 +176,7 @@ class RoutineAndPushCoordinator(
                 draft.triggerFilter.trim().ifEmpty { RoutineRecord.DEVICE_STATE_WIFI_CONNECTED }
             RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
             RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+            RoutineRecord.TRIGGER_KIND_NOTIFICATION,
             -> draft.triggerFilter.trim()
             else -> ""
         }

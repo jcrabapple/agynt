@@ -34,7 +34,9 @@ import us.snakepit.agynt.data.TurnActionLedgerStore
 import us.snakepit.agynt.data.UiRecipeStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.runtime.SecretRedactor
+import us.snakepit.agynt.service.AgyntNotificationListenerService
 import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.BufferedNotification
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import java.time.Instant
@@ -576,6 +578,22 @@ class AndroidPhoneToolBackend(
     override fun screenTypeSemanticNode(locator: SemanticNodeLocator, text: String): String =
         requireAccessibilityService().typeIntoNodeByLocator(locator, text)
 
+    override fun notificationsRecent(
+        appPackage: String?,
+        sinceMinutes: Int?,
+        limit: Int,
+    ): String {
+        if (!AgyntNotificationListenerService.isEnabledInSettings(context)) {
+            return "Notification access is not enabled in Android Settings. Enable Notification access in Mind → Tools and grant Agynt notification access in Android Notification Access Settings."
+        }
+        val items = AgyntNotificationListenerService.buffer.recent(
+            packageFilter = appPackage,
+            sinceMinutes = sinceMinutes,
+            limit = limit,
+        )
+        return formatRecentNotifications(items, appPackage = appPackage, sinceMinutes = sinceMinutes)
+    }
+
     private fun requireAccessibilityService(): AgyntAccessibilityService =
         AgyntAccessibilityService.instance
             ?: throw IllegalStateException(
@@ -607,6 +625,40 @@ class AndroidPhoneToolBackend(
     }
 
     companion object {
+        fun formatRecentNotifications(
+            items: List<BufferedNotification>,
+            appPackage: String? = null,
+            sinceMinutes: Int? = null,
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): String {
+            if (items.isEmpty()) {
+                val scopeParts = buildList {
+                    if (!appPackage.isNullOrBlank()) add("for '$appPackage'")
+                    if (sinceMinutes != null) add("in the last ${sinceMinutes}m")
+                }
+                val suffix = if (scopeParts.isEmpty()) "" else " " + scopeParts.joinToString(" ")
+                return "No recent notifications$suffix in the in-memory buffer."
+            }
+            val fmt = DateTimeFormatter.ofPattern("MMM d HH:mm", Locale.US)
+            return items.joinToString("\n\n") { item ->
+                val ts = runCatching {
+                    Instant.ofEpochMilli(item.postedAtMs).atZone(zoneId).format(fmt)
+                }.getOrElse { item.postedAtMs.toString() }
+                buildString {
+                    append("[$ts] ${item.appLabel} (${item.packageName})")
+                    if (item.title.isNotBlank()) {
+                        append("\nTitle: ${item.title}")
+                    }
+                    if (item.text.isNotBlank()) {
+                        append("\nText: ${item.text}")
+                    }
+                    if (item.subText.isNotBlank()) {
+                        append("\nSubtext: ${item.subText}")
+                    }
+                }
+            }
+        }
+
         fun formatShareInboxRecords(items: List<ShareInboxRecord>): String {
             if (items.isEmpty()) return "Share inbox is empty."
             return items.joinToString("\n\n") { s ->

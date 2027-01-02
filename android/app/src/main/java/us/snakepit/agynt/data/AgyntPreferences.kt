@@ -21,6 +21,7 @@ enum class PhoneToolGroup(
     CLIPBOARD("clipboard", "Clipboard", "Read clipboard and copy text with your approval"),
     CALENDAR("calendar", "Calendar", "Read upcoming events and create new events with your approval"),
     ANDROID_INTENTS("intents", "Actions & Notifications", "Open links, draft emails or texts, and post notifications with your approval"),
+    NOTIFICATIONS("notifications", "Notification access", "Read recent incoming notifications from an in-memory buffer and trigger routines on matching alerts"),
     ACCESSIBILITY("accessibility", "Screen Automation", "Optional Accessibility Service to read the screen, open apps, and tap, type, or scroll with your approval"),
 }
 

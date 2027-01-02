@@ -192,6 +192,7 @@ private fun shortToolGroupName(group: PhoneToolGroup): String = when (group) {
     PhoneToolGroup.CLIPBOARD -> "Clipboard"
     PhoneToolGroup.CALENDAR -> "Calendar"
     PhoneToolGroup.ANDROID_INTENTS -> "Actions"
+    PhoneToolGroup.NOTIFICATIONS -> "Notifications"
     PhoneToolGroup.ACCESSIBILITY -> "Screen"
 }
 

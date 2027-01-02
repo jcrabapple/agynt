@@ -620,7 +620,8 @@ class RoutineRunnerService : Service() {
                         eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_REMINDER_DUE ->
                         eventContext.title.take(120)
                     eventContext != null && eventContext.title.isNotBlank() &&
-                        eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ->
+                        (eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_PUSH_ALERT ||
+                            eventContext.triggerKind == RoutineRecord.TRIGGER_KIND_NOTIFICATION) ->
                         "${routine.title}: ${eventContext.title}".take(120)
                     else -> routine.title
                 }

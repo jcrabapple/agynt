@@ -4750,7 +4750,12 @@ class AgyntViewModel internal constructor(
         }
     }
 
-    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) = preferences.setToolGroupEnabled(group, enabled)
+    fun setToolGroupEnabled(group: PhoneToolGroup, enabled: Boolean) {
+        preferences.setToolGroupEnabled(group, enabled)
+        if (group == PhoneToolGroup.NOTIFICATIONS && !enabled) {
+            us.snakepit.agynt.service.AgyntNotificationListenerService.clearBuffer()
+        }
+    }
 
     fun setAmbientScreenCaptureEnabled(enabled: Boolean) {
         preferences.setAmbientScreenCaptureEnabled(enabled)
@@ -4765,6 +4770,7 @@ class AgyntViewModel internal constructor(
         if (added) {
             val clean = packageName.trim()
             us.snakepit.agynt.accessibility.AgyntAccessibilityService.clearPriorScreenSnapshotIfPackageMatches(clean)
+            us.snakepit.agynt.service.AgyntNotificationListenerService.removePackageFromBuffer(clean)
             if (voiceEngine.state.value.attachedPriorScreen?.packageName.equals(clean, ignoreCase = true)) {
                 voiceEngine.setAttachedPriorScreen(null)
             }
