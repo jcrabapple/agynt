@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
@@ -291,7 +290,7 @@ internal fun MicroAppActionGuardSheet(
     val colors = AgyntTheme.colors
     var showRaw by remember(guard.requestId) { mutableStateOf(false) }
     val accent = if (guard.isSensitive) colors.signalCrimson else colors.signalAmber
-    val topRounded = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    val topRounded = AgyntShapes.cardExpressiveTop
 
     Column(
         modifier = Modifier

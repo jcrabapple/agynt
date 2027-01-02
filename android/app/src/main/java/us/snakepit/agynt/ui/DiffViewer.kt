@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.CornerSize
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -1065,20 +1063,6 @@ private fun buildVisibleRows(
     return result
 }
 
-private val FileHeaderTopShape = RoundedCornerShape(
-    topStart = AgyntShapes.compactRow.topStart,
-    topEnd = AgyntShapes.compactRow.topEnd,
-    bottomStart = CornerSize(0.dp),
-    bottomEnd = CornerSize(0.dp),
-)
-
-private val FileLineBottomShape = RoundedCornerShape(
-    topStart = CornerSize(0.dp),
-    topEnd = CornerSize(0.dp),
-    bottomStart = AgyntShapes.compactRow.bottomStart,
-    bottomEnd = AgyntShapes.compactRow.bottomEnd,
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiffViewerSheet(
@@ -1619,7 +1603,7 @@ private fun DiffRowItem(
             val cardKey = "${row.section.name}:${row.filePath}"
             val isExpanded = expandedFiles[cardKey] ?: (row.fileIndex == 0)
             val isBusy = busyFilePath == row.filePath
-            val headerShape = if (row.hasLines) FileHeaderTopShape else AgyntShapes.compactRow
+            val headerShape = if (row.hasLines) AgyntShapes.compactRowTop else AgyntShapes.compactRow
 
             Row(
                 modifier = Modifier
@@ -1751,7 +1735,7 @@ private fun DiffRowItem(
                 DiffLineType.REMOVED -> colors.signalCrimson.copy(alpha = 0.7f)
                 else -> colors.inkMuted
             }
-            val lineShape = if (row.isLastLineInFile) FileLineBottomShape else RectangleShape
+            val lineShape = if (row.isLastLineInFile) AgyntShapes.compactRowBottom else RectangleShape
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1815,7 +1799,7 @@ private fun DiffRowItem(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(FileLineBottomShape)
+                    .clip(AgyntShapes.compactRowBottom)
                     .background(colors.stratumWell)
                     .padding(12.dp),
             ) {
