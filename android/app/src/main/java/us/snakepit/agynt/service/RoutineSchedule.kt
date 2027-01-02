@@ -1,9 +1,12 @@
 package us.snakepit.agynt.service
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import us.snakepit.agynt.acp.TokenUsage
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -23,6 +26,8 @@ data class ParsedRoutineOutput(
     val isSilent: Boolean,
     val cliStatus: String? = null,
     val isEmpty: Boolean = false,
+    val usage: TokenUsage? = null,
+    val modelId: String? = null,
 )
 
 sealed interface RoutineScheduleSpec {
@@ -604,12 +609,18 @@ object RoutineOutputParser {
                     ).trim()
                 val silent = text.equals("[SILENT]", ignoreCase = true) ||
                     text.startsWith("[SILENT]", ignoreCase = true)
+                val usage = parseUsage(obj)
+                val modelId = obj["model"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["model_id"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["modelId"]?.jsonPrimitive?.contentOrNull
                 return ParsedRoutineOutput(
                     conversationId = sid,
                     text = text,
                     isSilent = silent,
                     cliStatus = cliStatus,
                     isEmpty = text.isEmpty(),
+                    usage = usage,
+                    modelId = modelId?.trim()?.takeIf { it.isNotEmpty() },
                 )
             }
         }
@@ -623,5 +634,42 @@ object RoutineOutputParser {
             cliStatus = null,
             isEmpty = trimmed.isEmpty(),
         )
+    }
+
+    private fun parseUsage(root: JsonObject): TokenUsage? {
+        val usageObj = (root["usage"] as? JsonObject)
+            ?: (root["token_usage"] as? JsonObject)
+            ?: (root["tokenUsage"] as? JsonObject)
+            ?: (root["tokens"] as? JsonObject)
+            ?: return null
+        val input = firstLong(usageObj, "input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+            ?.coerceAtLeast(0L)
+        val output = firstLong(usageObj, "output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+            ?.coerceAtLeast(0L)
+        val cached = firstLong(usageObj, "cached", "cachedTokens", "cached_tokens", "cacheReadTokens", "cache_read_tokens")
+            ?.coerceAtLeast(0L)
+        val rawUsed = firstLong(usageObj, "used", "total", "totalTokens", "total_tokens")
+            ?.coerceAtLeast(0L)
+        val used = rawUsed ?: if (input != null || output != null || cached != null) {
+            (input ?: 0L) + (output ?: 0L) + (cached ?: 0L)
+        } else {
+            return null
+        }
+        val size = firstLong(usageObj, "size", "contextSize", "context_size")?.coerceAtLeast(0L) ?: 0L
+        return TokenUsage(
+            used = used,
+            size = size,
+            input = input,
+            output = output,
+            cached = cached,
+        )
+    }
+
+    private fun firstLong(obj: JsonObject, vararg keys: String): Long? {
+        for (key in keys) {
+            val value = obj[key]?.jsonPrimitive?.longOrNull
+            if (value != null) return value
+        }
+        return null
     }
 }

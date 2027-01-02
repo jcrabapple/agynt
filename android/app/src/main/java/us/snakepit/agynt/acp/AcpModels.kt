@@ -86,6 +86,19 @@ data class PendingQuestion(
 data class TokenUsage(
     val used: Long = 0L,
     val size: Long = 0L,
+    val input: Long? = null,
+    val output: Long? = null,
+    val cached: Long? = null,
+)
+
+data class TurnUsageDelta(
+    val sessionId: String?,
+    val modelId: String?,
+    val inputTokens: Long?,
+    val outputTokens: Long?,
+    val cachedTokens: Long?,
+    val totalTokens: Long,
+    val contextSize: Long,
 )
 
 data class AssistantVersionMeta(

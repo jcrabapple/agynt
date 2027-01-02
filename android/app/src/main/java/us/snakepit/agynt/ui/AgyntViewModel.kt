@@ -54,6 +54,7 @@ import us.snakepit.agynt.acp.PermissionDecision
 import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
+import us.snakepit.agynt.acp.TurnUsageDelta
 import us.snakepit.agynt.backup.BackupSecurityDiff
 import us.snakepit.agynt.backup.CloudBackupConfig
 import us.snakepit.agynt.backup.BackupSyncScheduler
@@ -94,6 +95,10 @@ import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.data.ShareInboxStore
+import us.snakepit.agynt.data.UsageAnalyticsSnapshot
+import us.snakepit.agynt.data.UsageAnalyticsStore
+import us.snakepit.agynt.data.UsagePeriodTotals
+import us.snakepit.agynt.data.UsageTimeRange
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.ActionGuardDecision
 import us.snakepit.agynt.mcp.McpConnectionTester
@@ -280,6 +285,7 @@ class AgyntViewModel internal constructor(
     private val _activeConversationCheckpoints = MutableStateFlow<List<WorkspaceCheckpoint>>(emptyList())
     val activeConversationCheckpoints: StateFlow<List<WorkspaceCheckpoint>> = _activeConversationCheckpoints.asStateFlow()
     private val uiRecipeStore = app.uiRecipeStore
+    private val usageAnalyticsStore = app.usageAnalyticsStore
     private val sshKeyVaultProvider: () -> us.snakepit.agynt.security.SshKeyVault = {
         sshKeyVaultOverride ?: app.sshKeyVault
     }
@@ -1137,6 +1143,19 @@ class AgyntViewModel internal constructor(
     val unreadInboxCount: StateFlow<Int> = routinePushCoordinator.unreadInboxCount
     val quotaSnapshot: StateFlow<AgyQuotaSnapshot?> = routinePushCoordinator.quotaSnapshot
     val quotaRefreshing: StateFlow<Boolean> = routinePushCoordinator.quotaRefreshing
+
+    private val _sevenDayUsageSummary = MutableStateFlow(UsagePeriodTotals())
+    val sevenDayUsageSummary: StateFlow<UsagePeriodTotals> = _sevenDayUsageSummary.asStateFlow()
+
+    private val _selectedUsageRange = MutableStateFlow(UsageTimeRange.THIRTY_DAYS)
+    val selectedUsageRange: StateFlow<UsageTimeRange> = _selectedUsageRange.asStateFlow()
+
+    private val _usageAnalyticsSnapshot = MutableStateFlow<UsageAnalyticsSnapshot?>(null)
+    val usageAnalyticsSnapshot: StateFlow<UsageAnalyticsSnapshot?> = _usageAnalyticsSnapshot.asStateFlow()
+
+    private val _usageAnalyticsLoading = MutableStateFlow(false)
+    val usageAnalyticsLoading: StateFlow<Boolean> = _usageAnalyticsLoading.asStateFlow()
+    private var usageAnalyticsLoadJob: Job? = null
     val hasNtfyToken: StateFlow<Boolean> = routinePushCoordinator.hasNtfyToken
     val detectedPushDistributor: StateFlow<UnifiedPushDistributor?> = routinePushCoordinator.detectedPushDistributor
 
@@ -1288,6 +1307,10 @@ class AgyntViewModel internal constructor(
                 _conversations.value = conversationStore.listConversations(null)
                 rerunActiveChatSearch()
                 refreshRemoteData()
+                refreshSevenDayUsageSummaryInternal()
+                if (_usageAnalyticsSnapshot.value != null) {
+                    loadUsageAnalyticsInternal(_selectedUsageRange.value)
+                }
             }
             val msg = when (status) {
                 "ok" -> "$title finished."
@@ -1338,6 +1361,10 @@ class AgyntViewModel internal constructor(
         viewModelScope.launch(ioDispatcher) {
             _pinnedMicroApps.value = runCatching { microAppStore.listPinnedApps() }.getOrDefault(emptyList())
         }
+        app.dbHelper.registerDatabaseRestoredListener {
+            refreshSevenDayUsageSummary()
+        }
+        refreshSevenDayUsageSummary()
         viewModelScope.launch {
             var syncedVoicePrefs = false
             isPreferencesLoaded.collect { loaded ->
@@ -2305,7 +2332,92 @@ class AgyntViewModel internal constructor(
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = app.appScope,
+            onTurnUsageRecorded = { delta ->
+                recordLocalTurnUsage(delta)
+            },
         )
+
+    private fun recordLocalTurnUsage(delta: TurnUsageDelta) {
+        val convId = if (_activeConversationMode.value == ConversationRecord.MODE_ASSISTANT_LOCAL) {
+            _activeConversationId.value
+        } else {
+            null
+        }
+        val personaSlug = localAgentSlug.ifBlank { activePersonaSlug.value }
+        val fallbackModelId = convId?.let { id ->
+            _conversations.value.firstOrNull { it.conversationId == id }?.modelId
+        } ?: personas.value.firstOrNull { it.slug == personaSlug }?.defaultModelId
+        app.appScope.launch(ioDispatcher) {
+            runCatching {
+                usageAnalyticsStore.recordTurnUsage(
+                    conversationId = convId,
+                    acpSessionId = delta.sessionId,
+                    modelId = delta.modelId ?: fallbackModelId,
+                    personaSlug = personaSlug,
+                    executionMode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                    sourceKind = UsageAnalyticsStore.SOURCE_CHAT,
+                    inputTokens = delta.inputTokens,
+                    outputTokens = delta.outputTokens,
+                    cachedTokens = delta.cachedTokens,
+                    totalTokens = delta.totalTokens,
+                    contextSize = delta.contextSize,
+                )
+                refreshSevenDayUsageSummaryInternal()
+                if (_usageAnalyticsSnapshot.value != null) {
+                    loadUsageAnalyticsInternal(_selectedUsageRange.value)
+                }
+            }
+        }
+    }
+
+    fun openUsageStatistics() {
+        val range = _selectedUsageRange.value
+        loadUsageAnalytics(range)
+    }
+
+    fun selectUsageRange(range: UsageTimeRange) {
+        _selectedUsageRange.value = range
+        loadUsageAnalytics(range)
+    }
+
+    fun refreshSevenDayUsageSummary() {
+        viewModelScope.launch(ioDispatcher) {
+            refreshSevenDayUsageSummaryInternal()
+        }
+    }
+
+    private suspend fun refreshSevenDayUsageSummaryInternal() {
+        runCatching {
+            _sevenDayUsageSummary.value = usageAnalyticsStore.loadSevenDaySummary()
+        }
+    }
+
+    private fun loadUsageAnalytics(range: UsageTimeRange) {
+        usageAnalyticsLoadJob?.cancel()
+        _usageAnalyticsLoading.value = true
+        usageAnalyticsLoadJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                loadUsageAnalyticsInternal(range)
+            } finally {
+                _usageAnalyticsLoading.value = false
+            }
+        }
+    }
+
+    private suspend fun loadUsageAnalyticsInternal(range: UsageTimeRange) {
+        val personaNameMap = personas.value.associate { it.slug to it.displayName }
+        val catalog = _modelCatalog.value
+        val modelNameMap = buildMap {
+            catalog.cachedChoices.forEach { put(it.value, it.name) }
+            catalog.liveChoices.forEach { put(it.value, it.name) }
+        }
+        val snapshot = usageAnalyticsStore.loadSnapshot(
+            range = range,
+            personaNames = personaNameMap,
+            modelNames = modelNameMap,
+        )
+        _usageAnalyticsSnapshot.value = snapshot
+    }
 
     internal fun localControllerForTesting(): AcpSessionController = localController
 

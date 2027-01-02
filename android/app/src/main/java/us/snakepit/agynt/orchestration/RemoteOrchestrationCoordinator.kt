@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.acp.AcpSessionController
+import us.snakepit.agynt.acp.TurnUsageDelta
 import us.snakepit.agynt.acp.AcpTransport
 import us.snakepit.agynt.acp.CloudRemoteAgentTransport
 import us.snakepit.agynt.acp.ExecutionTarget
@@ -33,6 +34,7 @@ import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
+import us.snakepit.agynt.data.UsageAnalyticsStore
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.ProjectMemoryPromptAssembler
 import us.snakepit.agynt.runtime.AgyCliContract
@@ -115,8 +117,35 @@ internal class RemoteOrchestrationCoordinator(
     private val onSessionActiveChanged: (Boolean) -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     maxHandles: Int = RemoteSessionPool.DEFAULT_MAX_HANDLES,
+    private val usageAnalyticsStore: UsageAnalyticsStore? = null,
 ) {
     val pool: RemoteSessionPool = RemoteSessionPool(maxHandles = maxHandles)
+
+    private fun recordRemoteTurnUsage(
+        conversationId: String,
+        executionMode: String,
+        delta: TurnUsageDelta,
+    ) {
+        val store = usageAnalyticsStore ?: return
+        appScope.launch(ioDispatcher) {
+            runCatching {
+                val conv = conversationStore.getConversation(conversationId)
+                store.recordTurnUsage(
+                    conversationId = conversationId,
+                    acpSessionId = delta.sessionId ?: conv?.acpSessionId,
+                    modelId = delta.modelId ?: conv?.modelId,
+                    personaSlug = conv?.agentId,
+                    executionMode = executionMode,
+                    sourceKind = UsageAnalyticsStore.SOURCE_CHAT,
+                    inputTokens = delta.inputTokens,
+                    outputTokens = delta.outputTokens,
+                    cachedTokens = delta.cachedTokens,
+                    totalTokens = delta.totalTokens,
+                    contextSize = delta.contextSize,
+                )
+            }
+        }
+    }
 
     @Volatile
     var uiBridge: RemoteOrchestrationUiBridge? = null
@@ -883,6 +912,9 @@ internal class RemoteOrchestrationCoordinator(
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = appScope,
+            onTurnUsageRecorded = { delta ->
+                recordRemoteTurnUsage(conversationId, ConversationRecord.MODE_PROJECT_SSH, delta)
+            },
         )
         if (cachedItems != null || cachedTitle != null) {
             ctrl.restoreCachedView(
@@ -971,6 +1003,9 @@ internal class RemoteOrchestrationCoordinator(
             clientName = "agynt-android",
             clientVersion = BuildConfig.VERSION_NAME,
             scope = appScope,
+            onTurnUsageRecorded = { delta ->
+                recordRemoteTurnUsage(conversationId, ConversationRecord.MODE_PROJECT_CLOUD, delta)
+            },
         )
         if (cachedItems != null || cachedTitle != null) {
             ctrl.restoreCachedView(

@@ -46,6 +46,7 @@ import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.data.RoutineStore
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.data.UiRecipeStore
+import us.snakepit.agynt.data.UsageAnalyticsStore
 import us.snakepit.agynt.mcp.ActionGuardBroker
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
 import us.snakepit.agynt.mcp.AndroidPhoneToolBackend
@@ -127,6 +128,8 @@ class AgyntApp : Application() {
     @Volatile
     var onSideEffectRecorded: ((String) -> Unit)? = null
     lateinit var uiRecipeStore: UiRecipeStore
+        private set
+    lateinit var usageAnalyticsStore: UsageAnalyticsStore
         private set
     private val sshKeyVaultDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SshKeyVault(File(filesDir, "vault.json"))
@@ -509,6 +512,7 @@ class AgyntApp : Application() {
             checkpointsDir = File(filesDir, "workspace_checkpoints"),
         )
         uiRecipeStore = UiRecipeStore(dbHelper)
+        usageAnalyticsStore = UsageAnalyticsStore(dbHelper)
         sshClientManager = SshClientManager()
         webDavClient = WebDavClient()
         s3BackupClient = S3BackupClient()
@@ -527,6 +531,7 @@ class AgyntApp : Application() {
             onSyncMcpConfig = { syncMcpConfig() },
             onInboxChanged = { onInboxChanged?.invoke() },
             onSessionActiveChanged = { active -> isSessionActive = active },
+            usageAnalyticsStore = usageAnalyticsStore,
         )
         remoteTaskDispatcher = { hostId, workspacePath, projectId, prompt, background ->
             remoteOrchestrationCoordinator.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background)

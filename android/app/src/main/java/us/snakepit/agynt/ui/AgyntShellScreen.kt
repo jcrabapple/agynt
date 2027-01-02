@@ -1309,6 +1309,10 @@ private fun MindRoute(
     val quotaAutoSyncEnabled by vm.quotaAutoSyncEnabled.collectAsState()
     val nextQuotaResetWakeupMs by vm.nextQuotaResetWakeupMs.collectAsState()
     val queuedPrompts by vm.queuedPrompts.collectAsState()
+    val sevenDayUsageSummary by vm.sevenDayUsageSummary.collectAsState()
+    val usageAnalyticsSnapshot by vm.usageAnalyticsSnapshot.collectAsState()
+    val usageAnalyticsLoading by vm.usageAnalyticsLoading.collectAsState()
+    val selectedUsageRange by vm.selectedUsageRange.collectAsState()
     val ntfyEnabled by vm.ntfyEnabled.collectAsState()
     val ntfyServerUrl by vm.ntfyServerUrl.collectAsState()
     val ntfyTopic by vm.ntfyTopic.collectAsState()
@@ -1494,6 +1498,10 @@ private fun MindRoute(
             quotaAutoSyncEnabled = quotaAutoSyncEnabled,
             nextQuotaResetWakeupMs = nextQuotaResetWakeupMs,
             queuedPrompts = queuedPrompts,
+            sevenDayUsageSummary = sevenDayUsageSummary,
+            usageAnalyticsSnapshot = usageAnalyticsSnapshot,
+            usageAnalyticsLoading = usageAnalyticsLoading,
+            selectedUsageRange = selectedUsageRange,
         ),
         settingsActions = MindSettingsActions(
             onSelectTheme = vm::setThemePreset,
@@ -1531,6 +1539,8 @@ private fun MindRoute(
             onToggleQuotaAutoSync = vm::setQuotaAutoSyncEnabled,
             onRunQueuedPromptNow = vm::runQueuedPromptNow,
             onCancelQueuedPrompt = vm::cancelQueuedPrompt,
+            onOpenUsageStatistics = vm::openUsageStatistics,
+            onSelectUsageRange = vm::selectUsageRange,
         ),
         feedbackState = MindFeedbackUiState(
             statusMessage = statusMessage,

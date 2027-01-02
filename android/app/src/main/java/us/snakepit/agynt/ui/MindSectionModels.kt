@@ -21,6 +21,9 @@ import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RoutineRecord
 import us.snakepit.agynt.data.RoutineRunRecord
 import us.snakepit.agynt.data.StagedActionRecord
+import us.snakepit.agynt.data.UsageAnalyticsSnapshot
+import us.snakepit.agynt.data.UsagePeriodTotals
+import us.snakepit.agynt.data.UsageTimeRange
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
@@ -225,6 +228,10 @@ data class MindSettingsUiState(
     val quotaAutoSyncEnabled: Boolean = true,
     val nextQuotaResetWakeupMs: Long? = null,
     val queuedPrompts: List<QueuedPromptRecord> = emptyList(),
+    val sevenDayUsageSummary: UsagePeriodTotals = UsagePeriodTotals(),
+    val usageAnalyticsSnapshot: UsageAnalyticsSnapshot? = null,
+    val usageAnalyticsLoading: Boolean = false,
+    val selectedUsageRange: UsageTimeRange = UsageTimeRange.THIRTY_DAYS,
 )
 
 @Immutable
@@ -264,6 +271,8 @@ data class MindSettingsActions(
     val onToggleQuotaAutoSync: (Boolean) -> Unit = {},
     val onRunQueuedPromptNow: (String) -> Unit = {},
     val onCancelQueuedPrompt: (String) -> Unit = {},
+    val onOpenUsageStatistics: () -> Unit = {},
+    val onSelectUsageRange: (UsageTimeRange) -> Unit = {},
 )
 
 @Immutable
