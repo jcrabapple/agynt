@@ -6,11 +6,14 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import us.snakepit.agynt.acp.ComposerAttachment
 import us.snakepit.agynt.acp.TimelineItem
+import us.snakepit.agynt.data.ConversationRecord
+import us.snakepit.agynt.data.RemoteGitCheckpoint
 import us.snakepit.agynt.data.ReversibleChangeItem
 import us.snakepit.agynt.data.SideEffectActionKind
 import us.snakepit.agynt.data.SideEffectReceipt
 import us.snakepit.agynt.data.SideEffectStatus
 import us.snakepit.agynt.data.WorkspaceCheckpoint
+import us.snakepit.agynt.ssh.RemoteGitChangeType
 import java.util.Locale
 
 data class RewindPlan(
@@ -23,6 +26,8 @@ data class RewindPlan(
     val discardedTurnMessageIds: List<String> = emptyList(),
     val reversibleChanges: List<ReversibleChangeItem> = emptyList(),
     val irreversibleChanges: List<ReversibleChangeItem> = emptyList(),
+    val hasNonGitRemoteWorkspace: Boolean = false,
+    val isCloudNonReversible: Boolean = false,
 ) {
     val truncatesLaterTurns: Boolean
         get() = truncatedMessageCount > 0
@@ -30,8 +35,11 @@ data class RewindPlan(
     val hasReversibleChanges: Boolean
         get() = reversibleChanges.isNotEmpty()
 
+    val hasRemoteGitChanges: Boolean
+        get() = reversibleChanges.any { it.remoteCheckpointId != null }
+
     val requiresConfirmation: Boolean
-        get() = truncatesLaterTurns || hasReversibleChanges
+        get() = truncatesLaterTurns || hasReversibleChanges || isCloudNonReversible || hasNonGitRemoteWorkspace
 }
 
 /**
@@ -170,8 +178,14 @@ object MessageActionsHelper {
         plan: RewindPlan,
         receipts: List<SideEffectReceipt>,
         checkpoints: List<WorkspaceCheckpoint>,
+        remoteGitCheckpoints: List<RemoteGitCheckpoint> = emptyList(),
+        conflictedRemotePaths: Set<String> = emptySet(),
+        conversationMode: String = ConversationRecord.MODE_ASSISTANT_LOCAL,
     ): RewindPlan {
-        if (plan.discardedTurnMessageIds.isEmpty()) return plan
+        val isCloudMode = conversationMode == ConversationRecord.MODE_PROJECT_CLOUD
+        if (plan.discardedTurnMessageIds.isEmpty()) {
+            return plan.copy(isCloudNonReversible = isCloudMode)
+        }
         val turnSet = plan.discardedTurnMessageIds.toSet()
 
         val pendingCheckpoints = checkpoints.filter {
@@ -181,6 +195,76 @@ object MessageActionsHelper {
 
         val reversible = mutableListOf<ReversibleChangeItem>()
         val irreversible = mutableListOf<ReversibleChangeItem>()
+
+        // Remote Git checkpoints from discarded SSH turns
+        val matchingRemoteCps = remoteGitCheckpoints.filter { it.turnMessageId in turnSet }
+        val hasNonGitRemote = matchingRemoteCps.any { !it.isGitRepo }
+        val pendingRemoteCps = matchingRemoteCps
+            .filter { it.isGitRepo && it.status == SideEffectStatus.PENDING && it.changedFiles.isNotEmpty() }
+            .sortedBy { it.createdAtMs } // oldest first so earliest changeType (e.g. ADDED) wins across turns
+
+        data class MergedRemoteFile(
+            val checkpointId: String,
+            val hostLabel: String,
+            val path: String,
+            val changeType: RemoteGitChangeType,
+            val createdAtMs: Long,
+        )
+        val mergedByRepoPath = linkedMapOf<Pair<String, String>, MergedRemoteFile>()
+        for (cp in pendingRemoteCps) {
+            val repoKey = "${cp.hostId}:${cp.workspacePath}"
+            val hostName = cp.hostLabel.ifBlank { "remote" }
+            for (entry in cp.changedFiles) {
+                val key = repoKey to entry.path
+                val existing = mergedByRepoPath[key]
+                if (existing == null) {
+                    mergedByRepoPath[key] = MergedRemoteFile(
+                        checkpointId = cp.checkpointId,
+                        hostLabel = hostName,
+                        path = entry.path,
+                        changeType = entry.changeType,
+                        createdAtMs = cp.createdAtMs,
+                    )
+                } else {
+                    // Keep ADDED if the file was created in an earlier discarded turn and edited later
+                    val effectiveType = if (existing.changeType == RemoteGitChangeType.ADDED) {
+                        RemoteGitChangeType.ADDED
+                    } else {
+                        entry.changeType
+                    }
+                    mergedByRepoPath[key] = existing.copy(
+                        changeType = effectiveType,
+                        createdAtMs = maxOf(existing.createdAtMs, cp.createdAtMs),
+                    )
+                }
+            }
+        }
+        for (item in mergedByRepoPath.values) {
+            val isConflict = item.path in conflictedRemotePaths
+            val category = if (isConflict) {
+                "Conflict detected"
+            } else {
+                "Remote Git · ${item.hostLabel}"
+            }
+            val action = when {
+                isConflict -> "Skip"
+                item.changeType == RemoteGitChangeType.ADDED -> "Delete new"
+                else -> "Restore"
+            }
+            reversible.add(
+                ReversibleChangeItem(
+                    id = "${item.checkpointId}:${item.path}",
+                    categoryLabel = category,
+                    title = item.path,
+                    actionLabel = action,
+                    isMonospaceTitle = true,
+                    createdAtMs = item.createdAtMs,
+                    reversible = true,
+                    remoteCheckpointId = item.checkpointId,
+                    isConflict = isConflict,
+                ),
+            )
+        }
 
         for (cp in pendingCheckpoints) {
             reversible.add(
@@ -245,11 +329,13 @@ object MessageActionsHelper {
             )
         }
 
-        reversible.sortByDescending { it.createdAtMs }
+        reversible.sortWith(compareBy<ReversibleChangeItem> { it.isConflict }.thenByDescending { it.createdAtMs })
         irreversible.sortByDescending { it.createdAtMs }
         return plan.copy(
             reversibleChanges = reversible,
             irreversibleChanges = irreversible,
+            hasNonGitRemoteWorkspace = hasNonGitRemote,
+            isCloudNonReversible = isCloudMode,
         )
     }
 

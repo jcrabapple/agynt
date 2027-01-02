@@ -794,6 +794,8 @@ private fun ChatConsoleRoute(
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
     val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
     val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
+    val activeConversationRemoteGitCheckpoints by vm.activeConversationRemoteGitCheckpoints.collectAsState()
+    val pendingRewindConflicts by vm.pendingRewindConflicts.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -888,6 +890,10 @@ private fun ChatConsoleRoute(
         onSwitchAssistantVersion = vm::switchAssistantVersion,
         conversationReceipts = activeConversationReceipts,
         conversationCheckpoints = activeConversationCheckpoints,
+        conversationRemoteGitCheckpoints = activeConversationRemoteGitCheckpoints,
+        pendingRewindConflicts = pendingRewindConflicts,
+        onInspectRemoteRewindConflicts = vm::inspectRemoteRewindConflicts,
+        onClearPendingRewindConflicts = vm::clearPendingRewindConflicts,
         onUndoToolReceipt = vm::undoToolReceipt,
         onForkAtMessage = vm::forkConversationAtMessage,
         onDeleteMessage = vm::deleteMessage,
@@ -914,6 +920,7 @@ private fun ChatConsoleRoute(
         orchestrationBatches = orchestrationBatches,
         onToggleBatchAutoSynthesize = vm::setBatchAutoSynthesize,
         onSynthesizeBatchNow = vm::synthesizeBatchNow,
+        onUndoBatch = vm::rollbackOrchestrationBatch,
         onResolveQuestion = vm::resolveQuestion,
         onResolveActionGuard = vm::resolveActionGuard,
         onStopVoiceMode = vm::stopVoiceMode,

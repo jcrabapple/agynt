@@ -14,6 +14,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.ssh.RemoteGitChangeType
+import us.snakepit.agynt.ssh.RemoteGitFileEntry
+import us.snakepit.agynt.ssh.RemoteGitRollbackResult
 import java.io.File
 
 enum class RollbackItemStatus {
@@ -88,6 +91,13 @@ interface RollbackWorkspaceAdapter {
     fun resolveFile(relativePath: String): File
     fun restoreBytes(relativePath: String, bytes: ByteArray)
     fun deleteFile(relativePath: String): Boolean
+}
+
+interface RollbackRemoteGitAdapter {
+    fun restoreCheckpoint(
+        checkpoint: RemoteGitCheckpoint,
+        changedFiles: List<RemoteGitFileEntry>,
+    ): RemoteGitRollbackResult
 }
 
 class AndroidRollbackReminderAdapter(
@@ -174,6 +184,7 @@ class TurnRollbackExecutor(
     private val calendarAdapter: RollbackCalendarAdapter,
     private val clipboardAdapter: RollbackClipboardAdapter,
     private val workspaceAdapter: RollbackWorkspaceAdapter,
+    private val remoteGitAdapter: RollbackRemoteGitAdapter? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -185,6 +196,11 @@ class TurnRollbackExecutor(
         data class CheckpointAction(
             val checkpoint: WorkspaceCheckpoint,
             val linkedReceiptIds: List<String> = emptyList(),
+        ) : PendingRollbackAction {
+            override val createdAtMs: Long get() = checkpoint.createdAtMs
+        }
+        data class RemoteGitCheckpointAction(
+            val checkpoint: RemoteGitCheckpoint,
         ) : PendingRollbackAction {
             override val createdAtMs: Long get() = checkpoint.createdAtMs
         }
@@ -203,6 +219,12 @@ class TurnRollbackExecutor(
         ).filter { it.reversible }
 
         val pendingCheckpoints = ledgerStore.listCheckpointsForTurns(
+            conversationId = conversationId,
+            turnMessageIds = discardedTurnMessageIds,
+            pendingOnly = true,
+        )
+
+        val pendingRemoteGitCheckpoints = ledgerStore.listRemoteGitCheckpointsForTurns(
             conversationId = conversationId,
             turnMessageIds = discardedTurnMessageIds,
             pendingOnly = true,
@@ -240,19 +262,151 @@ class TurnRollbackExecutor(
             )
         }
 
+        for (remoteCp in pendingRemoteGitCheckpoints) {
+            actions.add(PendingRollbackAction.RemoteGitCheckpointAction(remoteCp))
+        }
+
         // Execute strictly in reverse chronological order.
         actions.sortByDescending { it.createdAtMs }
 
-        val outcomes = actions.map { action ->
+        val outcomes = mutableListOf<RollbackItemOutcome>()
+        for (action in actions) {
             when (action) {
-                is PendingRollbackAction.ReceiptAction -> revertReceiptInternal(action.receipt)
-                is PendingRollbackAction.CheckpointAction -> revertCheckpointInternal(
-                    checkpoint = action.checkpoint,
-                    linkedReceiptIds = action.linkedReceiptIds,
+                is PendingRollbackAction.ReceiptAction -> outcomes.add(revertReceiptInternal(action.receipt))
+                is PendingRollbackAction.CheckpointAction -> outcomes.add(
+                    revertCheckpointInternal(
+                        checkpoint = action.checkpoint,
+                        linkedReceiptIds = action.linkedReceiptIds,
+                    ),
                 )
+                is PendingRollbackAction.RemoteGitCheckpointAction -> {
+                    outcomes.addAll(rollbackRemoteGitCheckpoint(action.checkpoint))
+                }
             }
         }
         return RollbackExecutionReport(outcomes)
+    }
+
+    fun rollbackRemoteGitCheckpoint(checkpoint: RemoteGitCheckpoint): List<RollbackItemOutcome> {
+        if (!checkpoint.isGitRepo || checkpoint.preTreeOid.isNullOrBlank()) {
+            val detail = "${checkpoint.hostLabel.ifBlank { checkpoint.workspacePath }} is not a Git repository"
+            ledgerStore.updateRemoteGitCheckpointStatus(checkpoint.checkpointId, SideEffectStatus.SKIPPED, detail)
+            return listOf(
+                RollbackItemOutcome(
+                    id = checkpoint.checkpointId,
+                    title = checkpoint.workspacePath,
+                    status = RollbackItemStatus.SKIPPED,
+                    detail = detail,
+                ),
+            )
+        }
+        if (checkpoint.changedFiles.isEmpty()) {
+            ledgerStore.updateRemoteGitCheckpointStatus(
+                checkpoint.checkpointId,
+                SideEffectStatus.REVERTED,
+                "No remote file changes in turn",
+            )
+            return emptyList()
+        }
+        val adapter = remoteGitAdapter
+        if (adapter == null) {
+            val detail = "Remote Git rollback adapter is unavailable"
+            ledgerStore.updateRemoteGitCheckpointStatus(checkpoint.checkpointId, SideEffectStatus.FAILED, detail)
+            return listOf(
+                RollbackItemOutcome(
+                    id = checkpoint.checkpointId,
+                    title = checkpoint.workspacePath,
+                    status = RollbackItemStatus.FAILED,
+                    detail = detail,
+                ),
+            )
+        }
+        return try {
+            val result = adapter.restoreCheckpoint(checkpoint, checkpoint.changedFiles)
+            if (!result.isGitRepo) {
+                val detail = "${checkpoint.hostLabel.ifBlank { checkpoint.workspacePath }} is not a Git repository"
+                ledgerStore.updateRemoteGitCheckpointStatus(checkpoint.checkpointId, SideEffectStatus.SKIPPED, detail)
+                return listOf(
+                    RollbackItemOutcome(
+                        id = checkpoint.checkpointId,
+                        title = checkpoint.workspacePath,
+                        status = RollbackItemStatus.SKIPPED,
+                        detail = detail,
+                    ),
+                )
+            }
+            val outcomes = mutableListOf<RollbackItemOutcome>()
+            for (path in result.restoredPaths) {
+                outcomes.add(
+                    RollbackItemOutcome(
+                        id = "${checkpoint.checkpointId}:$path",
+                        title = path,
+                        status = RollbackItemStatus.REVERTED,
+                        detail = "Restored $path",
+                    ),
+                )
+            }
+            for (path in result.deletedPaths) {
+                outcomes.add(
+                    RollbackItemOutcome(
+                        id = "${checkpoint.checkpointId}:$path",
+                        title = path,
+                        status = RollbackItemStatus.REVERTED,
+                        detail = "Deleted created file $path",
+                    ),
+                )
+            }
+            for (path in result.skippedConflicts) {
+                outcomes.add(
+                    RollbackItemOutcome(
+                        id = "${checkpoint.checkpointId}:$path",
+                        title = path,
+                        status = RollbackItemStatus.SKIPPED,
+                        detail = "$path was modified externally",
+                    ),
+                )
+            }
+            for ((path, err) in result.failedPaths) {
+                outcomes.add(
+                    RollbackItemOutcome(
+                        id = "${checkpoint.checkpointId}:$path",
+                        title = path,
+                        status = RollbackItemStatus.FAILED,
+                        detail = err,
+                    ),
+                )
+            }
+            val totalReverted = result.restoredPaths.size + result.deletedPaths.size
+            val status = when {
+                result.failedPaths.isNotEmpty() && totalReverted == 0 -> SideEffectStatus.FAILED
+                result.skippedConflicts.isNotEmpty() && totalReverted == 0 -> SideEffectStatus.SKIPPED
+                else -> SideEffectStatus.REVERTED
+            }
+            val summaryDetail = buildString {
+                if (totalReverted > 0) append("Reverted $totalReverted file${if (totalReverted == 1) "" else "s"}")
+                if (result.skippedConflicts.isNotEmpty()) {
+                    if (isNotEmpty()) append("; ")
+                    append("skipped externally modified: ${result.skippedConflicts.joinToString(", ")}")
+                }
+                if (result.failedPaths.isNotEmpty()) {
+                    if (isNotEmpty()) append("; ")
+                    append("failed: ${result.failedPaths.keys.joinToString(", ")}")
+                }
+            }.ifBlank { "No remote files reverted" }
+            ledgerStore.updateRemoteGitCheckpointStatus(checkpoint.checkpointId, status, summaryDetail)
+            outcomes
+        } catch (t: Throwable) {
+            val detail = "${checkpoint.workspacePath}: ${t.message ?: t::class.java.simpleName}"
+            ledgerStore.updateRemoteGitCheckpointStatus(checkpoint.checkpointId, SideEffectStatus.FAILED, detail)
+            listOf(
+                RollbackItemOutcome(
+                    id = checkpoint.checkpointId,
+                    title = checkpoint.workspacePath,
+                    status = RollbackItemStatus.FAILED,
+                    detail = detail,
+                ),
+            )
+        }
     }
 
     fun undoReceipt(receiptId: String): RollbackItemOutcome {

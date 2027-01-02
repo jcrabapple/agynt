@@ -256,6 +256,7 @@ class AgyntDbHelper(
         upgradeToV7(db)
         upgradeToV8(db)
         upgradeToV9(db)
+        upgradeToV10(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -991,6 +992,62 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV10(db: SQLiteDatabase) {
+        // Shadow Git tree checkpoints for remote SSH turn rewind
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS remote_git_checkpoints (
+                checkpoint_id        TEXT PRIMARY KEY,
+                conversation_id      TEXT NOT NULL,
+                turn_message_id      TEXT NOT NULL,
+                host_id              TEXT NOT NULL,
+                host_label           TEXT NOT NULL DEFAULT '',
+                workspace_path       TEXT NOT NULL,
+                is_git_repo          INTEGER NOT NULL DEFAULT 1,
+                pre_tree_oid         TEXT,
+                post_tree_oid        TEXT,
+                pre_ref_name         TEXT,
+                post_ref_name        TEXT,
+                changed_files_json   TEXT NOT NULL DEFAULT '[]',
+                status               TEXT NOT NULL DEFAULT 'pending',
+                created_at_ms        INTEGER NOT NULL,
+                reverted_at_ms       INTEGER,
+                status_detail        TEXT,
+                UNIQUE(conversation_id, turn_message_id)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_remote_git_checkpoints_conv_turn
+                ON remote_git_checkpoints(conversation_id, turn_message_id, created_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_remote_git_checkpoints_conv_created
+                ON remote_git_checkpoints(conversation_id, created_at_ms DESC)
+            """.trimIndent(),
+        )
+        if (tableExists(db, "orchestration_batch_tasks")) {
+            if (!hasColumn(db, "orchestration_batch_tasks", "host_id")) {
+                db.execSQL("ALTER TABLE orchestration_batch_tasks ADD COLUMN host_id TEXT")
+            }
+            if (!hasColumn(db, "orchestration_batch_tasks", "pre_tree_oid")) {
+                db.execSQL("ALTER TABLE orchestration_batch_tasks ADD COLUMN pre_tree_oid TEXT")
+            }
+            if (!hasColumn(db, "orchestration_batch_tasks", "post_tree_oid")) {
+                db.execSQL("ALTER TABLE orchestration_batch_tasks ADD COLUMN post_tree_oid TEXT")
+            }
+            if (!hasColumn(db, "orchestration_batch_tasks", "rollback_status")) {
+                db.execSQL("ALTER TABLE orchestration_batch_tasks ADD COLUMN rollback_status TEXT")
+            }
+            if (!hasColumn(db, "orchestration_batch_tasks", "rollback_detail")) {
+                db.execSQL("ALTER TABLE orchestration_batch_tasks ADD COLUMN rollback_detail TEXT")
+            }
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -1016,6 +1073,9 @@ class AgyntDbHelper(
         if (oldVersion < 9) {
             upgradeToV9(db)
         }
+        if (oldVersion < 10) {
+            upgradeToV10(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1025,6 +1085,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 9
+        const val SCHEMA_VERSION = 10
     }
 }

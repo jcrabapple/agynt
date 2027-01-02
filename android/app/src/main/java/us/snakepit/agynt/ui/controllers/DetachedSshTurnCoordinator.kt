@@ -23,6 +23,7 @@ import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.ssh.RemoteGitCheckpointManager
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshClientManager
 import us.snakepit.agynt.ssh.SshExecResult
@@ -86,6 +87,7 @@ class DetachedSshTurnCoordinator(
             onTextDelta = onTextDelta,
         )
     },
+    private val remoteGitCheckpointManagerProvider: (() -> RemoteGitCheckpointManager)? = null,
 ) {
     private val jobsByConversation = ConcurrentHashMap<String, Job>()
 
@@ -354,21 +356,58 @@ class DetachedSshTurnCoordinator(
             publishStreamingState()
         }
 
-        val outcome = runCatching {
-            detachedTurnExecutor(
-                host,
-                auth,
-                workspace,
-                existingSid,
-                wirePrompt,
-                { sidRef.set(it) },
-                { ev -> applyToolEvent(ev) },
-                { chunk ->
-                    if (textCoalescer.append(chunk)) {
-                        scheduleFlush()
-                    }
-                },
+        val turnMessageId = initialItems.lastOrNull { it is TimelineItem.UserMessage }?.id
+            ?: "u_${UUID.randomUUID().toString().take(8)}"
+        val checkpointMgr = remoteGitCheckpointManagerProvider?.invoke()
+        val preSnapshot = checkpointMgr?.capturePreTurnSnapshot(
+            host = host,
+            auth = auth,
+            workspacePath = workspace,
+            conversationId = conversationId,
+            turnKey = turnMessageId,
+        )
+        if (checkpointMgr != null && preSnapshot != null) {
+            checkpointMgr.persistPreTurnCheckpoint(
+                conversationId = conversationId,
+                turnMessageId = turnMessageId,
+                host = host,
+                auth = auth,
+                workspacePath = workspace,
+                snapshot = preSnapshot,
             )
+        }
+
+        val outcome = try {
+            runCatching {
+                detachedTurnExecutor(
+                    host,
+                    auth,
+                    workspace,
+                    existingSid,
+                    wirePrompt,
+                    { sidRef.set(it) },
+                    { ev -> applyToolEvent(ev) },
+                    { chunk ->
+                        if (textCoalescer.append(chunk)) {
+                            scheduleFlush()
+                        }
+                    },
+                )
+            }
+        } finally {
+            if (checkpointMgr != null && preSnapshot?.isGitRepo == true && !preSnapshot.treeOid.isNullOrBlank()) {
+                withContext(NonCancellable) {
+                    checkpointMgr.captureAndPersistPostTurnCheckpoint(
+                        conversationId = conversationId,
+                        turnMessageId = turnMessageId,
+                        host = host,
+                        auth = auth,
+                        workspacePath = workspace,
+                        preTreeOid = preSnapshot.treeOid,
+                        turnKey = turnMessageId,
+                    )
+                }
+            }
         }
 
         flushJob?.cancel()

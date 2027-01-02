@@ -68,6 +68,8 @@ import us.snakepit.agynt.service.AppForegroundTracker
 import us.snakepit.agynt.service.NtfyPushSubscriber
 import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
+import us.snakepit.agynt.ssh.RemoteGitCheckpointManager
+import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshClientManager
 import java.io.File
 import java.util.UUID
@@ -113,6 +115,26 @@ class AgyntApp : Application() {
         private set
     lateinit var turnActionLedgerStore: TurnActionLedgerStore
         private set
+    val remoteGitCheckpointManager: RemoteGitCheckpointManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        RemoteGitCheckpointManager(
+            sshClient = sshClientManager,
+            ledgerStore = turnActionLedgerStore,
+            remoteHostStore = remoteHostStore,
+            batchStore = orchestrationBatchStore,
+            authLoader = { host ->
+                if (host.authType == us.snakepit.agynt.data.RemoteHostRecord.AUTH_TAILSCALE_SSH) {
+                    SshAuthConfig.TailscaleSsh
+                } else {
+                    host.vaultKeyRef?.let { ref ->
+                        sshKeyVault.loadKey(ref)?.let { cred ->
+                            SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
+                        }
+                    }
+                }
+            },
+            onLedgerUpdated = { convId -> onSideEffectRecorded?.invoke(convId) },
+        )
+    }
     val turnRollbackExecutor: TurnRollbackExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         TurnRollbackExecutor(
             ledgerStore = turnActionLedgerStore,
@@ -120,6 +142,7 @@ class AgyntApp : Application() {
             calendarAdapter = AndroidRollbackCalendarAdapter(this),
             clipboardAdapter = AndroidRollbackClipboardAdapter(this),
             workspaceAdapter = WorkspaceManagerRollbackAdapter(workspaceManager),
+            remoteGitAdapter = remoteGitCheckpointManager.asRollbackAdapter(),
         )
     }
     @Volatile
@@ -527,6 +550,7 @@ class AgyntApp : Application() {
             onSyncMcpConfig = { syncMcpConfig() },
             onInboxChanged = { onInboxChanged?.invoke() },
             onSessionActiveChanged = { active -> isSessionActive = active },
+            remoteGitCheckpointManagerProvider = { remoteGitCheckpointManager },
         )
         remoteTaskDispatcher = { hostId, workspacePath, projectId, prompt, background ->
             remoteOrchestrationCoordinator.dispatchRemoteTask(hostId, workspacePath, projectId, prompt, background)

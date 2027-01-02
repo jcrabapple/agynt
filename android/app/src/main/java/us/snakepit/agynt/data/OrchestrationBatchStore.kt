@@ -20,6 +20,11 @@ data class OrchestrationBatchTaskRecord(
     val pendingApprovalId: String? = null,
     val pendingApprovalTitle: String? = null,
     val updatedAt: String = ConversationStore.nowIso(),
+    val hostId: String? = null,
+    val preTreeOid: String? = null,
+    val postTreeOid: String? = null,
+    val rollbackStatus: String? = null,
+    val rollbackDetail: String? = null,
 ) {
     val isTerminal: Boolean
         get() = status == STATUS_COMPLETED || status == STATUS_ERROR
@@ -30,6 +35,12 @@ data class OrchestrationBatchTaskRecord(
         const val STATUS_NEEDS_APPROVAL = "needs approval"
         const val STATUS_COMPLETED = "completed"
         const val STATUS_ERROR = "error"
+
+        const val ROLLBACK_REVERTING = "reverting"
+        const val ROLLBACK_REVERTED = "reverted"
+        const val ROLLBACK_PARTIAL = "partial"
+        const val ROLLBACK_SKIPPED = "skipped"
+        const val ROLLBACK_FAILED = "failed"
     }
 }
 
@@ -140,6 +151,11 @@ class OrchestrationBatchStore(
             put("pending_approval_id", task.pendingApprovalId)
             put("pending_approval_title", task.pendingApprovalTitle)
             put("updated_at", now)
+            put("host_id", task.hostId)
+            put("pre_tree_oid", task.preTreeOid)
+            put("post_tree_oid", task.postTreeOid)
+            put("rollback_status", task.rollbackStatus)
+            put("rollback_detail", task.rollbackDetail)
         }
         db.insertWithOnConflict(
             "orchestration_batch_tasks",
@@ -195,6 +211,60 @@ class OrchestrationBatchStore(
             arrayOf(batchId, childConversationId),
         )
         recomputeBatchStatusLocked(batchId, now)
+        getBatchLocked(batchId)
+    }
+
+    fun updateTaskGitCheckpoints(
+        childConversationId: String,
+        hostId: String? = null,
+        preTreeOid: String? = null,
+        postTreeOid: String? = null,
+    ): OrchestrationBatchRecord? = withDbLock {
+        val db = dbHelper.writableDatabase
+        val batchId = db.rawQuery(
+            "SELECT batch_id FROM orchestration_batch_tasks WHERE child_conversation_id = ? LIMIT 1",
+            arrayOf(childConversationId),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withDbLock null
+
+        val now = ConversationStore.nowIso()
+        val values = ContentValues().apply {
+            if (hostId != null) put("host_id", hostId)
+            if (preTreeOid != null) put("pre_tree_oid", preTreeOid)
+            if (postTreeOid != null) put("post_tree_oid", postTreeOid)
+            put("updated_at", now)
+        }
+        db.update(
+            "orchestration_batch_tasks",
+            values,
+            "batch_id = ? AND child_conversation_id = ?",
+            arrayOf(batchId, childConversationId),
+        )
+        getBatchLocked(batchId)
+    }
+
+    fun updateTaskRollbackStatus(
+        childConversationId: String,
+        rollbackStatus: String?,
+        rollbackDetail: String? = null,
+    ): OrchestrationBatchRecord? = withDbLock {
+        val db = dbHelper.writableDatabase
+        val batchId = db.rawQuery(
+            "SELECT batch_id FROM orchestration_batch_tasks WHERE child_conversation_id = ? LIMIT 1",
+            arrayOf(childConversationId),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withDbLock null
+
+        val now = ConversationStore.nowIso()
+        val values = ContentValues().apply {
+            if (rollbackStatus != null) put("rollback_status", rollbackStatus) else putNull("rollback_status")
+            if (rollbackDetail != null) put("rollback_detail", rollbackDetail) else putNull("rollback_detail")
+            put("updated_at", now)
+        }
+        db.update(
+            "orchestration_batch_tasks",
+            values,
+            "batch_id = ? AND child_conversation_id = ?",
+            arrayOf(batchId, childConversationId),
+        )
         getBatchLocked(batchId)
     }
 
@@ -327,7 +397,8 @@ class OrchestrationBatchStore(
             """
             SELECT batch_id, child_conversation_id, target_type, host_label, workspace_path,
                    status, outcome_summary, error_message, changed_files_json,
-                   pending_approval_id, pending_approval_title, updated_at
+                   pending_approval_id, pending_approval_title, updated_at,
+                   host_id, pre_tree_oid, post_tree_oid, rollback_status, rollback_detail
             FROM orchestration_batch_tasks
             WHERE batch_id = ?
             ORDER BY rowid ASC
@@ -379,6 +450,11 @@ class OrchestrationBatchStore(
         pendingApprovalId = if (isNull(9)) null else getString(9),
         pendingApprovalTitle = if (isNull(10)) null else getString(10),
         updatedAt = getString(11),
+        hostId = if (isNull(12)) null else getString(12),
+        preTreeOid = if (isNull(13)) null else getString(13),
+        postTreeOid = if (isNull(14)) null else getString(14),
+        rollbackStatus = if (isNull(15)) null else getString(15),
+        rollbackDetail = if (isNull(16)) null else getString(16),
     )
 
     private fun encodeFiles(files: List<String>): String =

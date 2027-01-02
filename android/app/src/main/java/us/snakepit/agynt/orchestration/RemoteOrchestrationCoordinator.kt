@@ -44,6 +44,7 @@ import us.snakepit.agynt.service.AgyntSessionService
 import us.snakepit.agynt.service.InlineAcpPermissionPrompt
 import us.snakepit.agynt.service.RoutineCommandBuilder
 import us.snakepit.agynt.ssh.RemoteAttachMode
+import us.snakepit.agynt.ssh.RemoteGitCheckpointManager
 import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshClientManager
 import us.snakepit.agynt.ssh.SshExecAcpTransport
@@ -115,6 +116,7 @@ internal class RemoteOrchestrationCoordinator(
     private val onSessionActiveChanged: (Boolean) -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     maxHandles: Int = RemoteSessionPool.DEFAULT_MAX_HANDLES,
+    private val remoteGitCheckpointManagerProvider: (() -> RemoteGitCheckpointManager)? = null,
 ) {
     val pool: RemoteSessionPool = RemoteSessionPool(maxHandles = maxHandles)
 
@@ -157,6 +159,10 @@ internal class RemoteOrchestrationCoordinator(
         appScope.launch(ioDispatcher) {
             refreshBatchesCache()
         }
+    }
+
+    fun publishBatchUpdate(batch: OrchestrationBatchRecord) {
+        publishBatch(batch)
     }
 
     fun detachUiBridge(bridge: RemoteOrchestrationUiBridge) {
@@ -418,6 +424,7 @@ internal class RemoteOrchestrationCoordinator(
                     workspacePath = resolvedWorkspace,
                     status = OrchestrationBatchTaskRecord.STATUS_STARTING,
                     updatedAt = now,
+                    hostId = host.hostId,
                 ),
             )?.let { publishBatch(it) }
         }
@@ -499,7 +506,80 @@ internal class RemoteOrchestrationCoordinator(
                         )
                     }
                     uiBridge?.onChildWorkspaceResolved(newConvId, resolvedCwd)
-                    ctrl.sendPrompt(text = prompt, wirePromptText = handoffWirePrompt)
+                    val checkpointMgr = if (remoteTransportFactory == null) {
+                        remoteGitCheckpointManagerProvider?.invoke()
+                    } else {
+                        null
+                    }
+                    val turnKey = "orch_${UUID.randomUUID().toString().take(8)}"
+                    val preSnapshot = checkpointMgr?.capturePreTurnSnapshot(
+                        host = host,
+                        auth = auth,
+                        workspacePath = resolvedCwd,
+                        conversationId = newConvId,
+                        turnKey = turnKey,
+                    )
+                    if (preSnapshot?.isGitRepo == true && !preSnapshot.treeOid.isNullOrBlank()) {
+                        batchStore.updateTaskGitCheckpoints(
+                            childConversationId = newConvId,
+                            hostId = host.hostId,
+                            preTreeOid = preSnapshot.treeOid,
+                        )?.let { publishBatch(it) }
+                    }
+                    var createdTurnId: String? = null
+                    try {
+                        ctrl.sendPrompt(
+                            text = prompt,
+                            wirePromptText = handoffWirePrompt,
+                            onUserMessageCreated = { userItemId ->
+                                createdTurnId = userItemId
+                                if (checkpointMgr != null && preSnapshot != null) {
+                                    appScope.launch(ioDispatcher) {
+                                        checkpointMgr.persistPreTurnCheckpoint(
+                                            conversationId = newConvId,
+                                            turnMessageId = userItemId,
+                                            host = host,
+                                            auth = auth,
+                                            workspacePath = resolvedCwd,
+                                            snapshot = preSnapshot,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    } finally {
+                        val turnId = createdTurnId ?: userMsg.id
+                        if (checkpointMgr != null && preSnapshot != null) {
+                            withContext(NonCancellable) {
+                                checkpointMgr.persistPreTurnCheckpoint(
+                                    conversationId = newConvId,
+                                    turnMessageId = turnId,
+                                    host = host,
+                                    auth = auth,
+                                    workspacePath = resolvedCwd,
+                                    snapshot = preSnapshot,
+                                )
+                                if (preSnapshot.isGitRepo && !preSnapshot.treeOid.isNullOrBlank()) {
+                                    val postCp = checkpointMgr.captureAndPersistPostTurnCheckpoint(
+                                        conversationId = newConvId,
+                                        turnMessageId = turnId,
+                                        host = host,
+                                        auth = auth,
+                                        workspacePath = resolvedCwd,
+                                        preTreeOid = preSnapshot.treeOid,
+                                        turnKey = turnKey,
+                                    )
+                                    val postOid = postCp?.postTreeOid
+                                    if (!postOid.isNullOrBlank()) {
+                                        batchStore.updateTaskGitCheckpoints(
+                                            childConversationId = newConvId,
+                                            postTreeOid = postOid,
+                                        )?.let { publishBatch(it) }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     val errMsg = t.message ?: "Remote dispatch failed."
@@ -1605,27 +1685,75 @@ internal class RemoteOrchestrationCoordinator(
                     return@launch
                 }
 
-                var outText = ""
-                var convSid: String? = existingSid
-                val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
-                val outcome = runCatching {
-                    sshClient.runDetachedServerTurn(
+                val checkpointMgr = remoteGitCheckpointManagerProvider?.invoke()
+                val preSnapshot = checkpointMgr?.capturePreTurnSnapshot(
+                    host = host,
+                    auth = auth,
+                    workspacePath = workspacePath,
+                    conversationId = conversationId,
+                    turnKey = userMsg.id,
+                )
+                if (checkpointMgr != null && preSnapshot != null) {
+                    checkpointMgr.persistPreTurnCheckpoint(
+                        conversationId = conversationId,
+                        turnMessageId = userMsg.id,
                         host = host,
                         auth = auth,
                         workspacePath = workspacePath,
-                        acpSessionId = existingSid,
-                        prompt = wirePrompt,
-                        onTextDelta = { chunk ->
-                            outText += chunk
-                            val streamState = SessionUiState(
-                                sessionId = convSid,
-                                items = baseItems + TimelineItem.AssistantMessage(assistantId, outText),
-                                status = "streaming",
-                            )
-                            uiBridge?.onChildSessionStateChanged(conversationId, ConversationRecord.MODE_PROJECT_SSH, streamState)
-                        },
-                        onSessionId = { convSid = it },
+                        snapshot = preSnapshot,
                     )
+                    if (preSnapshot.isGitRepo && !preSnapshot.treeOid.isNullOrBlank()) {
+                        batchStore.updateTaskGitCheckpoints(
+                            childConversationId = conversationId,
+                            hostId = host.hostId,
+                            preTreeOid = preSnapshot.treeOid,
+                        )?.let { publishBatch(it) }
+                    }
+                }
+
+                var outText = ""
+                var convSid: String? = existingSid
+                val assistantId = "a_${UUID.randomUUID().toString().take(8)}"
+                val outcome = try {
+                    runCatching {
+                        sshClient.runDetachedServerTurn(
+                            host = host,
+                            auth = auth,
+                            workspacePath = workspacePath,
+                            acpSessionId = existingSid,
+                            prompt = wirePrompt,
+                            onTextDelta = { chunk ->
+                                outText += chunk
+                                val streamState = SessionUiState(
+                                    sessionId = convSid,
+                                    items = baseItems + TimelineItem.AssistantMessage(assistantId, outText),
+                                    status = "streaming",
+                                )
+                                uiBridge?.onChildSessionStateChanged(conversationId, ConversationRecord.MODE_PROJECT_SSH, streamState)
+                            },
+                            onSessionId = { convSid = it },
+                        )
+                    }
+                } finally {
+                    if (checkpointMgr != null && preSnapshot?.isGitRepo == true && !preSnapshot.treeOid.isNullOrBlank()) {
+                        withContext(NonCancellable) {
+                            val postCp = checkpointMgr.captureAndPersistPostTurnCheckpoint(
+                                conversationId = conversationId,
+                                turnMessageId = userMsg.id,
+                                host = host,
+                                auth = auth,
+                                workspacePath = workspacePath,
+                                preTreeOid = preSnapshot.treeOid,
+                                turnKey = userMsg.id,
+                            )
+                            if (!postCp?.postTreeOid.isNullOrBlank()) {
+                                batchStore.updateTaskGitCheckpoints(
+                                    childConversationId = conversationId,
+                                    postTreeOid = postCp?.postTreeOid,
+                                )?.let { publishBatch(it) }
+                            }
+                        }
+                    }
                 }
                 val finalItems = baseItems.toMutableList()
                 if (outText.isNotBlank()) finalItems.add(TimelineItem.AssistantMessage(assistantId, outText))

@@ -84,6 +84,7 @@ import us.snakepit.agynt.data.PhoneToolGroup
 import us.snakepit.agynt.data.PromptSnippetKind
 import us.snakepit.agynt.data.PromptSnippetRecord
 import us.snakepit.agynt.data.RollbackItemStatus
+import us.snakepit.agynt.data.RemoteGitCheckpoint
 import us.snakepit.agynt.data.SideEffectReceipt
 import us.snakepit.agynt.data.WorkspaceCheckpoint
 import us.snakepit.agynt.data.WebSearchProvider
@@ -279,6 +280,13 @@ class AgyntViewModel internal constructor(
     val activeConversationReceipts: StateFlow<List<SideEffectReceipt>> = _activeConversationReceipts.asStateFlow()
     private val _activeConversationCheckpoints = MutableStateFlow<List<WorkspaceCheckpoint>>(emptyList())
     val activeConversationCheckpoints: StateFlow<List<WorkspaceCheckpoint>> = _activeConversationCheckpoints.asStateFlow()
+
+    private val _activeConversationRemoteGitCheckpoints = MutableStateFlow<List<RemoteGitCheckpoint>>(emptyList())
+    val activeConversationRemoteGitCheckpoints: StateFlow<List<RemoteGitCheckpoint>> =
+        _activeConversationRemoteGitCheckpoints.asStateFlow()
+
+    private val _pendingRewindConflicts = MutableStateFlow<Set<String>>(emptySet())
+    val pendingRewindConflicts: StateFlow<Set<String>> = _pendingRewindConflicts.asStateFlow()
     private val uiRecipeStore = app.uiRecipeStore
     private val sshKeyVaultProvider: () -> us.snakepit.agynt.security.SshKeyVault = {
         sshKeyVaultOverride ?: app.sshKeyVault
@@ -1017,6 +1025,7 @@ class AgyntViewModel internal constructor(
         onShouldDistill = { convId -> preferences.autoDistillProjectSessions.value && _activeConversationId.value == convId },
         onDistillSession = { distillActiveSessionToDailyLog(silent = true) },
         onRefreshAfterHandoff = { refreshAllData() },
+        remoteGitCheckpointManagerProvider = { app.remoteGitCheckpointManager },
         onBackgroundHandoffCompleted = { convId, targetLabel, status, state ->
             orchestrationCoordinator.notifyParentOfChildTransition(
                 childConversationId = convId,
@@ -1194,6 +1203,7 @@ class AgyntViewModel internal constructor(
         if (conversationId.isNullOrBlank()) {
             _activeConversationReceipts.value = emptyList()
             _activeConversationCheckpoints.value = emptyList()
+            _activeConversationRemoteGitCheckpoints.value = emptyList()
             return
         }
         viewModelScope.launch(ioDispatcher) {
@@ -1203,11 +1213,41 @@ class AgyntViewModel internal constructor(
             val checkpoints = runCatching {
                 turnActionLedgerStore.listCheckpointsForConversation(conversationId)
             }.getOrDefault(emptyList())
+            val remoteGitCheckpoints = runCatching {
+                turnActionLedgerStore.listRemoteGitCheckpointsForConversation(conversationId)
+            }.getOrDefault(emptyList())
             if (_activeConversationId.value == conversationId) {
                 _activeConversationReceipts.value = receipts
                 _activeConversationCheckpoints.value = checkpoints
+                _activeConversationRemoteGitCheckpoints.value = remoteGitCheckpoints
             }
         }
+    }
+
+    fun inspectRemoteRewindConflicts(discardedTurnMessageIds: List<String>) {
+        val convId = _activeConversationId.value ?: return
+        if (_activeConversationMode.value != ConversationRecord.MODE_PROJECT_SSH || discardedTurnMessageIds.isEmpty()) {
+            _pendingRewindConflicts.value = emptySet()
+            return
+        }
+        _pendingRewindConflicts.value = emptySet()
+        viewModelScope.launch(ioDispatcher) {
+            val checkpoints = turnActionLedgerStore.listRemoteGitCheckpointsForTurns(
+                conversationId = convId,
+                turnMessageIds = discardedTurnMessageIds,
+                pendingOnly = true,
+            )
+            val conflicts = runCatching {
+                app.remoteGitCheckpointManager.inspectConflictsForCheckpoints(checkpoints)
+            }.getOrDefault(emptySet())
+            if (_activeConversationId.value == convId) {
+                _pendingRewindConflicts.value = conflicts
+            }
+        }
+    }
+
+    fun clearPendingRewindConflicts() {
+        _pendingRewindConflicts.value = emptySet()
     }
 
     private fun setActiveDraftState(text: String) {
@@ -2619,6 +2659,23 @@ class AgyntViewModel internal constructor(
         orchestrationCoordinator.synthesizeBatchNow(batchId)
     }
 
+    fun rollbackOrchestrationBatch(batchId: String) {
+        viewModelScope.launch {
+            val report = withContext(ioDispatcher) {
+                app.remoteGitCheckpointManager.rollbackBatch(
+                    batchId = batchId,
+                    rollbackExecutor = app.turnRollbackExecutor,
+                    onBatchUpdated = { updated -> orchestrationCoordinator.publishBatchUpdate(updated) },
+                )
+            }
+            noticeChannel.emit(
+                NoticeScope.CHAT,
+                report.formatUserNotice(),
+                if (report.hasIssues) NoticeSeverity.WARNING else NoticeSeverity.SUCCESS,
+            )
+        }
+    }
+
     fun setChatModeFilter(filter: ChatModeFilter) {
         if (_chatModeFilter.value == filter) return
         _chatModeFilter.value = filter
@@ -3916,6 +3973,22 @@ class AgyntViewModel internal constructor(
             val hostId = _activeHostId.value ?: return
             val workspace = _activeWorkspacePath.value ?: "~"
             viewModelScope.launch {
+                if (revertSideEffects && plan.discardedTurnMessageIds.isNotEmpty()) {
+                    val report = withContext(ioDispatcher) {
+                        app.turnRollbackExecutor.rollbackTurns(
+                            conversationId = activeId,
+                            discardedTurnMessageIds = plan.discardedTurnMessageIds,
+                        )
+                    }
+                    report.formatUserNotice()?.let { notice ->
+                        noticeChannel.emit(
+                            NoticeScope.CHAT,
+                            notice,
+                            if (report.hasIssues) NoticeSeverity.WARNING else NoticeSeverity.SUCCESS,
+                        )
+                    }
+                    refreshActiveTurnLedger(activeId)
+                }
                 val versionMeta = prepareRewindStorage()
                 val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) } ?: run {
                     noticeChannel.emit(NoticeScope.CHAT, "Remote host no longer exists.", NoticeSeverity.ERROR)
@@ -3960,12 +4033,64 @@ class AgyntViewModel internal constructor(
                             )
                         }
                     }
-                    ctrl.sendPrompt(
-                        text = plan.promptToSend,
-                        wirePromptText = wirePrompt,
-                        attachments = plan.attachments,
-                        assistantVersionMeta = versionMeta,
+                    val turnKey = "ssh_${UUID.randomUUID().toString().take(8)}"
+                    val preSnapshot = app.remoteGitCheckpointManager.capturePreTurnSnapshot(
+                        host = host,
+                        auth = auth,
+                        workspacePath = resolvedCwd,
+                        conversationId = activeId,
+                        turnKey = turnKey,
                     )
+                    var turnMessageId: String? = null
+                    try {
+                        ctrl.sendPrompt(
+                            text = plan.promptToSend,
+                            wirePromptText = wirePrompt,
+                            attachments = plan.attachments,
+                            assistantVersionMeta = versionMeta,
+                            onUserMessageCreated = { userItemId ->
+                                turnMessageId = userItemId
+                                if (preSnapshot != null) {
+                                    viewModelScope.launch(ioDispatcher) {
+                                        app.remoteGitCheckpointManager.persistPreTurnCheckpoint(
+                                            conversationId = activeId,
+                                            turnMessageId = userItemId,
+                                            host = host,
+                                            auth = auth,
+                                            workspacePath = resolvedCwd,
+                                            snapshot = preSnapshot,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    } finally {
+                        val createdId = turnMessageId
+                        if (createdId != null && preSnapshot != null) {
+                            withContext(ioDispatcher + NonCancellable) {
+                                app.remoteGitCheckpointManager.persistPreTurnCheckpoint(
+                                    conversationId = activeId,
+                                    turnMessageId = createdId,
+                                    host = host,
+                                    auth = auth,
+                                    workspacePath = resolvedCwd,
+                                    snapshot = preSnapshot,
+                                )
+                                if (preSnapshot.isGitRepo && !preSnapshot.treeOid.isNullOrBlank()) {
+                                    app.remoteGitCheckpointManager.captureAndPersistPostTurnCheckpoint(
+                                        conversationId = activeId,
+                                        turnMessageId = createdId,
+                                        host = host,
+                                        auth = auth,
+                                        workspacePath = resolvedCwd,
+                                        preTreeOid = preSnapshot.treeOid,
+                                        turnKey = turnKey,
+                                    )
+                                }
+                            }
+                        }
+                        refreshActiveTurnLedger(activeId)
+                    }
                 } catch (t: Throwable) {
                     noticeChannel.emit(NoticeScope.CHAT, t.message ?: "SSH session reset failed.", NoticeSeverity.ERROR)
                 }
@@ -4322,12 +4447,64 @@ class AgyntViewModel internal constructor(
                     _activeWorkspacePath.value = resolvedCwd
                     savedStateHandle[STATE_ACTIVE_WORKSPACE_PATH] = resolvedCwd
                 }
-                ctrl.sendPrompt(
-                    text = displayPrompt,
-                    wirePromptText = wirePrompt,
-                    attachments = attachments,
-                    onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments, selectedSkills) },
+                val turnKey = "ssh_${UUID.randomUUID().toString().take(8)}"
+                val preSnapshot = app.remoteGitCheckpointManager.capturePreTurnSnapshot(
+                    host = host,
+                    auth = auth,
+                    workspacePath = resolvedCwd,
+                    conversationId = conversationId,
+                    turnKey = turnKey,
                 )
+                var turnMessageId: String? = null
+                try {
+                    ctrl.sendPrompt(
+                        text = displayPrompt,
+                        wirePromptText = wirePrompt,
+                        attachments = attachments,
+                        onDispatched = { clearDraftAfterDispatch(conversationId, prompt, attachments, selectedSkills) },
+                        onUserMessageCreated = { userItemId ->
+                            turnMessageId = userItemId
+                            if (preSnapshot != null) {
+                                viewModelScope.launch(ioDispatcher) {
+                                    app.remoteGitCheckpointManager.persistPreTurnCheckpoint(
+                                        conversationId = conversationId,
+                                        turnMessageId = userItemId,
+                                        host = host,
+                                        auth = auth,
+                                        workspacePath = resolvedCwd,
+                                        snapshot = preSnapshot,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                } finally {
+                    val createdId = turnMessageId
+                    if (createdId != null && preSnapshot != null) {
+                        withContext(ioDispatcher + NonCancellable) {
+                            app.remoteGitCheckpointManager.persistPreTurnCheckpoint(
+                                conversationId = conversationId,
+                                turnMessageId = createdId,
+                                host = host,
+                                auth = auth,
+                                workspacePath = resolvedCwd,
+                                snapshot = preSnapshot,
+                            )
+                            if (preSnapshot.isGitRepo && !preSnapshot.treeOid.isNullOrBlank()) {
+                                app.remoteGitCheckpointManager.captureAndPersistPostTurnCheckpoint(
+                                    conversationId = conversationId,
+                                    turnMessageId = createdId,
+                                    host = host,
+                                    auth = auth,
+                                    workspacePath = resolvedCwd,
+                                    preTreeOid = preSnapshot.treeOid,
+                                    turnKey = turnKey,
+                                )
+                            }
+                        }
+                    }
+                    refreshActiveTurnLedger(conversationId)
+                }
                 if (preferences.autoDistillProjectSessions.value && _activeConversationId.value == conversationId) {
                     distillActiveSessionToDailyLog(silent = true)
                 }
