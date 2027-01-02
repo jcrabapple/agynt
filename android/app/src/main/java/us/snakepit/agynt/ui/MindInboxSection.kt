@@ -80,6 +80,8 @@ internal fun MindInboxSection(
     memoryActions: MindMemoryActions,
     enabledToolGroups: Set<PhoneToolGroup>,
     mcpServers: List<McpServerRecord>,
+    notificationListenerConnected: Boolean = false,
+    notificationListenerEnabledInSettings: Boolean = false,
     saveCoordinator: MindSaveCoordinator,
     listState: LazyListState,
     modifier: Modifier = Modifier,
@@ -579,6 +581,8 @@ internal fun MindInboxSection(
             externalError = saveCoordinator.inlineError,
             personas = memoryState.personas,
             externalMcpServers = mcpServers,
+            notificationAccessAppEnabled = PhoneToolGroup.NOTIFICATIONS in enabledToolGroups,
+            notificationListenerReady = notificationListenerConnected || notificationListenerEnabledInSettings,
             onEditPersona = { persona ->
                 openPersonaJob?.cancel()
                 openPersonaJob = scope.launch {

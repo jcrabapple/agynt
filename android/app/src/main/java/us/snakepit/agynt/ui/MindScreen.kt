@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import us.snakepit.agynt.R
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
+import us.snakepit.agynt.service.AgyntNotificationListenerService
 import us.snakepit.agynt.service.AgyntNotifications
 import us.snakepit.agynt.service.ReminderScheduler
 import us.snakepit.agynt.theme.AgyntShapes
@@ -140,6 +141,10 @@ fun MindScreen(
     var accessibilityEnabledInSettings by remember {
         mutableStateOf(AgyntAccessibilityService.isEnabledInSettings(context))
     }
+    val notificationListenerConnected by AgyntNotificationListenerService.isConnected.collectAsState()
+    var notificationListenerEnabledInSettings by remember {
+        mutableStateOf(AgyntNotificationListenerService.isEnabledInSettings(context))
+    }
     var calendarLevel by remember { mutableStateOf(checkCalendarPermissionLevel(context)) }
 
     DisposableEffect(lifecycleOwner, context) {
@@ -150,6 +155,7 @@ fun MindScreen(
                 if (nowNotif) notificationsPermanentlyDenied = false
                 exactAlarmsGranted = ReminderScheduler.canScheduleExactAlarms(context)
                 accessibilityEnabledInSettings = AgyntAccessibilityService.isEnabledInSettings(context)
+                notificationListenerEnabledInSettings = AgyntNotificationListenerService.isEnabledInSettings(context)
                 calendarLevel = checkCalendarPermissionLevel(context)
                 settingsActions.onRefreshPushDistributor()
             }
@@ -345,6 +351,8 @@ fun MindScreen(
                     memoryActions = memoryActions,
                     enabledToolGroups = toolsState.enabledToolGroups,
                     mcpServers = toolsState.mcpServers,
+                    notificationListenerConnected = notificationListenerConnected,
+                    notificationListenerEnabledInSettings = notificationListenerEnabledInSettings,
                     saveCoordinator = saveCoordinator,
                     listState = sectionListState,
                     modifier = sectionModifier,
@@ -354,6 +362,8 @@ fun MindScreen(
                     actions = toolsActions,
                     accessibilityConnected = accessibilityConnected,
                     accessibilityEnabledInSettings = accessibilityEnabledInSettings,
+                    notificationListenerConnected = notificationListenerConnected,
+                    notificationListenerEnabledInSettings = notificationListenerEnabledInSettings,
                     calendarLevel = calendarLevel,
                     onCalendarLevelChanged = { calendarLevel = it },
                     statusMessage = statusMessage,

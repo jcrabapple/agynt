@@ -145,6 +145,11 @@ interface PhoneToolBackend {
         throw UnsupportedOperationException("webSearch not implemented")
     fun webFetch(url: String, maxChars: Int = WebResearchEngine.MAX_FETCH_CHARS): String =
         throw UnsupportedOperationException("webFetch not implemented")
+    fun notificationsRecent(
+        appPackage: String? = null,
+        sinceMinutes: Int? = null,
+        limit: Int = 25,
+    ): String = "Notification access is not enabled in Android Settings. Enable Notification access in Mind → Tools and grant Agynt notification access in Android Notification Access Settings."
 }
 
 class PhoneToolRegistry(
@@ -337,6 +342,24 @@ class PhoneToolRegistry(
                 "title" to stringProp("Notification title"),
                 "body" to stringProp("Notification text"),
                 required = listOf("title", "body"),
+            ),
+        ),
+        // Tier 1: Opt-in Notification Listener read-only buffer (OFF by default)
+        PhoneToolDefinition(
+            name = "notifications_recent",
+            group = PhoneToolGroup.NOTIFICATIONS,
+            isTier2 = false,
+            description = "Read recent incoming Android notifications from Agynt's redacted, in-memory buffer (last 24 hours, max 100 items). Sensitive apps (password managers, OTP, banking, excluded apps) are never recorded.",
+            inputSchema = objectSchema(
+                "app_package" to stringProp("Optional app package name or app name filter (e.g. com.Slack or Slack)"),
+                "since_minutes" to buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Optional time window in minutes (1 to 1440, default 1440)")
+                },
+                "limit" to buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Maximum notifications to return (default 25, max 100)")
+                },
             ),
         ),
         // Remote Project Mode Handoff (SSH hosts & Cloud Agent projects)
@@ -556,6 +579,12 @@ class PhoneToolRegistry(
                     val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 10
                     val unconsumedOnly = args["unconsumed_only"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
                     PhoneToolResult(backend.shareInboxList(limit, unconsumedOnly))
+                }
+                "notifications_recent" -> {
+                    val appPackage = args.optString("app_package").trim().takeIf { it.isNotEmpty() }
+                    val sinceMinutes = args["since_minutes"]?.jsonPrimitive?.intOrNull?.coerceIn(1, 24 * 60)
+                    val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 25).coerceIn(1, 100)
+                    PhoneToolResult(SecretRedactor.redact(backend.notificationsRecent(appPackage, sinceMinutes, limit)))
                 }
                 "web_search" -> {
                     val query = args.reqString("query")
