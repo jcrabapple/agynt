@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Agynt</string>
     <string name="tile_ask_agynt">Ask Agynt</string>
+    <string name="process_text_ask_agynt">Ask Agynt</string>
     <string name="widget_quick_ask_label">Agynt Quick Ask</string>
     <string name="widget_quick_ask_description">Jump into a new chat, voice mode, or Inbox alerts</string>
     <string name="widget_active_tasks_label">Agynt Active Tasks</string>
