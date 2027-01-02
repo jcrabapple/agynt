@@ -31,7 +31,7 @@ internal class RecipeRecorderOverlayController(
 ) {
     private var pillRootView: View? = null
     private var stepCountView: TextView? = null
-    private var activeThemePreset: AgyntThemePreset? = null
+    private var activeColors: AgyntColors? = null
 
     val isShowing: Boolean
         get() = pillRootView != null
@@ -39,16 +39,20 @@ internal class RecipeRecorderOverlayController(
     fun showOrUpdate(
         stepCount: Int,
         themePreset: AgyntThemePreset,
+    ): Boolean = showOrUpdate(stepCount = stepCount, colors = themePreset.colors())
+
+    fun showOrUpdate(
+        stepCount: Int,
+        colors: AgyntColors,
     ): Boolean {
         val existingRoot = pillRootView
-        if (existingRoot != null && activeThemePreset == themePreset) {
+        if (existingRoot != null && activeColors == colors) {
             stepCountView?.text = formatStepLabel(stepCount)
             return true
         }
 
         dismiss()
 
-        val colors = themePreset.colors()
         val view = buildPillView(stepCount, colors)
         val params = createPillLayoutParams()
         val attached = runCatching {
@@ -58,7 +62,7 @@ internal class RecipeRecorderOverlayController(
 
         if (attached) {
             pillRootView = view
-            activeThemePreset = themePreset
+            activeColors = colors
         } else {
             stepCountView = null
         }
@@ -69,7 +73,7 @@ internal class RecipeRecorderOverlayController(
         val view = pillRootView ?: return
         pillRootView = null
         stepCountView = null
-        activeThemePreset = null
+        activeColors = null
         runCatching { windowManager.removeViewImmediate(view) }
             .onFailure { runCatching { windowManager.removeView(view) } }
     }

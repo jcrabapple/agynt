@@ -1148,6 +1148,7 @@ fun MarkdownContent(
     modifier: Modifier = Modifier,
 ) {
     val colors = AgyntTheme.colors
+    val textStyles = AgyntTheme.textStyles
     val parser = remember { IncrementalMarkdownParser() }
     val blocks = remember(markdown) { parser.update(markdown) }
 
@@ -1156,7 +1157,9 @@ fun MarkdownContent(
             for (block in blocks) {
                 when (block) {
                     is AgyntMdBlock.Heading -> {
-                        val style = remember(block.level) { headingTextStyleForLevel(block.level) }
+                        val style = remember(block.level, textStyles) {
+                            textStyles.headingForLevel(block.level)
+                        }
                         val annotatedText = remember(block.text, colors) {
                             buildInlineAnnotatedString(block.text, colors)
                         }
@@ -1173,7 +1176,7 @@ fun MarkdownContent(
                         }
                         Text(
                             text = annotatedText,
-                            style = AgyntTextStyles.bodyProse,
+                            style = textStyles.bodyProse,
                             color = colors.inkPrimary,
                         )
                     }
@@ -1210,12 +1213,12 @@ fun MarkdownContent(
                                 ) {
                                     Text(
                                         text = prefix,
-                                        style = AgyntTextStyles.bodyProse,
+                                        style = textStyles.bodyProse,
                                         color = if (depth > 0) colors.inkMuted else colors.inkSecondary,
                                     )
                                     Text(
                                         text = annotatedItem,
-                                        style = AgyntTextStyles.bodyProse,
+                                        style = textStyles.bodyProse,
                                         color = colors.inkPrimary,
                                         modifier = Modifier.weight(1f),
                                     )
@@ -1238,12 +1241,12 @@ fun MarkdownContent(
                         ) {
                             Text(
                                 text = "│",
-                                style = AgyntTextStyles.bodyProse,
+                                style = textStyles.bodyProse,
                                 color = colors.signalSky,
                             )
                             Text(
                                 text = annotatedText,
-                                style = AgyntTextStyles.bodyProse.copy(fontStyle = FontStyle.Italic),
+                                style = textStyles.bodyProse.copy(fontStyle = FontStyle.Italic),
                                 color = colors.inkSecondary,
                                 modifier = Modifier.weight(1f),
                             )
@@ -1626,7 +1629,7 @@ internal fun CodeFenceCard(
         ) {
             Text(
                 text = highlightedCode,
-                style = AgyntTextStyles.monoCode,
+                style = AgyntTheme.textStyles.monoCode,
                 color = colors.inkPrimary,
             )
         }

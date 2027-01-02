@@ -42,6 +42,11 @@ data class BackupStats(
 @Serializable
 data class PortablePreferences(
     val themePreset: String,
+    val themeMode: String? = null,
+    val amoledDarkEnabled: Boolean = false,
+    val dynamicColorEnabled: Boolean = false,
+    val chatFontScale: Float = 1.0f,
+    val codeFontScale: Float = 1.0f,
     val keepaliveEnabled: Boolean,
     val idleTimeoutMinutes: Int,
     val enabledToolGroups: List<String>,

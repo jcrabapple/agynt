@@ -1272,6 +1272,11 @@ private fun MindRoute(
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
     val stderrTail by stderrTailFlow.collectAsState(initial = initialStderrTail)
     val themePreset by vm.themePreset.collectAsState()
+    val themeMode by vm.themeMode.collectAsState()
+    val amoledDarkEnabled by vm.amoledDarkEnabled.collectAsState()
+    val dynamicColorEnabled by vm.dynamicColorEnabled.collectAsState()
+    val chatFontScale by vm.chatFontScale.collectAsState()
+    val codeFontScale by vm.codeFontScale.collectAsState()
     val keepaliveEnabled by vm.keepaliveEnabled.collectAsState()
     val idleTimeoutMinutes by vm.idleTimeoutMinutes.collectAsState()
     val enabledToolGroups by vm.enabledToolGroups.collectAsState()
@@ -1469,6 +1474,11 @@ private fun MindRoute(
             bootstrapState = bootstrapState,
             runtimeAwake = runtimeAwake,
             themePreset = themePreset,
+            themeMode = themeMode,
+            amoledDarkEnabled = amoledDarkEnabled,
+            dynamicColorEnabled = dynamicColorEnabled,
+            chatFontScale = chatFontScale,
+            codeFontScale = codeFontScale,
             keepaliveEnabled = keepaliveEnabled,
             idleTimeoutMinutes = idleTimeoutMinutes,
             backupUiState = backupUiState,
@@ -1497,6 +1507,12 @@ private fun MindRoute(
         ),
         settingsActions = MindSettingsActions(
             onSelectTheme = vm::setThemePreset,
+            onSelectThemeMode = vm::setThemeMode,
+            onToggleAmoledDark = vm::setAmoledDarkEnabled,
+            onToggleDynamicColor = vm::setDynamicColorEnabled,
+            onChatFontScaleChange = vm::setChatFontScale,
+            onCodeFontScaleChange = vm::setCodeFontScale,
+            onResetAppearanceDefaults = vm::resetAppearanceDefaults,
             onToggleKeepalive = vm::setKeepaliveEnabled,
             onSelectIdleTimeout = vm::setIdleTimeoutMinutes,
             onSleepRuntimeNow = vm::sleepRuntimeNow,

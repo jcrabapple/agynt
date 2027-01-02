@@ -54,7 +54,7 @@ internal class ActionGuardOverlayController(
     private var cardRootView: View? = null
     private var highlightView: ActionGuardHighlightView? = null
     private var activeRequestId: String? = null
-    private var activeThemePreset: AgyntThemePreset? = null
+    private var activeColors: AgyntColors? = null
     private var showRawDetails: Boolean = false
 
     val isShowing: Boolean
@@ -68,21 +68,25 @@ internal class ActionGuardOverlayController(
     fun showOrUpdate(
         guard: PendingActionGuard,
         themePreset: AgyntThemePreset,
+    ): Boolean = showOrUpdate(guard = guard, colors = themePreset.colors())
+
+    fun showOrUpdate(
+        guard: PendingActionGuard,
+        colors: AgyntColors,
     ): Boolean {
         val isNewRequest = activeRequestId != guard.requestId
         if (isNewRequest) {
             showRawDetails = false
         }
-        val needsRebuild = cardRootView == null || isNewRequest || activeThemePreset != themePreset
+        val needsRebuild = cardRootView == null || isNewRequest || activeColors != colors
         if (!needsRebuild) {
-            updateHighlightWindow(guard, themePreset.colors())
+            updateHighlightWindow(guard, colors)
             return true
         }
 
         // Detach any prior windows before attaching fresh views for the new guard/theme.
         dismiss()
 
-        val colors = themePreset.colors()
         updateHighlightWindow(guard, colors)
 
         val cardView = buildCardRootView(guard, colors)
@@ -98,7 +102,7 @@ internal class ActionGuardOverlayController(
         if (attached) {
             cardRootView = cardView
             activeRequestId = guard.requestId
-            activeThemePreset = themePreset
+            activeColors = colors
             requestInitialFocus(cardView)
         }
         return attached
@@ -108,7 +112,7 @@ internal class ActionGuardOverlayController(
         removeCardWindow()
         removeHighlightWindow()
         activeRequestId = null
-        activeThemePreset = null
+        activeColors = null
         showRawDetails = false
     }
 

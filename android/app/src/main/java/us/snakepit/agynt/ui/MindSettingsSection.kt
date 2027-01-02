@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +26,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
@@ -33,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -49,6 +53,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +64,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -92,10 +101,12 @@ import us.snakepit.agynt.runtime.QuotaBucketSnapshot
 import us.snakepit.agynt.runtime.QuotaTier
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.service.NtfyHookSnippetGenerator
+import us.snakepit.agynt.theme.AgyntFontScale
+import us.snakepit.agynt.theme.AgyntScaledTextStyles
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
-import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.theme.AgyntThemeMode
 import java.time.Instant
 import java.time.ZoneId
 
@@ -213,11 +224,18 @@ internal fun MindSettingsSection(
     ) {
         // 1. Appearance & Behavior
         item(key = "behavior") {
+            val previewStyles = remember(state.chatFontScale, state.codeFontScale) {
+                AgyntScaledTextStyles.fromScales(
+                    chatFontScale = state.chatFontScale,
+                    codeFontScale = state.codeFontScale,
+                )
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.cardExpressive)
                     .background(colors.stratumBase)
+                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -228,15 +246,262 @@ internal fun MindSettingsSection(
                     modifier = Modifier.semantics { heading() },
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AgyntThemePreset.entries.forEach { preset ->
-                        AgyntPillFilterChip(
-                            selected = state.themePreset == preset,
-                            onClick = { actions.onSelectTheme(preset) },
-                            label = preset.label,
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Theme mode",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AgyntThemeMode.entries.forEach { mode ->
+                            val selected = state.themeMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { actions.onSelectThemeMode(mode) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                leadingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = colors.stratumRaised,
+                                    labelColor = colors.inkSecondary,
+                                    selectedContainerColor = colors.signalSkyDim,
+                                    selectedLabelColor = colors.signalSky,
+                                    selectedLeadingIconColor = colors.signalSky,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = colors.hairline,
+                                    selectedBorderColor = colors.signalSky,
+                                ),
+                                label = {
+                                    Text(
+                                        text = mode.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AgyntToggleRow(
+                        checked = state.amoledDarkEnabled,
+                        onCheckedChange = actions.onToggleAmoledDark,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
+                            Text(
+                                text = "Pure black AMOLED",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = "Use pure black backgrounds in dark mode",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.inkMuted,
+                            )
+                        }
+                    }
+
+                    if (state.isDynamicColorSupported) {
+                        AgyntToggleRow(
+                            checked = state.dynamicColorEnabled,
+                            onCheckedChange = actions.onToggleDynamicColor,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                            ) {
+                                Text(
+                                    text = "Dynamic color",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.inkPrimary,
+                                )
+                                Text(
+                                    text = "Match Android wallpaper colors",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = colors.hairline)
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Typography",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.inkSecondary,
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumWell)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Here is your updated retry helper:",
+                            style = previewStyles.bodyProse,
+                            color = colors.inkPrimary,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.stratumRaised)
+                                .border(1.dp, colors.hairline, RoundedCornerShape(8.dp))
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "val delayMs = 250L * attempt\ndelay(delayMs)",
+                                style = previewStyles.monoCode,
+                                color = colors.signalSky,
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Chat text size",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = AgyntFontScale.formatPercent(state.chatFontScale),
+                                style = AgyntTextStyles.monoCode,
+                                color = colors.signalSky,
+                            )
+                        }
+                        val chatSliderState = rememberSliderState(
+                            state.chatFontScale,
+                            AgyntFontScale.CHAT_STEPS,
+                            AgyntFontScale.CHAT_MIN..AgyntFontScale.CHAT_MAX,
+                        )
+                        LaunchedEffect(state.chatFontScale) {
+                            if (chatSliderState.value != state.chatFontScale) {
+                                chatSliderState.value = state.chatFontScale
+                            }
+                        }
+                        Slider(
+                            state = chatSliderState,
+                            onValueChange = { value ->
+                                val snapped = AgyntFontScale.snapChatScale(value)
+                                chatSliderState.value = snapped
+                                actions.onChatFontScaleChange(snapped)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = colors.signalSky,
+                                activeTrackColor = colors.signalSky,
+                                inactiveTrackColor = colors.stratumElevated,
+                                activeTickColor = colors.signalSkyDim,
+                                inactiveTickColor = colors.hairline,
+                            ),
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Code text size",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = AgyntFontScale.formatPercent(state.codeFontScale),
+                                style = AgyntTextStyles.monoCode,
+                                color = colors.signalSky,
+                            )
+                        }
+                        val codeSliderState = rememberSliderState(
+                            state.codeFontScale,
+                            AgyntFontScale.CODE_STEPS,
+                            AgyntFontScale.CODE_MIN..AgyntFontScale.CODE_MAX,
+                        )
+                        LaunchedEffect(state.codeFontScale) {
+                            if (codeSliderState.value != state.codeFontScale) {
+                                codeSliderState.value = state.codeFontScale
+                            }
+                        }
+                        Slider(
+                            state = codeSliderState,
+                            onValueChange = { value ->
+                                val snapped = AgyntFontScale.snapCodeScale(value)
+                                codeSliderState.value = snapped
+                                actions.onCodeFontScaleChange(snapped)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = colors.signalSky,
+                                activeTrackColor = colors.signalSky,
+                                inactiveTrackColor = colors.stratumElevated,
+                                activeTickColor = colors.signalSkyDim,
+                                inactiveTickColor = colors.hairline,
+                            ),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = actions.onResetAppearanceDefaults,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = "Reset defaults",
+                                color = colors.signalSky,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = colors.hairline)
 
                 AgyntToggleRow(
                     checked = state.keepaliveEnabled,

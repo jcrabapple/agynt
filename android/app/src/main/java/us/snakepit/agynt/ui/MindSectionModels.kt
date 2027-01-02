@@ -1,6 +1,7 @@
 package us.snakepit.agynt.ui
 
 import android.net.Uri
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import us.snakepit.agynt.accessibility.UiRecipe
@@ -200,6 +201,12 @@ data class MindSettingsUiState(
     val bootstrapState: BootstrapState.Ready = BootstrapState.Ready(agyVersion = "", bootstrapElapsedMs = 0L),
     val runtimeAwake: Boolean = false,
     val themePreset: AgyntThemePreset = AgyntThemePreset.OBSIDIAN,
+    val themeMode: us.snakepit.agynt.theme.AgyntThemeMode = themePreset.toThemeMode(),
+    val amoledDarkEnabled: Boolean = false,
+    val dynamicColorEnabled: Boolean = false,
+    val isDynamicColorSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+    val chatFontScale: Float = us.snakepit.agynt.theme.AgyntFontScale.DEFAULT_CHAT_SCALE,
+    val codeFontScale: Float = us.snakepit.agynt.theme.AgyntFontScale.DEFAULT_CODE_SCALE,
     val keepaliveEnabled: Boolean = false,
     val idleTimeoutMinutes: Int = 10,
     val backupUiState: BackupUiState = BackupUiState(),
@@ -230,6 +237,12 @@ data class MindSettingsUiState(
 @Immutable
 data class MindSettingsActions(
     val onSelectTheme: (AgyntThemePreset) -> Unit = {},
+    val onSelectThemeMode: (us.snakepit.agynt.theme.AgyntThemeMode) -> Unit = {},
+    val onToggleAmoledDark: (Boolean) -> Unit = {},
+    val onToggleDynamicColor: (Boolean) -> Unit = {},
+    val onChatFontScaleChange: (Float) -> Unit = {},
+    val onCodeFontScaleChange: (Float) -> Unit = {},
+    val onResetAppearanceDefaults: () -> Unit = {},
     val onToggleKeepalive: (Boolean) -> Unit = {},
     val onSelectIdleTimeout: (Int) -> Unit = {},
     val onSleepRuntimeNow: () -> Unit = {},

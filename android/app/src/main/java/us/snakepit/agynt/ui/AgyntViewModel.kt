@@ -152,6 +152,7 @@ import us.snakepit.agynt.ssh.SshAuthConfig
 import us.snakepit.agynt.ssh.SshExecAcpTransport
 import us.snakepit.agynt.ssh.SshProbeProgress
 import us.snakepit.agynt.ssh.SshProbeResult
+import us.snakepit.agynt.theme.AgyntThemeMode
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.controllers.BackupSyncCoordinator
 import us.snakepit.agynt.ui.controllers.DetachedSshTurnCoordinator
@@ -525,6 +526,11 @@ class AgyntViewModel internal constructor(
     val bootstrapLogs: StateFlow<List<String>> = runtimeManager.logLines
     val isPreferencesLoaded: StateFlow<Boolean> = preferences.isLoaded
     val themePreset: StateFlow<AgyntThemePreset> = preferences.themePreset
+    val themeMode: StateFlow<AgyntThemeMode> = preferences.themeMode
+    val amoledDarkEnabled: StateFlow<Boolean> = preferences.amoledDarkEnabled
+    val dynamicColorEnabled: StateFlow<Boolean> = preferences.dynamicColorEnabled
+    val chatFontScale: StateFlow<Float> = preferences.chatFontScale
+    val codeFontScale: StateFlow<Float> = preferences.codeFontScale
     val keepaliveEnabled: StateFlow<Boolean> = preferences.keepaliveEnabled
     val idleTimeoutMinutes: StateFlow<Int> = preferences.idleTimeoutMinutes
     val enabledToolGroups: StateFlow<Set<PhoneToolGroup>> = preferences.enabledToolGroups
@@ -5245,6 +5251,12 @@ class AgyntViewModel internal constructor(
     fun dismissExternalImport() = backupCoordinator.dismissExternalImport()
 
     fun setThemePreset(preset: AgyntThemePreset) = preferences.setThemePreset(preset)
+    fun setThemeMode(mode: AgyntThemeMode) = preferences.setThemeMode(mode)
+    fun setAmoledDarkEnabled(enabled: Boolean) = preferences.setAmoledDarkEnabled(enabled)
+    fun setDynamicColorEnabled(enabled: Boolean) = preferences.setDynamicColorEnabled(enabled)
+    fun setChatFontScale(scale: Float) = preferences.setChatFontScale(scale)
+    fun setCodeFontScale(scale: Float) = preferences.setCodeFontScale(scale)
+    fun resetAppearanceDefaults() = preferences.resetAppearanceDefaults()
 
     fun setKeepaliveEnabled(enabled: Boolean) {
         preferences.setKeepaliveEnabled(enabled)
