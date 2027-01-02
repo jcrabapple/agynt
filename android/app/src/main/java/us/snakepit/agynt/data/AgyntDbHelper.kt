@@ -256,6 +256,7 @@ class AgyntDbHelper(
         upgradeToV7(db)
         upgradeToV8(db)
         upgradeToV9(db)
+        upgradeToV10(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -991,6 +992,53 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV10(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS token_usage_ledger (
+                entry_id             TEXT PRIMARY KEY,
+                conversation_id      TEXT,
+                acp_session_id       TEXT,
+                model_id             TEXT NOT NULL DEFAULT '',
+                persona_slug         TEXT NOT NULL DEFAULT '',
+                execution_mode       TEXT NOT NULL DEFAULT 'assistant_local',
+                source_kind          TEXT NOT NULL DEFAULT 'chat',
+                input_tokens         INTEGER,
+                output_tokens        INTEGER,
+                cached_tokens        INTEGER,
+                total_tokens         INTEGER NOT NULL DEFAULT 0,
+                context_size         INTEGER NOT NULL DEFAULT 0,
+                recorded_at_ms       INTEGER NOT NULL,
+                local_date           TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_recorded_at
+                ON token_usage_ledger(recorded_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_local_date
+                ON token_usage_ledger(local_date DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_model
+                ON token_usage_ledger(model_id, recorded_at_ms DESC)
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_persona
+                ON token_usage_ledger(persona_slug, recorded_at_ms DESC)
+            """.trimIndent(),
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -1016,6 +1064,9 @@ class AgyntDbHelper(
         if (oldVersion < 9) {
             upgradeToV9(db)
         }
+        if (oldVersion < 10) {
+            upgradeToV10(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1025,6 +1076,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 9
+        const val SCHEMA_VERSION = 10
     }
 }

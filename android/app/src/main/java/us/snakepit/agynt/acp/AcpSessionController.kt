@@ -55,6 +55,7 @@ class AcpSessionController(
     private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val flushIntervalMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
+    private val onTurnUsageRecorded: ((TurnUsageDelta) -> Unit)? = null,
 ) {
     private enum class TailKind {
         ASSISTANT,
@@ -85,6 +86,8 @@ class AcpSessionController(
     val state: StateFlow<SessionUiState> = _state.asStateFlow()
 
     private val timelineLock = Any()
+    private val usageLock = Any()
+    private var lastRecordedUsage: TokenUsage = TokenUsage()
     private val backingItems = ArrayList<TimelineItem>()
     private val toolCallIndex = HashMap<String, Int>()
     private var tailKind: TailKind? = null
@@ -191,6 +194,7 @@ class AcpSessionController(
     }
 
     suspend fun newSession(cwd: String, timeoutMs: Long = 30_000L): String {
+        emitUsageDelta(emitIfZero = false)
         val result = sendRequest(
             method = "session/new",
             params = buildJsonObject {
@@ -205,6 +209,9 @@ class AcpSessionController(
         val configOptions = parseConfigOptions(result["configOptions"])
         promptGeneration.incrementAndGet()
         cancelPendingGates()
+        synchronized(usageLock) {
+            lastRecordedUsage = TokenUsage()
+        }
         synchronized(timelineLock) {
             resetTimelineLocked(emptyList())
             _state.update {
@@ -212,6 +219,7 @@ class AcpSessionController(
                     sessionId = sessionId,
                     configOptions = configOptions.ifEmpty { it.configOptions },
                     items = emptyList(),
+                    usage = TokenUsage(),
                     title = "New Chat",
                     status = "idle",
                     errorMessage = null,
@@ -292,6 +300,7 @@ class AcpSessionController(
     }
 
     suspend fun disconnectPreservingView() {
+        emitUsageDelta(emitIfZero = false)
         val sid = _state.value.sessionId
         promptGeneration.incrementAndGet()
         flushTimeline()
@@ -329,12 +338,17 @@ class AcpSessionController(
     }
 
     suspend fun loadSession(sessionId: String, cwd: String, timeoutMs: Long = 30_000L) {
+        emitUsageDelta(emitIfZero = false)
+        synchronized(usageLock) {
+            lastRecordedUsage = TokenUsage()
+        }
         synchronized(timelineLock) {
             resetTimelineLocked(emptyList())
             _state.update {
                 it.copy(
                     sessionId = sessionId,
                     items = emptyList(),
+                    usage = TokenUsage(),
                     status = "connecting",
                     errorMessage = null,
                 )
@@ -500,6 +514,7 @@ class AcpSessionController(
                         )
                     }
                 }
+                emitUsageDelta(emitIfZero = true)
             } catch (t: Throwable) {
                 cancelPendingGates()
                 if (t is CancellationException) {
@@ -760,6 +775,10 @@ class AcpSessionController(
     }
 
     suspend fun closeSession() {
+        emitUsageDelta(emitIfZero = false)
+        synchronized(usageLock) {
+            lastRecordedUsage = TokenUsage()
+        }
         val sid = _state.value.sessionId
         promptGeneration.incrementAndGet()
         flushTimeline()
@@ -1037,9 +1056,8 @@ class AcpSessionController(
                 upsertToolCall(callId, title, kind, status, detail)
             }
             "usage_update" -> {
-                val used = update["used"]?.jsonPrimitive?.longOrNull ?: 0L
-                val size = update["size"]?.jsonPrimitive?.longOrNull ?: 0L
-                _state.update { it.copy(usage = TokenUsage(used = used, size = size)) }
+                val parsedUsage = parseTokenUsage(update)
+                _state.update { it.copy(usage = parsedUsage) }
             }
             "session_info_update" -> {
                 val title = update["title"]?.jsonPrimitive?.contentOrNull
@@ -1510,5 +1528,89 @@ class AcpSessionController(
             if (!rawOutput.isNullOrBlank()) return rawOutput.take(8_000)
             return null
         }
+
+        internal fun parseTokenUsage(update: JsonObject): TokenUsage {
+            val nested = (update["tokens"] as? JsonObject) ?: (update["usage"] as? JsonObject)
+            val used = firstLong(update, nested, "used", "total", "totalTokens", "total_tokens")
+                ?.coerceAtLeast(0L)
+            val size = firstLong(update, nested, "size", "contextSize", "context_size")
+                ?.coerceAtLeast(0L)
+                ?: 0L
+            val input = firstLong(update, nested, "input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+                ?.coerceAtLeast(0L)
+            val output = firstLong(update, nested, "output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+                ?.coerceAtLeast(0L)
+            val cached = firstLong(update, nested, "cached", "cachedTokens", "cached_tokens", "cacheReadTokens", "cache_read_tokens")
+                ?.coerceAtLeast(0L)
+            val effectiveUsed = used ?: if (input != null || output != null || cached != null) {
+                (input ?: 0L) + (output ?: 0L) + (cached ?: 0L)
+            } else {
+                0L
+            }
+            return TokenUsage(
+                used = effectiveUsed,
+                size = size,
+                input = input,
+                output = output,
+                cached = cached,
+            )
+        }
+
+        private fun firstLong(primary: JsonObject, fallback: JsonObject?, vararg keys: String): Long? {
+            for (key in keys) {
+                primary[key]?.jsonPrimitive?.longOrNull?.let { return it }
+            }
+            if (fallback != null) {
+                for (key in keys) {
+                    fallback[key]?.jsonPrimitive?.longOrNull?.let { return it }
+                }
+            }
+            return null
+        }
+    }
+
+    internal fun consumeUsageDelta(emitIfZero: Boolean): TurnUsageDelta? {
+        val currentState = _state.value
+        val current = currentState.usage
+        val delta = synchronized(usageLock) {
+            val prev = lastRecordedUsage
+            val usedDelta = (current.used - prev.used).coerceAtLeast(0L)
+            val inputDelta = current.input?.let { cur -> (cur - (prev.input ?: 0L)).coerceAtLeast(0L) }
+            val outputDelta = current.output?.let { cur -> (cur - (prev.output ?: 0L)).coerceAtLeast(0L) }
+            val cachedDelta = current.cached?.let { cur -> (cur - (prev.cached ?: 0L)).coerceAtLeast(0L) }
+            val splitSum = (inputDelta ?: 0L) + (outputDelta ?: 0L) + (cachedDelta ?: 0L)
+            val totalDelta = if (usedDelta > 0L) usedDelta else splitSum.coerceAtLeast(0L)
+            lastRecordedUsage = current
+
+            val hasPositiveDelta = totalDelta > 0L ||
+                (inputDelta ?: 0L) > 0L ||
+                (outputDelta ?: 0L) > 0L ||
+                (cachedDelta ?: 0L) > 0L
+            if (!emitIfZero && !hasPositiveDelta) {
+                null
+            } else {
+                val modelId = currentState.configOptions
+                    .firstOrNull { it.id == "model" || it.category == "model" }
+                    ?.currentValue
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                TurnUsageDelta(
+                    sessionId = currentState.sessionId,
+                    modelId = modelId,
+                    inputTokens = inputDelta,
+                    outputTokens = outputDelta,
+                    cachedTokens = cachedDelta,
+                    totalTokens = totalDelta,
+                    contextSize = current.size.coerceAtLeast(0L),
+                )
+            }
+        }
+        return delta
+    }
+
+    private fun emitUsageDelta(emitIfZero: Boolean) {
+        val callback = onTurnUsageRecorded ?: return
+        val delta = consumeUsageDelta(emitIfZero = emitIfZero) ?: return
+        runCatching { callback(delta) }
     }
 }

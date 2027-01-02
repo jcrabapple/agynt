@@ -36,6 +36,7 @@ import us.snakepit.agynt.data.PermissionRuleMatcher
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RemoteHostRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.UsageAnalyticsStore
 import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.memory.CompiledInlineSkills
 import us.snakepit.agynt.memory.InlineSkillCompiler
@@ -590,6 +591,7 @@ class RoutineRunnerService : Service() {
                     summary = terminalSummary,
                     conversationId = null,
                 )
+                recordRoutineTokenUsage(app, routine, execOutput, parsed, conversationId = null)
                 handlePostExecutionRepeatState(app, routine)
             }
             (parsed.isEmpty || parsed.text.isBlank()) && stagedActionIds.isEmpty() -> {
@@ -637,10 +639,41 @@ class RoutineRunnerService : Service() {
                     eventContext = eventContext,
                     stagedActionIds = stagedActionIds,
                 )
+                recordRoutineTokenUsage(app, routine, execOutput, parsed, conversationId = convId)
                 handlePostExecutionRepeatState(app, routine)
             }
         }
         app.onRoutineFinished?.invoke(routine.routineId, routine.title, terminalStatus, terminalSummary)
+    }
+
+    private fun recordRoutineTokenUsage(
+        app: AgyntApp,
+        routine: RoutineRecord,
+        execOutput: RoutineExecOutput,
+        parsed: ParsedRoutineOutput,
+        conversationId: String?,
+    ) {
+        runCatching {
+            val personaSlug = routine.personaSlug.trim().ifEmpty { BuiltinPersonas.SLUG_AGYNT }
+            val personaModel = runCatching { app.personaStore.getPersonaBySlug(personaSlug)?.defaultModelId }.getOrNull()
+            val modelId = parsed.modelId
+                ?: personaModel?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ""
+            val usage = parsed.usage
+            app.usageAnalyticsStore.recordTurnUsage(
+                conversationId = conversationId,
+                acpSessionId = parsed.conversationId,
+                modelId = modelId,
+                personaSlug = personaSlug,
+                executionMode = execOutput.conversationMode,
+                sourceKind = UsageAnalyticsStore.SOURCE_ROUTINE,
+                inputTokens = usage?.input,
+                outputTokens = usage?.output,
+                cachedTokens = usage?.cached,
+                totalTokens = usage?.used ?: 0L,
+                contextSize = usage?.size ?: 0L,
+            )
+        }
     }
 
     private fun handlePostExecutionRepeatState(app: AgyntApp, routine: RoutineRecord) {

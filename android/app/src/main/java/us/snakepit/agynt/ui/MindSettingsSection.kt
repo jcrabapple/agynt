@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CleaningServices
@@ -85,6 +86,7 @@ import us.snakepit.agynt.R
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.QueuedPromptRecord
 import us.snakepit.agynt.data.RoutineRecord
+import us.snakepit.agynt.data.UsageTokenFormatter
 import us.snakepit.agynt.runtime.AgyQuotaParser
 import us.snakepit.agynt.runtime.AgyQuotaSnapshot
 import us.snakepit.agynt.runtime.QuotaBucketFamily
@@ -179,6 +181,7 @@ internal fun MindSettingsSection(
     var showPruneConfirm by rememberSaveable { mutableStateOf(false) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var showDoctorSheet by rememberSaveable { mutableStateOf(false) }
+    var showUsageStatsSheet by rememberSaveable { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
 
     var quotaNowMs by remember { mutableLongStateOf(clockMs()) }
@@ -970,6 +973,65 @@ internal fun MindSettingsSection(
                     snapshot.thirdPartyWeekly?.let { QuotaRow("Claude & GPT · Weekly", it, quotaNowMs) }
                 }
                 HorizontalDivider(color = colors.hairline)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                        .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val sevenDay = state.sevenDayUsageSummary
+                    val summaryDetail = if (sevenDay.turnCount > 0) {
+                        val compact = UsageTokenFormatter.formatCompact(sevenDay.totalTokens)
+                        val turnsLabel = if (sevenDay.turnCount == 1) "1 turn" else "${sevenDay.turnCount} turns"
+                        "$compact tokens · $turnsLabel"
+                    } else {
+                        "No usage recorded yet"
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Last 7 days",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                        Text(
+                            text = summaryDetail,
+                            style = AgyntTextStyles.monoCode,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            actions.onOpenUsageStatistics()
+                            showUsageStatsSheet = true
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BarChart,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Usage Statistics",
+                            color = colors.signalSky,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                HorizontalDivider(color = colors.hairline)
                 AgyntToggleRow(
                     checked = state.quotaAutoSyncEnabled,
                     onCheckedChange = actions.onToggleQuotaAutoSync,
@@ -1066,6 +1128,16 @@ internal fun MindSettingsSection(
                 }
             }
         }
+    }
+
+    if (showUsageStatsSheet) {
+        UsageStatisticsSheet(
+            snapshot = state.usageAnalyticsSnapshot,
+            selectedRange = state.selectedUsageRange,
+            isLoading = state.usageAnalyticsLoading,
+            onSelectRange = actions.onSelectUsageRange,
+            onDismiss = { showUsageStatsSheet = false },
+        )
     }
 
     if (showDoctorSheet) {
