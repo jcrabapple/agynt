@@ -5,11 +5,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import us.snakepit.agynt.backup.RestoreMode
 import us.snakepit.agynt.data.AgyntPreferences
 import us.snakepit.agynt.memory.AssistantTone
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.PersonalizationRules
+import us.snakepit.agynt.ui.BackupUiState
+import us.snakepit.agynt.ui.RestoreSecurityReview
 import us.snakepit.agynt.ui.STARTER_PROMPTS
+import us.snakepit.agynt.ui.isOnboardingRestoreInProgress
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -113,6 +117,29 @@ class OnboardingPersonalizationTest {
     fun starterPromptsExposeThreeNonBlankPrompts() {
         assertEquals(3, STARTER_PROMPTS.size)
         assertTrue(STARTER_PROMPTS.all { it.isNotBlank() })
+    }
+
+    @Test
+    fun onboardingRestoreInProgressTracksBusyAndPendingSecurityReview() {
+        assertFalse(isOnboardingRestoreInProgress(BackupUiState()))
+        assertTrue(
+            isOnboardingRestoreInProgress(
+                BackupUiState(busy = true, busyLabel = "Restoring backup.agyntbak..."),
+            ),
+        )
+        val review = RestoreSecurityReview(
+            sourceLabel = "backup.agyntbak",
+            mode = RestoreMode.MERGE,
+            addedAllowRules = listOf("screen_tap"),
+            addedToolGroups = emptyList(),
+            addedMcpServers = emptyList(),
+            changedEndpoints = emptyList(),
+            onConfirmKeepLocal = {},
+            onConfirmApplySecurity = {},
+            onCancel = {},
+        )
+        assertTrue(isOnboardingRestoreInProgress(BackupUiState(busy = false, pendingSecurityReview = review)))
+        assertTrue(isOnboardingRestoreInProgress(BackupUiState(busy = true, pendingSecurityReview = review)))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

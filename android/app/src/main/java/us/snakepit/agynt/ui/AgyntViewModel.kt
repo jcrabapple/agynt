@@ -898,6 +898,11 @@ class AgyntViewModel internal constructor(
         activeHostLabelProvider = { _activeHostLabel.value },
         activeWorkspacePathProvider = { _activeWorkspacePath.value },
         onPendingUndoAction = { action -> _pendingUndoAction.value = action },
+        isRestoreInProgress = {
+            backupCoordinator.isRestoringWorkspace ||
+                backupCoordinator.backupUiState.value.busy ||
+                backupCoordinator.backupUiState.value.pendingSecurityReview != null
+        },
         emitNotice = { scope, msg, sev -> noticeChannel.emit(scope, msg, sev) },
     )
 
