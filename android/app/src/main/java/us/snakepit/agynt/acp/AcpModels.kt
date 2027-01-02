@@ -150,6 +150,7 @@ sealed interface TimelineItem {
         val pendingApprovalId: String? = null,
         val pendingApprovalTitle: String? = null,
         val batchId: String? = null,
+        val stageIndex: Int = 1,
     ) : TimelineItem {
         companion object {
             const val TARGET_REMOTE_SSH = "remote_ssh"

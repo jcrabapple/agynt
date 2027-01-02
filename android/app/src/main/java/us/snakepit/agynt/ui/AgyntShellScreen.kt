@@ -792,6 +792,7 @@ private fun ChatConsoleRoute(
     val remoteHosts by vm.remoteHosts.collectAsState()
     val pinnedProjects by vm.pinnedProjects.collectAsState()
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
+    val batchDiffReviewState by vm.batchDiffReviewState.collectAsState()
     val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
     val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
 
@@ -914,6 +915,15 @@ private fun ChatConsoleRoute(
         orchestrationBatches = orchestrationBatches,
         onToggleBatchAutoSynthesize = vm::setBatchAutoSynthesize,
         onSynthesizeBatchNow = vm::synthesizeBatchNow,
+        batchDiffReviewState = batchDiffReviewState,
+        onOpenBatchDiffReview = vm::openBatchDiffReview,
+        onRefreshBatchDiffReview = vm::refreshBatchDiffReview,
+        onCloseBatchDiffReview = vm::closeBatchDiffReview,
+        onStageBatchDiffFile = vm::stageBatchDiffFile,
+        onUnstageBatchDiffFile = vm::unstageBatchDiffFile,
+        onRevertBatchDiffFile = vm::revertBatchDiffFile,
+        onSendBatchDiffReview = vm::submitBatchDiffReview,
+        onLaunchChainedStage2 = vm::dispatchChainedStage2Task,
         onResolveQuestion = vm::resolveQuestion,
         onResolveActionGuard = vm::resolveActionGuard,
         onStopVoiceMode = vm::stopVoiceMode,
