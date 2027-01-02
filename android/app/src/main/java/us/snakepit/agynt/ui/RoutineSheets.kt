@@ -1028,360 +1028,361 @@ fun RoutineEditorSheet(
 
                 // Schedule section (only when triggerKind is schedule)
                 if (triggerKind == RoutineRecord.TRIGGER_KIND_SCHEDULE) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = stringResource(R.string.routine_schedule_heading),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.inkPrimary,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    // 6 wrapping schedule mode chips (>= 48dp touch targets)
-                    FlowRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ScheduleFrequencyTab.entries.forEach { tab ->
-                            val selected = frequency == tab
-                            AgyntSelectableTab(
-                                selected = selected,
-                                onClick = { frequencyName = tab.name },
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = stringResource(R.string.routine_schedule_heading),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        // 6 wrapping schedule mode chips (>= 48dp touch targets)
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ScheduleFrequencyTab.entries.forEach { tab ->
+                                val selected = frequency == tab
+                                AgyntSelectableTab(
+                                    selected = selected,
+                                    onClick = { frequencyName = tab.name },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(AgyntShapes.pill)
+                                        .background(if (selected) colors.signalSky else colors.stratumRaised)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) colors.signalSky else colors.hairline,
+                                            shape = AgyntShapes.pill,
+                                        ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = tab.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) colors.inkInverse else colors.inkSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        // 7 circular weekday chips for Custom days (>= 48dp touch target on all widths)
+                        AnimatedVisibility(visible = frequency == ScheduleFrequencyTab.CUSTOM_DAYS) {
+                            RoutineWeekdaySelectorRow(
+                                selectedDays = selectedDays,
+                                onToggleDay = { day, checked ->
+                                    val updated = if (checked) selectedDays + day else selectedDays - day
+                                    selectedDaysRaw = updated.joinToString(",") { it.name }
+                                },
+                            )
+                        }
+
+                        // Mode-specific schedule input
+                        when (frequency) {
+                            ScheduleFrequencyTab.CRON -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedTextField(
+                                        value = cronExpression,
+                                        onValueChange = { cronExpression = it },
+                                        label = { Text("Cron expression") },
+                                        placeholder = { Text("0 9 * * 1", style = AgyntTextStyles.monoCode) },
+                                        textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
+                                        isError = scheduleValidationError != null,
+                                        supportingText = scheduleValidationError?.let { msg ->
+                                            { Text(msg, color = colors.signalCrimson) }
+                                        },
+                                        singleLine = true,
+                                        shape = AgyntShapes.compactRow,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (nextRunPreview != null) {
+                                        Text(
+                                            text = nextRunPreview,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.signalEmerald,
+                                        )
+                                    }
+                                }
+                            }
+                            ScheduleFrequencyTab.ONE_SHOT -> {
+                                val oneShotZdt = remember(oneShotEpochMs, effectiveZone) {
+                                    ZonedDateTime.ofInstant(Instant.ofEpochMilli(oneShotEpochMs), effectiveZone)
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
+                                                .clickable(role = Role.Button) { showDatePicker = true }
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CalendarToday,
+                                                contentDescription = null,
+                                                tint = colors.signalSky,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = oneShotZdt.format(oneShotDateFormatter),
+                                                style = AgyntTextStyles.monoCode,
+                                                color = colors.inkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
+                                                .clickable(role = Role.Button) {
+                                                    selectedHour = oneShotZdt.hour
+                                                    selectedMinute = oneShotZdt.minute
+                                                    showTimePicker = true
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Schedule,
+                                                contentDescription = null,
+                                                tint = colors.signalSky,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = String.format(Locale.US, "%02d:%02d", oneShotZdt.hour, oneShotZdt.minute),
+                                                style = AgyntTextStyles.monoCode,
+                                                color = colors.inkPrimary,
+                                            )
+                                        }
+                                    }
+                                    // Quick relative delay chips
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        val delayPresets = listOf(
+                                            "+15m" to 15 * 60_000L,
+                                            "+30m" to 30 * 60_000L,
+                                            "+1h" to 60 * 60_000L,
+                                            "+3h" to 3 * 60 * 60_000L,
+                                        )
+                                        delayPresets.forEach { (label, deltaMs) ->
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = {
+                                                    val targetMs = System.currentTimeMillis() + deltaMs
+                                                    oneShotEpochMs = targetMs
+                                                    val z = ZonedDateTime.ofInstant(Instant.ofEpochMilli(targetMs), effectiveZone)
+                                                    selectedHour = z.hour
+                                                    selectedMinute = z.minute
+                                                },
+                                                label = { Text(label) },
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                            )
+                                        }
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = {
+                                                val tomorrowMorning = ZonedDateTime.now(effectiveZone)
+                                                    .plusDays(1)
+                                                    .with(LocalTime.of(9, 0))
+                                                    .withSecond(0)
+                                                    .withNano(0)
+                                                oneShotEpochMs = tomorrowMorning.toInstant().toEpochMilli()
+                                                selectedHour = 9
+                                                selectedMinute = 0
+                                            },
+                                            label = { Text("Tomorrow 09:00") },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        )
+                                    }
+                                    if (nextRunPreview != null) {
+                                        Text(
+                                            text = nextRunPreview,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.signalEmerald,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Target time is in the past. Choose a future date or delay.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.signalCrimson,
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                // Time selector OR interval stepper + live Next run preview
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    if (frequency == ScheduleFrequencyTab.EVERY_N_HOURS) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            IconButton(
+                                                onClick = { intervalHours = (intervalHours - 1).coerceAtLeast(1) },
+                                                enabled = intervalHours > 1,
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Remove,
+                                                    contentDescription = "Decrease hours",
+                                                    tint = colors.inkPrimary,
+                                                )
+                                            }
+                                            Text(
+                                                text = if (intervalHours == 1) "1 hr" else "$intervalHours hrs",
+                                                style = AgyntTextStyles.monoCode,
+                                                color = colors.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 6.dp),
+                                            )
+                                            IconButton(
+                                                onClick = { intervalHours = (intervalHours + 1).coerceAtMost(24) },
+                                                enabled = intervalHours < 24,
+                                                modifier = Modifier.size(48.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Add,
+                                                    contentDescription = "Increase hours",
+                                                    tint = colors.inkPrimary,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        val formattedTime = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute)
+                                        Row(
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(AgyntShapes.compactRow)
+                                                .background(colors.stratumRaised)
+                                                .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
+                                                .semantics(mergeDescendants = true) {
+                                                    role = Role.Button
+                                                    contentDescription = "Pick run time: $formattedTime"
+                                                }
+                                                .clickable(role = Role.Button) { showTimePicker = true }
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Schedule,
+                                                contentDescription = null,
+                                                tint = colors.signalSky,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = formattedTime,
+                                                style = AgyntTextStyles.monoCode,
+                                                color = colors.inkPrimary,
+                                            )
+                                        }
+                                    }
+
+                                    if (nextRunPreview != null) {
+                                        Text(
+                                            text = nextRunPreview,
+                                            style = AgyntTextStyles.monoMicro,
+                                            color = colors.signalEmerald,
+                                        )
+                                    } else if (scheduleValidationError != null) {
+                                        Text(
+                                            text = scheduleValidationError,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.signalCrimson,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Two-column Timezone & Repeat limit cards
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(
                                 modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .clip(AgyntShapes.pill)
-                                    .background(if (selected) colors.signalSky else colors.stratumRaised)
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (selected) colors.signalSky else colors.hairline,
-                                        shape = AgyntShapes.pill,
-                                    ),
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.Center,
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                    .clickable(role = Role.Button) { showTimezonePicker = true }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    text = tab.label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) colors.inkInverse else colors.inkSecondary,
+                                    text = "Timezone",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkSecondary,
+                                )
+                                Text(
+                                    text = selectedTimezoneId?.takeIf { it.isNotBlank() }
+                                        ?: "Device (${ZoneId.systemDefault().id})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.inkPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                    }
-
-                    // 7 circular weekday chips for Custom days (>= 48dp touch target on all widths)
-                    AnimatedVisibility(visible = frequency == ScheduleFrequencyTab.CUSTOM_DAYS) {
-                        RoutineWeekdaySelectorRow(
-                            selectedDays = selectedDays,
-                            onToggleDay = { day, checked ->
-                                val updated = if (checked) selectedDays + day else selectedDays - day
-                                selectedDaysRaw = updated.joinToString(",") { it.name }
-                            },
-                        )
-                    }
-
-                    // Mode-specific schedule input
-                    when (frequency) {
-                        ScheduleFrequencyTab.CRON -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedTextField(
-                                    value = cronExpression,
-                                    onValueChange = { cronExpression = it },
-                                    label = { Text("Cron expression") },
-                                    placeholder = { Text("0 9 * * 1", style = AgyntTextStyles.monoCode) },
-                                    textStyle = AgyntTextStyles.monoCode.copy(color = colors.inkPrimary),
-                                    isError = scheduleValidationError != null,
-                                    supportingText = scheduleValidationError?.let { msg ->
-                                        { Text(msg, color = colors.signalCrimson) }
-                                    },
-                                    singleLine = true,
-                                    shape = AgyntShapes.compactRow,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                if (nextRunPreview != null) {
-                                    Text(
-                                        text = nextRunPreview,
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.signalEmerald,
-                                    )
-                                }
-                            }
-                        }
-                        ScheduleFrequencyTab.ONE_SHOT -> {
-                            val oneShotZdt = remember(oneShotEpochMs, effectiveZone) {
-                                ZonedDateTime.ofInstant(Instant.ofEpochMilli(oneShotEpochMs), effectiveZone)
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = 48.dp)
-                                            .clip(AgyntShapes.compactRow)
-                                            .background(colors.stratumRaised)
-                                            .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
-                                            .clickable(role = Role.Button) { showDatePicker = true }
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CalendarToday,
-                                            contentDescription = null,
-                                            tint = colors.signalSky,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = oneShotZdt.format(oneShotDateFormatter),
-                                            style = AgyntTextStyles.monoCode,
-                                            color = colors.inkPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                            val isOneShotMode = frequency == ScheduleFrequencyTab.ONE_SHOT
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp)
+                                    .clip(AgyntShapes.compactRow)
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                                    .clickable(enabled = !isOneShotMode, role = Role.Button) {
+                                        showRepeatLimitDialog = true
                                     }
-                                    Row(
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .clip(AgyntShapes.compactRow)
-                                            .background(colors.stratumRaised)
-                                            .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
-                                            .clickable(role = Role.Button) {
-                                                selectedHour = oneShotZdt.hour
-                                                selectedMinute = oneShotZdt.minute
-                                                showTimePicker = true
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Schedule,
-                                            contentDescription = null,
-                                            tint = colors.signalSky,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = String.format(Locale.US, "%02d:%02d", oneShotZdt.hour, oneShotZdt.minute),
-                                            style = AgyntTextStyles.monoCode,
-                                            color = colors.inkPrimary,
-                                        )
-                                    }
-                                }
-                                // Quick relative delay chips
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    val delayPresets = listOf(
-                                        "+15m" to 15 * 60_000L,
-                                        "+30m" to 30 * 60_000L,
-                                        "+1h" to 60 * 60_000L,
-                                        "+3h" to 3 * 60 * 60_000L,
-                                    )
-                                    delayPresets.forEach { (label, deltaMs) ->
-                                        FilterChip(
-                                            selected = false,
-                                            onClick = {
-                                                val targetMs = System.currentTimeMillis() + deltaMs
-                                                oneShotEpochMs = targetMs
-                                                val z = ZonedDateTime.ofInstant(Instant.ofEpochMilli(targetMs), effectiveZone)
-                                                selectedHour = z.hour
-                                                selectedMinute = z.minute
-                                            },
-                                            label = { Text(label) },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        )
-                                    }
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = {
-                                            val tomorrowMorning = ZonedDateTime.now(effectiveZone)
-                                                .plusDays(1)
-                                                .with(LocalTime.of(9, 0))
-                                                .withSecond(0)
-                                                .withNano(0)
-                                            oneShotEpochMs = tomorrowMorning.toInstant().toEpochMilli()
-                                            selectedHour = 9
-                                            selectedMinute = 0
-                                        },
-                                        label = { Text("Tomorrow 09:00") },
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                    )
-                                }
-                                if (nextRunPreview != null) {
-                                    Text(
-                                        text = nextRunPreview,
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.signalEmerald,
-                                    )
-                                } else {
-                                    Text(
-                                        text = "Target time is in the past. Choose a future date or delay.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.signalCrimson,
-                                    )
-                                }
-                            }
-                        }
-                        else -> {
-                            // Time selector OR interval stepper + live Next run preview
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                if (frequency == ScheduleFrequencyTab.EVERY_N_HOURS) {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(AgyntShapes.compactRow)
-                                            .background(colors.stratumRaised)
-                                            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        IconButton(
-                                            onClick = { intervalHours = (intervalHours - 1).coerceAtLeast(1) },
-                                            enabled = intervalHours > 1,
-                                            modifier = Modifier.size(48.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Remove,
-                                                contentDescription = "Decrease hours",
-                                                tint = colors.inkPrimary,
-                                            )
-                                        }
-                                        Text(
-                                            text = if (intervalHours == 1) "1 hr" else "$intervalHours hrs",
-                                            style = AgyntTextStyles.monoCode,
-                                            color = colors.inkPrimary,
-                                            modifier = Modifier.padding(horizontal = 6.dp),
-                                        )
-                                        IconButton(
-                                            onClick = { intervalHours = (intervalHours + 1).coerceAtMost(24) },
-                                            enabled = intervalHours < 24,
-                                            modifier = Modifier.size(48.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Add,
-                                                contentDescription = "Increase hours",
-                                                tint = colors.inkPrimary,
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    val formattedTime = String.format(Locale.US, "%02d:%02d", selectedHour, selectedMinute)
-                                    Row(
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .clip(AgyntShapes.compactRow)
-                                            .background(colors.stratumRaised)
-                                            .border(1.dp, colors.controlOutline, AgyntShapes.compactRow)
-                                            .semantics(mergeDescendants = true) {
-                                                role = Role.Button
-                                                contentDescription = "Pick run time: $formattedTime"
-                                            }
-                                            .clickable(role = Role.Button) { showTimePicker = true }
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Schedule,
-                                            contentDescription = null,
-                                            tint = colors.signalSky,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = formattedTime,
-                                            style = AgyntTextStyles.monoCode,
-                                            color = colors.inkPrimary,
-                                        )
-                                    }
-                                }
-
-                                if (nextRunPreview != null) {
-                                    Text(
-                                        text = nextRunPreview,
-                                        style = AgyntTextStyles.monoMicro,
-                                        color = colors.signalEmerald,
-                                    )
-                                } else if (scheduleValidationError != null) {
-                                    Text(
-                                        text = scheduleValidationError,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.signalCrimson,
-                                    )
-                                }
+                                Text(
+                                    text = "Repeat limit",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.inkSecondary,
+                                )
+                                Text(
+                                    text = when {
+                                        isOneShotMode -> "1 run (one-shot)"
+                                        maxRuns == null -> "Unlimited"
+                                        maxRuns == 1 -> "1 run"
+                                        else -> "$maxRuns runs"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isOneShotMode) colors.inkMuted else colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                        }
-                    }
-
-                    // Two-column Timezone & Repeat limit cards
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 56.dp)
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                                .clickable(role = Role.Button) { showTimezonePicker = true }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = "Timezone",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkSecondary,
-                            )
-                            Text(
-                                text = selectedTimezoneId?.takeIf { it.isNotBlank() }
-                                    ?: "Device (${ZoneId.systemDefault().id})",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        val isOneShotMode = frequency == ScheduleFrequencyTab.ONE_SHOT
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 56.dp)
-                                .clip(AgyntShapes.compactRow)
-                                .background(colors.stratumRaised)
-                                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
-                                .clickable(enabled = !isOneShotMode, role = Role.Button) {
-                                    showRepeatLimitDialog = true
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = "Repeat limit",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkSecondary,
-                            )
-                            Text(
-                                text = when {
-                                    isOneShotMode -> "1 run (one-shot)"
-                                    maxRuns == null -> "Unlimited"
-                                    maxRuns == 1 -> "1 run"
-                                    else -> "$maxRuns runs"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (isOneShotMode) colors.inkMuted else colors.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }
@@ -1434,6 +1435,7 @@ fun RoutineEditorSheet(
                         }
                     }
                     AnimatedVisibility(visible = deliveryTarget == RoutineRecord.DELIVERY_CONVERSATION) {
+                        val hasDeliveryError = deliveryConversationMissing || (attemptedSave && validation.deliveryError != null)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier
@@ -1443,7 +1445,7 @@ fun RoutineEditorSheet(
                                     .background(colors.stratumRaised)
                                     .border(
                                         width = 1.dp,
-                                        color = if (deliveryConversationMissing) colors.signalCrimson else colors.hairline,
+                                        color = if (hasDeliveryError) colors.signalCrimson else colors.hairline,
                                         shape = AgyntShapes.compactRow,
                                     )
                                     .clickable(role = Role.Button) { showConversationPicker = true }
@@ -1480,7 +1482,14 @@ fun RoutineEditorSheet(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.signalCrimson,
                                 )
-                            } else if (conversations.isEmpty()) {
+                            } else if (attemptedSave && validation.deliveryError != null) {
+                                Text(
+                                    text = validation.deliveryError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.signalCrimson,
+                                )
+                            }
+                            if (!deliveryConversationMissing && conversations.isEmpty()) {
                                 Text(
                                     text = "Start a conversation in the Chat tab first to append routine output to it.",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1489,7 +1498,6 @@ fun RoutineEditorSheet(
                             }
                         }
                     }
-                }
                 }
 
                 // Run target section

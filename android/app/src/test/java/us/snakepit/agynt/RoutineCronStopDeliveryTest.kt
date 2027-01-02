@@ -5,8 +5,15 @@ import android.app.AlarmManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.semantics.getOrNull
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
@@ -28,7 +35,10 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowWindowManagerImpl
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.RoutineRecord
@@ -48,6 +58,7 @@ import us.snakepit.agynt.ui.MindScreen
 import us.snakepit.agynt.ui.MindSection
 import us.snakepit.agynt.ui.MindSettingsUiState
 import us.snakepit.agynt.ui.MindToolsUiState
+import us.snakepit.agynt.ui.RoutineDraft
 import us.snakepit.agynt.ui.RoutineEditorSheet
 import us.snakepit.agynt.ui.controllers.RoutineAndPushCoordinator
 import us.snakepit.agynt.ui.formatRoutineNextRunPreview
@@ -91,6 +102,59 @@ class RoutineCronStopDeliveryTest {
             ShadowLooper.idleMainLooper()
             Thread.sleep(15)
         }
+    }
+
+    private fun pumpFrames(steps: Int = 6) {
+        repeat(steps) {
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    private fun findRootsForTest(group: ViewGroup, out: MutableList<RootForTest>) {
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is RootForTest) out += child
+            if (child is ViewGroup) findRootsForTest(child, out)
+        }
+    }
+
+    private fun collectNodes(
+        activity: ComponentActivity,
+        includeDialogs: Boolean = true,
+        mergingEnabled: Boolean = false,
+    ): List<SemanticsNode> {
+        val roots = mutableListOf<RootForTest>()
+        (activity.window.decorView as? ViewGroup)?.let { findRootsForTest(it, roots) }
+        if (includeDialogs) {
+            ShadowDialog.getShownDialogs().filter { it.isShowing }.forEach { dialog ->
+                (dialog.window?.decorView as? ViewGroup)?.let { findRootsForTest(it, roots) }
+            }
+            runCatching {
+                val shadowWm = Shadow.extract<ShadowWindowManagerImpl>(activity.windowManager)
+                shadowWm.views.forEach { view ->
+                    if (view is ViewGroup) findRootsForTest(view, roots)
+                }
+            }
+        }
+        return roots.distinct().flatMap {
+            it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = mergingEnabled)
+        }
+    }
+
+    private fun SemanticsNode.allLabels(): List<String> {
+        val texts = config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+        val descs = config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+        return texts + descs
+    }
+
+    private fun clickNode(activity: ComponentActivity, label: String, includeDialogs: Boolean = true) {
+        val merged = collectNodes(activity, includeDialogs = includeDialogs, mergingEnabled = true)
+        val target = merged.firstOrNull { node ->
+            node.allLabels().any { it == label || it.contains(label) } &&
+                node.config.getOrNull(SemanticsActions.OnClick) != null
+        } ?: error("Could not find clickable node matching '$label'. Labels=${merged.flatMap { it.allLabels() }}")
+        target.config[SemanticsActions.OnClick].action?.invoke()
+        pumpFrames()
     }
 
     @Test
@@ -589,6 +653,281 @@ class RoutineCronStopDeliveryTest {
                 activityController.pause().stop().destroy()
                 ShadowLooper.idleMainLooper()
             }
+        }
+    }
+
+    @Test
+    fun deliveryValidationAppliesAcrossAllNonScheduleTriggerKinds() {
+        val nonScheduleKinds = listOf(
+            RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
+            RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+            RoutineRecord.TRIGGER_KIND_DEVICE_STATE,
+        )
+        for (kind in nonScheduleKinds) {
+            val unselected = validateRoutineDraft(
+                title = "Event Routine",
+                prompt = "Handle event",
+                builtSchedule = null,
+                targetProjectMissing = false,
+                triggerKind = kind,
+                deliveryTarget = RoutineRecord.DELIVERY_CONVERSATION,
+                deliveryConversationId = null,
+            )
+            assertFalse("Expected invalid draft for $kind without target chat", unselected.isValid)
+            assertNull("Expected no schedule error for non-schedule trigger $kind", unselected.scheduleError)
+            assertEquals("Select a target chat for Append to chat delivery.", unselected.deliveryError)
+
+            val missing = validateRoutineDraft(
+                title = "Event Routine",
+                prompt = "Handle event",
+                builtSchedule = null,
+                targetProjectMissing = false,
+                triggerKind = kind,
+                deliveryTarget = RoutineRecord.DELIVERY_CONVERSATION,
+                deliveryConversationId = "conv_deleted",
+                deliveryConversationMissing = true,
+            )
+            assertFalse("Expected invalid draft for $kind with missing chat", missing.isValid)
+            assertEquals(
+                "Selected target conversation no longer exists. Pick another chat.",
+                missing.deliveryError,
+            )
+
+            val validChat = validateRoutineDraft(
+                title = "Event Routine",
+                prompt = "Handle event",
+                builtSchedule = null,
+                targetProjectMissing = false,
+                triggerKind = kind,
+                deliveryTarget = RoutineRecord.DELIVERY_CONVERSATION,
+                deliveryConversationId = "conv_ops",
+                deliveryConversationMissing = false,
+            )
+            assertTrue("Expected valid draft for $kind with target chat", validChat.isValid)
+            assertNull(validChat.deliveryError)
+
+            for (otherDelivery in listOf(
+                RoutineRecord.DELIVERY_INBOX_NOTIFY,
+                RoutineRecord.DELIVERY_INBOX_SILENT,
+                RoutineRecord.DELIVERY_HISTORY_ONLY,
+            )) {
+                val validOther = validateRoutineDraft(
+                    title = "Event Routine",
+                    prompt = "Handle event",
+                    builtSchedule = null,
+                    targetProjectMissing = false,
+                    triggerKind = kind,
+                    deliveryTarget = otherDelivery,
+                    deliveryConversationId = null,
+                )
+                assertTrue("Expected valid draft for $kind with $otherDelivery", validOther.isValid)
+                assertNull(validOther.deliveryError)
+            }
+        }
+    }
+
+    @Test
+    fun routineEditorSheetRendersDeliveryTargetForAllNonScheduleTriggerKinds() {
+        val nonScheduleKinds = listOf(
+            RoutineRecord.TRIGGER_KIND_PUSH_ALERT,
+            RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+            RoutineRecord.TRIGGER_KIND_DEVICE_STATE,
+        )
+
+        for (kind in nonScheduleKinds) {
+            val routine = RoutineRecord(
+                routineId = "rt_delivery_$kind",
+                title = "Event Routine",
+                prompt = "Summarize event",
+                cronOrSchedule = "daily@09:00",
+                triggerKind = kind,
+                deliveryTarget = RoutineRecord.DELIVERY_INBOX_NOTIFY,
+                enabled = true,
+                createdAt = "2026-12-25T00:00:00Z",
+            )
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+                .create().start().resume().visible()
+            try {
+                val activity = controller.get()
+                activity.setContent {
+                    AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                        RoutineEditorSheet(
+                            editingRoutine = routine,
+                            runCount = 0,
+                            pinnedProjects = emptyList(),
+                            conversations = emptyList(),
+                            onDismiss = {},
+                            onOpenHistory = {},
+                            onSave = {},
+                        )
+                    }
+                }
+                pumpFrames()
+
+                val labels = collectNodes(activity, includeDialogs = true, mergingEnabled = false)
+                    .flatMap { it.allLabels() }
+                assertTrue("Expected Delivery target heading for $kind", "Delivery target" in labels)
+                assertTrue("Expected Inbox & alert option for $kind", "Inbox & alert" in labels)
+                assertTrue("Expected Inbox only option for $kind", "Inbox only" in labels)
+                assertTrue("Expected Append to chat option for $kind", "Append to chat" in labels)
+                assertTrue("Expected History only option for $kind", "History only" in labels)
+                assertFalse("Expected Schedule timezone card hidden for $kind", "Timezone" in labels)
+                assertFalse("Expected Schedule repeat limit card hidden for $kind", "Repeat limit" in labels)
+            } finally {
+                ShadowDialog.getShownDialogs().filter { it.isShowing }.forEach { it.dismiss() }
+                controller.pause().stop().destroy()
+                ShadowLooper.idleMainLooper()
+            }
+        }
+    }
+
+    @Test
+    fun routineEditorSheetAllowsRecoveringFromIncompleteAppendToChatAfterSwitchingTrigger() {
+        val saveLabel = app.getString(R.string.routine_save_action)
+        val sampleConversations = listOf(
+            ConversationRecord(
+                conversationId = "conv_ops",
+                title = "Ops Log",
+                mode = ConversationRecord.MODE_ASSISTANT_LOCAL,
+                workspacePath = "/root",
+                createdAt = "2026-12-25T00:00:00Z",
+                updatedAt = "2026-12-25T00:00:00Z",
+            ),
+        )
+        val routine = RoutineRecord(
+            routineId = "rt_recover_append",
+            title = "Alert Watcher",
+            prompt = "Check incoming alerts",
+            cronOrSchedule = "daily@09:00",
+            triggerKind = RoutineRecord.TRIGGER_KIND_SCHEDULE,
+            deliveryTarget = RoutineRecord.DELIVERY_INBOX_NOTIFY,
+            enabled = true,
+            createdAt = "2026-12-25T00:00:00Z",
+        )
+        val savedDraft = AtomicReference<RoutineDraft?>(null)
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+            .create().start().resume().visible()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    RoutineEditorSheet(
+                        editingRoutine = routine,
+                        runCount = 0,
+                        pinnedProjects = emptyList(),
+                        conversations = sampleConversations,
+                        onDismiss = {},
+                        onOpenHistory = {},
+                        onSave = { savedDraft.set(it) },
+                    )
+                }
+            }
+            pumpFrames()
+
+            // Select Append to chat while on Schedule without picking a conversation, then switch to Push alert.
+            clickNode(activity, "Append to chat")
+            clickNode(activity, "Push alert")
+
+            val labelsAfterSwitch = collectNodes(activity, includeDialogs = true, mergingEnabled = false)
+                .flatMap { it.allLabels() }
+            assertFalse("Expected Schedule timezone card hidden after switching to Push alert", "Timezone" in labelsAfterSwitch)
+            assertFalse("Expected Schedule repeat limit card hidden after switching to Push alert", "Repeat limit" in labelsAfterSwitch)
+            assertTrue("Expected Delivery target heading visible", "Delivery target" in labelsAfterSwitch)
+            assertTrue("Expected Target chat row visible", "Target chat: Select a conversation" in labelsAfterSwitch)
+
+            // Attempting to save without a target chat should block save and show the inline delivery error.
+            clickNode(activity, saveLabel)
+            assertNull("Expected save to be blocked until target chat is selected", savedDraft.get())
+            val labelsAfterFailedSave = collectNodes(activity, includeDialogs = true, mergingEnabled = false)
+                .flatMap { it.allLabels() }
+            val errorOccurrences = labelsAfterFailedSave.count {
+                it == "Select a target chat for Append to chat delivery."
+            }
+            assertTrue(
+                "Expected inline and footer delivery error messages (found $errorOccurrences)",
+                errorOccurrences >= 2,
+            )
+
+            // Recover by picking the conversation via the visible Target chat row and saving again.
+            clickNode(activity, "Target chat: Select a conversation")
+            clickNode(activity, "Ops Log")
+            clickNode(activity, saveLabel)
+
+            val saved = savedDraft.get()
+            assertNotNull("Expected save to succeed after selecting target chat", saved)
+            assertEquals(RoutineRecord.TRIGGER_KIND_PUSH_ALERT, saved!!.triggerKind)
+            assertEquals(RoutineRecord.DELIVERY_CONVERSATION, saved.deliveryTarget)
+            assertEquals("conv_ops", saved.deliveryConversationId)
+        } finally {
+            ShadowDialog.getShownDialogs().filter { it.isShowing }.forEach { it.dismiss() }
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun routineEditorSheetEmptyConversationsKeepsHintAndAllowsSwitchingDeliveryTargetToSave() {
+        val saveLabel = app.getString(R.string.routine_save_action)
+        val routine = RoutineRecord(
+            routineId = "rt_empty_convs",
+            title = "Reminder Handler",
+            prompt = "Log reminder",
+            cronOrSchedule = "daily@09:00",
+            triggerKind = RoutineRecord.TRIGGER_KIND_REMINDER_DUE,
+            deliveryTarget = RoutineRecord.DELIVERY_CONVERSATION,
+            deliveryConversationId = null,
+            enabled = true,
+            createdAt = "2026-12-25T00:00:00Z",
+        )
+        val savedDraft = AtomicReference<RoutineDraft?>(null)
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+            .create().start().resume().visible()
+        try {
+            val activity = controller.get()
+            activity.setContent {
+                AgyntTheme(preset = AgyntThemePreset.OBSIDIAN) {
+                    RoutineEditorSheet(
+                        editingRoutine = routine,
+                        runCount = 0,
+                        pinnedProjects = emptyList(),
+                        conversations = emptyList(),
+                        onDismiss = {},
+                        onOpenHistory = {},
+                        onSave = { savedDraft.set(it) },
+                    )
+                }
+            }
+            pumpFrames()
+
+            clickNode(activity, saveLabel)
+            assertNull("Expected save to be blocked when no conversations exist for Append to chat", savedDraft.get())
+
+            val labelsAfterSave = collectNodes(activity, includeDialogs = true, mergingEnabled = false)
+                .flatMap { it.allLabels() }
+            assertTrue(
+                "Expected empty-conversations hint text to remain visible",
+                "Start a conversation in the Chat tab first to append routine output to it." in labelsAfterSave,
+            )
+            assertTrue(
+                "Expected delivery validation error to be displayed",
+                "Select a target chat for Append to chat delivery." in labelsAfterSave,
+            )
+
+            // Switch to History only and save.
+            clickNode(activity, "History only")
+            clickNode(activity, saveLabel)
+
+            val saved = savedDraft.get()
+            assertNotNull("Expected save to succeed after switching to History only", saved)
+            assertEquals(RoutineRecord.TRIGGER_KIND_REMINDER_DUE, saved!!.triggerKind)
+            assertEquals(RoutineRecord.DELIVERY_HISTORY_ONLY, saved.deliveryTarget)
+            assertNull(saved.deliveryConversationId)
+        } finally {
+            ShadowDialog.getShownDialogs().filter { it.isShowing }.forEach { it.dismiss() }
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
     }
 }
