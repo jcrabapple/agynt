@@ -291,6 +291,7 @@ fun AgyntShellRoute(
     onPlayBriefingItem: (InboxItemRecord) -> Unit = { item ->
         vm.playUnreadBriefings(startItemId = item.itemId, fallbackItem = item, isolateLocalSession = true)
     },
+    onSnapPhotoFromVoice: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val activeConversationId by vm.activeConversationId.collectAsState()
@@ -349,6 +350,7 @@ fun AgyntShellRoute(
                         onStartVoiceMode = onStartVoiceMode,
                         onStartDictation = onStartDictation,
                         onVoiceRecoveryAction = onVoiceRecoveryAction,
+                        onSnapPhotoFromVoice = onSnapPhotoFromVoice,
                     )
                 }
             } else {
@@ -398,6 +400,7 @@ fun AgyntShellRoute(
                             onStartVoiceMode = onStartVoiceMode,
                             onStartDictation = onStartDictation,
                             onVoiceRecoveryAction = onVoiceRecoveryAction,
+                            onSnapPhotoFromVoice = onSnapPhotoFromVoice,
                         )
                         AgyntTab.PROJECTS -> ProjectsRoute(vm = vm)
                         AgyntTab.MIND -> MindRoute(
@@ -425,6 +428,7 @@ private fun TabletChatTwoPaneContent(
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onSnapPhotoFromVoice: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
@@ -471,6 +475,7 @@ private fun TabletChatTwoPaneContent(
                         onStartVoiceMode = onStartVoiceMode,
                         onStartDictation = onStartDictation,
                         onVoiceRecoveryAction = onVoiceRecoveryAction,
+                        onSnapPhotoFromVoice = onSnapPhotoFromVoice,
                     )
                 }
             } else {
@@ -741,6 +746,7 @@ private fun ChatConsoleRoute(
     onStartVoiceMode: () -> Unit,
     onStartDictation: () -> Unit,
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
+    onSnapPhotoFromVoice: () -> Unit = {},
 ) {
     val sessionState by vm.sessionState.collectAsState()
     val activeConversationMode by vm.activeConversationMode.collectAsState()
@@ -794,6 +800,7 @@ private fun ChatConsoleRoute(
     val orchestrationBatches by vm.orchestrationBatches.collectAsState()
     val activeConversationReceipts by vm.activeConversationReceipts.collectAsState()
     val activeConversationCheckpoints by vm.activeConversationCheckpoints.collectAsState()
+    val stagedAttachments by vm.activeAttachments.collectAsState()
 
     val onNewChat = remember(vm) { { vm.startNewConversation() } }
     val onOpenMind = remember(vm) {
@@ -933,6 +940,9 @@ private fun ChatConsoleRoute(
         onResolveVoiceQueuedApproval = vm::resolveVoiceApprovalOnScreen,
         onSkipVoiceQueuedApproval = vm::skipToNextVoiceApproval,
         onSwitchVoiceSessionFocus = vm::switchVoiceSessionFocus,
+        stagedAttachments = stagedAttachments,
+        onSnapPhotoFromVoice = onSnapPhotoFromVoice,
+        onRemoveStagedAttachment = vm::removeStagedAttachment,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
         onRunSystemDoctor = vm::runSystemDoctor,

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,11 +26,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -42,10 +45,12 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Smartphone
@@ -66,13 +71,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -84,11 +92,15 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import us.snakepit.agynt.R
 import us.snakepit.agynt.accessibility.AmbientScreenContextFormatter
 import us.snakepit.agynt.accessibility.PriorScreenSnapshot
+import us.snakepit.agynt.acp.ComposerAttachment
+import us.snakepit.agynt.data.AttachmentStagingManager
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -223,16 +235,27 @@ fun VoiceModeCallPanel(
     onResolveQueuedApproval: (VoiceApprovalQueueItem, Boolean) -> Unit = { _, _ -> },
     onSkipQueuedApproval: () -> Unit = {},
     onSwitchSessionFocus: (String) -> Unit = {},
+    stagedAttachments: List<ComposerAttachment> = emptyList(),
+    onSnapPhoto: () -> Unit = {},
+    onRemoveStagedAttachment: (String) -> Unit = {},
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     onVoiceModeCallPanelComposedForTest?.invoke()
     val colors = AgyntTheme.colors
     var showPriorScreenInspectSheet by remember { mutableStateOf(false) }
+    var inspectedPhoto by remember { mutableStateOf<ComposerAttachment?>(null) }
     val attachedPriorScreen = voiceState.attachedPriorScreen
+    val stagedPhotos = remember(stagedAttachments) { stagedAttachments.filter { it.isImage } }
     LaunchedEffect(attachedPriorScreen) {
         if (attachedPriorScreen == null) {
             showPriorScreenInspectSheet = false
+        }
+    }
+    LaunchedEffect(stagedPhotos) {
+        val current = inspectedPhoto
+        if (current != null && stagedPhotos.none { it.id == current.id }) {
+            inspectedPhoto = null
         }
     }
     val briefingQueue = voiceState.briefingQueue
@@ -585,18 +608,27 @@ fun VoiceModeCallPanel(
                         VoiceInlineRetryButton(onClick = onRetryListening)
                     }
                 } else {
-                    if (attachedPriorScreen != null) {
+                    if (attachedPriorScreen != null || stagedPhotos.isNotEmpty()) {
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            PriorScreenContextChip(
-                                snapshot = attachedPriorScreen,
-                                ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
-                                onInspect = { showPriorScreenInspectSheet = true },
-                                onDismiss = onDismissPriorScreenContext,
-                            )
+                            if (attachedPriorScreen != null) {
+                                PriorScreenContextChip(
+                                    snapshot = attachedPriorScreen,
+                                    ageSeconds = voiceState.attachedPriorScreenAgeSeconds,
+                                    onInspect = { showPriorScreenInspectSheet = true },
+                                    onDismiss = onDismissPriorScreenContext,
+                                )
+                            }
+                            stagedPhotos.forEach { photo ->
+                                StagedPhotoContextChip(
+                                    attachment = photo,
+                                    onInspect = { inspectedPhoto = photo },
+                                    onDismiss = { onRemoveStagedAttachment(photo.id) },
+                                )
+                            }
                         }
                     }
 
@@ -771,6 +803,18 @@ fun VoiceModeCallPanel(
                         }
                     }
 
+                    if (!voiceState.isPlaybackOnly) {
+                        VoiceControlCircle(
+                            icon = Icons.Rounded.PhotoCamera,
+                            contentDescription = stringResource(R.string.voice_snap_photo),
+                            tint = colors.signalSky,
+                            containerColor = colors.signalSkyDim,
+                            borderColor = colors.signalSky.copy(alpha = 0.45f),
+                            onClick = onSnapPhoto,
+                            modifier = Modifier.testTag("voice_snap_photo_button"),
+                        )
+                    }
+
                     VoiceControlCircle(
                         icon = Icons.Rounded.RecordVoiceOver,
                         contentDescription = stringResource(R.string.voice_choose_voice),
@@ -814,6 +858,224 @@ fun VoiceModeCallPanel(
             },
             onDismiss = { showPriorScreenInspectSheet = false },
         )
+    }
+
+    inspectedPhoto?.let { photo ->
+        StagedPhotoInspectSheet(
+            attachment = photo,
+            onRemove = {
+                inspectedPhoto = null
+                onRemoveStagedAttachment(photo.id)
+            },
+            onDismiss = { inspectedPhoto = null },
+        )
+    }
+}
+
+@Composable
+fun StagedPhotoContextChip(
+    attachment: ComposerAttachment,
+    onInspect: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val thumb by produceState<ImageBitmap?>(initialValue = null, attachment.localPath) {
+        value = withContext(Dispatchers.IO) { decodeSmallThumbnail(attachment.localPath, 96) }
+    }
+    val label = if (attachment.displayName.startsWith("capture_")) {
+        "Photo · Just now"
+    } else {
+        "Photo · ${attachment.displayName}"
+    }
+    Row(
+        modifier = modifier
+            .testTag("voice_staged_photo_chip")
+            .clip(AgyntShapes.pill)
+            .background(colors.stratumRaised)
+            .border(1.dp, colors.hairline, AgyntShapes.pill)
+            .padding(start = 6.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val bitmap = thumb
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .border(1.dp, colors.hairline, RoundedCornerShape(8.dp)),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.signalSkyDim)
+                    .border(1.dp, colors.signalSky.copy(alpha = 0.35f), RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = colors.signalSky,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 140.dp),
+        )
+        Box(
+            modifier = Modifier
+                .testTag("voice_staged_photo_inspect")
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(AgyntShapes.pill)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = "Inspect attached photo ${attachment.displayName}"
+                }
+                .clickable(role = Role.Button, onClick = onInspect)
+                .padding(horizontal = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Inspect",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.signalSky,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .testTag("voice_staged_photo_dismiss")
+                .size(48.dp)
+                .clip(CircleShape)
+                .semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    contentDescription = "Remove photo ${attachment.displayName}"
+                }
+                .clickable(role = Role.Button, onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(colors.stratumElevated),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StagedPhotoInspectSheet(
+    attachment: ComposerAttachment,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = AgyntTheme.colors
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+    val preview by produceState<ImageBitmap?>(initialValue = null, attachment.localPath) {
+        value = withContext(Dispatchers.IO) { decodeSmallThumbnail(attachment.localPath, 1024) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.stratumBase,
+        contentColor = colors.inkPrimary,
+        shape = AgyntShapes.sheetTop,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Attached photo",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    text = "${attachment.displayName} · ${AttachmentStagingManager.formatFileSize(attachment.sizeBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.inkSecondary,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 160.dp, max = 360.dp)
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bitmap = preview
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = attachment.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        tint = colors.inkMuted,
+                        modifier = Modifier.size(48.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onRemove,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Remove photo", color = colors.signalCrimson)
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Close", color = colors.signalSky)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
     }
 }
 
@@ -1345,9 +1607,11 @@ private fun VoiceControlCircle(
     tint: Color,
     containerColor: Color,
     onClick: () -> Unit,
+    borderColor: Color? = null,
+    modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(48.dp)
             .clip(CircleShape)
             .semantics(mergeDescendants = true) {
@@ -1360,7 +1624,14 @@ private fun VoiceControlCircle(
             modifier = Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(containerColor),
+                .background(containerColor)
+                .then(
+                    if (borderColor != null) {
+                        Modifier.border(1.dp, borderColor, CircleShape)
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -1485,6 +1756,7 @@ internal fun formatVoiceElapsed(totalSeconds: Long): String {
 
 internal fun resolveVoiceStatusLabel(voiceState: VoiceModeUiState): String = when {
     voiceState.errorMessage != null -> "Error"
+    voiceState.isPausedForCamera -> "Camera"
     voiceState.isRetryPaused -> "Paused"
     voiceState.micMuted && !voiceState.isPlaybackOnly -> "Muted"
     voiceState.phase == VoiceModePhase.CONNECTING -> "Connecting"

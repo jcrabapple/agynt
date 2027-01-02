@@ -163,6 +163,8 @@ data class VoiceModeUiState(
     val isBluetoothRoute: Boolean = false,
     val approvalQueue: List<VoiceApprovalQueueItem> = emptyList(),
     val activeSessions: List<VoiceActiveSessionItem> = emptyList(),
+    val isPausedForCamera: Boolean = false,
+    val stagedPhotoCount: Int = 0,
 )
 
 enum class VoiceRecoveryAction {
@@ -795,11 +797,13 @@ class AndroidVoiceEngine(
     }
 
     private fun defaultListeningHint(st: VoiceModeUiState): String = when {
+        st.isPausedForCamera -> "Camera open..."
         st.briefingQueue?.isActive == true && st.isPlaybackOnly ->
             "Use Mark read, Skip, or Follow up."
         st.briefingQueue?.isActive == true ->
             "Say \"next\", \"mark read\", or \"follow up\"."
         st.micMuted -> "Microphone muted"
+        st.stagedPhotoCount > 0 -> PHOTO_ATTACHED_HINT
         else -> "Listening. Ask anything."
     }
 
@@ -1071,8 +1075,9 @@ class AndroidVoiceEngine(
             if (st.isDictating) {
                 stopDictationInternal()
             }
-            if (st.isActive && preserveVoiceCockpit) {
-                // Keep Voice Cockpit listening and TTS playback alive under AgyntSessionService.
+            if (st.isActive && (preserveVoiceCockpit || st.isPausedForCamera)) {
+                // Keep Voice Cockpit listening and TTS playback alive under AgyntSessionService,
+                // or keep the session alive while paused for an external system camera capture.
                 if (
                     activeStandaloneUtteranceId != null ||
                     pendingStandaloneSpeech != null ||
@@ -1113,6 +1118,66 @@ class AndroidVoiceEngine(
     fun setActiveSessions(sessions: List<VoiceActiveSessionItem>) {
         if (isReleased) return
         _state.update { it.copy(activeSessions = sessions) }
+    }
+
+    fun setStagedPhotoCount(count: Int) {
+        if (isReleased) return
+        val normalized = count.coerceAtLeast(0)
+        _state.update { cur ->
+            if (cur.stagedPhotoCount == normalized) return@update cur
+            val next = cur.copy(stagedPhotoCount = normalized)
+            if (
+                next.isActive &&
+                next.phase == VoiceModePhase.LISTENING &&
+                !next.isPausedForCamera &&
+                next.errorMessage == null &&
+                next.partialTranscript.isBlank()
+            ) {
+                next.copy(statusHint = defaultListeningHint(next))
+            } else {
+                next
+            }
+        }
+    }
+
+    fun pauseForCamera() {
+        runOnMain {
+            if (isReleased || !_state.value.isActive) return@runOnMain
+            pausedByTransientAudioFocus = false
+            stopListeningInternal()
+            stopAllTtsInternal()
+            _rmsLevel.value = 0f
+            _state.update {
+                it.copy(
+                    isPausedForCamera = true,
+                    partialTranscript = "",
+                    errorMessage = null,
+                    statusHint = "Camera open...",
+                )
+            }
+            abandonAudioFocusIfIdle()
+        }
+    }
+
+    fun resumeFromCamera(photoAttached: Boolean) {
+        runOnMain {
+            if (isReleased) return@runOnMain
+            val cur = _state.value
+            if (!cur.isActive) {
+                if (cur.isPausedForCamera) {
+                    _state.update { it.copy(isPausedForCamera = false) }
+                }
+                return@runOnMain
+            }
+            _state.update {
+                it.copy(
+                    isPausedForCamera = false,
+                    errorMessage = null,
+                )
+            }
+            val hint = if (photoAttached) PHOTO_ATTACHED_HINT else null
+            resumeListening(hint = hint)
+        }
     }
 
     fun refreshAudioRoute() {
@@ -1460,6 +1525,7 @@ class AndroidVoiceEngine(
                 briefingQueue = null,
                 attachedPriorScreen = null,
                 attachedPriorScreenAgeSeconds = 0L,
+                isPausedForCamera = false,
             )
         }
         abandonAudioFocusIfIdle()
@@ -2073,6 +2139,7 @@ class AndroidVoiceEngine(
                 !cur.micMuted &&
                 !cur.isPlaybackOnly &&
                 !cur.isRetryPaused &&
+                !cur.isPausedForCamera &&
                 cur.phase != VoiceModePhase.PROCESSING &&
                 cur.phase != VoiceModePhase.SPEAKING
             ) {
@@ -2142,5 +2209,9 @@ class AndroidVoiceEngine(
             _rmsLevel.value = 0f
             _state.value = VoiceModeUiState()
         }
+    }
+
+    companion object {
+        const val PHOTO_ATTACHED_HINT = "Photo attached. Ask about it."
     }
 }

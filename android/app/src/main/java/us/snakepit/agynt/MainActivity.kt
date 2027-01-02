@@ -22,9 +22,11 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.provider.Settings
 import android.net.Uri
+import java.io.File
 import us.snakepit.agynt.data.ConversationExporter
 import us.snakepit.agynt.data.ExportFormat
 import us.snakepit.agynt.data.ExportOptions
@@ -46,7 +48,7 @@ import us.snakepit.agynt.voice.VoiceRecoveryMode
 
 class MainActivity : ComponentActivity() {
     private val vm: AgyntViewModel by viewModels()
-    private var pendingLaunchAction by mutableStateOf<String?>(null)
+    internal var pendingLaunchAction by mutableStateOf<String?>(null)
     private var pendingLaunchMicroAppId by mutableStateOf<String?>(null)
     private var pendingVoiceIsolated by mutableStateOf(false)
     private var pendingOpenConversationId by mutableStateOf<String?>(null)
@@ -57,6 +59,9 @@ class MainActivity : ComponentActivity() {
     private var pendingAudioIsolated by mutableStateOf(false)
     private var pendingAudioAttachPriorScreen by mutableStateOf(false)
     private var pendingRoutedShare by mutableStateOf<PendingRoutedShare?>(null)
+    internal var pendingCameraPath by mutableStateOf<String?>(null)
+    internal var pendingCameraResumeVoice by mutableStateOf(false)
+    internal var pendingStartVoiceAfterReady by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
@@ -204,6 +209,83 @@ class MainActivity : ComponentActivity() {
 
             val isAppReady = launchScreen == LaunchScreen.SHELL && bootstrapState is BootstrapState.Ready
 
+            val takePictureLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.TakePicture(),
+            ) { success ->
+                val capturedPath = pendingCameraPath
+                val resumeVoice = pendingCameraResumeVoice
+                pendingCameraPath = null
+                pendingCameraResumeVoice = false
+                if (capturedPath != null) {
+                    val file = File(capturedPath)
+                    if (success && file.isFile && file.length() > 0L) {
+                        runCatching {
+                            FileProvider.getUriForFile(
+                                this@MainActivity,
+                                "$packageName.fileprovider",
+                                file,
+                            )
+                        }.onSuccess { uri ->
+                            vm.stageAttachmentUris(
+                                uris = listOf(uri),
+                                ensureConversationIfMissing = true,
+                            ) { addedCount ->
+                                val attached = addedCount > 0
+                                if (vm.voiceState.value.isActive) {
+                                    vm.completeVoiceCameraCapture(photoAttached = attached)
+                                } else {
+                                    vm.completeVoiceCameraCapture(photoAttached = false)
+                                    if (resumeVoice && attached) {
+                                        if (isAppReady) {
+                                            startVoiceWithPermission(false, false)
+                                        } else {
+                                            pendingStartVoiceAfterReady = true
+                                        }
+                                    }
+                                }
+                            }
+                        }.onFailure {
+                            runCatching { file.delete() }
+                            vm.completeVoiceCameraCapture(photoAttached = false)
+                        }
+                    } else {
+                        runCatching { file.delete() }
+                        vm.completeVoiceCameraCapture(photoAttached = false)
+                    }
+                } else {
+                    vm.completeVoiceCameraCapture(photoAttached = false)
+                }
+            }
+
+            val launchVoiceCameraCapture: (Boolean) -> Unit = remember(takePictureLauncher, vm) {
+                { resumeVoiceIfInactive ->
+                    var photoFile: File? = null
+                    try {
+                        val cameraDir = File(cacheDir, "camera").apply { mkdirs() }
+                        photoFile = File(cameraDir, "capture_${System.currentTimeMillis()}.jpg")
+                        val uri = FileProvider.getUriForFile(
+                            this@MainActivity,
+                            "$packageName.fileprovider",
+                            photoFile,
+                        )
+                        pendingCameraPath = photoFile.absolutePath
+                        pendingCameraResumeVoice = resumeVoiceIfInactive
+                        vm.beginVoiceCameraCapture()
+                        takePictureLauncher.launch(uri)
+                    } catch (_: ActivityNotFoundException) {
+                        photoFile?.let { runCatching { it.delete() } }
+                        pendingCameraPath = null
+                        pendingCameraResumeVoice = false
+                        vm.completeVoiceCameraCapture(photoAttached = false)
+                    } catch (_: Throwable) {
+                        photoFile?.let { runCatching { it.delete() } }
+                        pendingCameraPath = null
+                        pendingCameraResumeVoice = false
+                        vm.completeVoiceCameraCapture(photoAttached = false)
+                    }
+                }
+            }
+
             LaunchedEffect(isAppReady) {
                 if (
                     isAppReady &&
@@ -223,8 +305,13 @@ class MainActivity : ComponentActivity() {
                 pendingOpenConversationId,
                 pendingReminderTitle,
                 pendingRoutedShare,
+                pendingStartVoiceAfterReady,
             ) {
                 if (!isAppReady) return@LaunchedEffect
+                if (pendingStartVoiceAfterReady) {
+                    pendingStartVoiceAfterReady = false
+                    startVoiceWithPermission(false, false)
+                }
                 val launchMicroAppId = pendingLaunchMicroAppId
                 if (!launchMicroAppId.isNullOrBlank()) {
                     pendingLaunchMicroAppId = null
@@ -274,6 +361,12 @@ class MainActivity : ComponentActivity() {
                             vm.selectTab(AgyntTab.CHAT)
                             startVoiceWithPermission(true, action == LAUNCH_ACTION_AMBIENT_VOICE)
                         }
+                        LAUNCH_ACTION_SNAP_ASK -> {
+                            pendingVoiceIsolated = false
+                            vm.selectTab(AgyntTab.CHAT)
+                            vm.startNewConversation()
+                            launchVoiceCameraCapture(true)
+                        }
                         LAUNCH_ACTION_INBOX -> {
                             vm.openMindSection(us.snakepit.agynt.ui.MindSection.INBOX)
                         }
@@ -295,6 +388,7 @@ class MainActivity : ComponentActivity() {
                             onVoiceRecoveryAction = onVoiceRecoveryAction,
                             onPlayBriefings = { startBriefingsPlayback(null) },
                             onPlayBriefingItem = startBriefingsPlayback,
+                            onSnapPhotoFromVoice = { launchVoiceCameraCapture(true) },
                         )
 
                         pendingShare?.let { share ->
@@ -360,9 +454,12 @@ class MainActivity : ComponentActivity() {
             routed.projectId?.let { outState.putString(STATE_PENDING_SHARE_ROUTE_PROJECT_ID, it) }
             outState.putBoolean(STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, routed.useCurrentChat)
         }
+        pendingCameraPath?.let { outState.putString(STATE_PENDING_CAMERA_PATH, it) }
+        outState.putBoolean(STATE_PENDING_CAMERA_RESUME_VOICE, pendingCameraResumeVoice)
+        outState.putBoolean(STATE_PENDING_START_VOICE_AFTER_READY, pendingStartVoiceAfterReady)
     }
 
-    private fun restorePendingIntentState(savedInstanceState: Bundle) {
+    internal fun restorePendingIntentState(savedInstanceState: Bundle) {
         pendingLaunchAction = savedInstanceState.getString(STATE_PENDING_LAUNCH_ACTION)
         pendingLaunchMicroAppId = savedInstanceState.getString(STATE_PENDING_LAUNCH_MICROAPP_ID)
         pendingOpenConversationId = savedInstanceState.getString(STATE_PENDING_OPEN_CONVERSATION_ID)
@@ -392,6 +489,9 @@ class MainActivity : ComponentActivity() {
                 useCurrentChat = savedInstanceState.getBoolean(STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT, false),
             )
         }
+        pendingCameraPath = savedInstanceState.getString(STATE_PENDING_CAMERA_PATH)
+        pendingCameraResumeVoice = savedInstanceState.getBoolean(STATE_PENDING_CAMERA_RESUME_VOICE, false)
+        pendingStartVoiceAfterReady = savedInstanceState.getBoolean(STATE_PENDING_START_VOICE_AFTER_READY, false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -407,7 +507,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
+    internal fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         // Always strip spoofed/legacy raw reminder extras from external callers.
         intent.removeExtra(EXTRA_REMINDER_ID)
@@ -474,6 +574,7 @@ class MainActivity : ComponentActivity() {
         const val LAUNCH_ACTION_NEW_CHAT = "new_chat"
         const val LAUNCH_ACTION_VOICE = "voice"
         const val LAUNCH_ACTION_AMBIENT_VOICE = "ambient_voice"
+        const val LAUNCH_ACTION_SNAP_ASK = "snap_ask"
         const val LAUNCH_ACTION_INBOX = "inbox"
 
         internal const val STATE_PENDING_LAUNCH_ACTION = "agynt_pending_launch_action"
@@ -500,6 +601,9 @@ class MainActivity : ComponentActivity() {
         internal const val STATE_PENDING_SHARE_ROUTE_PROMPT = "agynt_pending_share_route_prompt"
         internal const val STATE_PENDING_SHARE_ROUTE_PROJECT_ID = "agynt_pending_share_route_project_id"
         internal const val STATE_PENDING_SHARE_ROUTE_USE_CURRENT_CHAT = "agynt_pending_share_route_use_current_chat"
+        internal const val STATE_PENDING_CAMERA_PATH = "agynt_pending_camera_path"
+        internal const val STATE_PENDING_CAMERA_RESUME_VOICE = "agynt_pending_camera_resume_voice"
+        internal const val STATE_PENDING_START_VOICE_AFTER_READY = "agynt_pending_start_voice_after_ready"
 
         fun createRoutedShareIntent(
             context: android.content.Context,

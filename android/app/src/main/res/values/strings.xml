@@ -2,6 +2,10 @@
 <resources>
     <string name="app_name">Agynt</string>
     <string name="tile_ask_agynt">Ask Agynt</string>
+    <string name="tile_snap_ask">Snap &amp; Ask</string>
+    <string name="shortcut_snap_ask_short">Snap &amp; Ask</string>
+    <string name="shortcut_snap_ask_long">Snap a photo and ask Agynt</string>
+    <string name="widget_snap_and_ask">Snap and Ask</string>
     <string name="widget_quick_ask_label">Agynt Quick Ask</string>
     <string name="widget_quick_ask_description">Jump into a new chat, voice mode, or Inbox alerts</string>
     <string name="widget_active_tasks_label">Agynt Active Tasks</string>
@@ -104,6 +108,7 @@
     <string name="voice_pause_animation">Pause animation</string>
     <string name="voice_resume_animation">Resume animation</string>
     <string name="voice_choose_voice">Choose voice</string>
+    <string name="voice_snap_photo">Snap photo</string>
     <string name="voice_sheet_title">Choose Agynt\'s voice</string>
     <string name="voice_screen_off_cockpit_title">Screen-off cockpit</string>
     <string name="voice_screen_off_cockpit_subtitle">Mic &amp; earbud controls stay active when locked</string>
