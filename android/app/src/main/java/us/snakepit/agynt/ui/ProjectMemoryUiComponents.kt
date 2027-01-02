@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -317,9 +316,9 @@ fun ProjectMemoryContextSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 58.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(MaterialTheme.shapes.large)
                     .background(colors.stratumRaised)
-                    .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                    .border(1.dp, colors.hairline, MaterialTheme.shapes.large)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -519,7 +518,7 @@ private fun MemoryBriefSelectableRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(
                 if (isPreviewOpen) colors.stratumRaised else colors.stratumBase,
             ),
@@ -546,9 +545,9 @@ private fun MemoryBriefSelectableRow(
             Box(
                 modifier = Modifier
                     .size(20.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(MaterialTheme.shapes.extraSmall)
                     .background(boxBg)
-                    .border(1.5.dp, boxBorder, RoundedCornerShape(4.dp)),
+                    .border(1.5.dp, boxBorder, MaterialTheme.shapes.extraSmall),
                 contentAlignment = Alignment.Center,
             ) {
                 if (checked) {
@@ -594,9 +593,9 @@ private fun MemoryBriefSelectableRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(colors.stratumWell)
-                    .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                    .border(1.dp, colors.hairline, MaterialTheme.shapes.small)
                     .padding(10.dp),
             ) {
                 val previewStatus = if (previewContent == null) {
@@ -732,9 +731,9 @@ fun MemoryConsolidationReviewSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(MaterialTheme.shapes.large)
                             .background(colors.stratumRaised)
-                            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                            .border(1.dp, colors.hairline, MaterialTheme.shapes.large)
                             .padding(16.dp),
                     ) {
                         Text(
@@ -859,12 +858,12 @@ private fun ConsolidationCheckbox(checked: Boolean) {
     Box(
         modifier = Modifier
             .size(22.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(MaterialTheme.shapes.extraSmall)
             .background(if (checked) colors.signalSky else colors.stratumBase)
             .border(
                 width = 1.5.dp,
                 color = if (checked) colors.signalSky else colors.inkMuted,
-                shape = RoundedCornerShape(6.dp),
+                shape = MaterialTheme.shapes.extraSmall,
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -891,9 +890,9 @@ private fun ConsolidationMergeCard(
         onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(MaterialTheme.shapes.large)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp)),
+            .border(1.dp, colors.hairline, MaterialTheme.shapes.large),
         contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top,
@@ -929,7 +928,7 @@ private fun ConsolidationMergeCard(
                     modifier = Modifier
                         .width(2.5.dp)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(MaterialTheme.shapes.extraSmall)
                         .background(colors.signalEmerald),
                 )
                 Text(
@@ -961,9 +960,9 @@ private fun ConsolidationPruneCard(
         onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(MaterialTheme.shapes.large)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp)),
+            .border(1.dp, colors.hairline, MaterialTheme.shapes.large),
         contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top,
@@ -1006,9 +1005,9 @@ private fun ConsolidationSkillDraftCard(
         onCheckedChange = { onToggle() },
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(MaterialTheme.shapes.large)
             .background(colors.stratumRaised)
-            .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), RoundedCornerShape(16.dp)),
+            .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), MaterialTheme.shapes.large),
         contentPadding = PaddingValues(14.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
@@ -1041,9 +1040,9 @@ private fun ConsolidationSkillDraftCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(colors.stratumWell)
-                    .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                    .border(1.dp, colors.hairline, MaterialTheme.shapes.small)
                     .padding(10.dp),
             ) {
                 Text(

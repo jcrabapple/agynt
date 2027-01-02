@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Article
@@ -2007,7 +2006,7 @@ internal fun SkillEditorSheetContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         } else {
-            val fileTreeShape = RoundedCornerShape(16.dp)
+            val fileTreeShape = MaterialTheme.shapes.large
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2028,7 +2027,7 @@ internal fun SkillEditorSheetContent(
                     }
                     filesInGroup.forEach { file ->
                         val isSelected = file.relativePath == selectedBundlePath
-                        val rowShape = RoundedCornerShape(12.dp)
+                        val rowShape = MaterialTheme.shapes.medium
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2080,7 +2079,7 @@ internal fun SkillEditorSheetContent(
             }
 
             selectedBundlePath?.let { activePath ->
-                val previewShape = RoundedCornerShape(16.dp)
+                val previewShape = MaterialTheme.shapes.large
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

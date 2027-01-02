@@ -59,7 +59,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.alpha
@@ -2857,7 +2856,7 @@ internal fun ChatConsoleScreenContent(
                         Text("Fork to new chat", color = colors.signalSky)
                     }
                     if (reversibleChanges.isNotEmpty()) {
-                        val containerShape = RoundedCornerShape(12.dp)
+                        val containerShape = MaterialTheme.shapes.medium
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

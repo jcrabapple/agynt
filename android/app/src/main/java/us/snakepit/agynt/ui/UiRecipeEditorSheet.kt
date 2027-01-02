@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -243,7 +242,7 @@ fun UiRecipesCard(
                                             style = AgyntTextStyles.monoCode,
                                             color = colors.signalSky,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
+                                                .clip(MaterialTheme.shapes.extraSmall)
                                                 .background(colors.signalSkyDim)
                                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                                         )
@@ -399,9 +398,9 @@ fun UiRecipeEditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(MaterialTheme.shapes.medium)
                         .background(colors.stratumBase)
-                        .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                        .border(1.dp, colors.hairline, MaterialTheme.shapes.medium)
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -415,7 +414,7 @@ fun UiRecipeEditorScreen(
                         onValueChange = { recipeName = it },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         textStyle = MaterialTheme.typography.titleMedium.copy(color = colors.inkPrimary),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = colors.stratumWell,
@@ -480,9 +479,9 @@ fun UiRecipeEditorScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(MaterialTheme.shapes.medium)
                             .background(colors.stratumWell)
-                            .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                            .border(1.dp, colors.hairline, MaterialTheme.shapes.medium)
                             .padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -662,7 +661,7 @@ private fun RecipeEditorStepRow(
     val stepNumberLabel = (stepIndex + 1).toString().padStart(2, '0')
     var dragAccumulatedPx by remember(step.stepId) { mutableFloatStateOf(0f) }
 
-    val rowShape = RoundedCornerShape(12.dp)
+    val rowShape = MaterialTheme.shapes.medium
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -769,9 +768,9 @@ private fun RecipeEditorStepRow(
                     // Parameter / value chip
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(MaterialTheme.shapes.small)
                             .background(colors.signalSkyDim)
-                            .border(1.dp, colors.signalSky, RoundedCornerShape(8.dp))
+                            .border(1.dp, colors.signalSky, MaterialTheme.shapes.small)
                             .clickable(role = Role.Button, onClick = onEditParameterOrText)
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     ) {
@@ -818,7 +817,7 @@ private fun RecipeEditorStepRow(
             if (isSensitive) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(colors.signalCrimsonDim)
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
