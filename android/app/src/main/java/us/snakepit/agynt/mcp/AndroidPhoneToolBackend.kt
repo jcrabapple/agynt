@@ -576,6 +576,9 @@ class AndroidPhoneToolBackend(
     override fun screenTypeSemanticNode(locator: SemanticNodeLocator, text: String): String =
         requireAccessibilityService().typeIntoNodeByLocator(locator, text)
 
+    override fun screenExtractTextSemanticNode(locator: SemanticNodeLocator): String =
+        requireAccessibilityService().extractTextByLocator(locator)
+
     private fun requireAccessibilityService(): AgyntAccessibilityService =
         AgyntAccessibilityService.instance
             ?: throw IllegalStateException(

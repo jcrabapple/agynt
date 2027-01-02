@@ -481,6 +481,8 @@ internal fun MindToolsSection(
                 onStopRecording = actions.onStopUiRecipeRecording,
                 onEditRecipe = actions.onEditUiRecipe,
                 onDeleteRecipe = actions.onDeleteUiRecipe,
+                onRunRecipe = actions.onRunUiRecipe,
+                onPinRecipe = actions.onPinUiRecipeToHomeScreen,
             )
         }
 
@@ -529,6 +531,8 @@ internal fun MindToolsSection(
                 actions.onDismissUiRecipeEditor()
                 actions.onStartUiRecipeRecording()
             },
+            onRunNow = actions.onRunUiRecipe,
+            onPinToHomeScreen = actions.onPinUiRecipeToHomeScreen,
         )
     }
 

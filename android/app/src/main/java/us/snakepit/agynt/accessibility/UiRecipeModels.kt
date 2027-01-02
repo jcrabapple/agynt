@@ -254,6 +254,8 @@ enum class UiRecipeActionType {
     TAP,
     TYPE,
     SCROLL,
+    WAIT_FOR_ELEMENT,
+    EXTRACT_TEXT,
     ;
 
     fun toolName(): String = when (this) {
@@ -261,6 +263,8 @@ enum class UiRecipeActionType {
         TAP -> "screen_tap"
         TYPE -> "screen_type"
         SCROLL -> "screen_scroll"
+        WAIT_FOR_ELEMENT -> "screen_wait_for_element"
+        EXTRACT_TEXT -> "screen_extract_text"
     }
 
     fun displayTitle(): String = when (this) {
@@ -268,6 +272,8 @@ enum class UiRecipeActionType {
         TAP -> "Tap"
         TYPE -> "Type text"
         SCROLL -> "Scroll"
+        WAIT_FOR_ELEMENT -> "Wait for element"
+        EXTRACT_TEXT -> "Extract text"
     }
 }
 
@@ -283,7 +289,21 @@ data class UiRecipeStep(
     val scrollDirection: ScrollDirection? = null,
     val matchHint: String = "",
     val redactedSecret: Boolean = false,
+    val outputKey: String? = null,
+    val waitTimeoutMs: Long? = null,
 ) {
+    fun effectiveWaitTimeoutMs(): Long =
+        UiRecipeSanitizer.clampWaitTimeoutMs(waitTimeoutMs) ?: DEFAULT_WAIT_TIMEOUT_MS
+
+    fun effectiveOutputKey(): String =
+        UiRecipeSanitizer.sanitizeOutputKey(outputKey.orEmpty())
+
+    companion object {
+        const val IMPLICIT_WAIT_TIMEOUT_MS = 4_000L
+        const val DEFAULT_WAIT_TIMEOUT_MS = 4_000L
+        const val MIN_WAIT_TIMEOUT_MS = 500L
+        const val MAX_EXPLICIT_WAIT_TIMEOUT_MS = 15_000L
+    }
     fun sensitivityCheck(): SensitiveActionCheck {
         val effectivePkg = targetPackage.ifBlank { locator?.packageName.orEmpty() }.ifBlank { null }
         val node = locator?.toSummary(stepId)
@@ -347,6 +367,35 @@ data class UiRecipe(
         }
         return copy(parameters = synced)
     }
+
+    fun outputKeys(): List<String> = steps
+        .filter { it.action == UiRecipeActionType.EXTRACT_TEXT }
+        .map { it.effectiveOutputKey() }
+        .distinct()
+
+    fun missingRequiredParameters(providedParams: Map<String, String> = emptyMap()): List<UiRecipeParameter> {
+        val synced = syncParametersFromSteps().parameters
+        val placeholderRegex = Regex("""\{\{\s*([a-zA-Z0-9_]+)\s*\}\}""")
+        val inlineNames = LinkedHashSet<String>()
+        for (step in steps) {
+            if (step.action == UiRecipeActionType.TYPE && step.parameterName.isNullOrBlank()) {
+                placeholderRegex.findAll(step.textValue).forEach { m ->
+                    inlineNames.add(m.groupValues[1])
+                }
+            }
+        }
+        val allParams = LinkedHashMap<String, UiRecipeParameter>()
+        synced.forEach { allParams[it.name] = it }
+        inlineNames.forEach { name ->
+            if (name !in allParams) {
+                allParams[name] = UiRecipeParameter(name = name, defaultValue = "")
+            }
+        }
+        return allParams.values.filter { param ->
+            val supplied = providedParams[param.name]?.takeIf { it.isNotBlank() }
+            supplied == null && param.defaultValue.isBlank()
+        }
+    }
 }
 
 /**
@@ -383,6 +432,22 @@ object UiRecipeSanitizer {
         return normalized.ifBlank { "input" }.take(40)
     }
 
+    fun sanitizeOutputKey(raw: String): String {
+        val normalized = raw.trim()
+            .lowercase(Locale.US)
+            .replace(Regex("""[^a-z0-9_]+"""), "_")
+            .trim('_')
+        return normalized.ifBlank { "value" }.take(40)
+    }
+
+    fun clampWaitTimeoutMs(rawMs: Long?): Long? {
+        if (rawMs == null) return null
+        return rawMs.coerceIn(
+            UiRecipeStep.MIN_WAIT_TIMEOUT_MS,
+            UiRecipeStep.MAX_EXPLICIT_WAIT_TIMEOUT_MS,
+        )
+    }
+
     fun sanitizeStep(step: UiRecipeStep): UiRecipeStep {
         val sanitizedLocator = step.locator?.let { loc ->
             loc.copy(
@@ -409,12 +474,25 @@ object UiRecipeSanitizer {
             else -> null
         }
 
+        val safeOutputKey = if (step.action == UiRecipeActionType.EXTRACT_TEXT) {
+            sanitizeOutputKey(step.outputKey.orEmpty())
+        } else {
+            null
+        }
+        val safeWaitTimeoutMs = if (step.action == UiRecipeActionType.WAIT_FOR_ELEMENT) {
+            clampWaitTimeoutMs(step.waitTimeoutMs) ?: UiRecipeStep.DEFAULT_WAIT_TIMEOUT_MS
+        } else {
+            clampWaitTimeoutMs(step.waitTimeoutMs)
+        }
+
         return step.copy(
             label = redactLabel(step.label).ifBlank { step.action.displayTitle() },
             locator = sanitizedLocator,
             textValue = safeText,
             parameterName = safeParamName,
             redactedSecret = containsSecret || step.redactedSecret,
+            outputKey = safeOutputKey,
+            waitTimeoutMs = safeWaitTimeoutMs,
         )
     }
 

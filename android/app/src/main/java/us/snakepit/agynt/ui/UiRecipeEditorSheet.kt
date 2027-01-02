@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -90,6 +92,8 @@ fun UiRecipesCard(
     onStopRecording: () -> Unit,
     onEditRecipe: (UiRecipe) -> Unit,
     onDeleteRecipe: (String) -> Unit,
+    onRunRecipe: (UiRecipe) -> Unit = {},
+    onPinRecipe: (UiRecipe) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     Column(
@@ -232,7 +236,8 @@ fun UiRecipesCard(
                                     color = colors.inkSecondary,
                                 )
                             }
-                            if (recipe.parameters.isNotEmpty()) {
+                            val outputKeys = remember(recipe) { recipe.outputKeys() }
+                            if (recipe.parameters.isNotEmpty() || outputKeys.isNotEmpty()) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -248,10 +253,42 @@ fun UiRecipesCard(
                                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                                         )
                                     }
+                                    outputKeys.forEach { key ->
+                                        Text(
+                                            text = "Output: $key",
+                                            style = AgyntTextStyles.monoCode,
+                                            color = colors.signalEmerald,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(colors.signalEmeraldDim)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { onRunRecipe(recipe) },
+                                enabled = accessibilityReady,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Run ${recipe.name}",
+                                    tint = if (accessibilityReady) colors.signalSky else colors.inkMuted,
+                                )
+                            }
+                            IconButton(
+                                onClick = { onPinRecipe(recipe) },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PushPin,
+                                    contentDescription = "Pin ${recipe.name} to Home Screen",
+                                    tint = colors.inkSecondary,
+                                )
+                            }
                             IconButton(
                                 onClick = { onEditRecipe(recipe) },
                                 modifier = Modifier.size(48.dp),
@@ -289,6 +326,8 @@ fun UiRecipeEditorDialog(
     onDismiss: () -> Unit,
     onRecordAgain: () -> Unit,
     onSave: (UiRecipe) -> Unit,
+    onRunNow: (UiRecipe) -> Unit = {},
+    onPinToHomeScreen: (UiRecipe) -> Unit = {},
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -303,6 +342,8 @@ fun UiRecipeEditorDialog(
             onRecordAgain = onRecordAgain,
             onDiscard = onDismiss,
             onSave = onSave,
+            onRunNow = onRunNow,
+            onPinToHomeScreen = onPinToHomeScreen,
         )
     }
 }
@@ -310,9 +351,11 @@ fun UiRecipeEditorDialog(
 /**
  * Obsidian-styled UI Recipe Editor faithfully adapted from the approved Stitch design:
  * - Top bar with Back, "Edit UI Recipe", and "Record again"
- * - Header card with editable recipe name, emerald app dot, step count & semantic locators subtitle
+ * - Header card with editable recipe name, emerald app dot, step count & semantic locators subtitle,
+ *   plus full-pill "Run now" and "Pin to Home Screen" action buttons
  * - Recessed dark well ("RECORDED STEPS" / "Drag to reorder") with numbered step cards,
  *   drag-to-reorder handles, interactive {{parameter}} chip & Parameter/Static text toggle,
+ *   amber "Wait up to Xs" chip for WAIT_FOR_ELEMENT, emerald "Output: key" chip for EXTRACT_TEXT,
  *   crimson auto-pause accent border + pill for sensitive steps, and remove (X) buttons
  * - Pinned bottom Discard / Save recipe pill buttons
  */
@@ -324,15 +367,25 @@ fun UiRecipeEditorScreen(
     onRecordAgain: () -> Unit,
     onDiscard: () -> Unit,
     onSave: (UiRecipe) -> Unit,
+    onRunNow: (UiRecipe) -> Unit = {},
+    onPinToHomeScreen: (UiRecipe) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     var recipeName by remember(recipe.recipeId) { mutableStateOf(recipe.name) }
     var steps by remember(recipe.recipeId) { mutableStateOf(recipe.steps) }
     var editingParamStepIndex by remember(recipe.recipeId) { mutableStateOf<Int?>(null) }
+    var editingOutputKeyStepIndex by remember(recipe.recipeId) { mutableStateOf<Int?>(null) }
+    var editingWaitTimeoutStepIndex by remember(recipe.recipeId) { mutableStateOf<Int?>(null) }
 
     val appLabel = recipe.targetAppLabel.ifBlank {
         recipe.targetPackage.ifBlank { "Third-party app" }
     }
+    fun buildEditedRecipe(): UiRecipe = UiRecipeSanitizer.sanitize(
+        recipe.copy(
+            name = recipeName.trim().ifBlank { recipe.name },
+            steps = steps,
+        ),
+    )
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -447,10 +500,65 @@ fun UiRecipeEditorScreen(
                             color = colors.inkSecondary,
                         )
                         Text(
-                            text = "${steps.size} recorded ${if (steps.size == 1) "step" else "steps"} · semantic locators",
+                            text = "${steps.size} ${if (steps.size == 1) "step" else "steps"} · semantic locators",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Button(
+                            onClick = { onRunNow(buildEditedRecipe()) },
+                            enabled = steps.isNotEmpty(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalSky,
+                                contentColor = colors.inkInverse,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Run now",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onPinToHomeScreen(buildEditedRecipe()) },
+                            enabled = steps.isNotEmpty(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.hairline),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = null,
+                                tint = colors.inkPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Pin to Home Screen",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
@@ -523,6 +631,12 @@ fun UiRecipeEditorScreen(
                                     },
                                     onEditParameterOrText = {
                                         editingParamStepIndex = index
+                                    },
+                                    onEditOutputKey = {
+                                        editingOutputKeyStepIndex = index
+                                    },
+                                    onEditWaitTimeout = {
+                                        editingWaitTimeoutStepIndex = index
                                     },
                                     onRemove = {
                                         val mutable = steps.toMutableList()
@@ -642,6 +756,110 @@ fun UiRecipeEditorScreen(
             },
         )
     }
+
+    val outputKeyIdx = editingOutputKeyStepIndex
+    if (outputKeyIdx != null && outputKeyIdx in steps.indices) {
+        val targetStep = steps[outputKeyIdx]
+        var draftKey by remember(outputKeyIdx) {
+            mutableStateOf(targetStep.effectiveOutputKey())
+        }
+        AlertDialog(
+            onDismissRequest = { editingOutputKeyStepIndex = null },
+            containerColor = colors.stratumBase,
+            title = {
+                Text(
+                    text = "Output key",
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = draftKey,
+                    onValueChange = { draftKey = it },
+                    singleLine = true,
+                    label = { Text("e.g. credit_balance") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val mutable = steps.toMutableList()
+                        mutable[outputKeyIdx] = targetStep.copy(
+                            outputKey = UiRecipeSanitizer.sanitizeOutputKey(draftKey),
+                        )
+                        steps = mutable
+                        editingOutputKeyStepIndex = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Apply", color = colors.signalEmerald)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { editingOutputKeyStepIndex = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    val waitIdx = editingWaitTimeoutStepIndex
+    if (waitIdx != null && waitIdx in steps.indices) {
+        val targetStep = steps[waitIdx]
+        var draftSeconds by remember(waitIdx) {
+            val currentSec = targetStep.effectiveWaitTimeoutMs() / 1000.0
+            mutableStateOf(if (currentSec % 1.0 == 0.0) currentSec.toInt().toString() else "%.1f".format(currentSec))
+        }
+        AlertDialog(
+            onDismissRequest = { editingWaitTimeoutStepIndex = null },
+            containerColor = colors.stratumBase,
+            title = {
+                Text(
+                    text = "Wait timeout (seconds)",
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = draftSeconds,
+                    onValueChange = { draftSeconds = it },
+                    singleLine = true,
+                    label = { Text("0.5 to 15 seconds") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val parsedSec = draftSeconds.trim().toDoubleOrNull()
+                        if (parsedSec != null) {
+                            val clampedMs = UiRecipeSanitizer.clampWaitTimeoutMs((parsedSec * 1000.0).toLong())
+                                ?: UiRecipeStep.DEFAULT_WAIT_TIMEOUT_MS
+                            val mutable = steps.toMutableList()
+                            mutable[waitIdx] = targetStep.copy(waitTimeoutMs = clampedMs)
+                            steps = mutable
+                        }
+                        editingWaitTimeoutStepIndex = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Apply", color = colors.signalAmber)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { editingWaitTimeoutStepIndex = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -653,23 +871,28 @@ private fun RecipeEditorStepRow(
     onMoveStep: (from: Int, to: Int) -> Unit,
     onToggleParameter: () -> Unit,
     onEditParameterOrText: () -> Unit,
+    onEditOutputKey: () -> Unit,
+    onEditWaitTimeout: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
     val autoPause = remember(step) { step.autoPauseReason() }
     val isSensitive = autoPause != null
+    val isExtract = step.action == UiRecipeActionType.EXTRACT_TEXT
+    val isWait = step.action == UiRecipeActionType.WAIT_FOR_ELEMENT
     val isParamActive = !step.parameterName.isNullOrBlank()
-    val stepNumberLabel = (stepIndex + 1).toString().padStart(2, '0')
     var dragAccumulatedPx by remember(step.stepId) { mutableFloatStateOf(0f) }
 
     val rowShape = RoundedCornerShape(12.dp)
+    val rowBg = if (isExtract) colors.stratumRaised else colors.stratumBase
+    val rowBorder = if (isExtract) colors.signalEmerald.copy(alpha = 0.4f) else colors.hairline
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
             .clip(rowShape)
-            .background(colors.stratumBase)
-            .border(1.dp, colors.hairline, rowShape),
+            .background(rowBg)
+            .border(1.dp, rowBorder, rowShape),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (isSensitive) {
@@ -719,19 +942,6 @@ private fun RecipeEditorStepRow(
             )
         }
 
-        // Monospace Step Number
-        Text(
-            text = stepNumberLabel,
-            style = AgyntTextStyles.monoCode,
-            fontWeight = FontWeight.SemiBold,
-            color = when {
-                isSensitive -> colors.signalCrimson
-                isParamActive -> colors.signalSky
-                else -> colors.inkSecondary
-            },
-            modifier = Modifier.padding(end = 10.dp),
-        )
-
         // Step Details Column
         Column(
             modifier = Modifier
@@ -739,21 +949,47 @@ private fun RecipeEditorStepRow(
                 .padding(vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = step.action.displayTitle(),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.inkPrimary,
-                )
-                Text(
-                    text = "— ${step.label}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.inkSecondary,
-                )
+            Text(
+                text = "${stepIndex + 1}. ${step.action.displayTitle()}",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.inkPrimary,
+            )
+
+            if (isWait) {
+                val waitChipLabel = "Wait up to ${formatWaitTimeoutLabel(step.effectiveWaitTimeoutMs())}"
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.signalAmberDim)
+                        .border(1.dp, colors.signalAmber.copy(alpha = 0.35f), CircleShape)
+                        .clickable(role = Role.Button, onClick = onEditWaitTimeout)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = waitChipLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+            }
+
+            if (isExtract) {
+                val outputLabel = "Output: ${step.effectiveOutputKey()}"
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.signalEmeraldDim)
+                        .border(1.dp, colors.signalEmerald.copy(alpha = 0.35f), CircleShape)
+                        .clickable(role = Role.Button, onClick = onEditOutputKey)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = outputLabel,
+                        style = AgyntTextStyles.monoCode,
+                        color = colors.signalEmerald,
+                    )
+                }
             }
 
             if (step.action == UiRecipeActionType.TYPE) {
@@ -836,10 +1072,18 @@ private fun RecipeEditorStepRow(
                         color = colors.signalCrimson,
                     )
                 }
-            } else if (step.matchHint.isNotBlank()) {
+            }
+            val detailSubtitle = buildString {
+                if (step.label.isNotBlank()) append(step.label)
+                if (step.matchHint.isNotBlank() && step.matchHint != "benign") {
+                    if (isNotEmpty()) append(" · ")
+                    append(step.matchHint)
+                }
+            }
+            if (detailSubtitle.isNotBlank()) {
                 Text(
-                    text = step.matchHint,
-                    style = MaterialTheme.typography.labelSmall,
+                    text = detailSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.inkSecondary,
                 )
             }
@@ -858,6 +1102,11 @@ private fun RecipeEditorStepRow(
             )
         }
     }
+}
+
+private fun formatWaitTimeoutLabel(timeoutMs: Long): String {
+    val secs = timeoutMs / 1000.0
+    return if (secs % 1.0 == 0.0) "${secs.toInt()}s" else "${"%.1f".format(secs)}s"
 }
 
 private fun suggestParameterName(step: UiRecipeStep): String {
