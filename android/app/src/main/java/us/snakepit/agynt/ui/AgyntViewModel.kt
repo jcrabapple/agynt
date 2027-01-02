@@ -103,6 +103,7 @@ import us.snakepit.agynt.mcp.WebResearchEngine
 import us.snakepit.agynt.mcp.WebSearchConfig
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.memory.AssistantTone
+import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.CompiledMemoryBrief
 import us.snakepit.agynt.memory.InlineSkillCompiler
 import us.snakepit.agynt.memory.MemoryBriefFileSummary
@@ -1058,6 +1059,9 @@ class AgyntViewModel internal constructor(
     val isDistillingSession: StateFlow<Boolean> = mindMemoryCoordinator.isDistillingSession
     val pendingMemoryFacts: StateFlow<List<PendingMemoryFact>> = mindMemoryCoordinator.pendingMemoryFacts
     val consolidationState: StateFlow<us.snakepit.agynt.memory.MemoryConsolidationState> = mindMemoryCoordinator.consolidationState
+    val stagedConsolidationProposal: StateFlow<us.snakepit.agynt.memory.MemoryConsolidationProposal?> =
+        mindMemoryCoordinator.stagedConsolidationProposal
+    val autoConsolidateIdle: StateFlow<Boolean> = mindMemoryCoordinator.autoConsolidateIdle
     val memoryZipExporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipExporting
     val memoryZipImporting: StateFlow<Boolean> = mindMemoryCoordinator.memoryZipImporting
     val memoryEditorState: StateFlow<MemoryEditorState> = mindMemoryCoordinator.memoryEditorState
@@ -1307,6 +1311,9 @@ class AgyntViewModel internal constructor(
             } else if (status != "ok" && status != "silent" && status != "cancelled") {
                 noticeChannel.emit(NoticeScope.MIND, msg, sev)
             }
+        }
+        app.onStagedConsolidationChanged = {
+            mindMemoryCoordinator.refreshStagedConsolidationProposal()
         }
         app.onQuotaQueueChanged = { convId ->
             viewModelScope.launch(Dispatchers.IO) {
@@ -4214,9 +4221,18 @@ class AgyntViewModel internal constructor(
                 existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
             val memoryEnabled = projectMemoryEnabled.value
+            val sshProjectSlug = AssistantWorkspaceManager.resolveProjectSlug(
+                workspacePath = workspace,
+                hostLabel = host.label,
+            )
             val compiledBrief = if (isFirstTurn && memoryEnabled) {
                 withContext(ioDispatcher) {
-                    runCatching { workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value) }.getOrNull()
+                    runCatching {
+                        workspaceManager.compileMemoryBrief(
+                            selectedRelativePaths = projectMemorySelectedFiles.value,
+                            projectSlug = sshProjectSlug,
+                        )
+                    }.getOrNull()
                 }
             } else {
                 null
@@ -4244,6 +4260,7 @@ class AgyntViewModel internal constructor(
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
+                projectSlug = sshProjectSlug,
             )
             val wirePrompt = if (needsSeed) {
                 MessageActionsHelper.buildSeededPrompt(existingItems, baseWirePrompt)
@@ -5089,13 +5106,19 @@ class AgyntViewModel internal constructor(
     fun refreshMemoryFiles() = mindMemoryCoordinator.refreshMemoryFiles()
     fun distillActiveSessionToDailyLog(silent: Boolean = false) = mindMemoryCoordinator.distillActiveSessionToDailyLog(silent)
     fun startMemoryConsolidation() = mindMemoryCoordinator.startMemoryConsolidation()
+    fun openStagedConsolidationReview() = mindMemoryCoordinator.openStagedConsolidationReview()
+    fun setAutoConsolidateIdle(enabled: Boolean) = mindMemoryCoordinator.setAutoConsolidateIdle(enabled)
     fun dismissMemoryConsolidation() = mindMemoryCoordinator.dismissMemoryConsolidation()
     fun applyMemoryConsolidation(
         approvedMergeIds: Set<String>,
         approvedPruneIds: Set<String>,
         approvedSkillIds: Set<String>,
     ) = mindMemoryCoordinator.applyMemoryConsolidation(approvedMergeIds, approvedPruneIds, approvedSkillIds)
-    fun approvePendingMemoryFact(factId: String, editedText: String) = mindMemoryCoordinator.approvePendingMemoryFact(factId, editedText)
+    fun approvePendingMemoryFact(
+        factId: String,
+        editedText: String,
+        useProjectScope: Boolean = true,
+    ) = mindMemoryCoordinator.approvePendingMemoryFact(factId, editedText, useProjectScope)
     fun dismissPendingMemoryFact(factId: String) = mindMemoryCoordinator.dismissPendingMemoryFact(factId)
     fun dismissAllPendingMemoryFacts() = mindMemoryCoordinator.dismissAllPendingMemoryFacts()
     suspend fun readMemoryFile(relativePath: String): String = mindMemoryCoordinator.readMemoryFile(relativePath)
@@ -5322,9 +5345,17 @@ class AgyntViewModel internal constructor(
                 existingItems.none { it is TimelineItem.UserMessage }
             val needsSeed = record?.acpSessionId.isNullOrBlank() && existingItems.isNotEmpty()
             val memoryEnabled = projectMemoryEnabled.value
+            val cloudProjectSlug = AssistantWorkspaceManager.resolveProjectSlug(
+                cloudProjectName = projectName,
+            )
             val compiledBrief = if (isFirstTurn && memoryEnabled) {
                 withContext(ioDispatcher) {
-                    runCatching { workspaceManager.compileMemoryBrief(projectMemorySelectedFiles.value) }.getOrNull()
+                    runCatching {
+                        workspaceManager.compileMemoryBrief(
+                            selectedRelativePaths = projectMemorySelectedFiles.value,
+                            projectSlug = cloudProjectSlug,
+                        )
+                    }.getOrNull()
                 }
             } else {
                 null
@@ -5352,6 +5383,7 @@ class AgyntViewModel internal constructor(
                 brief = compiledBrief,
                 isFirstTurn = isFirstTurn,
                 sharingEnabled = memoryEnabled,
+                projectSlug = cloudProjectSlug,
             )
             val wirePrompt = if (needsSeed) {
                 MessageActionsHelper.buildSeededPrompt(existingItems, baseWirePrompt)
@@ -6478,6 +6510,7 @@ class AgyntViewModel internal constructor(
         app.onBackupSyncFinished = null
         app.onRoutineFinished = null
         app.onQuotaQueueChanged = null
+        app.onStagedConsolidationChanged = null
         app.onStopActiveSession = null
         app.onVoiceCockpitMediaAction = null
         app.onVoiceCockpitTimeout = null

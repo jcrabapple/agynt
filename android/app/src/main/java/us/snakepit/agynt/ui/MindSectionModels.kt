@@ -24,6 +24,7 @@ import us.snakepit.agynt.data.StagedActionRecord
 import us.snakepit.agynt.data.WebSearchProvider
 import us.snakepit.agynt.mcp.McpTestResult
 import us.snakepit.agynt.mcp.ParsedMcpServer
+import us.snakepit.agynt.memory.MemoryConsolidationProposal
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -46,6 +47,8 @@ data class MindMemoryUiState(
     val memoryEditorState: MemoryEditorState = MemoryEditorState.Closed,
     val zipImportPreviewState: ZipImportPreviewState = ZipImportPreviewState.Closed,
     val consolidationState: MemoryConsolidationState = MemoryConsolidationState.Idle,
+    val stagedConsolidationProposal: MemoryConsolidationProposal? = null,
+    val autoConsolidateIdle: Boolean = true,
     val memoryZipExporting: Boolean = false,
     val memoryZipImporting: Boolean = false,
     val skills: List<SkillEntry> = emptyList(),
@@ -71,6 +74,8 @@ data class MindMemoryActions(
     val onConfirmMemoryZipImport: () -> Unit = {},
     val onDismissMemoryZipPreview: () -> Unit = {},
     val onStartMemoryConsolidation: () -> Unit = {},
+    val onOpenStagedConsolidationReview: () -> Unit = {},
+    val onToggleAutoConsolidateIdle: (Boolean) -> Unit = {},
     val onDismissMemoryConsolidation: () -> Unit = {},
     val onApplyMemoryConsolidation: (Set<String>, Set<String>, Set<String>) -> Unit = { _, _, _ -> },
     val onReadPersonaInstructions: suspend (String) -> String = { "" },

@@ -26,6 +26,7 @@ import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.CompiledMemoryBrief
 import us.snakepit.agynt.memory.MemoryBriefFileSummary
 import us.snakepit.agynt.memory.MemoryConsolidationEngine
+import us.snakepit.agynt.memory.MemoryConsolidationProposal
 import us.snakepit.agynt.memory.MemoryConsolidationState
 import us.snakepit.agynt.memory.MemoryFileEntry
 import us.snakepit.agynt.memory.MemorySearchHit
@@ -38,6 +39,7 @@ import us.snakepit.agynt.memory.SkillEntry
 import us.snakepit.agynt.memory.SkillGitHubImporter
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.ProotRuntimeManager
+import us.snakepit.agynt.service.IdleMemoryConsolidationScheduler
 import us.snakepit.agynt.ui.KeystrokeIoCoordinator
 import us.snakepit.agynt.ui.MemoryEditorState
 import us.snakepit.agynt.ui.PendingUndoAction
@@ -115,6 +117,12 @@ class MindMemoryCoordinator(
     private val _consolidationState = MutableStateFlow<MemoryConsolidationState>(MemoryConsolidationState.Idle)
     val consolidationState: StateFlow<MemoryConsolidationState> = _consolidationState.asStateFlow()
 
+    private val _stagedConsolidationProposal = MutableStateFlow<MemoryConsolidationProposal?>(null)
+    val stagedConsolidationProposal: StateFlow<MemoryConsolidationProposal?> = _stagedConsolidationProposal.asStateFlow()
+
+    val autoConsolidateIdle: StateFlow<Boolean>
+        get() = preferences.autoConsolidateIdle
+
     private val _memoryZipExporting = MutableStateFlow(false)
     val memoryZipExporting: StateFlow<Boolean> = _memoryZipExporting.asStateFlow()
 
@@ -158,18 +166,40 @@ class MindMemoryCoordinator(
         _pendingMemoryFacts.value = emptyList()
     }
 
+    fun setAutoConsolidateIdle(enabled: Boolean) {
+        preferences.setAutoConsolidateIdle(enabled)
+        scope.launch(ioDispatcher) {
+            IdleMemoryConsolidationScheduler.sync(app, enabled)
+        }
+    }
+
+    fun refreshStagedConsolidationProposal() {
+        scope.launch(ioDispatcher) {
+            _stagedConsolidationProposal.value = runCatching {
+                workspaceManager.loadStagedConsolidationProposal()
+            }.getOrNull()
+        }
+    }
+
+    fun openStagedConsolidationReview() {
+        val staged = _stagedConsolidationProposal.value ?: return
+        _consolidationState.value = MemoryConsolidationState.Ready(staged)
+    }
+
     fun startMemoryConsolidation() {
         if (_consolidationState.value is MemoryConsolidationState.Loading) return
         _consolidationState.value = MemoryConsolidationState.Loading
         scope.launch(ioDispatcher) {
             try {
                 val memoryMarkdown = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
+                val projectMemories = runCatching { workspaceManager.listProjectMemoryContents() }.getOrDefault(emptyList())
                 val dailyLogs = runCatching { workspaceManager.listRecentDailyLogContents(limit = 7) }.getOrDefault(emptyList())
                 val existingSlugs = runCatching { workspaceManager.listSkills().map { it.slug }.toSet() }.getOrDefault(emptySet())
                 val prompt = MemoryConsolidationEngine.buildConsolidationPrompt(
                     memoryMarkdown = memoryMarkdown,
                     dailyLogs = dailyLogs,
                     existingSkillSlugs = existingSlugs,
+                    projectMemories = projectMemories,
                 )
                 val execResult = runCatching {
                     runtimeManager.runProotOneShot(
@@ -187,7 +217,11 @@ class MindMemoryCoordinator(
                             existingSkillSlugs = existingSlugs,
                         )
                     }
-                    ?: MemoryConsolidationEngine.buildFallbackProposal(memoryMarkdown, dailyLogs)
+                    ?: MemoryConsolidationEngine.buildFallbackProposal(
+                        memoryMarkdown = memoryMarkdown,
+                        dailyLogs = dailyLogs,
+                        projectMemories = projectMemories,
+                    )
                 _consolidationState.value = MemoryConsolidationState.Ready(proposal)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -219,13 +253,32 @@ class MindMemoryCoordinator(
         scope.launch(ioDispatcher) {
             try {
                 if (merges.isNotEmpty() || prunes.isNotEmpty()) {
-                    val existingMemory = runCatching { workspaceManager.readFile("MEMORY.md") }.getOrDefault("")
-                    val updatedMemory = MemoryConsolidationEngine.applyApprovedEditsToMemory(
-                        existingMemoryMarkdown = existingMemory,
-                        approvedMerges = merges,
-                        approvedPrunes = prunes,
-                    )
-                    workspaceManager.writeFile("MEMORY.md", updatedMemory)
+                    val targetPaths = linkedSetOf<String>()
+                    merges.forEach { targetPaths.add(MemoryConsolidationEngine.sanitizeTargetPath(it.targetPath)) }
+                    prunes.forEach { targetPaths.add(MemoryConsolidationEngine.sanitizeTargetPath(it.targetPath)) }
+
+                    for (targetPath in targetPaths) {
+                        val targetMerges = merges.filter {
+                            MemoryConsolidationEngine.sanitizeTargetPath(it.targetPath) == targetPath
+                        }
+                        val targetPrunes = prunes.filter {
+                            MemoryConsolidationEngine.sanitizeTargetPath(it.targetPath) == targetPath
+                        }
+                        val projectSlug = AssistantWorkspaceManager.extractProjectSlugFromPath(targetPath)
+                        val defaultContent = if (projectSlug != null) {
+                            "# Project Memory — $projectSlug\n"
+                        } else {
+                            ""
+                        }
+                        val existingMemory = runCatching { workspaceManager.readFile(targetPath) }
+                            .getOrDefault(defaultContent)
+                        val updatedMemory = MemoryConsolidationEngine.applyApprovedEditsToMemory(
+                            existingMemoryMarkdown = existingMemory,
+                            approvedMerges = targetMerges,
+                            approvedPrunes = targetPrunes,
+                        )
+                        workspaceManager.writeFile(targetPath, updatedMemory)
+                    }
                 }
                 var createdSkillCount = 0
                 for (draft in skillsToCreate) {
@@ -240,6 +293,8 @@ class MindMemoryCoordinator(
                         createdSkillCount++
                     }
                 }
+                workspaceManager.clearStagedConsolidationProposal()
+                _stagedConsolidationProposal.value = null
                 refreshMemoryFilesSync()
                 if (createdSkillCount > 0) {
                     syncSkillsList()
@@ -306,6 +361,9 @@ class MindMemoryCoordinator(
 
     fun refreshMemoryFilesSync() {
         _memoryFiles.value = runCatching { workspaceManager.listFiles() }.getOrDefault(emptyList())
+        _stagedConsolidationProposal.value = runCatching {
+            workspaceManager.loadStagedConsolidationProposal()
+        }.getOrNull()
         val available = runCatching { workspaceManager.listSelectableBriefFiles() }.getOrDefault(emptyList())
         _projectMemoryAvailableFiles.value = available
         val selected = _projectMemorySelectedFiles.value.filter { path ->
@@ -336,6 +394,17 @@ class MindMemoryCoordinator(
             else -> "On Device"
         }
 
+        val activeProjectSlug = when (mode) {
+            ConversationRecord.MODE_PROJECT_CLOUD ->
+                AssistantWorkspaceManager.resolveProjectSlug(cloudProjectName = activeWorkspacePathProvider())
+            ConversationRecord.MODE_PROJECT_SSH ->
+                AssistantWorkspaceManager.resolveProjectSlug(
+                    workspacePath = activeWorkspacePathProvider(),
+                    hostLabel = activeHostLabelProvider(),
+                )
+            else -> null
+        }
+
         _isDistillingSession.value = true
         scope.launch(ioDispatcher) {
             try {
@@ -343,6 +412,7 @@ class MindMemoryCoordinator(
                     title = title,
                     targetLabel = targetLabel,
                     items = items,
+                    projectSlug = activeProjectSlug,
                 )
                 val execResult = runCatching {
                     runtimeManager.runProotOneShot(
@@ -373,6 +443,7 @@ class MindMemoryCoordinator(
                             id = "fact_${UUID.randomUUID().toString().take(8)}",
                             text = factText,
                             sourceTitle = title,
+                            projectSlug = activeProjectSlug,
                         )
                     }
                     _pendingMemoryFacts.value = existingPending + newFacts
@@ -396,18 +467,25 @@ class MindMemoryCoordinator(
         }
     }
 
-    fun approvePendingMemoryFact(factId: String, editedText: String) {
+    fun approvePendingMemoryFact(
+        factId: String,
+        editedText: String,
+        useProjectScope: Boolean = true,
+    ) {
         val clean = editedText.trim()
+        val fact = _pendingMemoryFacts.value.firstOrNull { it.id == factId }
         _pendingMemoryFacts.value = _pendingMemoryFacts.value.filterNot { it.id == factId }
         if (clean.isEmpty()) return
+        val targetProjectSlug = if (useProjectScope) fact?.projectSlug else null
+        val targetPath = targetProjectSlug?.let { AssistantWorkspaceManager.projectMemoryPath(it) } ?: "MEMORY.md"
         scope.launch(ioDispatcher) {
             runCatching {
-                workspaceManager.appendFactToMemory(clean)
+                workspaceManager.appendFactToMemory(clean, projectSlug = targetProjectSlug)
                 _memoryFiles.value = workspaceManager.listFiles()
                 refreshProjectMemoryBrief()
-                emitNotice(NoticeScope.CHAT, "Added to MEMORY.md", NoticeSeverity.SUCCESS)
+                emitNotice(NoticeScope.CHAT, "Added to $targetPath", NoticeSeverity.SUCCESS)
             }.onFailure {
-                emitNotice(NoticeScope.CHAT, it.message ?: "Could not append to MEMORY.md.", NoticeSeverity.ERROR)
+                emitNotice(NoticeScope.CHAT, it.message ?: "Could not append to $targetPath.", NoticeSeverity.ERROR)
             }
         }
     }

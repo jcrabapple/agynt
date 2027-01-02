@@ -845,7 +845,7 @@ internal fun ChatConsoleScreenContent(
     onReadRedactedMemoryPreview: suspend (String) -> String = { "" },
     onDistillSessionToDailyLog: () -> Unit = {},
     onSetAutoDistillProjectSessions: (Boolean) -> Unit = {},
-    onApprovePendingMemoryFact: (String, String) -> Unit = { _, _ -> },
+    onApprovePendingMemoryFact: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onDismissPendingMemoryFact: (String) -> Unit = {},
     onDismissAllPendingMemoryFacts: () -> Unit = {},
     preFlightQuotaGuard: PreFlightQuotaGuardState? = null,

@@ -1,5 +1,7 @@
 package us.snakepit.agynt.memory
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -9,22 +11,28 @@ import kotlinx.serialization.json.jsonPrimitive
 import us.snakepit.agynt.runtime.AgyCliContract
 import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.service.RoutineOutputParser
+import java.security.MessageDigest
 import java.util.Locale
 
+@Serializable
 data class MemoryConsolidationMerge(
     val id: String,
     val section: String,
     val mergedBullet: String,
     val replacesBullets: List<String>,
     val rationale: String,
+    val targetPath: String = MemoryConsolidationEngine.DEFAULT_TARGET_PATH,
 )
 
+@Serializable
 data class MemoryConsolidationPrune(
     val id: String,
     val targetBullet: String,
     val rationale: String,
+    val targetPath: String = MemoryConsolidationEngine.DEFAULT_TARGET_PATH,
 )
 
+@Serializable
 data class DraftSkillCandidate(
     val id: String,
     val slug: String,
@@ -35,11 +43,14 @@ data class DraftSkillCandidate(
     val fullInstructions: String,
 )
 
+@Serializable
 data class MemoryConsolidationProposal(
     val sourceDailyFiles: List<String>,
     val merges: List<MemoryConsolidationMerge>,
     val prunes: List<MemoryConsolidationPrune>,
     val skillDrafts: List<DraftSkillCandidate>,
+    val stagedAtMs: Long? = null,
+    val source: String = MemoryConsolidationEngine.SOURCE_MANUAL,
 ) {
     val totalItemCount: Int
         get() = merges.size + prunes.size + skillDrafts.size
@@ -65,7 +76,75 @@ sealed interface MemoryConsolidationState {
  * - Never writes workspace files directly; callers apply only user-approved items.
  */
 object MemoryConsolidationEngine {
-    private val json = Json { ignoreUnknownKeys = true }
+    const val DEFAULT_TARGET_PATH = "MEMORY.md"
+    const val SOURCE_MANUAL = "manual"
+    const val SOURCE_IDLE = "idle"
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun sanitizeTargetPath(raw: String?): String {
+        val cleaned = raw?.replace('\\', '/')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return DEFAULT_TARGET_PATH
+        if (cleaned == DEFAULT_TARGET_PATH) return DEFAULT_TARGET_PATH
+        val slug = AssistantWorkspaceManager.extractProjectSlugFromPath(cleaned)
+        return if (slug != null) AssistantWorkspaceManager.projectMemoryPath(slug) else DEFAULT_TARGET_PATH
+    }
+
+    fun computeDailyLogsWatermark(dailyLogs: List<Pair<String, String>>): String {
+        if (dailyLogs.isEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256")
+        dailyLogs.sortedBy { it.first }.forEach { (path, content) ->
+            digest.update(path.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            digest.update(content.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun encodeProposal(proposal: MemoryConsolidationProposal): String {
+        val sanitized = sanitizeProposal(proposal)
+        return json.encodeToString(sanitized)
+    }
+
+    fun decodeProposal(rawJson: String): MemoryConsolidationProposal? {
+        if (rawJson.isBlank()) return null
+        val parsed = runCatching { json.decodeFromString<MemoryConsolidationProposal>(rawJson) }.getOrNull()
+            ?: return null
+        return sanitizeProposal(parsed)
+    }
+
+    private fun sanitizeProposal(proposal: MemoryConsolidationProposal): MemoryConsolidationProposal =
+        proposal.copy(
+            merges = proposal.merges.map { m ->
+                m.copy(
+                    section = cleanSingleLine(m.section)?.take(48) ?: "General",
+                    mergedBullet = cleanSingleLine(m.mergedBullet) ?: m.mergedBullet,
+                    replacesBullets = m.replacesBullets.mapNotNull { cleanSingleLine(it) }.distinct(),
+                    rationale = cleanSingleLine(m.rationale) ?: "Consolidated memory update",
+                    targetPath = sanitizeTargetPath(m.targetPath),
+                )
+            },
+            prunes = proposal.prunes.map { p ->
+                p.copy(
+                    targetBullet = cleanSingleLine(p.targetBullet) ?: p.targetBullet,
+                    rationale = cleanSingleLine(p.rationale) ?: "Stale or superseded memory entry",
+                    targetPath = sanitizeTargetPath(p.targetPath),
+                )
+            },
+            skillDrafts = proposal.skillDrafts.map { s ->
+                s.copy(
+                    name = cleanSingleLine(s.name) ?: s.name,
+                    description = cleanSingleLine(s.description) ?: s.description,
+                    rationale = cleanSingleLine(s.rationale) ?: s.rationale,
+                    instructionsPreview = SecretRedactor.redact(s.instructionsPreview).trim(),
+                    fullInstructions = SecretRedactor.redact(s.fullInstructions).trim(),
+                )
+            },
+        )
 
     fun buildCommand(
         prompt: String,
@@ -88,8 +167,28 @@ object MemoryConsolidationEngine {
         dailyLogs: List<Pair<String, String>>,
         existingSkillSlugs: Set<String> = emptySet(),
         maxDailyChars: Int = 8_000,
+        projectMemories: List<Pair<String, String>> = emptyList(),
+        maxProjectMemoryChars: Int = 4_000,
     ): String {
         val redactedMemory = SecretRedactor.redact(memoryMarkdown).trim().take(6_000)
+        val projectBuilder = StringBuilder()
+        for ((path, content) in projectMemories) {
+            val safePath = sanitizeTargetPath(path)
+            if (safePath == DEFAULT_TARGET_PATH) continue
+            val redacted = SecretRedactor.redact(content).trim()
+            if (redacted.isEmpty()) continue
+            val block = "### $safePath\n$redacted\n\n"
+            if (projectBuilder.length + block.length > maxProjectMemoryChars) {
+                val remaining = (maxProjectMemoryChars - projectBuilder.length - 32).coerceAtLeast(0)
+                if (remaining > 0) {
+                    projectBuilder.append(block.take(remaining).trimEnd()).append("…\n")
+                }
+                break
+            }
+            projectBuilder.append(block)
+        }
+        val projectMemoriesText = projectBuilder.toString().trim().ifEmpty { "(No project memory files yet)" }
+
         val dailyBuilder = StringBuilder()
         for ((path, content) in dailyLogs) {
             val redacted = SecretRedactor.redact(content).trim()
@@ -112,20 +211,22 @@ object MemoryConsolidationEngine {
         }
 
         return """
-            Review the user's MEMORY.md and recent daily logs below to propose memory consolidation updates.
+            Review the user's global MEMORY.md, project memory files (projects/<slug>/MEMORY.md), and recent daily logs below to propose memory consolidation updates.
             Do NOT edit or create any files yourself. Reply ONLY with a single JSON object matching this exact schema:
             {
               "merges": [
                 {
+                  "target_path": "MEMORY.md",
                   "section": "Preferences",
                   "merged_bullet": "Concise consolidated durable rule or preference",
-                  "replaces_bullets": ["Original bullet 1 from MEMORY.md", "Original bullet 2 from MEMORY.md"],
+                  "replaces_bullets": ["Original bullet 1", "Original bullet 2"],
                   "rationale": "Combines 2 entries from daily/YYYY-MM-DD.md"
                 }
               ],
               "prunes": [
                 {
-                  "target_bullet": "Exact stale bullet line from MEMORY.md to remove",
+                  "target_path": "MEMORY.md",
+                  "target_bullet": "Exact stale bullet line to remove",
                   "rationale": "Superseded or temporary entry no longer needed"
                 }
               ],
@@ -141,14 +242,18 @@ object MemoryConsolidationEngine {
             }
 
             Rules:
-            - Only propose merges when duplicate/overlapping facts exist or daily logs clearly consolidate into a durable MEMORY.md entry (0 to 5 items).
-            - Only propose prunes for clearly stale, temporary, or contradicted bullets already present in MEMORY.md (0 to 5 items).
+            - Tag every merge and prune with "target_path": either "MEMORY.md" for global personal memory or "projects/<slug>/MEMORY.md" for repository-specific conventions.
+            - Only propose merges when duplicate/overlapping facts exist or daily logs clearly consolidate into a durable memory entry (0 to 5 items).
+            - Only propose prunes for clearly stale, temporary, or contradicted bullets already present in the target memory file (0 to 5 items).
             - Only propose skill_drafts when a repeated multi-step workflow appears across sessions and does NOT duplicate an existing skill slug: $existingSlugsText (0 to 2 items).
             - Never include secrets, tokens, passwords, or raw credentials.
             - Return empty arrays when no changes are warranted.
 
             Current MEMORY.md:
             $redactedMemory
+
+            Current project memory files:
+            $projectMemoriesText
 
             Recent daily logs:
             $dailyText
@@ -204,12 +309,17 @@ object MemoryConsolidationEngine {
                     .distinct()
                 val rationale = cleanSingleLine(obj["rationale"]?.jsonPrimitive?.contentOrNull)
                     ?: if (replaces.size >= 2) "Combines ${replaces.size} overlapping entries" else "Consolidated from recent daily logs"
+                val targetPath = sanitizeTargetPath(
+                    obj["target_path"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["targetPath"]?.jsonPrimitive?.contentOrNull,
+                )
                 MemoryConsolidationMerge(
                     id = "merge_${idx + 1}",
                     section = section,
                     mergedBullet = bullet,
                     replacesBullets = replaces,
                     rationale = rationale,
+                    targetPath = targetPath,
                 )
             }
             .take(8)
@@ -224,10 +334,15 @@ object MemoryConsolidationEngine {
                 ) ?: return@mapIndexedNotNull null
                 val rationale = cleanSingleLine(obj["rationale"]?.jsonPrimitive?.contentOrNull)
                     ?: "Stale or superseded memory entry"
+                val targetPath = sanitizeTargetPath(
+                    obj["target_path"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["targetPath"]?.jsonPrimitive?.contentOrNull,
+                )
                 MemoryConsolidationPrune(
                     id = "prune_${idx + 1}",
                     targetBullet = target,
                     rationale = rationale,
+                    targetPath = targetPath,
                 )
             }
             .take(8)
@@ -288,30 +403,47 @@ object MemoryConsolidationEngine {
     fun buildFallbackProposal(
         memoryMarkdown: String,
         dailyLogs: List<Pair<String, String>>,
+        projectMemories: List<Pair<String, String>> = emptyList(),
     ): MemoryConsolidationProposal {
-        val redacted = SecretRedactor.redact(memoryMarkdown)
-        val seenByNormalized = linkedMapOf<String, MutableList<String>>()
-        for (line in redacted.lineSequence()) {
-            val trimmed = line.trim()
-            if (!trimmed.startsWith("- ") && !trimmed.startsWith("* ")) continue
-            val bullet = trimmed.removePrefix("- ").removePrefix("* ").trim()
-            if (bullet.isEmpty()) continue
-            val key = normalizeBulletKey(bullet)
-            seenByNormalized.getOrPut(key) { mutableListOf() }.add(bullet)
-        }
-        val merges = seenByNormalized.values
-            .filter { it.size >= 2 }
-            .mapIndexed { idx, duplicates ->
-                val canonical = duplicates.maxByOrNull { it.length } ?: duplicates.first()
-                MemoryConsolidationMerge(
-                    id = "merge_${idx + 1}",
-                    section = "Memory",
-                    mergedBullet = canonical,
-                    replacesBullets = duplicates.distinct(),
-                    rationale = "Combines ${duplicates.size} duplicate entries in MEMORY.md",
-                )
+        val merges = mutableListOf<MemoryConsolidationMerge>()
+        val targets = buildList {
+            add(DEFAULT_TARGET_PATH to memoryMarkdown)
+            projectMemories.forEach { (path, content) ->
+                val safePath = sanitizeTargetPath(path)
+                if (safePath != DEFAULT_TARGET_PATH) {
+                    add(safePath to content)
+                }
             }
-            .take(5)
+        }
+        var mergeIdx = 1
+        for ((targetPath, rawMarkdown) in targets) {
+            val redacted = SecretRedactor.redact(rawMarkdown)
+            val seenByNormalized = linkedMapOf<String, MutableList<String>>()
+            for (line in redacted.lineSequence()) {
+                val trimmed = line.trim()
+                if (!trimmed.startsWith("- ") && !trimmed.startsWith("* ")) continue
+                val bullet = trimmed.removePrefix("- ").removePrefix("* ").trim()
+                if (bullet.isEmpty()) continue
+                val key = normalizeBulletKey(bullet)
+                seenByNormalized.getOrPut(key) { mutableListOf() }.add(bullet)
+            }
+            for (duplicates in seenByNormalized.values) {
+                if (duplicates.size < 2) continue
+                val canonical = duplicates.maxByOrNull { it.length } ?: duplicates.first()
+                merges.add(
+                    MemoryConsolidationMerge(
+                        id = "merge_${mergeIdx++}",
+                        section = "Memory",
+                        mergedBullet = canonical,
+                        replacesBullets = duplicates.distinct(),
+                        rationale = "Combines ${duplicates.size} duplicate entries in $targetPath",
+                        targetPath = targetPath,
+                    ),
+                )
+                if (merges.size >= 5) break
+            }
+            if (merges.size >= 5) break
+        }
 
         return MemoryConsolidationProposal(
             sourceDailyFiles = dailyLogs.map { it.first },

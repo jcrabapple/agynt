@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +60,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -219,14 +222,40 @@ internal fun MindMemorySection(
     ) {
         // Personal Memory section
         item(key = "memory_header") {
+            var selectedScopeFilter by rememberSaveable { mutableStateOf("all") }
+            val projectSlugs = remember(state.memoryFiles) {
+                state.memoryFiles.mapNotNull { it.projectSlug }.distinct()
+            }
+            if (selectedScopeFilter != "all" &&
+                selectedScopeFilter != "global" &&
+                selectedScopeFilter !in projectSlugs
+            ) {
+                selectedScopeFilter = "all"
+            }
+            val filteredMemoryFiles = remember(state.memoryFiles, selectedScopeFilter) {
+                when (selectedScopeFilter) {
+                    "all" -> state.memoryFiles
+                    "global" -> state.memoryFiles.filter { it.projectSlug == null }
+                    else -> {
+                        val projectEntries = state.memoryFiles.filter { it.projectSlug == selectedScopeFilter }
+                        val globalEntries = state.memoryFiles.filter { it.projectSlug == null }
+                        projectEntries + globalEntries
+                    }
+                }
+            }
+            val isConsolidating = state.consolidationState is MemoryConsolidationState.Loading
+            val stagedProposal = state.stagedConsolidationProposal?.takeUnless { it.isEmpty }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.cardExpressive)
                     .background(colors.stratumBase)
+                    .border(1.dp, colors.hairline.copy(alpha = 0.6f), AgyntShapes.cardExpressive)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                // 1. Card header row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -238,22 +267,162 @@ internal fun MindMemorySection(
                         color = colors.inkPrimary,
                         modifier = Modifier.weight(1f).semantics { heading() },
                     )
-                    TextButton(
-                        onClick = {
-                            newNoteTitle = ""
-                            newNoteBody = ""
-                            saveCoordinator.onClearInlineError()
-                            showNewNoteDialog = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("New Note", maxLines = 1)
+                        TextButton(
+                            onClick = actions.onStartMemoryConsolidation,
+                            enabled = !isConsolidating,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            if (isConsolidating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.signalSky,
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = colors.signalSky,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("Consolidate", maxLines = 1)
+                        }
+                        TextButton(
+                            onClick = {
+                                newNoteTitle = ""
+                                newNoteBody = ""
+                                saveCoordinator.onClearInlineError()
+                                showNewNoteDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("New Note", maxLines = 1)
+                        }
                     }
                 }
 
+                // 2. Staged idle consolidation banner
+                if (stagedProposal != null) {
+                    val stagedSummary = remember(stagedProposal) {
+                        val parts = buildList {
+                            if (stagedProposal.merges.isNotEmpty()) {
+                                add("${stagedProposal.merges.size} ${if (stagedProposal.merges.size == 1) "merge" else "merges"}")
+                            }
+                            if (stagedProposal.prunes.isNotEmpty()) {
+                                add("${stagedProposal.prunes.size} ${if (stagedProposal.prunes.size == 1) "prune" else "prunes"}")
+                            }
+                            if (stagedProposal.skillDrafts.isNotEmpty()) {
+                                add("${stagedProposal.skillDrafts.size} ${if (stagedProposal.skillDrafts.size == 1) "skill draft" else "skill drafts"}")
+                            }
+                        }
+                        val counts = parts.joinToString(" · ")
+                        if (counts.isEmpty()) "Ready from idle run" else "$counts from idle run"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.signalAmber.copy(alpha = 0.11f))
+                            .border(1.dp, colors.signalAmber.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colors.signalAmber.copy(alpha = 0.2f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Staged updates ready",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = stagedSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Button(
+                            onClick = actions.onOpenStagedConsolidationReview,
+                            shape = AgyntShapes.pill,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.signalAmber,
+                                contentColor = colors.inkInverse,
+                            ),
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) {
+                            Text("Review", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                    }
+                }
+
+                // 3. Auto-consolidate when idle toggle strip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(colors.stratumWell)
+                        .border(1.dp, colors.hairline.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Auto-consolidate when idle",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.inkPrimary,
+                        )
+                        Text(
+                            text = "Wi-Fi · Charging · Quota-safe",
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkMuted,
+                        )
+                    }
+                    Switch(
+                        checked = state.autoConsolidateIdle,
+                        onCheckedChange = actions.onToggleAutoConsolidateIdle,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.inkInverse,
+                            checkedTrackColor = colors.signalSky,
+                        ),
+                    )
+                }
+
+                // 4. Search bar
                 AgyntPillSearchField(
                     value = searchQuery,
                     onValueChange = {
@@ -266,6 +435,59 @@ internal fun MindMemorySection(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                // 5. Horizontal project scope filter chips
+                if (searchQuery.isBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val scopeItems = buildList {
+                            add("all" to "All")
+                            add("global" to "Global")
+                            projectSlugs.forEach { slug -> add(slug to slug) }
+                        }
+                        scopeItems.forEach { (key, label) ->
+                            val isSelected = selectedScopeFilter == key
+                            val isProjectChip = key != "all" && key != "global"
+                            val chipBg = when {
+                                isSelected && isProjectChip -> colors.signalEmerald.copy(alpha = 0.16f)
+                                isSelected -> colors.signalSky.copy(alpha = 0.16f)
+                                else -> colors.stratumWell
+                            }
+                            val chipBorder = when {
+                                isSelected && isProjectChip -> colors.signalEmerald.copy(alpha = 0.45f)
+                                isSelected -> colors.signalSky.copy(alpha = 0.45f)
+                                else -> colors.hairline.copy(alpha = 0.6f)
+                            }
+                            val chipText = when {
+                                isSelected && isProjectChip -> colors.signalEmerald
+                                isSelected -> colors.signalSky
+                                else -> colors.inkSecondary
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(AgyntShapes.pill)
+                                    .background(chipBg)
+                                    .border(1.dp, chipBorder, AgyntShapes.pill)
+                                    .clickable(role = Role.Tab) { selectedScopeFilter = key }
+                                    .semantics { selected = isSelected }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = chipText,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 6. Search results or layered memory file list
                 if (searchQuery.isNotBlank()) {
                     if (state.memorySearchResults.isEmpty()) {
                         Text(
@@ -309,7 +531,28 @@ internal fun MindMemorySection(
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        state.memoryFiles.forEach { entry ->
+                        filteredMemoryFiles.forEach { entry ->
+                            val isProjectFile = entry.projectSlug != null
+                            val iconBg = when {
+                                isProjectFile -> colors.signalEmerald.copy(alpha = 0.16f)
+                                entry.isCore -> colors.signalAmber.copy(alpha = 0.16f)
+                                else -> colors.stratumWell
+                            }
+                            val iconTint = when {
+                                isProjectFile -> colors.signalEmerald
+                                entry.isCore -> colors.signalAmber
+                                else -> colors.inkSecondary
+                            }
+                            val subtitleText = when {
+                                isProjectFile ->
+                                    "Project memory · ${formatMindBytes(entry.sizeBytes)} · Active in ${entry.projectSlug} sessions"
+                                entry.relativePath == "MEMORY.md" ->
+                                    "Global core memory · ${formatMindBytes(entry.sizeBytes)}"
+                                entry.isCore ->
+                                    "Core memory · ${formatMindBytes(entry.sizeBytes)}"
+                                else ->
+                                    "${entry.category} · ${formatMindBytes(entry.sizeBytes)}"
+                            }
                             AgyntActionRow(
                                 onClick = {
                                     openMemoryEntry(entry)
@@ -317,27 +560,40 @@ internal fun MindMemorySection(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(AgyntShapes.compactRow)
-                                    .background(colors.stratumRaised),
-                                minHeight = 52.dp,
+                                    .background(colors.stratumRaised)
+                                    .border(1.dp, colors.hairline.copy(alpha = 0.35f), AgyntShapes.compactRow),
+                                minHeight = 56.dp,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Description,
-                                    contentDescription = null,
-                                    tint = if (entry.isCore) colors.signalAmber else colors.inkSecondary,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(iconBg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = iconTint,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = entry.relativePath,
-                                        style = MaterialTheme.typography.labelLarge,
+                                        style = AgyntTextStyles.monoCode,
                                         color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = if (entry.isCore) "Core memory · ${formatMindBytes(entry.sizeBytes)}" else "${entry.category} · ${formatMindBytes(entry.sizeBytes)}",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = subtitleText,
+                                        style = MaterialTheme.typography.bodySmall,
                                         color = colors.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -345,33 +601,7 @@ internal fun MindMemorySection(
                     }
                 }
 
-                val isConsolidating = state.consolidationState is MemoryConsolidationState.Loading
-                OutlinedButton(
-                    onClick = actions.onStartMemoryConsolidation,
-                    enabled = !isConsolidating,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    shape = AgyntShapes.pill,
-                ) {
-                    if (isConsolidating) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.signalSky,
-                        )
-                    } else {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = colors.signalSky,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Consolidate", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                }
-
+                // 7. Bottom action row inside card
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

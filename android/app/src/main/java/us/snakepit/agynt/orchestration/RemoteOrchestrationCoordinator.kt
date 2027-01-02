@@ -286,9 +286,13 @@ internal class RemoteOrchestrationCoordinator(
                 ),
             )
             val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
+            val handoffProjectSlug = AssistantWorkspaceManager.resolveProjectSlug(
+                cloudProjectName = cleanProjectName ?: pinnedProject.label,
+            )
             val handoffWirePrompt = buildWirePrompt(
                 rawPrompt = prompt,
                 shareMemory = runCatching { preferencesProvider().cloudShareMemoryByDefault.value }.getOrDefault(false),
+                projectSlug = handoffProjectSlug,
             )
             val initialCardStatus = if (background) "running (detached)" else "starting"
 
@@ -402,7 +406,15 @@ internal class RemoteOrchestrationCoordinator(
             ),
         )
         val userMsg = TimelineItem.UserMessage("u_${UUID.randomUUID().toString().take(6)}", prompt)
-        val handoffWirePrompt = buildWirePrompt(rawPrompt = prompt, shareMemory = host.shareMemoryByDefault)
+        val handoffProjectSlug = AssistantWorkspaceManager.resolveProjectSlug(
+            workspacePath = resolvedWorkspace,
+            hostLabel = host.label,
+        )
+        val handoffWirePrompt = buildWirePrompt(
+            rawPrompt = prompt,
+            shareMemory = host.shareMemoryByDefault,
+            projectSlug = handoffProjectSlug,
+        )
         if (background) {
             conversationStore.replaceMessages(newConvId, listOf(userMsg))
         }
@@ -1724,17 +1736,25 @@ internal class RemoteOrchestrationCoordinator(
         return null to "turn_orphan"
     }
 
-    private fun buildWirePrompt(rawPrompt: String, shareMemory: Boolean): String {
+    private fun buildWirePrompt(
+        rawPrompt: String,
+        shareMemory: Boolean,
+        projectSlug: String? = null,
+    ): String {
         if (!shareMemory) return rawPrompt
         val selected = uiBridge?.projectMemorySelectedFiles.orEmpty()
         val brief = runCatching {
-            workspaceManagerProvider().compileMemoryBrief(selected)
+            workspaceManagerProvider().compileMemoryBrief(
+                selectedRelativePaths = selected,
+                projectSlug = projectSlug,
+            )
         }.getOrNull()
         return ProjectMemoryPromptAssembler.prependBriefIfNeeded(
             rawPrompt = rawPrompt,
             brief = brief,
             isFirstTurn = true,
             sharingEnabled = true,
+            projectSlug = projectSlug,
         )
     }
 

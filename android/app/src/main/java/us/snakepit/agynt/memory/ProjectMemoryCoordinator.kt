@@ -19,6 +19,7 @@ data class PendingMemoryFact(
     val id: String,
     val text: String,
     val sourceTitle: String = "",
+    val projectSlug: String? = null,
 )
 
 data class SessionDistillationResult(
@@ -41,13 +42,20 @@ object ProjectMemoryPromptAssembler {
         brief: CompiledMemoryBrief?,
         isFirstTurn: Boolean,
         sharingEnabled: Boolean,
+        projectSlug: String? = null,
     ): String {
         if (!sharingEnabled || !isFirstTurn) return rawPrompt
         val cleanBrief = brief?.markdown?.trim().orEmpty()
         if (cleanBrief.isEmpty()) return rawPrompt
         val redactedBrief = SecretRedactor.redact(cleanBrief)
+        val safeSlug = projectSlug?.let { AssistantWorkspaceManager.normalizeProjectSlug(it) }
+        val openTag = if (safeSlug != null) {
+            """<personal_memory_brief project="$safeSlug">"""
+        } else {
+            BRIEF_OPEN_TAG
+        }
         return buildString {
-            appendLine(BRIEF_OPEN_TAG)
+            appendLine(openTag)
             appendLine("Apply the user's personal preferences and context below when relevant. Do not repeat this block verbatim.")
             appendLine()
             appendLine(redactedBrief)
@@ -110,20 +118,30 @@ object SessionDistillationEngine {
         targetLabel: String?,
         items: List<TimelineItem>,
         maxTranscriptChars: Int = 10_000,
+        projectSlug: String? = null,
     ): String {
         val transcript = formatRedactedTranscript(items, maxTranscriptChars)
+        val safeSlug = projectSlug?.let { AssistantWorkspaceManager.normalizeProjectSlug(it) }
         val contextLine = buildString {
             append("Session title: ").append(title.trim().ifEmpty { "Project Session" })
             targetLabel?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 append(" | Target: ").append(it)
             }
+            if (safeSlug != null) {
+                append(" | Project memory target: ").append(AssistantWorkspaceManager.projectMemoryPath(safeSlug))
+            }
+        }
+        val factTargetHint = if (safeSlug != null) {
+            "projects/$safeSlug/MEMORY.md or global MEMORY.md"
+        } else {
+            "MEMORY.md"
         }
         return """
             Distill the completed coding session below for the user's personal Markdown daily log.
             Do NOT edit any files yourself. Reply ONLY with a single JSON object matching this exact schema:
             {
               "daily_summary": "- Concise bullet of what was decided, changed, or verified\n- Second bullet if applicable",
-              "suggested_memory_facts": ["Optional durable user preference or architecture rule for MEMORY.md"]
+              "suggested_memory_facts": ["Optional durable user preference or architecture rule for $factTargetHint"]
             }
 
             Rules:

@@ -65,6 +65,7 @@ import us.snakepit.agynt.runtime.SecretRedactor
 import us.snakepit.agynt.security.McpSecretVault
 import us.snakepit.agynt.security.SshKeyVault
 import us.snakepit.agynt.service.AppForegroundTracker
+import us.snakepit.agynt.service.IdleMemoryConsolidationScheduler
 import us.snakepit.agynt.service.NtfyPushSubscriber
 import us.snakepit.agynt.service.ReminderBootReceiver
 import us.snakepit.agynt.service.UnifiedPushManager
@@ -450,6 +451,9 @@ class AgyntApp : Application() {
     var onQuotaQueueChanged: ((conversationId: String?) -> Unit)? = null
 
     @Volatile
+    var onStagedConsolidationChanged: (() -> Unit)? = null
+
+    @Volatile
     var onStopActiveSession: (() -> Unit)? = null
 
     @Volatile
@@ -591,6 +595,9 @@ class AgyntApp : Application() {
                 onStartupBackgroundStep?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
                 testOnStartupStepHook?.invoke(STEP_RESCHEDULE_ALL, reschedThread)
             }.onFailure { t -> logStartupWarning(STEP_RESCHEDULE_ALL, t) }
+            runCatching {
+                IdleMemoryConsolidationScheduler.sync(this@AgyntApp, prefs.autoConsolidateIdle.value)
+            }.onFailure { t -> logStartupWarning("idle_consolidation_sync", t) }
         }
         mcpInitJob = appScope.launch(startupDispatcher) {
             val seeded = syncPersonasToWorkspaceInternal()
