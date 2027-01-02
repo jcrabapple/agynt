@@ -162,6 +162,10 @@ object AgyntWidgets {
             ),
         )
         views.setOnClickPendingIntent(
+            R.id.qa_snap_btn,
+            activityPendingIntent(context, 9104, MainActivity.LAUNCH_ACTION_SNAP_ASK),
+        )
+        views.setOnClickPendingIntent(
             R.id.qa_inbox_btn,
             activityPendingIntent(context, 9103, MainActivity.LAUNCH_ACTION_INBOX),
         )

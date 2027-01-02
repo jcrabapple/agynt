@@ -87,6 +87,27 @@
     </FrameLayout>
 
     <FrameLayout
+        android:id="@+id/qa_snap_btn"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:contentDescription="@string/widget_snap_and_ask"
+        android:padding="4dp">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/widget_bg_btn_sky">
+
+            <ImageView
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_gravity="center"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_widget_camera" />
+        </FrameLayout>
+    </FrameLayout>
+
+    <FrameLayout
         android:id="@+id/qa_inbox_btn"
         android:layout_width="48dp"
         android:layout_height="48dp"

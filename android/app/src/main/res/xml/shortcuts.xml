@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="snap_and_ask"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_camera"
+        android:shortcutShortLabel="@string/shortcut_snap_ask_short"
+        android:shortcutLongLabel="@string/shortcut_snap_ask_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="us.snakepit.agynt"
+            android:targetClass="us.snakepit.agynt.MainActivity">
+            <extra
+                android:name="us.snakepit.agynt.extra.LAUNCH_ACTION"
+                android:value="snap_ask" />
+        </intent>
+    </shortcut>
+</shortcuts>

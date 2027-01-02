@@ -616,6 +616,9 @@ class AgyntViewModel internal constructor(
     @Volatile
     private var isolatedVoiceConversationId: String? = null
 
+    @Volatile
+    private var isCameraCaptureInFlight: Boolean = false
+
     val quotaAutoSyncEnabled: StateFlow<Boolean> = preferences.quotaAutoSyncEnabled
     val nextQuotaResetWakeupMs: StateFlow<Long?> = preferences.nextQuotaResetWakeupMs
 
@@ -1727,6 +1730,11 @@ class AgyntViewModel internal constructor(
                         AgyntSessionService.stop(app)
                     }
                 }
+        }
+        viewModelScope.launch {
+            _activeAttachments.collect { attachments ->
+                voiceEngine.setStagedPhotoCount(attachments.count { it.isImage })
+            }
         }
         viewModelScope.launch {
             var wasInForeground = false
@@ -3025,12 +3033,24 @@ class AgyntViewModel internal constructor(
         _composerNotice.value = null
     }
 
-    fun stageAttachmentUris(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun stageAttachmentUris(
+        uris: List<Uri>,
+        ensureConversationIfMissing: Boolean = false,
+        onComplete: ((Int) -> Unit)? = null,
+    ) {
+        if (uris.isEmpty()) {
+            onComplete?.invoke(0)
+            return
+        }
         if (_activeConversationMode.value == ConversationRecord.MODE_PROJECT_CLOUD) {
             _composerNotice.value = "File attachments are not yet supported in Cloud mode."
             viewModelScope.launch(ioDispatcher) { cleanupTemporaryCameraFiles(uris) }
+            onComplete?.invoke(0)
             return
+        }
+        if (ensureConversationIfMissing && _activeConversationId.value == null) {
+            setCurrentTabState(AgyntTab.CHAT)
+            startNewConversation()
         }
         val activeId = _activeConversationId.value
         viewModelScope.launch(ioDispatcher) {
@@ -3059,6 +3079,11 @@ class AgyntViewModel internal constructor(
                 _composerNotice.value = errors.first()
             } else {
                 _composerNotice.value = null
+            }
+            if (onComplete != null) {
+                withContext(Dispatchers.Main.immediate) {
+                    onComplete(added.size)
+                }
             }
         }
     }
@@ -5650,13 +5675,31 @@ class AgyntViewModel internal constructor(
     private fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    fun beginVoiceCameraCapture() {
+        isCameraCaptureInFlight = true
+        if (voiceEngine.state.value.isActive) {
+            voiceEngine.pauseForCamera()
+        }
+    }
+
+    fun completeVoiceCameraCapture(photoAttached: Boolean) {
+        isCameraCaptureInFlight = false
+        if (voiceEngine.state.value.isActive) {
+            voiceEngine.resumeFromCamera(photoAttached = photoAttached)
+        }
+    }
+
     fun onAppBackgrounded() {
         val voiceSt = voiceEngine.state.value
         val wasDictating = voiceSt.isDictating
-        val preserveVoiceCockpit = voiceSt.isActive &&
-            voiceSt.screenOffCockpitEnabled &&
-            hasRecordAudioPermission() &&
-            AgyntSessionService.isVoiceCockpitRunning
+        val preserveForCamera = isCameraCaptureInFlight || voiceSt.isPausedForCamera
+        val preserveVoiceCockpit = voiceSt.isActive && (
+            preserveForCamera || (
+                voiceSt.screenOffCockpitEnabled &&
+                    hasRecordAudioPermission() &&
+                    AgyntSessionService.isVoiceCockpitRunning
+                )
+            )
         if (!preserveVoiceCockpit) {
             wasStreamingForVoice = false
         }

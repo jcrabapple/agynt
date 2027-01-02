@@ -822,6 +822,9 @@ internal fun ChatConsoleScreenContent(
     onResolveVoiceQueuedApproval: (us.snakepit.agynt.voice.VoiceApprovalQueueItem, Boolean) -> Unit = { _, _ -> },
     onSkipVoiceQueuedApproval: () -> Unit = {},
     onSwitchVoiceSessionFocus: (String) -> Unit = {},
+    stagedAttachments: List<ComposerAttachment> = emptyList(),
+    onSnapPhotoFromVoice: () -> Unit = {},
+    onRemoveStagedAttachment: (String) -> Unit = {},
     onVoiceRecoveryAction: (VoiceRecoveryAction) -> Unit,
     onDismissVoiceRecoveryBanner: () -> Unit,
     onPruneBackups: () -> Unit,
@@ -2109,6 +2112,9 @@ internal fun ChatConsoleScreenContent(
                                 onResolveQueuedApproval = onResolveVoiceQueuedApproval,
                                 onSkipQueuedApproval = onSkipVoiceQueuedApproval,
                                 onSwitchSessionFocus = onSwitchVoiceSessionFocus,
+                                stagedAttachments = stagedAttachments,
+                                onSnapPhoto = onSnapPhotoFromVoice,
+                                onRemoveStagedAttachment = onRemoveStagedAttachment,
                                 onEndCall = onStopVoiceMode,
                             )
                             ChatDockPanel.EDIT_BANNER -> editingMessage?.let { editing ->
@@ -5624,7 +5630,7 @@ private fun ComposerActionTile(
     }
 }
 
-private fun decodeSmallThumbnail(localPath: String, maxPx: Int) = runCatching {
+internal fun decodeSmallThumbnail(localPath: String, maxPx: Int) = runCatching {
     val file = File(localPath)
     if (!file.isFile) return@runCatching null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
