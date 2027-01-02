@@ -198,4 +198,63 @@ class McpConfigRegistrarTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun writesExcludeToolsForAllTransportsAndOmitsWhenEmpty() {
+        val dir = Files.createTempDirectory("agynt-mcp-exclude").toFile()
+        try {
+            val cfg = File(dir, "config/mcp_config.json")
+            val managed = listOf(
+                ManagedMcpServerConfig(
+                    name = "GitHub MCP",
+                    transport = McpTransport.STREAMABLE_HTTP,
+                    enabled = true,
+                    endpointUrl = "https://api.githubcopilot.com/mcp",
+                    disabledTools = listOf("merge_pull_request", "delete_branch", "delete_branch"),
+                ),
+                ManagedMcpServerConfig(
+                    name = "Linear SSE",
+                    transport = McpTransport.SSE,
+                    enabled = true,
+                    endpointUrl = "https://mcp.linear.app/sse",
+                    disabledTools = listOf("delete_issue"),
+                ),
+                ManagedMcpServerConfig(
+                    name = "Filesystem",
+                    transport = McpTransport.STDIO,
+                    enabled = true,
+                    command = "npx",
+                    args = listOf("-y", "@modelcontextprotocol/server-filesystem"),
+                    disabledTools = emptyList(),
+                ),
+            )
+
+            McpConfigRegistrar.syncManagedServers(
+                configFile = cfg,
+                loopbackServerUrl = null,
+                loopbackBearerToken = null,
+                managedServers = managed,
+                knownManagedNames = managed.map { it.name }.toSet(),
+            )
+
+            val servers = Json.parseToJsonElement(cfg.readText()).jsonObject["mcpServers"]!!.jsonObject
+            assertEquals(
+                listOf("merge_pull_request", "delete_branch"),
+                servers["GitHub MCP"]!!.jsonObject["excludeTools"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+            assertEquals(
+                listOf("delete_issue"),
+                servers["Linear SSE"]!!.jsonObject["excludeTools"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+            assertFalse(servers["Filesystem"]!!.jsonObject.containsKey("excludeTools"))
+
+            val filePerms = Files.getPosixFilePermissions(cfg.toPath())
+            assertEquals(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                filePerms,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

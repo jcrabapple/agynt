@@ -14,28 +14,37 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import us.snakepit.agynt.BuildConfig
+import us.snakepit.agynt.data.McpToolInfo
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.SharedClients
 import us.snakepit.agynt.runtime.ProcessResult
 import us.snakepit.agynt.runtime.SecretRedactor
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 data class McpTestResult(
     val success: Boolean,
     val toolCount: Int? = null,
     val message: String,
+    val discoveredTools: List<McpToolInfo> = emptyList(),
 )
 
 /**
  * Probes external MCP servers:
  * - Streamable HTTP: JSON-RPC `initialize` -> `notifications/initialized` -> `tools/list`
  * - SSE: opens GET SSE stream for `endpoint` event, then sends `initialize` + `tools/list`
- * - STDIO: checks executable availability inside the proot Debian runtime via `command -v`
+ * - STDIO: checks executable availability inside proot via `command -v`, then runs a bounded
+ *   JSON-RPC `initialize` + `tools/list` probe (falling back to executable readiness on timeout)
  *
  * Secret tokens and header values are never included in returned messages.
  */
@@ -44,6 +53,8 @@ class McpConnectionTester(
     private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val allowInsecureHttpForTest: Boolean = false,
     private val prootExecutableChecker: (executable: String) -> ProcessResult,
+    private val prootStdioProcessStarter: ((command: List<String>, env: Map<String, String>) -> Process)? = null,
+    private val stdioProbeTimeoutMs: Long = DEFAULT_STDIO_PROBE_TIMEOUT_MS,
 ) {
     private val json = SharedClients.json
 
@@ -105,12 +116,23 @@ class McpConnectionTester(
                 return McpTestResult(success = false, message = toolsResp.errorMessage)
             }
 
-            val toolsCount = extractToolCount(toolsResp.rpcBody)
-            if (toolsCount != null) {
-                val suffix = if (toolsCount == 1) "tool" else "tools"
-                McpTestResult(success = true, toolCount = toolsCount, message = "Connected · $toolsCount $suffix")
+            val discoveredTools = extractTools(toolsResp.rpcBody)
+            if (discoveredTools != null) {
+                val count = discoveredTools.size
+                val suffix = if (count == 1) "tool" else "tools"
+                McpTestResult(
+                    success = true,
+                    toolCount = count,
+                    message = "Connected · $count $suffix",
+                    discoveredTools = discoveredTools,
+                )
             } else {
-                McpTestResult(success = true, toolCount = 0, message = "Connected · 0 tools")
+                McpTestResult(
+                    success = true,
+                    toolCount = 0,
+                    message = "Connected · 0 tools",
+                    discoveredTools = emptyList(),
+                )
             }
         } catch (e: UnknownHostException) {
             McpTestResult(success = false, message = "Host not found: ${e.message ?: "check URL"}")
@@ -199,9 +221,15 @@ class McpConnectionTester(
                     return McpTestResult(success = false, message = "MCP error: $toolsRpcErr")
                 }
 
-                val toolsCount = extractToolCount(toolsRpc) ?: 0
+                val discoveredTools = extractTools(toolsRpc).orEmpty()
+                val toolsCount = discoveredTools.size
                 val suffix = if (toolsCount == 1) "tool" else "tools"
-                McpTestResult(success = true, toolCount = toolsCount, message = "Connected · $toolsCount $suffix")
+                McpTestResult(
+                    success = true,
+                    toolCount = toolsCount,
+                    message = "Connected · $toolsCount $suffix",
+                    discoveredTools = discoveredTools,
+                )
             }
         } catch (e: UnknownHostException) {
             McpTestResult(success = false, message = "Host not found: ${e.message ?: "check URL"}")
@@ -223,7 +251,19 @@ class McpConnectionTester(
                 McpTestResult(success = false, message = "Timed out checking '$cmd' in Debian runtime.")
             } else if (result.exitCode == 0) {
                 val resolvedPath = result.stdout.trim().lines().firstOrNull()?.takeIf { it.isNotBlank() } ?: cmd
-                McpTestResult(success = true, toolCount = null, message = "Ready · $resolvedPath")
+                val probedTools = probeStdioTools(cmd, config)
+                if (probedTools != null) {
+                    val count = probedTools.size
+                    val suffix = if (count == 1) "tool" else "tools"
+                    McpTestResult(
+                        success = true,
+                        toolCount = count,
+                        message = "Connected · $count $suffix",
+                        discoveredTools = probedTools,
+                    )
+                } else {
+                    McpTestResult(success = true, toolCount = null, message = "Ready · $resolvedPath")
+                }
             } else {
                 McpTestResult(
                     success = false,
@@ -233,6 +273,97 @@ class McpConnectionTester(
         } catch (t: Throwable) {
             McpTestResult(success = false, message = sanitizeErrorMessage(t.message, config))
         }
+    }
+
+    private fun probeStdioTools(cmd: String, config: ManagedMcpServerConfig): List<McpToolInfo>? {
+        val starter = prootStdioProcessStarter ?: return null
+        val boundedTimeoutMs = stdioProbeTimeoutMs.coerceIn(100L, MAX_STDIO_PROBE_TIMEOUT_MS)
+        val process = runCatching { starter(listOf(cmd) + config.args, config.env) }.getOrNull() ?: return null
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "agynt-mcp-stdio-probe").apply { isDaemon = true }
+        }
+        val stderrDrain = Thread({
+            runCatching {
+                process.errorStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var drained = 0
+                    while (drained < MAX_STDIO_PROBE_LINES) {
+                        if (reader.readLine() == null) break
+                        drained++
+                    }
+                }
+            }
+        }, "agynt-mcp-stdio-stderr").apply { isDaemon = true }
+        stderrDrain.start()
+
+        return try {
+            val future = executor.submit(
+                Callable<List<McpToolInfo>?> {
+                    val writer = BufferedWriter(OutputStreamWriter(process.outputStream, Charsets.UTF_8))
+                    val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
+
+                    // 1. Send initialize
+                    writer.write(buildInitializeRequest(id = 1).toString())
+                    writer.newLine()
+                    writer.flush()
+
+                    val initResp = readStdioJsonRpcResponse(reader, expectedId = 1) ?: return@Callable null
+                    if (extractRpcError(initResp) != null) return@Callable null
+
+                    // 2. Send notifications/initialized + tools/list
+                    val notif = buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("method", "notifications/initialized")
+                    }
+                    writer.write(notif.toString())
+                    writer.newLine()
+                    writer.write(buildToolsListRequest(id = 2).toString())
+                    writer.newLine()
+                    writer.flush()
+
+                    val toolsResp = readStdioJsonRpcResponse(reader, expectedId = 2) ?: return@Callable null
+                    if (extractRpcError(toolsResp) != null) return@Callable null
+                    extractTools(toolsResp)
+                },
+            )
+            try {
+                future.get(boundedTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                null
+            } catch (_: Throwable) {
+                future.cancel(true)
+                null
+            }
+        } finally {
+            runCatching { process.outputStream.close() }
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            runCatching { process.destroy() }
+            runCatching {
+                if (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(300, TimeUnit.MILLISECONDS)
+                }
+            }
+            executor.shutdownNow()
+        }
+    }
+
+    private fun readStdioJsonRpcResponse(reader: BufferedReader, expectedId: Int): JsonObject? {
+        var linesRead = 0
+        var totalChars = 0
+        while (linesRead < MAX_STDIO_PROBE_LINES && totalChars < MAX_RESPONSE_BYTES) {
+            val line = reader.readLine() ?: return null
+            linesRead++
+            totalChars += line.length
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{")) continue
+            val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: continue
+            if (obj["id"]?.jsonPrimitive?.contentOrNull == expectedId.toString()) {
+                return obj
+            }
+        }
+        return null
     }
 
     private data class RpcPostResult(
@@ -394,10 +525,17 @@ class McpConnectionTester(
         put("params", buildJsonObject {})
     }
 
-    private fun extractToolCount(rpcBody: JsonObject?): Int? {
+    internal fun extractTools(rpcBody: JsonObject?): List<McpToolInfo>? {
         val result = rpcBody?.get("result") as? JsonObject ?: return null
         val tools = result["tools"] as? JsonArray ?: return null
-        return tools.size
+        val rawTools = tools.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (name.isEmpty()) return@mapNotNull null
+            val description = obj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            McpToolInfo(name = name, description = description)
+        }
+        return McpToolInfo.sanitizeCatalog(rawTools)
     }
 
     private fun extractRpcError(rpcBody: JsonObject): String? {
@@ -476,6 +614,9 @@ class McpConnectionTester(
 
     companion object {
         private const val MAX_RESPONSE_BYTES = 1024 * 1024
+        private const val MAX_STDIO_PROBE_LINES = 400
+        const val DEFAULT_STDIO_PROBE_TIMEOUT_MS = 10_000L
+        private const val MAX_STDIO_PROBE_TIMEOUT_MS = 10_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = SharedClients.okHttp.newBuilder()

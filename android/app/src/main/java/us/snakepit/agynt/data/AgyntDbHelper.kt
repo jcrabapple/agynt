@@ -256,6 +256,7 @@ class AgyntDbHelper(
         upgradeToV7(db)
         upgradeToV8(db)
         upgradeToV9(db)
+        upgradeToV10(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -991,6 +992,21 @@ class AgyntDbHelper(
         }
     }
 
+    private fun upgradeToV10(db: SQLiteDatabase) {
+        if (tableExists(db, "mcp_servers")) {
+            if (!hasColumn(db, "mcp_servers", "discovered_tools_json")) {
+                db.execSQL(
+                    "ALTER TABLE mcp_servers ADD COLUMN discovered_tools_json TEXT NOT NULL DEFAULT '[]'",
+                )
+            }
+            if (!hasColumn(db, "mcp_servers", "disabled_tools_json")) {
+                db.execSQL(
+                    "ALTER TABLE mcp_servers ADD COLUMN disabled_tools_json TEXT NOT NULL DEFAULT '[]'",
+                )
+            }
+        }
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createV2Tables(db)
@@ -1016,6 +1032,9 @@ class AgyntDbHelper(
         if (oldVersion < 9) {
             upgradeToV9(db)
         }
+        if (oldVersion < 10) {
+            upgradeToV10(db)
+        }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1025,6 +1044,6 @@ class AgyntDbHelper(
 
     companion object {
         const val DB_NAME = "agynt.db"
-        const val SCHEMA_VERSION = 9
+        const val SCHEMA_VERSION = 10
     }
 }

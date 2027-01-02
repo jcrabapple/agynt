@@ -171,7 +171,7 @@ class TurnActionLedgerAndRollbackTest {
     fun schemaV9CreatesLedgerAndCheckpointTablesAndPreservesDowngradeSafety() {
         val h = newTestHarness()
         try {
-            assertEquals(9, AgyntDbHelper.SCHEMA_VERSION)
+            assertTrue(AgyntDbHelper.SCHEMA_VERSION >= 9)
             val db = h.dbHelper.writableDatabase
             assertTrue(h.dbHelper.tableExists(db, "side_effect_ledger"))
             assertTrue(h.dbHelper.tableExists(db, "workspace_checkpoints"))

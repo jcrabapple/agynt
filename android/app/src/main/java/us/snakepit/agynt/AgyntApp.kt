@@ -691,6 +691,7 @@ class AgyntApp : Application() {
                         bearerToken = secret?.bearerToken,
                         headers = secret?.headers.orEmpty(),
                         env = secret?.env.orEmpty(),
+                        disabledTools = record.disabledTools,
                     )
                 }
                 val knownNames = allServers.map { it.name }.toSet() + removedNames

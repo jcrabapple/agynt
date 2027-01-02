@@ -1,15 +1,19 @@
 package us.snakepit.agynt.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -26,6 +30,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -35,6 +41,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -64,12 +71,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import us.snakepit.agynt.R
 import us.snakepit.agynt.data.McpServerRecord
+import us.snakepit.agynt.data.McpToolInfo
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.mcp.McpConfigRegistrar
 import us.snakepit.agynt.mcp.McpJsonImporter
@@ -217,6 +227,8 @@ fun ExternalMcpServersCard(
     onClearTestResult: () -> Unit,
     onImportServers: (List<ParsedMcpServer>) -> Unit,
     onReloadRuntime: () -> Unit,
+    onToggleTool: (serverId: String, toolName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onSetAllToolsEnabled: (serverId: String, enabled: Boolean) -> Unit = { _, _ -> },
     statusMessage: String? = null,
     onConsumeStatusMessage: () -> Unit = {},
 ) {
@@ -322,6 +334,8 @@ fun ExternalMcpServersCard(
                             }
                         },
                         onToggleEnabled = { enabled -> onToggleEnabled(server.serverId, enabled) },
+                        onToggleTool = { toolName, enabled -> onToggleTool(server.serverId, toolName, enabled) },
+                        onSetAllToolsEnabled = { enabled -> onSetAllToolsEnabled(server.serverId, enabled) },
                     )
                 }
             }
@@ -438,8 +452,12 @@ private fun ExternalMcpServerRow(
     server: McpServerRecord,
     onClick: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
+    onToggleTool: (toolName: String, enabled: Boolean) -> Unit,
+    onSetAllToolsEnabled: (enabled: Boolean) -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    var expanded by rememberSaveable(server.serverId) { mutableStateOf(false) }
+    val hasDiscoveredTools = server.discoveredTools.isNotEmpty()
     val statusDotColor = when {
         !server.enabled -> colors.inkMuted
         server.lastTestStatus == McpServerRecord.TEST_STATUS_OK -> colors.signalEmerald
@@ -449,12 +467,18 @@ private fun ExternalMcpServerRow(
     val statusText = when {
         !server.enabled -> "Disabled · Tap to configure"
         server.lastTestStatus == McpServerRecord.TEST_STATUS_OK -> {
-            server.lastTestMessage
-                ?: server.toolCount?.let { count ->
-                    val suffix = if (count == 1) "tool" else "tools"
-                    "Connected · $count $suffix"
-                }
-                ?: "Connected"
+            if (hasDiscoveredTools) {
+                val total = server.discoveredTools.size
+                val suffix = if (total == 1) "tool" else "tools"
+                "Connected · ${server.enabledToolCount} of $total $suffix enabled"
+            } else {
+                server.lastTestMessage
+                    ?: server.toolCount?.let { count ->
+                        val suffix = if (count == 1) "tool" else "tools"
+                        "Connected · $count $suffix"
+                    }
+                    ?: "Connected"
+            }
         }
         server.lastTestStatus == McpServerRecord.TEST_STATUS_ERROR -> {
             server.lastTestMessage ?: "Connection failed · Tap to edit"
@@ -462,80 +486,260 @@ private fun ExternalMcpServerRow(
         else -> "Not yet tested · Tap to configure"
     }
 
-    AgyntSplitToggleRow(
-        checked = server.enabled,
-        onCheckedChange = onToggleEnabled,
-        switchContentDescription = "Enable ${server.name}",
-        onRowClick = onClick,
-        onClickLabel = "Configure ${server.name}",
-        bodyPadding = PaddingValues(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 10.dp),
-        trailingPadding = PaddingValues(end = 14.dp),
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AgyntShapes.compactRow)
             .background(colors.stratumRaised),
     ) {
-        Column(
+        AgyntSplitToggleRow(
+            checked = server.enabled,
+            onCheckedChange = onToggleEnabled,
+            switchContentDescription = "Enable ${server.name}",
+            onRowClick = onClick,
+            onClickLabel = "Configure ${server.name}",
+            bodyPadding = PaddingValues(
+                start = 14.dp,
+                top = 12.dp,
+                bottom = if (hasDiscoveredTools) 4.dp else 12.dp,
+                end = 10.dp,
+            ),
+            trailingPadding = PaddingValues(end = 14.dp),
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = server.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    TransportBadge(transport = server.transport)
+                }
+                if (server.summaryTarget.isNotBlank()) {
+                    Text(
+                        text = server.summaryTarget,
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!hasDiscoveredTools) {
+                    McpServerStatusLine(
+                        serverName = server.name,
+                        lastTestStatus = server.lastTestStatus,
+                        statusText = statusText,
+                        statusDotColor = statusDotColor,
+                    )
+                }
+            }
+        }
+
+        if (hasDiscoveredTools) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        stateDescription = agyntExpandedStateDescription(expanded)
+                    }
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (expanded) "Collapse tools for ${server.name}" else "Expand tools for ${server.name}",
+                        onClick = { expanded = !expanded },
+                    )
+                    .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                McpServerStatusLine(
+                    serverName = server.name,
+                    lastTestStatus = server.lastTestStatus,
+                    statusText = statusText,
+                    statusDotColor = statusDotColor,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                McpToolChecklist(
+                    tools = server.discoveredTools,
+                    disabledTools = server.disabledToolSet,
+                    onToggleTool = onToggleTool,
+                    onSetAllEnabled = onSetAllToolsEnabled,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun McpServerStatusLine(
+    serverName: String,
+    lastTestStatus: String?,
+    statusText: String,
+    statusDotColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(statusDotColor),
+        )
+        val probeSeverity = when (lastTestStatus) {
+            McpServerRecord.TEST_STATUS_ERROR -> NoticeSeverity.ERROR
+            McpServerRecord.TEST_STATUS_OK -> NoticeSeverity.SUCCESS
+            else -> null
+        }
+        val debouncedProbeStatus = rememberDebouncedStatusAnnouncement(
+            rawStatus = if (probeSeverity != null) "$serverName: $statusText" else "",
+            immediatePredicate = { probeSeverity == NoticeSeverity.ERROR },
+        )
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.labelSmall,
+            color = statusDotColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = if (probeSeverity != null) {
+                Modifier.noticeLiveRegion(
+                    severity = probeSeverity,
+                    announcement = debouncedProbeStatus,
+                )
+            } else {
+                Modifier
+            },
+        )
+    }
+}
+
+@Composable
+private fun McpToolChecklist(
+    tools: List<McpToolInfo>,
+    disabledTools: Set<String>,
+    onToggleTool: (toolName: String, enabled: Boolean) -> Unit,
+    onSetAllEnabled: (enabled: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = AgyntTheme.colors
+    val enabledCount = tools.count { it.name !in disabledTools }
+    Row(
+        modifier = modifier.height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(colors.hairline),
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = server.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                TransportBadge(transport = server.transport)
-            }
-            if (server.summaryTarget.isNotBlank()) {
-                Text(
-                    text = server.summaryTarget,
-                    style = AgyntTextStyles.monoMicro,
+                    text = "Tools ($enabledCount/${tools.size})",
+                    style = MaterialTheme.typography.labelMedium,
                     color = colors.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(statusDotColor),
-                )
-                val probeSeverity = when (server.lastTestStatus) {
-                    McpServerRecord.TEST_STATUS_ERROR -> NoticeSeverity.ERROR
-                    McpServerRecord.TEST_STATUS_OK -> NoticeSeverity.SUCCESS
-                    else -> null
-                }
-                val debouncedProbeStatus = rememberDebouncedStatusAnnouncement(
-                    rawStatus = if (probeSeverity != null) "${server.name}: $statusText" else "",
-                    immediatePredicate = { probeSeverity == NoticeSeverity.ERROR },
-                )
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusDotColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = if (probeSeverity != null) {
-                        Modifier.noticeLiveRegion(
-                            severity = probeSeverity,
-                            announcement = debouncedProbeStatus,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(
+                        onClick = { onSetAllEnabled(true) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Enable all",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalSky,
                         )
-                    } else {
-                        Modifier
-                    },
-                )
+                    }
+                    TextButton(
+                        onClick = { onSetAllEnabled(false) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Disable all",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalSky,
+                        )
+                    }
+                }
+            }
+
+            tools.forEachIndexed { index, tool ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        color = colors.hairline.copy(alpha = 0.5f),
+                        thickness = 1.dp,
+                    )
+                }
+                val isToolEnabled = tool.name !in disabledTools
+                AgyntToggleRow(
+                    checked = isToolEnabled,
+                    onCheckedChange = { checked -> onToggleTool(tool.name, checked) },
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = tool.name,
+                            style = AgyntTextStyles.monoMicro,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (tool.description.isNotBlank()) {
+                            Text(
+                                text = tool.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -602,6 +806,11 @@ private fun McpServerEditorSheet(
     var nameTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
     var targetTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
     var argsTouched by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var disabledTools by rememberSaveable(draftKey) { mutableStateOf(existing?.disabledTools.orEmpty()) }
+    val previewTools = when {
+        testResult != null && testResult.success && testResult.toolCount != null -> testResult.discoveredTools
+        else -> existing?.discoveredTools.orEmpty()
+    }
 
     LaunchedEffect(bearerTokenState) {
         snapshotFlow { bearerTokenState.text.toString() }
@@ -656,6 +865,8 @@ private fun McpServerEditorSheet(
             .toMap(linkedMapOf()),
         enabled = existing?.enabled ?: true,
         lastTestResult = testResult,
+        discoveredTools = previewTools,
+        disabledTools = disabledTools,
     )
 
     ModalBottomSheet(
@@ -864,6 +1075,37 @@ private fun McpServerEditorSheet(
                         text = testResult.message,
                         style = MaterialTheme.typography.labelMedium,
                         color = fg,
+                    )
+                }
+            }
+
+            if (previewTools.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.compactRow)
+                        .background(colors.stratumRaised)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    McpToolChecklist(
+                        tools = previewTools,
+                        disabledTools = disabledTools.toSet(),
+                        onToggleTool = { toolName, enabled ->
+                            disabledTools = if (enabled) {
+                                disabledTools.filterNot { it == toolName }
+                            } else {
+                                (disabledTools + toolName).distinct()
+                            }
+                        },
+                        onSetAllEnabled = { enabled ->
+                            disabledTools = if (enabled) {
+                                emptyList()
+                            } else {
+                                previewTools.map { it.name }.distinct()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }

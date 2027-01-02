@@ -84,10 +84,178 @@ class McpConnectionTesterTest {
             assertTrue(result.message, result.success)
             assertEquals(3, result.toolCount)
             assertEquals("Connected · 3 tools", result.message)
+            assertEquals(listOf("t1", "t2", "t3"), result.discoveredTools.map { it.name })
         } finally {
             server.close()
             worker.join(2000)
         }
+    }
+
+    @Test
+    fun truncatesToolDescriptionsTo200CharsAndCapsCatalogAt256() {
+        val longDesc = "d".repeat(260)
+        val toolsJson = (1..265).joinToString(",") { i ->
+            """{"name":"tool_$i","description":"$longDesc"}"""
+        }
+        val rpc = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":2,"result":{"tools":[$toolsJson]}}""",
+        ) as kotlinx.serialization.json.JsonObject
+        val tester = McpConnectionTester(
+            prootExecutableChecker = { ProcessResult(1, "", "") },
+        )
+        val extracted = tester.extractTools(rpc)!!
+        assertEquals(256, extracted.size)
+        assertEquals("tool_1", extracted.first().name)
+        assertEquals("tool_256", extracted.last().name)
+        assertEquals(200, extracted.first().description.length)
+    }
+
+    @Test
+    fun testsSseInitializeAndExtractsDiscoveredTools() {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val worker = thread(isDaemon = true) {
+            // 1. GET /sse
+            val sseSock = runCatching { server.accept() }.getOrNull() ?: return@thread
+            sseSock.use { sseClient ->
+                val sseReader = BufferedReader(InputStreamReader(sseClient.getInputStream()))
+                while (true) {
+                    val line = sseReader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val sseOut = sseClient.getOutputStream()
+                val header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                val endpointEvent = "event: endpoint\ndata: /messages\n\n"
+                sseOut.write((header + endpointEvent).toByteArray())
+                sseOut.flush()
+
+                // Handle 3 POST /messages requests (initialize, notifications/initialized, tools/list)
+                repeat(3) {
+                    val postSock = runCatching { server.accept() }.getOrNull() ?: return@repeat
+                    postSock.use { postClient ->
+                        val reader = BufferedReader(InputStreamReader(postClient.getInputStream()))
+                        var contentLength = 0
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val buf = CharArray(contentLength)
+                        var read = 0
+                        while (read < contentLength) {
+                            val n = reader.read(buf, read, contentLength - read)
+                            if (n <= 0) break
+                            read += n
+                        }
+                        val body = String(buf, 0, read)
+                        val resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        postClient.getOutputStream().write(resp.toByteArray())
+                        postClient.getOutputStream().flush()
+
+                        when {
+                            body.contains("\"initialize\"") -> {
+                                val ev = """data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}""" + "\n\n"
+                                sseOut.write(ev.toByteArray())
+                                sseOut.flush()
+                            }
+                            body.contains("\"tools/list\"") -> {
+                                val ev = """data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_issues","description":"Search and list repository issues"},{"name":"delete_branch","description":"Permanently delete a remote branch"}]}}""" + "\n\n"
+                                sseOut.write(ev.toByteArray())
+                                sseOut.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val tester = McpConnectionTester(
+                allowInsecureHttpForTest = true,
+                prootExecutableChecker = { ProcessResult(1, "", "") },
+            )
+            val result = tester.test(
+                ManagedMcpServerConfig(
+                    name = "Stub SSE",
+                    transport = McpTransport.SSE,
+                    enabled = true,
+                    endpointUrl = "http://127.0.0.1:$port/sse",
+                ),
+            )
+            assertTrue(result.message, result.success)
+            assertEquals(2, result.toolCount)
+            assertEquals("Connected · 2 tools", result.message)
+            assertEquals(listOf("list_issues", "delete_branch"), result.discoveredTools.map { it.name })
+            assertEquals("Search and list repository issues", result.discoveredTools[0].description)
+        } finally {
+            server.close()
+            worker.join(2000)
+        }
+    }
+
+    @Test
+    fun testsStdioJsonRpcProbeDiscoversTools() {
+        val script = """
+            while IFS= read -r line; do
+              case "${'$'}line" in
+                *'"initialize"'*)
+                  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}'
+                  ;;
+                *'"tools/list"'*)
+                  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","description":"Read a file from disk"},{"name":"write_file","description":"Write content to a file"}]}}'
+                  ;;
+              esac
+            done
+        """.trimIndent()
+        val tester = McpConnectionTester(
+            prootExecutableChecker = { ProcessResult(0, "/usr/bin/npx\n", "") },
+            prootStdioProcessStarter = { _, _ -> ProcessBuilder("/bin/sh", "-c", script).start() },
+            stdioProbeTimeoutMs = 5_000L,
+        )
+        val res = tester.test(
+            ManagedMcpServerConfig(
+                name = "Filesystem",
+                transport = McpTransport.STDIO,
+                enabled = true,
+                command = "npx",
+                args = listOf("-y", "@modelcontextprotocol/server-filesystem"),
+            ),
+        )
+        assertTrue(res.message, res.success)
+        assertEquals(2, res.toolCount)
+        assertEquals("Connected · 2 tools", res.message)
+        assertEquals(listOf("read_file", "write_file"), res.discoveredTools.map { it.name })
+        assertEquals("Read a file from disk", res.discoveredTools[0].description)
+    }
+
+    @Test
+    fun testsStdioProbeTimeoutFallsBackToExecutableReadinessAndKillsChild() {
+        var spawnedProcess: Process? = null
+        val tester = McpConnectionTester(
+            prootExecutableChecker = { ProcessResult(0, "/usr/bin/npx\n", "") },
+            prootStdioProcessStarter = { _, _ ->
+                ProcessBuilder("/bin/sh", "-c", "sleep 30").start().also { spawnedProcess = it }
+            },
+            stdioProbeTimeoutMs = 300L,
+        )
+        val startMs = System.currentTimeMillis()
+        val res = tester.test(
+            ManagedMcpServerConfig(
+                name = "Slow STDIO",
+                transport = McpTransport.STDIO,
+                enabled = true,
+                command = "npx",
+            ),
+        )
+        val elapsedMs = System.currentTimeMillis() - startMs
+        assertTrue(res.success)
+        assertNull(res.toolCount)
+        assertTrue(res.discoveredTools.isEmpty())
+        assertEquals("Ready · /usr/bin/npx", res.message)
+        assertTrue("Expected bounded timeout, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertFalse("Expected child process to be terminated", spawnedProcess!!.isAlive)
     }
 
     @Test

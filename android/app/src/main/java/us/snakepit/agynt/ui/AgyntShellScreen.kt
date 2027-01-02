@@ -1459,6 +1459,8 @@ private fun MindRoute(
             onLoadMcpServerSecret = vm::loadMcpServerSecret,
             onSaveMcpServer = vm::saveMcpServer,
             onToggleMcpServerEnabled = vm::toggleMcpServerEnabled,
+            onToggleMcpServerTool = vm::toggleMcpServerTool,
+            onSetAllMcpServerToolsEnabled = vm::setAllMcpServerToolsEnabled,
             onDeleteMcpServer = vm::deleteMcpServer,
             onTestMcpServerConnection = vm::testMcpServerConnection,
             onClearMcpTestResult = vm::clearMcpTestResult,
