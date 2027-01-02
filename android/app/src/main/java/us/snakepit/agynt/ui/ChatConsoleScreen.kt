@@ -211,7 +211,9 @@ import us.snakepit.agynt.acp.SessionUiState
 import us.snakepit.agynt.acp.TimelineItem
 import us.snakepit.agynt.acp.TransportState
 import us.snakepit.agynt.data.AttachmentStagingManager
+import us.snakepit.agynt.data.ConversationRecord
 import us.snakepit.agynt.data.OrchestrationBatchRecord
+import us.snakepit.agynt.data.OrchestrationBatchTaskRecord
 import us.snakepit.agynt.data.PersonaModelCatalogState
 import us.snakepit.agynt.data.PersonaModelWarning
 import us.snakepit.agynt.data.PersonaRecord
@@ -776,6 +778,10 @@ internal fun ChatConsoleScreenContent(
     onSwitchAssistantVersion: (String, Int) -> Unit = { _, _ -> },
     conversationReceipts: List<us.snakepit.agynt.data.SideEffectReceipt> = emptyList(),
     conversationCheckpoints: List<us.snakepit.agynt.data.WorkspaceCheckpoint> = emptyList(),
+    conversationRemoteGitCheckpoints: List<us.snakepit.agynt.data.RemoteGitCheckpoint> = emptyList(),
+    pendingRewindConflicts: Set<String> = emptySet(),
+    onInspectRemoteRewindConflicts: (List<String>) -> Unit = {},
+    onClearPendingRewindConflicts: () -> Unit = {},
     onUndoToolReceipt: (String) -> Unit = {},
     onForkAtMessage: (String) -> Unit = {},
     onDeleteMessage: (String) -> Unit = {},
@@ -803,6 +809,7 @@ internal fun ChatConsoleScreenContent(
     orchestrationBatches: Map<String, OrchestrationBatchRecord> = emptyMap(),
     onToggleBatchAutoSynthesize: (String, Boolean) -> Unit = { _, _ -> },
     onSynthesizeBatchNow: (String) -> Unit = {},
+    onUndoBatch: (String) -> Unit = {},
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onStopVoiceMode: () -> Unit,
@@ -1139,6 +1146,12 @@ internal fun ChatConsoleScreenContent(
         cm?.setPrimaryClip(ClipData.newPlainText("message", text))
     }
 
+    val currentConversationMode = when {
+        isCloudMode -> ConversationRecord.MODE_PROJECT_CLOUD
+        isProjectMode -> ConversationRecord.MODE_PROJECT_SSH
+        else -> ConversationRecord.MODE_ASSISTANT_LOCAL
+    }
+
     val triggerRegenerate: (TimelineItem.AssistantMessage) -> Unit = { assistantMsg ->
         val rawPlan = MessageActionsHelper.computeRegenerateRewind(sessionState.items, assistantMsg.id)
         val plan = rawPlan?.let {
@@ -1146,14 +1159,23 @@ internal fun ChatConsoleScreenContent(
                 plan = it,
                 receipts = conversationReceipts,
                 checkpoints = conversationCheckpoints,
+                remoteGitCheckpoints = conversationRemoteGitCheckpoints,
+                conflictedRemotePaths = pendingRewindConflicts,
+                conversationMode = currentConversationMode,
             )
         }
         if (plan != null && plan.requiresConfirmation) {
+            if (currentConversationMode == ConversationRecord.MODE_PROJECT_SSH && plan.discardedTurnMessageIds.isNotEmpty()) {
+                onInspectRemoteRewindConflicts(plan.discardedTurnMessageIds)
+            }
             pendingTruncateAction = PendingTruncateAction.Regenerate(
                 messageId = assistantMsg.id,
                 truncatedCount = plan.truncatedMessageCount,
+                discardedTurnMessageIds = plan.discardedTurnMessageIds,
                 reversibleChanges = plan.reversibleChanges,
                 irreversibleChanges = plan.irreversibleChanges,
+                hasNonGitRemoteWorkspace = plan.hasNonGitRemoteWorkspace,
+                isCloudNonReversible = plan.isCloudNonReversible,
             )
         } else {
             onRegenerateMessage(assistantMsg.id, true)
@@ -1654,6 +1676,7 @@ internal fun ChatConsoleScreenContent(
                                         onResolveApproval = onResolveHandoffPermission,
                                         onToggleAutoSynthesize = onToggleBatchAutoSynthesize,
                                         onSynthesizeNow = onSynthesizeBatchNow,
+                                        onUndoBatch = onUndoBatch,
                                     )
                                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
                                         is TimelineItem.UserMessage -> ChatUserBubble(
@@ -2305,15 +2328,24 @@ internal fun ChatConsoleScreenContent(
                                     plan = it,
                                     receipts = conversationReceipts,
                                     checkpoints = conversationCheckpoints,
+                                    remoteGitCheckpoints = conversationRemoteGitCheckpoints,
+                                    conflictedRemotePaths = pendingRewindConflicts,
+                                    conversationMode = currentConversationMode,
                                 )
                             }
                             if (plan != null && plan.requiresConfirmation) {
+                                if (currentConversationMode == ConversationRecord.MODE_PROJECT_SSH && plan.discardedTurnMessageIds.isNotEmpty()) {
+                                    onInspectRemoteRewindConflicts(plan.discardedTurnMessageIds)
+                                }
                                 pendingTruncateAction = PendingTruncateAction.EditAndResend(
                                     messageId = editing.id,
                                     editedText = text,
                                     truncatedCount = plan.truncatedMessageCount,
+                                    discardedTurnMessageIds = plan.discardedTurnMessageIds,
                                     reversibleChanges = plan.reversibleChanges,
                                     irreversibleChanges = plan.irreversibleChanges,
+                                    hasNonGitRemoteWorkspace = plan.hasNonGitRemoteWorkspace,
+                                    isCloudNonReversible = plan.isCloudNonReversible,
                                 )
                             } else {
                                 editingMessageId = null
@@ -2811,13 +2843,31 @@ internal fun ChatConsoleScreenContent(
     pendingTruncateAction?.let { pending ->
         val isEdit = pending is PendingTruncateAction.EditAndResend
         val count = pending.truncatedCount
-        val reversibleChanges = pending.reversibleChanges
+        val effectiveReversibleChanges = remember(pending.reversibleChanges, pendingRewindConflicts) {
+            pending.reversibleChanges.map { change ->
+                if (change.remoteCheckpointId != null && change.title in pendingRewindConflicts) {
+                    change.copy(
+                        categoryLabel = "Conflict detected",
+                        actionLabel = "Skip",
+                        isConflict = true,
+                    )
+                } else {
+                    change
+                }
+            }
+        }
+        val hasRemoteGitChanges = effectiveReversibleChanges.any { it.remoteCheckpointId != null }
+        val allRemoteGitChanges = effectiveReversibleChanges.isNotEmpty() &&
+            effectiveReversibleChanges.all { it.remoteCheckpointId != null }
         val irreversibleChanges = pending.irreversibleChanges
         var undoChangesChecked by remember(pending) { mutableStateOf(true) }
-        var listExpanded by remember(pending) { mutableStateOf(reversibleChanges.size <= 5) }
+        var listExpanded by remember(pending) { mutableStateOf(effectiveReversibleChanges.size <= 5) }
 
         AlertDialog(
-            onDismissRequest = { pendingTruncateAction = null },
+            onDismissRequest = {
+                onClearPendingRewindConflicts()
+                pendingTruncateAction = null
+            },
             containerColor = colors.stratumRaised,
             title = {
                 Text(
@@ -2839,13 +2889,30 @@ internal fun ChatConsoleScreenContent(
                     )
                     OutlinedButton(
                         onClick = {
+                            onClearPendingRewindConflicts()
                             onForkAtMessage(pending.messageId)
                             pendingTruncateAction = null
                         },
+                        shape = AgyntShapes.pill,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                        border = BorderStroke(1.dp, colors.controlOutline.copy(alpha = 0.5f)),
+                        border = BorderStroke(
+                            1.dp,
+                            if (pending.isCloudNonReversible) {
+                                colors.signalSky.copy(alpha = 0.7f)
+                            } else {
+                                colors.controlOutline.copy(alpha = 0.5f)
+                            },
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (pending.isCloudNonReversible) {
+                                colors.signalSkyDim.copy(alpha = 0.4f)
+                            } else {
+                                Color.Transparent
+                            },
+                            contentColor = colors.signalSky,
+                        ),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ForkRight,
@@ -2856,8 +2923,40 @@ internal fun ChatConsoleScreenContent(
                         Spacer(Modifier.width(8.dp))
                         Text("Fork to new chat", color = colors.signalSky)
                     }
-                    if (reversibleChanges.isNotEmpty()) {
+                    if (pending.isCloudNonReversible) {
+                        val warningShape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(warningShape)
+                                .background(colors.signalAmberDim.copy(alpha = 0.45f))
+                                .border(1.dp, colors.signalAmber.copy(alpha = 0.45f), warningShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = colors.signalAmber,
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(18.dp),
+                            )
+                            Text(
+                                text = "Cloud remote-agent edits cannot be automatically reverted. Use Fork to new chat to preserve this conversation.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkPrimary,
+                            )
+                        }
+                    }
+                    if (effectiveReversibleChanges.isNotEmpty()) {
                         val containerShape = RoundedCornerShape(12.dp)
+                        val toggleLabel = if (allRemoteGitChanges) {
+                            "Revert ${effectiveReversibleChanges.size} remote file${if (effectiveReversibleChanges.size == 1) "" else "s"} from discarded turns"
+                        } else {
+                            "Undo ${effectiveReversibleChanges.size} change${if (effectiveReversibleChanges.size == 1) "" else "s"} from discarded turns"
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2883,21 +2982,21 @@ internal fun ChatConsoleScreenContent(
                                     ),
                                 )
                                 Text(
-                                    text = "Undo ${reversibleChanges.size} change${if (reversibleChanges.size == 1) "" else "s"} from discarded turns",
+                                    text = toggleLabel,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = colors.inkPrimary,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (reversibleChanges.size > 3) {
+                                if (effectiveReversibleChanges.size > 3 || hasRemoteGitChanges) {
                                     IconButton(
                                         onClick = { listExpanded = !listExpanded },
-                                        modifier = Modifier.size(36.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
                                             imageVector = if (listExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                                             contentDescription = if (listExpanded) "Hide changes" else "Show changes",
                                             tint = colors.inkSecondary,
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     }
                                 }
@@ -2910,7 +3009,7 @@ internal fun ChatConsoleScreenContent(
                                         .heightIn(max = 220.dp)
                                         .verticalScroll(rememberScrollState()),
                                 ) {
-                                    reversibleChanges.forEach { change ->
+                                    effectiveReversibleChanges.forEach { change ->
                                         HorizontalDivider(
                                             color = colors.controlOutline.copy(alpha = 0.35f),
                                             thickness = 0.5.dp,
@@ -2926,7 +3025,8 @@ internal fun ChatConsoleScreenContent(
                                                 Text(
                                                     text = change.categoryLabel,
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.inkSecondary,
+                                                    fontWeight = if (change.isConflict) FontWeight.Medium else FontWeight.Normal,
+                                                    color = if (change.isConflict) colors.signalAmber else colors.inkSecondary,
                                                 )
                                                 Text(
                                                     text = change.title,
@@ -2943,7 +3043,8 @@ internal fun ChatConsoleScreenContent(
                                             Text(
                                                 text = change.actionLabel,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = colors.inkSecondary,
+                                                fontWeight = if (change.isConflict) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (change.isConflict) colors.signalAmber else colors.inkSecondary,
                                             )
                                         }
                                     }
@@ -2951,10 +3052,40 @@ internal fun ChatConsoleScreenContent(
                             }
                         }
                         Text(
-                            text = "Uncheck to rewind chat only.",
+                            text = if (hasRemoteGitChanges) {
+                                "Uncheck to rewind chat only. Externally edited files are skipped."
+                            } else {
+                                "Uncheck to rewind chat only."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.inkMuted,
                         )
+                    } else if (pending.hasNonGitRemoteWorkspace && !pending.isCloudNonReversible) {
+                        val noticeShape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(noticeShape)
+                                .background(colors.stratumBase)
+                                .border(1.dp, colors.controlOutline.copy(alpha = 0.45f), noticeShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = colors.inkSecondary,
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(18.dp),
+                            )
+                            Text(
+                                text = "Remote workspace is not a Git repository — remote file edits cannot be auto-reverted.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                            )
+                        }
                     }
                     if (irreversibleChanges.isNotEmpty()) {
                         Text(
@@ -2968,7 +3099,8 @@ internal fun ChatConsoleScreenContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        val shouldRevert = reversibleChanges.isNotEmpty() && undoChangesChecked
+                        val shouldRevert = effectiveReversibleChanges.isNotEmpty() && undoChangesChecked
+                        onClearPendingRewindConflicts()
                         when (pending) {
                             is PendingTruncateAction.EditAndResend -> {
                                 editingMessageId = null
@@ -2982,6 +3114,7 @@ internal fun ChatConsoleScreenContent(
                         }
                         pendingTruncateAction = null
                     },
+                    shape = AgyntShapes.pill,
                     modifier = Modifier.heightIn(min = 48.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isEdit) colors.signalAmber else colors.signalSky,
@@ -2993,7 +3126,10 @@ internal fun ChatConsoleScreenContent(
             },
             dismissButton = {
                 TextButton(
-                    onClick = { pendingTruncateAction = null },
+                    onClick = {
+                        onClearPendingRewindConflicts()
+                        pendingTruncateAction = null
+                    },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Cancel", color = colors.inkSecondary)
@@ -3123,22 +3259,31 @@ internal fun ChatConsoleScreenContent(
 private sealed interface PendingTruncateAction {
     val messageId: String
     val truncatedCount: Int
+    val discardedTurnMessageIds: List<String>
     val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem>
     val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem>
+    val hasNonGitRemoteWorkspace: Boolean
+    val isCloudNonReversible: Boolean
 
     data class EditAndResend(
         override val messageId: String,
         val editedText: String,
         override val truncatedCount: Int,
+        override val discardedTurnMessageIds: List<String> = emptyList(),
         override val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
         override val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
+        override val hasNonGitRemoteWorkspace: Boolean = false,
+        override val isCloudNonReversible: Boolean = false,
     ) : PendingTruncateAction
 
     data class Regenerate(
         override val messageId: String,
         override val truncatedCount: Int,
+        override val discardedTurnMessageIds: List<String> = emptyList(),
         override val reversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
         override val irreversibleChanges: List<us.snakepit.agynt.data.ReversibleChangeItem> = emptyList(),
+        override val hasNonGitRemoteWorkspace: Boolean = false,
+        override val isCloudNonReversible: Boolean = false,
     ) : PendingTruncateAction
 }
 
@@ -4767,8 +4912,9 @@ internal fun HandoffLinkCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OrchestrationBatchCard(
+internal fun OrchestrationBatchCard(
     batchId: String,
     cards: List<TimelineItem.HandoffCard>,
     batchRecord: OrchestrationBatchRecord?,
@@ -4777,6 +4923,7 @@ private fun OrchestrationBatchCard(
     onResolveApproval: (String, String, PermissionDecision) -> Unit,
     onToggleAutoSynthesize: (String, Boolean) -> Unit,
     onSynthesizeNow: (String) -> Unit,
+    onUndoBatch: (String) -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val hostWord = if (cards.size == 1) "host" else "hosts"
@@ -4787,6 +4934,27 @@ private fun OrchestrationBatchCard(
         batchRecord?.synthesisTriggered == true && !isSynthesizing && !batchRecord.synthesizedMessageId.isNullOrBlank()
     val hasCompletedAny = cards.any { it.status.lowercase(Locale.US) in setOf("completed", "error") }
     val allTerminal = cards.isNotEmpty() && cards.all { it.status.lowercase(Locale.US) in setOf("completed", "error") }
+    val tasksByConversationId = remember(batchRecord) {
+        batchRecord?.tasks?.associateBy { it.childConversationId }.orEmpty()
+    }
+    val undoableSshTasks = remember(batchRecord) {
+        batchRecord?.tasks.orEmpty().filter { task ->
+            task.targetType == TimelineItem.HandoffCard.TARGET_REMOTE_SSH &&
+                !task.preTreeOid.isNullOrBlank() &&
+                task.status in setOf(
+                    OrchestrationBatchTaskRecord.STATUS_COMPLETED,
+                    OrchestrationBatchTaskRecord.STATUS_ERROR,
+                ) &&
+                task.rollbackStatus != OrchestrationBatchTaskRecord.ROLLBACK_REVERTED &&
+                task.rollbackStatus != OrchestrationBatchTaskRecord.ROLLBACK_SKIPPED
+        }
+    }
+    val isBatchReverting = remember(batchRecord) {
+        batchRecord?.tasks.orEmpty().any {
+            it.rollbackStatus == OrchestrationBatchTaskRecord.ROLLBACK_REVERTING
+        }
+    }
+    var showUndoBatchConfirm by remember(batchId) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -4978,6 +5146,28 @@ private fun OrchestrationBatchCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        val taskRecord = tasksByConversationId[card.targetConversationId]
+                        val rollbackStatus = taskRecord?.rollbackStatus
+                        if (!rollbackStatus.isNullOrBlank()) {
+                            val (rbLabel, rbColor) = when (rollbackStatus) {
+                                OrchestrationBatchTaskRecord.ROLLBACK_REVERTING -> "Reverting…" to colors.signalSky
+                                OrchestrationBatchTaskRecord.ROLLBACK_REVERTED -> "Reverted" to colors.signalEmerald
+                                OrchestrationBatchTaskRecord.ROLLBACK_PARTIAL -> "Partially reverted" to colors.signalAmber
+                                OrchestrationBatchTaskRecord.ROLLBACK_SKIPPED -> "Rollback skipped" to colors.signalAmber
+                                OrchestrationBatchTaskRecord.ROLLBACK_FAILED -> "Rollback failed" to colors.signalCrimson
+                                else -> rollbackStatus to colors.inkSecondary
+                            }
+                            val rbSummary = taskRecord.rollbackDetail?.takeIf { it.isNotBlank() }?.let {
+                                "$rbLabel · $it"
+                            } ?: rbLabel
+                            Text(
+                                text = rbSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = rbColor,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
@@ -5023,17 +5213,17 @@ private fun OrchestrationBatchCard(
                 .height(1.dp)
                 .background(colors.hairline),
         )
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (cards.isNotEmpty()) {
                 TextButton(
                     onClick = { onOpenHost(cards.first().targetConversationId) },
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Inspect hosts",
@@ -5046,7 +5236,9 @@ private fun OrchestrationBatchCard(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 8.dp),
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
@@ -5064,7 +5256,7 @@ private fun OrchestrationBatchCard(
                 TextButton(
                     onClick = { onSynthesizeNow(batchId) },
                     enabled = hasCompletedAny || !allTerminal,
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Synthesize now",
@@ -5073,11 +5265,42 @@ private fun OrchestrationBatchCard(
                     )
                 }
             }
-            Spacer(Modifier.weight(1f))
+            if (isBatchReverting) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.signalAmber,
+                        trackColor = colors.signalAmberDim,
+                    )
+                    Text(
+                        text = "Reverting batch…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+            } else if (undoableSshTasks.isNotEmpty()) {
+                TextButton(
+                    onClick = { showUndoBatchConfirm = true },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = "Undo batch",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.signalAmber,
+                    )
+                }
+            }
             if (cards.isNotEmpty()) {
                 TextButton(
                     onClick = { onFollowUp(cards.last()) },
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         text = "Run follow-up",
@@ -5087,6 +5310,52 @@ private fun OrchestrationBatchCard(
                 }
             }
         }
+    }
+
+    if (showUndoBatchConfirm) {
+        val hostNames = undoableSshTasks.joinToString(", ") { it.hostLabel }
+        AlertDialog(
+            onDismissRequest = { showUndoBatchConfirm = false },
+            containerColor = colors.stratumRaised,
+            title = {
+                Text(
+                    text = "Undo orchestration batch?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = "This will revert SSH workspace changes on $hostNames in reverse order. Any files edited externally after the batch finished will be skipped.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUndoBatchConfirm = false
+                        onUndoBatch(batchId)
+                    },
+                    shape = AgyntShapes.pill,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.signalAmber,
+                        contentColor = colors.inkInverse,
+                    ),
+                ) {
+                    Text("Undo batch")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showUndoBatchConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = colors.inkSecondary)
+                }
+            },
+        )
     }
 }
 

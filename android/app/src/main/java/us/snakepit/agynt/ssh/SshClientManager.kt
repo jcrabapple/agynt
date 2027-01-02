@@ -793,6 +793,155 @@ class SshClientManager(
         }
     }
 
+    suspend fun captureShadowSnapshot(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        conversationId: String,
+        turnId: String,
+        phase: String,
+        preTreeOid: String? = null,
+    ): RemoteGitSnapshotResult = captureShadowSnapshot(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+        conversationId = conversationId,
+        turnId = turnId,
+        phase = phase,
+        preTreeOid = preTreeOid,
+    )
+
+    suspend fun captureShadowSnapshot(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
+        conversationId: String,
+        turnId: String,
+        phase: String,
+        preTreeOid: String? = null,
+    ): RemoteGitSnapshotResult = withContext(Dispatchers.IO) {
+        val refName = SshGitCommandBuilder.buildCheckpointRefName(conversationId, turnId, phase)
+        val cmd = SshGitCommandBuilder.buildCaptureShadowSnapshotCommand(
+            workspacePath = workspacePath,
+            conversationId = conversationId,
+            turnId = turnId,
+            phase = phase,
+            preTreeOid = preTreeOid,
+        )
+        val res = runOneShot(host, authProvider, cmd, timeoutMs = 15_000L)
+        if (res.exitCode != 0 && res.stdout.isBlank()) {
+            throw IllegalStateException(res.stderr.ifBlank { "git shadow snapshot failed (exit ${res.exitCode})" })
+        }
+        SshGitCommandBuilder.parseCaptureShadowSnapshotOutput(res.stdout, refName)
+    }
+
+    suspend fun checkGitCheckpointConflicts(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        postTreeOid: String,
+        relativePaths: List<String>,
+    ): RemoteGitConflictCheckResult = checkGitCheckpointConflicts(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+        postTreeOid = postTreeOid,
+        relativePaths = relativePaths,
+    )
+
+    suspend fun checkGitCheckpointConflicts(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
+        postTreeOid: String,
+        relativePaths: List<String>,
+    ): RemoteGitConflictCheckResult = withContext(Dispatchers.IO) {
+        if (relativePaths.isEmpty()) {
+            return@withContext RemoteGitConflictCheckResult(
+                isGitRepo = true,
+                conflictedPaths = emptySet(),
+                cleanPaths = emptySet(),
+            )
+        }
+        val cmd = SshGitCommandBuilder.buildCheckConflictsCommand(
+            workspacePath = workspacePath,
+            postTreeOid = postTreeOid,
+            relativePaths = relativePaths,
+        )
+        val res = runOneShot(host, authProvider, cmd, timeoutMs = 15_000L)
+        if (res.exitCode != 0 && res.stdout.isBlank()) {
+            throw IllegalStateException(res.stderr.ifBlank { "git conflict check failed (exit ${res.exitCode})" })
+        }
+        SshGitCommandBuilder.parseCheckConflictsOutput(res.stdout, relativePaths)
+    }
+
+    suspend fun restoreGitCheckpoint(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        preTreeOid: String,
+        postTreeOid: String?,
+        pathsToRestore: List<String>,
+        pathsToDelete: List<String>,
+    ): RemoteGitRollbackResult = restoreGitCheckpoint(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+        preTreeOid = preTreeOid,
+        postTreeOid = postTreeOid,
+        pathsToRestore = pathsToRestore,
+        pathsToDelete = pathsToDelete,
+    )
+
+    suspend fun restoreGitCheckpoint(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
+        preTreeOid: String,
+        postTreeOid: String?,
+        pathsToRestore: List<String>,
+        pathsToDelete: List<String>,
+    ): RemoteGitRollbackResult = withContext(Dispatchers.IO) {
+        if (pathsToRestore.isEmpty() && pathsToDelete.isEmpty()) {
+            return@withContext RemoteGitRollbackResult()
+        }
+        val cmd = SshGitCommandBuilder.buildRestoreCheckpointCommand(
+            workspacePath = workspacePath,
+            preTreeOid = preTreeOid,
+            postTreeOid = postTreeOid,
+            pathsToRestore = pathsToRestore,
+            pathsToDelete = pathsToDelete,
+        )
+        val res = runOneShot(host, authProvider, cmd, timeoutMs = 20_000L)
+        if (res.exitCode != 0 && res.stdout.isBlank()) {
+            throw IllegalStateException(res.stderr.ifBlank { "git checkpoint restore failed (exit ${res.exitCode})" })
+        }
+        SshGitCommandBuilder.parseRestoreCheckpointOutput(res.stdout)
+    }
+
+    suspend fun pruneGitCheckpointRefs(
+        host: RemoteHostRecord,
+        auth: SshAuthConfig,
+        workspacePath: String,
+        refNames: List<String>,
+    ) = pruneGitCheckpointRefs(
+        host = host,
+        authProvider = { auth },
+        workspacePath = workspacePath,
+        refNames = refNames,
+    )
+
+    suspend fun pruneGitCheckpointRefs(
+        host: RemoteHostRecord,
+        authProvider: suspend () -> SshAuthConfig?,
+        workspacePath: String,
+        refNames: List<String>,
+    ): Unit = withContext(Dispatchers.IO) {
+        if (refNames.isEmpty()) return@withContext
+        val cmd = SshGitCommandBuilder.buildPruneCheckpointRefsCommand(workspacePath, refNames)
+        runOneShot(host, authProvider, cmd, timeoutMs = 15_000L)
+    }
+
     /**
      * Runs a prompt via Antigravity's built-in persistent daemon (`agy server start`
      * + `agy --server --output-format stream-json -p=<prompt>`), allowing long remote coding

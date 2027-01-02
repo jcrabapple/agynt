@@ -3,6 +3,9 @@ package us.snakepit.agynt.data
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import us.snakepit.agynt.ssh.RemoteGitFileEntry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -68,6 +71,25 @@ data class WorkspaceCheckpoint(
     val statusDetail: String? = null,
 )
 
+data class RemoteGitCheckpoint(
+    val checkpointId: String,
+    val conversationId: String,
+    val turnMessageId: String,
+    val hostId: String,
+    val hostLabel: String,
+    val workspacePath: String,
+    val isGitRepo: Boolean,
+    val preTreeOid: String?,
+    val postTreeOid: String?,
+    val preRefName: String?,
+    val postRefName: String?,
+    val changedFiles: List<RemoteGitFileEntry> = emptyList(),
+    val status: String,
+    val createdAtMs: Long,
+    val revertedAtMs: Long? = null,
+    val statusDetail: String? = null,
+)
+
 data class ReversibleChangeItem(
     val id: String,
     val categoryLabel: String,
@@ -78,6 +100,8 @@ data class ReversibleChangeItem(
     val reversible: Boolean = true,
     val receiptId: String? = null,
     val checkpointId: String? = null,
+    val remoteCheckpointId: String? = null,
+    val isConflict: Boolean = false,
 )
 
 class TurnActionLedgerStore(
@@ -88,6 +112,7 @@ class TurnActionLedgerStore(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val lock = Any()
+    private val json = Json { ignoreUnknownKeys = true }
 
     private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
 
@@ -449,6 +474,230 @@ class TurnActionLedgerStore(
         }
     }
 
+    // ── Remote Git checkpoints ───────────────────────────────────────────────
+
+    fun recordRemoteGitPreCheckpoint(
+        conversationId: String,
+        turnMessageId: String,
+        hostId: String,
+        hostLabel: String,
+        workspacePath: String,
+        isGitRepo: Boolean,
+        preTreeOid: String?,
+        preRefName: String?,
+        createdAtMs: Long = clockMs(),
+    ): RemoteGitCheckpoint = withDbLock {
+        val existing = getRemoteGitCheckpointByTurnLocked(conversationId, turnMessageId)
+        if (existing != null) return@withDbLock existing
+
+        val checkpointId = "rgc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val checkpoint = RemoteGitCheckpoint(
+            checkpointId = checkpointId,
+            conversationId = conversationId,
+            turnMessageId = turnMessageId,
+            hostId = hostId,
+            hostLabel = hostLabel,
+            workspacePath = workspacePath,
+            isGitRepo = isGitRepo,
+            preTreeOid = preTreeOid,
+            postTreeOid = null,
+            preRefName = preRefName,
+            postRefName = null,
+            changedFiles = emptyList(),
+            status = if (isGitRepo) SideEffectStatus.PENDING else SideEffectStatus.IRREVERSIBLE,
+            createdAtMs = createdAtMs,
+            statusDetail = if (isGitRepo) null else "Workspace is not a Git repository",
+        )
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("checkpoint_id", checkpoint.checkpointId)
+            put("conversation_id", checkpoint.conversationId)
+            put("turn_message_id", checkpoint.turnMessageId)
+            put("host_id", checkpoint.hostId)
+            put("host_label", checkpoint.hostLabel)
+            put("workspace_path", checkpoint.workspacePath)
+            put("is_git_repo", if (checkpoint.isGitRepo) 1 else 0)
+            if (checkpoint.preTreeOid != null) put("pre_tree_oid", checkpoint.preTreeOid) else putNull("pre_tree_oid")
+            if (checkpoint.preRefName != null) put("pre_ref_name", checkpoint.preRefName) else putNull("pre_ref_name")
+            put("changed_files_json", "[]")
+            put("status", checkpoint.status)
+            put("created_at_ms", checkpoint.createdAtMs)
+            put("status_detail", checkpoint.statusDetail)
+        }
+        db.insertWithOnConflict("remote_git_checkpoints", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        checkpoint
+    }
+
+    fun recordRemoteGitPostCheckpoint(
+        conversationId: String,
+        turnMessageId: String,
+        postTreeOid: String?,
+        postRefName: String?,
+        changedFiles: List<RemoteGitFileEntry>,
+    ): RemoteGitCheckpoint? = withDbLock {
+        val db = dbHelper.writableDatabase
+        val encoded = if (changedFiles.isEmpty()) {
+            "[]"
+        } else {
+            json.encodeToString(ListSerializer(RemoteGitFileEntry.serializer()), changedFiles)
+        }
+        val values = ContentValues().apply {
+            if (postTreeOid != null) put("post_tree_oid", postTreeOid) else putNull("post_tree_oid")
+            if (postRefName != null) put("post_ref_name", postRefName) else putNull("post_ref_name")
+            put("changed_files_json", encoded)
+        }
+        db.update(
+            "remote_git_checkpoints",
+            values,
+            "conversation_id = ? AND turn_message_id = ?",
+            arrayOf(conversationId, turnMessageId),
+        )
+        getRemoteGitCheckpointByTurnLocked(conversationId, turnMessageId)
+    }
+
+    fun getRemoteGitCheckpoint(checkpointId: String): RemoteGitCheckpoint? = withDbLock {
+        val db = dbHelper.readableDatabase
+        db.rawQuery(
+            """
+            SELECT checkpoint_id, conversation_id, turn_message_id, host_id, host_label,
+                   workspace_path, is_git_repo, pre_tree_oid, post_tree_oid, pre_ref_name,
+                   post_ref_name, changed_files_json, status, created_at_ms, reverted_at_ms,
+                   status_detail
+            FROM remote_git_checkpoints
+            WHERE checkpoint_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(checkpointId),
+        ).use { c -> if (!c.moveToFirst()) null else readRemoteGitCheckpoint(c) }
+    }
+
+    fun getRemoteGitCheckpointByTurn(
+        conversationId: String,
+        turnMessageId: String,
+    ): RemoteGitCheckpoint? = withDbLock {
+        getRemoteGitCheckpointByTurnLocked(conversationId, turnMessageId)
+    }
+
+    private fun getRemoteGitCheckpointByTurnLocked(
+        conversationId: String,
+        turnMessageId: String,
+    ): RemoteGitCheckpoint? {
+        val db = dbHelper.readableDatabase
+        return db.rawQuery(
+            """
+            SELECT checkpoint_id, conversation_id, turn_message_id, host_id, host_label,
+                   workspace_path, is_git_repo, pre_tree_oid, post_tree_oid, pre_ref_name,
+                   post_ref_name, changed_files_json, status, created_at_ms, reverted_at_ms,
+                   status_detail
+            FROM remote_git_checkpoints
+            WHERE conversation_id = ? AND turn_message_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(conversationId, turnMessageId),
+        ).use { c -> if (!c.moveToFirst()) null else readRemoteGitCheckpoint(c) }
+    }
+
+    fun listRemoteGitCheckpointsForConversation(conversationId: String): List<RemoteGitCheckpoint> = withDbLock {
+        val db = dbHelper.readableDatabase
+        val out = mutableListOf<RemoteGitCheckpoint>()
+        db.rawQuery(
+            """
+            SELECT checkpoint_id, conversation_id, turn_message_id, host_id, host_label,
+                   workspace_path, is_git_repo, pre_tree_oid, post_tree_oid, pre_ref_name,
+                   post_ref_name, changed_files_json, status, created_at_ms, reverted_at_ms,
+                   status_detail
+            FROM remote_git_checkpoints
+            WHERE conversation_id = ?
+            ORDER BY created_at_ms DESC
+            """.trimIndent(),
+            arrayOf(conversationId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(readRemoteGitCheckpoint(c))
+            }
+        }
+        out
+    }
+
+    fun listRemoteGitCheckpointsForTurns(
+        conversationId: String,
+        turnMessageIds: Collection<String>,
+        pendingOnly: Boolean = false,
+    ): List<RemoteGitCheckpoint> = withDbLock {
+        if (turnMessageIds.isEmpty()) return@withDbLock emptyList()
+        val db = dbHelper.readableDatabase
+        val placeholders = turnMessageIds.joinToString(",") { "?" }
+        val statusClause = if (pendingOnly) " AND status = '${SideEffectStatus.PENDING}'" else ""
+        val args = arrayOf(conversationId) + turnMessageIds.toTypedArray()
+        val out = mutableListOf<RemoteGitCheckpoint>()
+        db.rawQuery(
+            """
+            SELECT checkpoint_id, conversation_id, turn_message_id, host_id, host_label,
+                   workspace_path, is_git_repo, pre_tree_oid, post_tree_oid, pre_ref_name,
+                   post_ref_name, changed_files_json, status, created_at_ms, reverted_at_ms,
+                   status_detail
+            FROM remote_git_checkpoints
+            WHERE conversation_id = ? AND turn_message_id IN ($placeholders)$statusClause
+            ORDER BY created_at_ms DESC
+            """.trimIndent(),
+            args,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(readRemoteGitCheckpoint(c))
+            }
+        }
+        out
+    }
+
+    fun updateRemoteGitCheckpointStatus(
+        checkpointId: String,
+        status: String,
+        statusDetail: String? = null,
+        revertedAtMs: Long? = if (status == SideEffectStatus.REVERTED) clockMs() else null,
+    ) = withDbLock {
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("status", status)
+            if (revertedAtMs != null) {
+                put("reverted_at_ms", revertedAtMs)
+            }
+            put("status_detail", statusDetail)
+        }
+        db.update("remote_git_checkpoints", values, "checkpoint_id = ?", arrayOf(checkpointId))
+    }
+
+    /**
+     * Prunes remote Git checkpoint rows for [conversationId] beyond [maxTurnsPerConversation]
+     * most recent turns and returns the pruned records so callers can delete their remote
+     * `refs/agynt/checkpoints/...` refs over SSH.
+     */
+    fun pruneRemoteGitCheckpointsForConversation(conversationId: String): List<RemoteGitCheckpoint> = withDbLock {
+        val db = dbHelper.writableDatabase
+        val all = mutableListOf<RemoteGitCheckpoint>()
+        db.rawQuery(
+            """
+            SELECT checkpoint_id, conversation_id, turn_message_id, host_id, host_label,
+                   workspace_path, is_git_repo, pre_tree_oid, post_tree_oid, pre_ref_name,
+                   post_ref_name, changed_files_json, status, created_at_ms, reverted_at_ms,
+                   status_detail
+            FROM remote_git_checkpoints
+            WHERE conversation_id = ?
+            ORDER BY created_at_ms DESC
+            """.trimIndent(),
+            arrayOf(conversationId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                all.add(readRemoteGitCheckpoint(c))
+            }
+        }
+        if (all.size <= maxTurnsPerConversation) return@withDbLock emptyList()
+        val toPrune = all.drop(maxTurnsPerConversation)
+        val placeholders = toPrune.joinToString(",") { "?" }
+        val ids = toPrune.map { it.checkpointId }.toTypedArray()
+        db.delete("remote_git_checkpoints", "checkpoint_id IN ($placeholders)", ids)
+        toPrune
+    }
+
     private fun enforceStorageBudgetsLocked(db: SQLiteDatabase, conversationId: String) {
         // 1. Cap to the N most recent turns per conversation
         val turnIdsToPrune = mutableListOf<String>()
@@ -556,6 +805,35 @@ class TurnActionLedgerStore(
         revertedAtMs = if (c.isNull(12)) null else c.getLong(12),
         statusDetail = if (c.isNull(13)) null else c.getString(13),
     )
+
+    private fun readRemoteGitCheckpoint(c: Cursor): RemoteGitCheckpoint {
+        val rawChanged = c.getString(11).orEmpty()
+        val changedFiles = if (rawChanged.isBlank() || rawChanged == "[]") {
+            emptyList()
+        } else {
+            runCatching {
+                json.decodeFromString(ListSerializer(RemoteGitFileEntry.serializer()), rawChanged)
+            }.getOrDefault(emptyList())
+        }
+        return RemoteGitCheckpoint(
+            checkpointId = c.getString(0),
+            conversationId = c.getString(1),
+            turnMessageId = c.getString(2),
+            hostId = c.getString(3),
+            hostLabel = c.getString(4).orEmpty(),
+            workspacePath = c.getString(5),
+            isGitRepo = c.getInt(6) != 0,
+            preTreeOid = if (c.isNull(7)) null else c.getString(7),
+            postTreeOid = if (c.isNull(8)) null else c.getString(8),
+            preRefName = if (c.isNull(9)) null else c.getString(9),
+            postRefName = if (c.isNull(10)) null else c.getString(10),
+            changedFiles = changedFiles,
+            status = c.getString(12),
+            createdAtMs = c.getLong(13),
+            revertedAtMs = if (c.isNull(14)) null else c.getLong(14),
+            statusDetail = if (c.isNull(15)) null else c.getString(15),
+        )
+    }
 
     companion object {
         const val MAX_TURNS_PER_CONVERSATION = 20

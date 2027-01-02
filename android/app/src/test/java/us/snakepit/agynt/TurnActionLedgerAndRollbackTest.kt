@@ -171,14 +171,16 @@ class TurnActionLedgerAndRollbackTest {
     fun schemaV9CreatesLedgerAndCheckpointTablesAndPreservesDowngradeSafety() {
         val h = newTestHarness()
         try {
-            assertEquals(9, AgyntDbHelper.SCHEMA_VERSION)
+            assertEquals(10, AgyntDbHelper.SCHEMA_VERSION)
             val db = h.dbHelper.writableDatabase
             assertTrue(h.dbHelper.tableExists(db, "side_effect_ledger"))
             assertTrue(h.dbHelper.tableExists(db, "workspace_checkpoints"))
+            assertTrue(h.dbHelper.tableExists(db, "remote_git_checkpoints"))
             // Verify additive downgrade contract does not crash or drop tables
-            h.dbHelper.onDowngrade(db, 9, 8)
+            h.dbHelper.onDowngrade(db, 10, 9)
             assertTrue(h.dbHelper.tableExists(db, "side_effect_ledger"))
             assertTrue(h.dbHelper.tableExists(db, "workspace_checkpoints"))
+            assertTrue(h.dbHelper.tableExists(db, "remote_git_checkpoints"))
         } finally {
             h.close()
         }
