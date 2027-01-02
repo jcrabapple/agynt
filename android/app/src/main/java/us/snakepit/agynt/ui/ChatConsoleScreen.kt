@@ -4146,6 +4146,7 @@ internal fun ChatComposerBar(
 
                 @Composable
                 fun ComposerInputField(modifier: Modifier) {
+                    val proseStyle = AgyntTheme.textStyles.bodyProse
                     Box(
                         modifier = modifier
                             .heightIn(min = 48.dp, max = 140.dp)
@@ -4155,7 +4156,7 @@ internal fun ChatComposerBar(
                         if (draftText.isEmpty()) {
                             Text(
                                 text = placeholderText,
-                                style = AgyntTextStyles.bodyProse,
+                                style = proseStyle,
                                 color = colors.inkMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -4164,7 +4165,7 @@ internal fun ChatComposerBar(
                         BasicTextField(
                             value = draftText,
                             onValueChange = onDraftChange,
-                            textStyle = AgyntTextStyles.bodyProse.copy(color = colors.inkPrimary),
+                            textStyle = proseStyle.copy(color = colors.inkPrimary),
                             cursorBrush = SolidColor(colors.signalSky),
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -5203,7 +5204,7 @@ private fun ChatUserBubble(
                         highlightInk = colors.signalSky,
                         highlightBg = colors.signalSkyDim,
                     ),
-                    style = AgyntTextStyles.bodyProse,
+                    style = AgyntTheme.textStyles.bodyProse,
                     color = colors.inkPrimary,
                 )
             }

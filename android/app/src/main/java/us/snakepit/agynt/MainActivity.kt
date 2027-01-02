@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -70,13 +71,18 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val bootstrapState by vm.bootstrapState.collectAsState()
-            val themePreset by vm.themePreset.collectAsState()
+            val themeMode by vm.themeMode.collectAsState()
+            val amoledDarkEnabled by vm.amoledDarkEnabled.collectAsState()
+            val dynamicColorEnabled by vm.dynamicColorEnabled.collectAsState()
+            val chatFontScale by vm.chatFontScale.collectAsState()
+            val codeFontScale by vm.codeFontScale.collectAsState()
             val launchScreen by vm.launchScreen.collectAsState()
             val splashTimedOut by vm.splashTimedOut.collectAsState()
             val pendingShare by vm.pendingShare.collectAsState()
 
-            LaunchedEffect(themePreset.isLight) {
-                val barStyle = if (themePreset.isLight) {
+            val isLight = themeMode.resolveIsLight(isSystemInDarkTheme())
+            LaunchedEffect(isLight) {
+                val barStyle = if (isLight) {
                     SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 } else {
                     SystemBarStyle.dark(Color.TRANSPARENT)
@@ -281,7 +287,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            AgyntTheme(preset = themePreset) {
+            AgyntTheme(
+                themeMode = themeMode,
+                amoledDark = amoledDarkEnabled,
+                dynamicColor = dynamicColorEnabled,
+                chatFontScale = chatFontScale,
+                codeFontScale = codeFontScale,
+            ) {
                 when {
                     launchScreen == LaunchScreen.SPLASH -> {
                         LaunchSplashScreen(showSlowStartIndicator = splashTimedOut)

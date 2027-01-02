@@ -29,7 +29,9 @@ import us.snakepit.agynt.MainActivity
 import us.snakepit.agynt.data.ConversationStore
 import us.snakepit.agynt.mcp.PendingActionGuard
 import us.snakepit.agynt.mcp.PhoneToolRegistry
-import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.theme.AgyntColors
+import us.snakepit.agynt.theme.AgyntThemeMode
+import us.snakepit.agynt.theme.resolveAgyntColors
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -233,12 +235,18 @@ class AgyntAccessibilityService : AccessibilityService() {
 
     private fun updateRecorderPill(stepCount: Int) {
         val app = applicationContext as? AgyntApp
-        val preset = app?.preferences?.themePreset?.value ?: AgyntThemePreset.OBSIDIAN
+        val prefs = app?.preferences
+        val colors = resolveAgyntColors(
+            context = this,
+            themeMode = prefs?.themeMode?.value ?: AgyntThemeMode.SYSTEM,
+            amoledDark = prefs?.amoledDarkEnabled?.value ?: false,
+            dynamicColor = prefs?.dynamicColorEnabled?.value ?: false,
+        )
         val controller = recorderOverlayController ?: RecipeRecorderOverlayController(
             context = this,
             onStopClicked = { stopRecording(openEditorInApp = true) },
         ).also { recorderOverlayController = it }
-        runCatching { controller.showOrUpdate(stepCount = stepCount, themePreset = preset) }
+        runCatching { controller.showOrUpdate(stepCount = stepCount, colors = colors) }
     }
 
     private fun captureRecordingEvent(event: AccessibilityEvent) {
@@ -495,23 +503,40 @@ class AgyntAccessibilityService : AccessibilityService() {
             combine(
                 app.actionGuardBroker.pendingGuard,
                 app.foregroundTracker.isInForeground,
-                app.preferences.themePreset,
-            ) { guard, inForeground, preset ->
-                Triple(guard, inForeground, preset)
-            }.collect { (guard, inForeground, preset) ->
-                syncOverlayState(controller, guard, inForeground, preset)
+                app.preferences.themeMode,
+                app.preferences.amoledDarkEnabled,
+                app.preferences.dynamicColorEnabled,
+            ) { guard, inForeground, themeMode, amoledDark, dynamicColor ->
+                OverlayAppearanceState(
+                    guard = guard,
+                    inForeground = inForeground,
+                    colors = resolveAgyntColors(
+                        context = this@AgyntAccessibilityService,
+                        themeMode = themeMode,
+                        amoledDark = amoledDark,
+                        dynamicColor = dynamicColor,
+                    ),
+                )
+            }.collect { state ->
+                syncOverlayState(controller, state.guard, state.inForeground, state.colors)
             }
         }
     }
+
+    private data class OverlayAppearanceState(
+        val guard: PendingActionGuard?,
+        val inForeground: Boolean,
+        val colors: AgyntColors,
+    )
 
     private fun syncOverlayState(
         controller: ActionGuardOverlayController,
         guard: PendingActionGuard?,
         inForeground: Boolean,
-        preset: AgyntThemePreset,
+        colors: AgyntColors,
     ) {
         if (guard != null && !inForeground) {
-            val shown = controller.showOrUpdate(guard, preset)
+            val shown = controller.showOrUpdate(guard, colors)
             _isOverlayShowing.value = shown
         } else {
             controller.dismiss()

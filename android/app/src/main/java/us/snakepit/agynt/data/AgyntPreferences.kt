@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import us.snakepit.agynt.backup.CloudBackupProviderType
 import us.snakepit.agynt.backup.PortablePreferences
+import us.snakepit.agynt.theme.AgyntFontScale
+import us.snakepit.agynt.theme.AgyntThemeMode
 import us.snakepit.agynt.theme.AgyntThemePreset
 import java.util.UUID
 
@@ -47,7 +49,18 @@ enum class WebSearchProvider(
 
 interface ThemePreferences {
     val themePreset: StateFlow<AgyntThemePreset>
+    val themeMode: StateFlow<AgyntThemeMode>
+    val amoledDarkEnabled: StateFlow<Boolean>
+    val dynamicColorEnabled: StateFlow<Boolean>
+    val chatFontScale: StateFlow<Float>
+    val codeFontScale: StateFlow<Float>
     fun setThemePreset(preset: AgyntThemePreset)
+    fun setThemeMode(mode: AgyntThemeMode)
+    fun setAmoledDarkEnabled(enabled: Boolean)
+    fun setDynamicColorEnabled(enabled: Boolean)
+    fun setChatFontScale(scale: Float)
+    fun setCodeFontScale(scale: Float)
+    fun resetAppearanceDefaults()
 }
 
 interface RuntimePreferences {
@@ -183,6 +196,46 @@ class AgyntPreferences private constructor(
         get() {
             ensureHydratedIfBackground()
             return themePresetFlow
+        }
+
+    private val _themeMode = MutableStateFlow(AgyntThemeMode.SYSTEM)
+    private val themeModeFlow: StateFlow<AgyntThemeMode> = _themeMode.asStateFlow()
+    override val themeMode: StateFlow<AgyntThemeMode>
+        get() {
+            ensureHydratedIfBackground()
+            return themeModeFlow
+        }
+
+    private val _amoledDarkEnabled = MutableStateFlow(false)
+    private val amoledDarkEnabledFlow: StateFlow<Boolean> = _amoledDarkEnabled.asStateFlow()
+    override val amoledDarkEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return amoledDarkEnabledFlow
+        }
+
+    private val _dynamicColorEnabled = MutableStateFlow(false)
+    private val dynamicColorEnabledFlow: StateFlow<Boolean> = _dynamicColorEnabled.asStateFlow()
+    override val dynamicColorEnabled: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return dynamicColorEnabledFlow
+        }
+
+    private val _chatFontScale = MutableStateFlow(AgyntFontScale.DEFAULT_CHAT_SCALE)
+    private val chatFontScaleFlow: StateFlow<Float> = _chatFontScale.asStateFlow()
+    override val chatFontScale: StateFlow<Float>
+        get() {
+            ensureHydratedIfBackground()
+            return chatFontScaleFlow
+        }
+
+    private val _codeFontScale = MutableStateFlow(AgyntFontScale.DEFAULT_CODE_SCALE)
+    private val codeFontScaleFlow: StateFlow<Float> = _codeFontScale.asStateFlow()
+    override val codeFontScale: StateFlow<Float>
+        get() {
+            ensureHydratedIfBackground()
+            return codeFontScaleFlow
         }
 
     private val _keepaliveEnabled = MutableStateFlow(true)
@@ -504,6 +557,25 @@ class AgyntPreferences private constructor(
                 if (KEY_THEME !in dirtyKeysBeforeHydrate) {
                     _themePreset.value = readThemePreset(sp)
                 }
+                if (KEY_THEME_MODE !in dirtyKeysBeforeHydrate) {
+                    _themeMode.value = readThemeMode(sp)
+                }
+                if (KEY_AMOLED_DARK !in dirtyKeysBeforeHydrate) {
+                    _amoledDarkEnabled.value = sp.getBoolean(KEY_AMOLED_DARK, false)
+                }
+                if (KEY_DYNAMIC_COLOR !in dirtyKeysBeforeHydrate) {
+                    _dynamicColorEnabled.value = sp.getBoolean(KEY_DYNAMIC_COLOR, false)
+                }
+                if (KEY_CHAT_FONT_SCALE !in dirtyKeysBeforeHydrate) {
+                    _chatFontScale.value = AgyntFontScale.snapChatScale(
+                        sp.getFloat(KEY_CHAT_FONT_SCALE, AgyntFontScale.DEFAULT_CHAT_SCALE),
+                    )
+                }
+                if (KEY_CODE_FONT_SCALE !in dirtyKeysBeforeHydrate) {
+                    _codeFontScale.value = AgyntFontScale.snapCodeScale(
+                        sp.getFloat(KEY_CODE_FONT_SCALE, AgyntFontScale.DEFAULT_CODE_SCALE),
+                    )
+                }
                 if (KEY_KEEPALIVE !in dirtyKeysBeforeHydrate) {
                     _keepaliveEnabled.value = sp.getBoolean(KEY_KEEPALIVE, true)
                 }
@@ -672,10 +744,97 @@ class AgyntPreferences private constructor(
     }
 
     override fun setThemePreset(preset: AgyntThemePreset) {
+        val mappedMode = preset.toThemeMode()
         editPrefs(
-            keys = listOf(KEY_THEME),
-            inMemoryUpdate = { _themePreset.value = preset },
-            diskWrite = { it.putString(KEY_THEME, preset.storageValue) },
+            keys = listOf(KEY_THEME, KEY_THEME_MODE),
+            inMemoryUpdate = {
+                _themePreset.value = preset
+                _themeMode.value = mappedMode
+            },
+            diskWrite = {
+                it.putString(KEY_THEME, preset.storageValue)
+                    .putString(KEY_THEME_MODE, mappedMode.storageValue)
+            },
+        )
+    }
+
+    override fun setThemeMode(mode: AgyntThemeMode) {
+        val legacyPreset = mode.toLegacyPreset()
+        editPrefs(
+            keys = listOf(KEY_THEME_MODE, KEY_THEME),
+            inMemoryUpdate = {
+                _themeMode.value = mode
+                _themePreset.value = legacyPreset
+            },
+            diskWrite = {
+                it.putString(KEY_THEME_MODE, mode.storageValue)
+                    .putString(KEY_THEME, legacyPreset.storageValue)
+            },
+        )
+    }
+
+    override fun setAmoledDarkEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_AMOLED_DARK),
+            inMemoryUpdate = { _amoledDarkEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_AMOLED_DARK, enabled) },
+        )
+    }
+
+    override fun setDynamicColorEnabled(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_DYNAMIC_COLOR),
+            inMemoryUpdate = { _dynamicColorEnabled.value = enabled },
+            diskWrite = { it.putBoolean(KEY_DYNAMIC_COLOR, enabled) },
+        )
+    }
+
+    override fun setChatFontScale(scale: Float) {
+        val snapped = AgyntFontScale.snapChatScale(scale)
+        editPrefs(
+            keys = listOf(KEY_CHAT_FONT_SCALE),
+            inMemoryUpdate = { _chatFontScale.value = snapped },
+            diskWrite = { it.putFloat(KEY_CHAT_FONT_SCALE, snapped) },
+        )
+    }
+
+    override fun setCodeFontScale(scale: Float) {
+        val snapped = AgyntFontScale.snapCodeScale(scale)
+        editPrefs(
+            keys = listOf(KEY_CODE_FONT_SCALE),
+            inMemoryUpdate = { _codeFontScale.value = snapped },
+            diskWrite = { it.putFloat(KEY_CODE_FONT_SCALE, snapped) },
+        )
+    }
+
+    override fun resetAppearanceDefaults() {
+        val defaultMode = AgyntThemeMode.SYSTEM
+        val defaultPreset = defaultMode.toLegacyPreset()
+        editPrefs(
+            keys = listOf(
+                KEY_THEME_MODE,
+                KEY_THEME,
+                KEY_AMOLED_DARK,
+                KEY_DYNAMIC_COLOR,
+                KEY_CHAT_FONT_SCALE,
+                KEY_CODE_FONT_SCALE,
+            ),
+            inMemoryUpdate = {
+                _themeMode.value = defaultMode
+                _themePreset.value = defaultPreset
+                _amoledDarkEnabled.value = false
+                _dynamicColorEnabled.value = false
+                _chatFontScale.value = AgyntFontScale.DEFAULT_CHAT_SCALE
+                _codeFontScale.value = AgyntFontScale.DEFAULT_CODE_SCALE
+            },
+            diskWrite = {
+                it.putString(KEY_THEME_MODE, defaultMode.storageValue)
+                    .putString(KEY_THEME, defaultPreset.storageValue)
+                    .putBoolean(KEY_AMOLED_DARK, false)
+                    .putBoolean(KEY_DYNAMIC_COLOR, false)
+                    .putFloat(KEY_CHAT_FONT_SCALE, AgyntFontScale.DEFAULT_CHAT_SCALE)
+                    .putFloat(KEY_CODE_FONT_SCALE, AgyntFontScale.DEFAULT_CODE_SCALE)
+            },
         )
     }
 
@@ -1224,6 +1383,11 @@ class AgyntPreferences private constructor(
         ensureHydratedIfBackground()
         return PortablePreferences(
             themePreset = _themePreset.value.storageValue,
+            themeMode = _themeMode.value.storageValue,
+            amoledDarkEnabled = _amoledDarkEnabled.value,
+            dynamicColorEnabled = _dynamicColorEnabled.value,
+            chatFontScale = _chatFontScale.value,
+            codeFontScale = _codeFontScale.value,
             keepaliveEnabled = _keepaliveEnabled.value,
             idleTimeoutMinutes = _idleTimeoutMinutes.value,
             enabledToolGroups = _enabledToolGroups.value.map { it.storageKey }.sorted(),
@@ -1249,8 +1413,15 @@ class AgyntPreferences private constructor(
      * UnifiedPush registration tokens/endpoints or local quota caches.
      */
     fun applyPortablePreferences(portable: PortablePreferences) {
+        val restoredMode = if (!portable.themeMode.isNullOrBlank()) {
+            AgyntThemeMode.fromStorage(portable.themeMode)
+        } else {
+            AgyntThemeMode.fromStorage(portable.themePreset, fallback = AgyntThemeMode.DARK)
+        }
         val preset = AgyntThemePreset.entries.firstOrNull { it.storageValue == portable.themePreset }
-            ?: AgyntThemePreset.OBSIDIAN
+            ?: restoredMode.toLegacyPreset()
+        val restoredChatFontScale = AgyntFontScale.snapChatScale(portable.chatFontScale)
+        val restoredCodeFontScale = AgyntFontScale.snapCodeScale(portable.codeFontScale)
         val clampedIdle = portable.idleTimeoutMinutes.coerceAtLeast(0)
         val restoredGroups = portable.enabledToolGroups
             .mapNotNull { key -> PhoneToolGroup.entries.firstOrNull { it.storageKey == key } }
@@ -1270,6 +1441,11 @@ class AgyntPreferences private constructor(
         editPrefs(
             keys = listOf(
                 KEY_THEME,
+                KEY_THEME_MODE,
+                KEY_AMOLED_DARK,
+                KEY_DYNAMIC_COLOR,
+                KEY_CHAT_FONT_SCALE,
+                KEY_CODE_FONT_SCALE,
                 KEY_KEEPALIVE,
                 KEY_IDLE_MINUTES,
                 KEY_TOOL_GROUPS,
@@ -1290,6 +1466,11 @@ class AgyntPreferences private constructor(
             ),
             inMemoryUpdate = {
                 _themePreset.value = preset
+                _themeMode.value = restoredMode
+                _amoledDarkEnabled.value = portable.amoledDarkEnabled
+                _dynamicColorEnabled.value = portable.dynamicColorEnabled
+                _chatFontScale.value = restoredChatFontScale
+                _codeFontScale.value = restoredCodeFontScale
                 _keepaliveEnabled.value = portable.keepaliveEnabled
                 _idleTimeoutMinutes.value = clampedIdle
                 _enabledToolGroups.value = restoredGroups
@@ -1310,6 +1491,11 @@ class AgyntPreferences private constructor(
             },
             diskWrite = {
                 it.putString(KEY_THEME, preset.storageValue)
+                    .putString(KEY_THEME_MODE, restoredMode.storageValue)
+                    .putBoolean(KEY_AMOLED_DARK, portable.amoledDarkEnabled)
+                    .putBoolean(KEY_DYNAMIC_COLOR, portable.dynamicColorEnabled)
+                    .putFloat(KEY_CHAT_FONT_SCALE, restoredChatFontScale)
+                    .putFloat(KEY_CODE_FONT_SCALE, restoredCodeFontScale)
                     .putBoolean(KEY_KEEPALIVE, portable.keepaliveEnabled)
                     .putInt(KEY_IDLE_MINUTES, clampedIdle)
                     .putStringSet(KEY_TOOL_GROUPS, restoredGroups.map { g -> g.storageKey }.toSet())
@@ -1350,9 +1536,27 @@ class AgyntPreferences private constructor(
             ?: AgyntThemePreset.OBSIDIAN
     }
 
+    private fun readThemeMode(sp: SharedPreferences): AgyntThemeMode {
+        val rawMode = sp.getString(KEY_THEME_MODE, null)
+        if (!rawMode.isNullOrBlank()) {
+            return AgyntThemeMode.fromStorage(rawMode)
+        }
+        val legacyRaw = sp.getString(KEY_THEME, null)
+        return if (!legacyRaw.isNullOrBlank()) {
+            AgyntThemeMode.fromStorage(legacyRaw, fallback = AgyntThemeMode.DARK)
+        } else {
+            AgyntThemeMode.SYSTEM
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "agynt_prefs"
         private const val KEY_THEME = "theme_preset"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_AMOLED_DARK = "amoled_dark_enabled"
+        private const val KEY_DYNAMIC_COLOR = "dynamic_color_enabled"
+        private const val KEY_CHAT_FONT_SCALE = "chat_font_scale"
+        private const val KEY_CODE_FONT_SCALE = "code_font_scale"
         private const val KEY_KEEPALIVE = "keepalive_enabled"
         private const val KEY_IDLE_MINUTES = "idle_timeout_minutes"
         private const val KEY_TOOL_GROUPS = "enabled_phone_tool_groups"

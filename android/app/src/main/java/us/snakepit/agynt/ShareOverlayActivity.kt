@@ -10,6 +10,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,9 +43,10 @@ import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import us.snakepit.agynt.service.ShareIntentParser
 import us.snakepit.agynt.service.SharePromptFormatter
+import us.snakepit.agynt.theme.AgyntFontScale
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
-import us.snakepit.agynt.theme.AgyntThemePreset
+import us.snakepit.agynt.theme.AgyntThemeMode
 import us.snakepit.agynt.ui.AccessibleStatusBanner
 import us.snakepit.agynt.ui.AgyntOverlayScrim
 import us.snakepit.agynt.ui.ShareDestination
@@ -62,7 +64,11 @@ import java.io.File
 class ShareOverlayActivity : ComponentActivity() {
     private var pendingPayload by mutableStateOf<PendingSharePayload?>(null)
     private var pinnedProjects by mutableStateOf<List<PinnedProjectRecord>>(emptyList())
-    private var themePreset by mutableStateOf(AgyntThemePreset.OBSIDIAN)
+    private var themeMode by mutableStateOf(AgyntThemeMode.SYSTEM)
+    private var amoledDarkEnabled by mutableStateOf(false)
+    private var dynamicColorEnabled by mutableStateOf(false)
+    private var chatFontScale by mutableStateOf(AgyntFontScale.DEFAULT_CHAT_SCALE)
+    private var codeFontScale by mutableStateOf(AgyntFontScale.DEFAULT_CODE_SCALE)
     private var workspaceDir by mutableStateOf<File?>(null)
     private var isSubmitting by mutableStateOf(false)
     private var confirmationMessage by mutableStateOf<String?>(null)
@@ -84,9 +90,10 @@ class ShareOverlayActivity : ComponentActivity() {
         }
 
         setContent {
-            val currentPreset = themePreset
-            LaunchedEffect(currentPreset.isLight) {
-                val barStyle = if (currentPreset.isLight) {
+            val currentMode = themeMode
+            val isLight = currentMode.resolveIsLight(isSystemInDarkTheme())
+            LaunchedEffect(isLight) {
+                val barStyle = if (isLight) {
                     SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 } else {
                     SystemBarStyle.dark(Color.TRANSPARENT)
@@ -97,7 +104,13 @@ class ShareOverlayActivity : ComponentActivity() {
                 )
             }
 
-            AgyntTheme(preset = currentPreset) {
+            AgyntTheme(
+                themeMode = currentMode,
+                amoledDark = amoledDarkEnabled,
+                dynamicColor = dynamicColorEnabled,
+                chatFontScale = chatFontScale,
+                codeFontScale = codeFontScale,
+            ) {
                 val colors = AgyntTheme.colors
                 AgyntOverlayScrim(
                     onDismiss = { finishOverlay() },
@@ -199,17 +212,24 @@ class ShareOverlayActivity : ComponentActivity() {
                     ingestionWarnings = result.warnings,
                 )
                 val projects = app.remoteHostStore.listProjects()
-                val preset = app.preferences.themePreset.value
                 OverlayLoadResult(
                     payload = persistedPayload,
                     projects = projects,
-                    preset = preset,
+                    themeMode = app.preferences.themeMode.value,
+                    amoledDarkEnabled = app.preferences.amoledDarkEnabled.value,
+                    dynamicColorEnabled = app.preferences.dynamicColorEnabled.value,
+                    chatFontScale = app.preferences.chatFontScale.value,
+                    codeFontScale = app.preferences.codeFontScale.value,
                     workspaceDir = app.workspaceManager.workspaceDir,
                 )
             }
 
             workspaceDir = loaded.workspaceDir
-            themePreset = loaded.preset
+            themeMode = loaded.themeMode
+            amoledDarkEnabled = loaded.amoledDarkEnabled
+            dynamicColorEnabled = loaded.dynamicColorEnabled
+            chatFontScale = loaded.chatFontScale
+            codeFontScale = loaded.codeFontScale
             pinnedProjects = loaded.projects
             pendingPayload = loaded.payload
         }
@@ -292,7 +312,11 @@ class ShareOverlayActivity : ComponentActivity() {
     private data class OverlayLoadResult(
         val payload: PendingSharePayload,
         val projects: List<PinnedProjectRecord>,
-        val preset: AgyntThemePreset,
+        val themeMode: AgyntThemeMode,
+        val amoledDarkEnabled: Boolean,
+        val dynamicColorEnabled: Boolean,
+        val chatFontScale: Float,
+        val codeFontScale: Float,
         val workspaceDir: File,
     )
 

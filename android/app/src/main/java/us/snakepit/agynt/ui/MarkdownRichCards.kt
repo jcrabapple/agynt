@@ -531,6 +531,7 @@ internal fun MarkdownCodeFullScreenReader(
     onDismiss: () -> Unit,
 ) {
     val colors = AgyntTheme.colors
+    val codeTextStyle = AgyntTheme.textStyles.monoCode
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var wordWrap by remember { mutableStateOf(false) }
@@ -582,7 +583,7 @@ internal fun MarkdownCodeFullScreenReader(
                         for (idx in lines.indices) {
                             Text(
                                 text = (idx + 1).toString(),
-                                style = AgyntTextStyles.monoCode,
+                                style = codeTextStyle,
                                 color = colors.inkMuted,
                                 textAlign = TextAlign.End,
                             )
@@ -591,7 +592,7 @@ internal fun MarkdownCodeFullScreenReader(
                 }
                 Text(
                     text = highlighted,
-                    style = AgyntTextStyles.monoCode,
+                    style = codeTextStyle,
                     color = colors.inkPrimary,
                     softWrap = wordWrap,
                     modifier = if (wordWrap) Modifier.weight(1f) else Modifier,
