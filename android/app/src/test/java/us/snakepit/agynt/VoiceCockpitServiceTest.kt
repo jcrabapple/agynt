@@ -206,11 +206,16 @@ class VoiceCockpitServiceTest {
             engine.audioFocusController = fakeFocus
             engine.speechAvailabilityChecker = { true }
             engine.speechRecognizerFactory = { SpeechRecognizer.createSpeechRecognizer(app) }
+            engine.ttsSpeakDelegate = { _, _ -> android.speech.tts.TextToSpeech.SUCCESS }
 
             // Active Voice Cockpit survives backgrounding when preserveVoiceCockpit = true
             engine.startVoiceMode()
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(engine.state.value.isActive)
+            assertFalse(fakeFocus.isHeld)
+
+            engine.speak("Cockpit ready")
+            shadowOf(Looper.getMainLooper()).idle()
             assertTrue(fakeFocus.isHeld)
 
             engine.onAppBackgrounded(preserveVoiceCockpit = true)
@@ -222,10 +227,12 @@ class VoiceCockpitServiceTest {
             engine.stopVoiceMode()
             shadowOf(Looper.getMainLooper()).idle()
             assertFalse(engine.state.value.isActive)
+            assertFalse(fakeFocus.isHeld)
 
             engine.startDictation()
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(engine.state.value.isDictating)
+            assertFalse(fakeFocus.isHeld)
 
             engine.onAppBackgrounded(preserveVoiceCockpit = true)
             shadowOf(Looper.getMainLooper()).idle()

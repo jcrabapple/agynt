@@ -642,7 +642,6 @@ object VoiceCommandParser {
 }
 
 internal enum class VoiceAudioFocusMode {
-    CAPTURE,
     PLAYBACK,
 }
 
@@ -656,6 +655,8 @@ internal class AndroidAudioFocusController(
     private val handler: Handler,
 ) : VoiceAudioFocusController {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    @Volatile
     private var activeRequest: AudioFocusRequest? = null
     private var activeMode: VoiceAudioFocusMode? = null
 
@@ -665,20 +666,24 @@ internal class AndroidAudioFocusController(
             return true
         }
         abandonFocus()
-        val focusGain = if (mode == VoiceAudioFocusMode.CAPTURE) {
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-        } else {
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        val focusGain = when (mode) {
+            VoiceAudioFocusMode.PLAYBACK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
         }
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ASSISTANT)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
+        var reqRef: AudioFocusRequest? = null
         val request = AudioFocusRequest.Builder(focusGain)
             .setAudioAttributes(attrs)
             .setAcceptsDelayedFocusGain(false)
-            .setOnAudioFocusChangeListener({ change -> onFocusChange(change) }, handler)
+            .setOnAudioFocusChangeListener({ change ->
+                if (activeRequest === reqRef) {
+                    onFocusChange(change)
+                }
+            }, handler)
             .build()
+        reqRef = request
         val res = am.requestAudioFocus(request)
         if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             activeRequest = request
@@ -781,12 +786,10 @@ class AndroidVoiceEngine(
     }
 
     private fun abandonAudioFocusIfIdle() {
-        val st = _state.value
         val hasTts = activeVoiceUtteranceId != null ||
             activePreviewUtteranceId != null ||
             activeStandaloneUtteranceId != null
-        val hasStt = speechRecognizer != null || isRestartScheduled
-        if (!hasTts && !hasStt && !st.isDictating && (!st.isActive || st.micMuted || st.isPlaybackOnly || st.isRetryPaused || st.phase == VoiceModePhase.IDLE)) {
+        if (!hasTts && !pausedByTransientAudioFocus) {
             audioFocusController.abandonFocus()
         }
     }
@@ -1011,6 +1014,7 @@ class AndroidVoiceEngine(
                     if (st.isActive) {
                         val shouldResumeOnGain = speechRecognizer != null ||
                             isRestartScheduled ||
+                            activeVoiceUtteranceId != null ||
                             st.phase == VoiceModePhase.SPEAKING ||
                             st.phase == VoiceModePhase.LISTENING ||
                             st.phase == VoiceModePhase.CONNECTING
@@ -1479,6 +1483,7 @@ class AndroidVoiceEngine(
                 updated.copy(statusHint = defaultListeningHint(updated))
             }
             if (nextMuted) {
+                pausedByTransientAudioFocus = false
                 stopListeningInternal()
                 abandonAudioFocusIfIdle()
             } else if (_state.value.isActive && _state.value.phase != VoiceModePhase.SPEAKING) {
@@ -1887,18 +1892,10 @@ class AndroidVoiceEngine(
         val mode = if (st.isDictating) VoiceRecoveryMode.DICTATE else VoiceRecoveryMode.VOICE
 
         stopListeningInternal()
-        if (!audioFocusController.requestFocus(VoiceAudioFocusMode.CAPTURE, ::handleAudioFocusChange)) {
-            val msg = "Audio focus unavailable. Close other audio apps and try again."
-            _state.update {
-                it.copy(
-                    errorMessage = msg,
-                    isRetryPaused = it.isActive,
-                    statusHint = if (it.isActive) "Audio focus unavailable. Tap Retry to try again." else it.statusHint,
-                )
-            }
-            reportError(VoiceRecoveryBannerState(msg, VoiceRecoveryAction.RETRY, mode))
-            return false
-        }
+        // Android's system RecognitionService acquires its own exclusive transient capture focus
+        // in another UID, so release any app-held PLAYBACK focus before starting SpeechRecognizer.
+        pausedByTransientAudioFocus = false
+        audioFocusController.abandonFocus()
         val recognizer = speechRecognizerFactory?.invoke(appContext)
             ?: runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
         if (recognizer == null) {

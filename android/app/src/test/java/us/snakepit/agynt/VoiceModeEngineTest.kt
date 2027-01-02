@@ -202,11 +202,18 @@ class VoiceModeEngineTest {
         // Start voice mode (with fake recognizer via reflection/state, or fallback SpeechRecognizer)
         val realRec = SpeechRecognizer.createSpeechRecognizer(context())
         engine.speechRecognizerFactory = { realRec }
+        engine.ttsSpeakDelegate = { _, _ -> TextToSpeech.SUCCESS }
         engine.startVoiceMode()
         shadowOf(Looper.getMainLooper()).idle()
 
         assertTrue(engine.state.value.isActive)
-        assertTrue(fakeFocus.requestedModes.contains(VoiceAudioFocusMode.CAPTURE))
+        assertTrue(fakeFocus.requestedModes.isEmpty())
+        assertFalse(fakeFocus.isHeld)
+
+        // TTS playback acquires PLAYBACK focus
+        engine.speak("Checking status")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(VoiceAudioFocusMode.PLAYBACK), fakeFocus.requestedModes)
         assertTrue(fakeFocus.isHeld)
 
         // App moves to background -> must stop voice mode and abandon audio focus
@@ -218,11 +225,11 @@ class VoiceModeEngineTest {
         assertFalse(fakeFocus.isHeld)
         assertTrue(fakeFocus.abandonCount >= 1)
 
-        // Also stops active dictation cleanly
+        // Also stops active dictation cleanly without holding app-level focus
         engine.startDictation()
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(engine.state.value.isDictating)
-        assertTrue(fakeFocus.isHeld)
+        assertFalse(fakeFocus.isHeld)
 
         engine.onAppBackgrounded()
         shadowOf(Looper.getMainLooper()).idle()
@@ -235,6 +242,7 @@ class VoiceModeEngineTest {
     @Test
     fun audioFocusLossPausesAndAbandonsAndTransientLossResumesOnGain() {
         val fakeFocus = FakeAudioFocusController()
+        val spokenIds = mutableListOf<String>()
         val engine = AndroidVoiceEngine(
             context = context(),
             onVoiceModeUtterance = {},
@@ -242,10 +250,21 @@ class VoiceModeEngineTest {
         engine.audioFocusController = fakeFocus
         engine.speechAvailabilityChecker = { true }
         engine.speechRecognizerFactory = { SpeechRecognizer.createSpeechRecognizer(context()) }
+        engine.ttsSpeakDelegate = { _, utteranceId ->
+            spokenIds += utteranceId
+            TextToSpeech.SUCCESS
+        }
 
         engine.startVoiceMode()
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(engine.state.value.isActive)
+        assertFalse(fakeFocus.isHeld)
+
+        // Speak a response so app-level PLAYBACK focus is held
+        engine.speak("First response")
+        shadowOf(Looper.getMainLooper()).idle()
+        engine.handleTtsStart(spokenIds.last())
+        shadowOf(Looper.getMainLooper()).idle()
         assertTrue(fakeFocus.isHeld)
 
         // Transient loss pauses without abandoning permanent retry state, then GAIN resumes
@@ -258,8 +277,12 @@ class VoiceModeEngineTest {
         engine.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(VoiceModePhase.LISTENING, engine.state.value.phase)
+        assertFalse(fakeFocus.isHeld)
 
-        // Permanent loss stops active capture/TTS, pauses with Retry, and abandons focus
+        // Permanent loss during TTS stops active playback, pauses with Retry, and abandons focus
+        engine.speak("Second response")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(fakeFocus.isHeld)
         engine.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(engine.state.value.isRetryPaused)
@@ -350,13 +373,17 @@ class VoiceModeEngineTest {
     fun selectVoicePreviewDuringDictationRestartsDictationOnCompletion() {
         val fakeFocus = FakeAudioFocusController()
         val spokenIds = mutableListOf<String>()
+        var createdRecognizers = 0
         val engine = AndroidVoiceEngine(
             context = context(),
             onVoiceModeUtterance = {},
         )
         engine.audioFocusController = fakeFocus
         engine.speechAvailabilityChecker = { true }
-        engine.speechRecognizerFactory = { SpeechRecognizer.createSpeechRecognizer(context()) }
+        engine.speechRecognizerFactory = {
+            createdRecognizers += 1
+            SpeechRecognizer.createSpeechRecognizer(context())
+        }
         engine.ttsSpeakDelegate = { _, utteranceId ->
             spokenIds.add(utteranceId)
             android.speech.tts.TextToSpeech.SUCCESS
@@ -365,6 +392,7 @@ class VoiceModeEngineTest {
         engine.startDictation()
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(engine.state.value.isDictating)
+        assertEquals(1, createdRecognizers)
 
         engine.selectVoice("en-us-x-sfg-local", preview = true)
         shadowOf(Looper.getMainLooper()).idle()
@@ -372,13 +400,85 @@ class VoiceModeEngineTest {
         val previewId = spokenIds.single()
         assertTrue(previewId.startsWith("preview_"))
         assertTrue(engine.state.value.isDictating)
+        assertTrue(fakeFocus.requestedModes.contains(VoiceAudioFocusMode.PLAYBACK))
+        assertTrue(fakeFocus.isHeld)
 
-        // Preview completes -> dictation must still be active and listening restarted with CAPTURE focus
-        fakeFocus.requestedModes.clear()
+        // Preview completes -> dictation stays active, PLAYBACK focus abandoned, fresh recognizer started
+        val recognizersBeforeDone = createdRecognizers
+        val abandonsBeforeDone = fakeFocus.abandonCount
         engine.handleTtsDone(previewId)
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(engine.state.value.isDictating)
-        assertTrue(fakeFocus.requestedModes.contains(VoiceAudioFocusMode.CAPTURE))
+        assertFalse(fakeFocus.isHeld)
+        assertTrue(fakeFocus.abandonCount > abandonsBeforeDone)
+        assertEquals(recognizersBeforeDone + 1, createdRecognizers)
+
+        engine.release()
+    }
+
+    @Test
+    fun speechRecognizerTransientFocusTakeoverDoesNotCancelDictationOrLoopVoiceMode() {
+        val fakeFocus = FakeAudioFocusController()
+        val spokenIds = mutableListOf<String>()
+        var createdRecognizers = 0
+        var takeoverDispatches = 0
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+        )
+        engine.audioFocusController = fakeFocus
+        engine.speechAvailabilityChecker = { true }
+        // Simulate GoogleTTSRecognitionService acquiring exclusive transient focus whenever
+        // SpeechRecognizer starts while the app still holds audio focus.
+        engine.speechRecognizerFactory = { ctx ->
+            createdRecognizers += 1
+            if (fakeFocus.isHeld) {
+                takeoverDispatches += 1
+                fakeFocus.lastListener?.invoke(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            }
+            SpeechRecognizer.createSpeechRecognizer(ctx)
+        }
+        engine.ttsSpeakDelegate = { _, utteranceId ->
+            spokenIds += utteranceId
+            TextToSpeech.SUCCESS
+        }
+
+        // (a) Inline dictation stays active with 1 recognizer and no app-held focus
+        engine.startDictation()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(engine.state.value.isDictating)
+        assertEquals(1, createdRecognizers)
+        assertFalse(fakeFocus.isHeld)
+        assertEquals(0, takeoverDispatches)
+        engine.stopDictation()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // (b) Voice mode stays active with 1 recognizer and does not pause/loop
+        createdRecognizers = 0
+        engine.startVoiceMode()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(engine.state.value.isActive)
+        assertEquals(1, createdRecognizers)
+        assertFalse(engine.state.value.statusHint.contains("Paused"))
+        assertFalse(fakeFocus.isHeld)
+        assertEquals(0, takeoverDispatches)
+
+        // (c) Voice mode TTS -> onDone abandons PLAYBACK focus before creating SpeechRecognizer
+        engine.speak("Reply")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(fakeFocus.isHeld)
+        val replyId = spokenIds.last()
+        engine.handleTtsStart(replyId)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(VoiceModePhase.SPEAKING, engine.state.value.phase)
+
+        val recognizersBeforeDone = createdRecognizers
+        engine.handleTtsDone(replyId)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(VoiceModePhase.LISTENING, engine.state.value.phase)
+        assertFalse(fakeFocus.isHeld)
+        assertEquals(recognizersBeforeDone + 1, createdRecognizers)
+        assertEquals(0, takeoverDispatches)
 
         engine.release()
     }
