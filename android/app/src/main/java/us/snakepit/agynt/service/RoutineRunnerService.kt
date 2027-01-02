@@ -181,6 +181,7 @@ class RoutineRunnerService : Service() {
     private val cancelledStartIds = HashSet<Int>()
     private var latestStartId: Int = 0
     private val timedOut = AtomicBoolean(false)
+    private val destroyed = AtomicBoolean(false)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -1466,7 +1467,7 @@ class RoutineRunnerService : Service() {
             activeRoutineIds.remove(startId)
             activeJobs.remove(startId)
             cancelledStartIds.remove(startId)
-            if (timedOut.get()) return
+            if (timedOut.get() || destroyed.get()) return
             if (activeRuns.isEmpty()) {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf(latestStartId)
@@ -1735,14 +1736,14 @@ class RoutineRunnerService : Service() {
     internal fun activeRunCountForTesting(): Int = synchronized(stateLock) { activeRuns.size }
 
     override fun onDestroy() {
+        destroyed.set(true)
+        serviceScope.cancel()
         synchronized(stateLock) {
             activeJobs.clear()
             activeRuns.clear()
             activeRoutineIds.clear()
-            cancelledStartIds.clear()
             activeQueuedPromptIds.clear()
         }
-        serviceScope.cancel()
         super.onDestroy()
     }
 

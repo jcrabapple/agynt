@@ -1118,4 +1118,72 @@ class WorkspaceBackupManagerTest {
         assertEquals(1, conversationStore.searchConversations("search_map_beta").size)
         assertEquals(1, conversationStore.searchConversations("Local Only Chat").size)
     }
+
+    @Test
+    fun overwriteRestoreAutomaticallyClearsConversationStoreCachesAndSerializesConcurrentAccess() {
+        val convId = "c-cache-race"
+        conversationStore.upsertConversation(
+            ConversationRecord(
+                conversationId = convId,
+                workspacePath = "/root/agynt",
+                title = "Original Chat",
+                preview = "Original preview",
+                updatedAt = "2026-01-03T10:00:00Z",
+                createdAt = "2026-01-03T09:00:00Z",
+            ),
+        )
+        val originalItems = listOf(
+            TimelineItem.UserMessage(id = "u1", text = "original question"),
+            TimelineItem.AssistantMessage(id = "a1", text = "original answer"),
+        )
+        conversationStore.syncMessages(convId, originalItems)
+
+        val (encrypted, _) = backupManager.createEncryptedBackupBytes("cache-pw")
+
+        // Mutate live conversation via syncMessages so ConversationStore's in-memory fingerprint
+        // cache reflects the mutated items.
+        val mutatedItems = listOf(
+            TimelineItem.UserMessage(id = "u1", text = "mutated question"),
+            TimelineItem.AssistantMessage(id = "a1", text = "mutated answer"),
+        )
+        conversationStore.syncMessages(convId, mutatedItems)
+        assertEquals("mutated answer", (conversationStore.loadMessages(convId)[1] as TimelineItem.AssistantMessage).text)
+
+        // Direct restore without caller invoking conversationStore.clearCaches() must automatically
+        // invalidate ConversationStore caches so subsequent syncMessages does not treat stale hashes as current.
+        backupManager.restoreFromBytes(encrypted, "cache-pw", RestoreMode.OVERWRITE)
+        assertEquals("original answer", (conversationStore.loadMessages(convId)[1] as TimelineItem.AssistantMessage).text)
+
+        val syncAfterRestore = conversationStore.syncMessages(convId, mutatedItems)
+        assertTrue(
+            "Expected syncMessages after restore to write changes rather than short-circuiting on stale cache, got $syncAfterRestore",
+            syncAfterRestore.totalWrites > 0,
+        )
+        assertEquals("mutated answer", (conversationStore.loadMessages(convId)[1] as TimelineItem.AssistantMessage).text)
+
+        // Concurrent readers/writers overlapping an OVERWRITE restore must serialize cleanly without closed-DB crashes.
+        val stopWorker = java.util.concurrent.atomic.AtomicBoolean(false)
+        val workerFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val worker = Thread {
+            while (!stopWorker.get()) {
+                try {
+                    conversationStore.listConversations()
+                    conversationStore.loadMessages(convId)
+                } catch (t: Throwable) {
+                    workerFailure.compareAndSet(null, t)
+                    break
+                }
+            }
+        }
+        worker.start()
+        try {
+            repeat(3) {
+                backupManager.restoreFromBytes(encrypted, "cache-pw", RestoreMode.OVERWRITE)
+            }
+        } finally {
+            stopWorker.set(true)
+            worker.join(5_000L)
+        }
+        assertNull("Concurrent ConversationStore access during restore failed: ${workerFailure.get()}", workerFailure.get())
+    }
 }

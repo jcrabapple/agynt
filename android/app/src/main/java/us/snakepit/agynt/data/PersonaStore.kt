@@ -278,6 +278,12 @@ class PersonaStore(
     private val json: Json = SharedClients.json,
 ) {
     private val lock = Any()
+
+    init {
+        dbHelper.registerDatabaseRestoredListener { invalidateSeedCache() }
+    }
+
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
     private val builtinsSeeded = AtomicBoolean(false)
     @Volatile
     private var cachedPersonas: List<PersonaRecord>? = null
@@ -289,12 +295,12 @@ class PersonaStore(
         }
     }
 
-    fun seedBuiltinsIfMissing(): List<PersonaRecord> = synchronized(lock) {
+    fun seedBuiltinsIfMissing(): List<PersonaRecord> = withDbLock {
         if (builtinsSeeded.get()) {
-            cachedPersonas?.let { return@synchronized it }
+            cachedPersonas?.let { return@withDbLock it }
             val current = listPersonas()
             cachedPersonas = current
-            return@synchronized current
+            return@withDbLock current
         }
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
@@ -324,7 +330,7 @@ class PersonaStore(
         result
     }
 
-    fun listPersonas(): List<PersonaRecord> = synchronized(lock) {
+    fun listPersonas(): List<PersonaRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<PersonaRecord>()
         db.rawQuery(
@@ -345,7 +351,7 @@ class PersonaStore(
         out
     }
 
-    fun getPersonaById(personaId: String): PersonaRecord? = synchronized(lock) {
+    fun getPersonaById(personaId: String): PersonaRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM personas WHERE persona_id = ? LIMIT 1",
@@ -355,7 +361,7 @@ class PersonaStore(
         }
     }
 
-    fun getPersonaBySlug(slug: String): PersonaRecord? = synchronized(lock) {
+    fun getPersonaBySlug(slug: String): PersonaRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM personas WHERE slug = ? LIMIT 1",
@@ -365,7 +371,7 @@ class PersonaStore(
         }
     }
 
-    fun upsertPersona(record: PersonaRecord): PersonaRecord = synchronized(lock) {
+    fun upsertPersona(record: PersonaRecord): PersonaRecord = withDbLock {
         val validSlug = PersonaSlugValidator.requireValid(record.slug)
         val cleanName = record.displayName.trim().ifEmpty { validSlug }
         val now = ConversationStore.nowIso()
@@ -390,8 +396,8 @@ class PersonaStore(
         normalized
     }
 
-    fun duplicatePersona(sourcePersonaId: String): PersonaRecord? = synchronized(lock) {
-        val source = getPersonaById(sourcePersonaId) ?: return@synchronized null
+    fun duplicatePersona(sourcePersonaId: String): PersonaRecord? = withDbLock {
+        val source = getPersonaById(sourcePersonaId) ?: return@withDbLock null
         val existingSlugs = listPersonas().map { it.slug }.toSet()
         val newSlug = PersonaSlugValidator.uniqueSlug("${source.slug}-copy", existingSlugs)
         val now = ConversationStore.nowIso()
@@ -407,8 +413,8 @@ class PersonaStore(
         upsertPersona(copy)
     }
 
-    fun deletePersona(personaId: String): Boolean = synchronized(lock) {
-        val existing = getPersonaById(personaId) ?: return@synchronized false
+    fun deletePersona(personaId: String): Boolean = withDbLock {
+        val existing = getPersonaById(personaId) ?: return@withDbLock false
         if (existing.isBuiltin) {
             throw IllegalStateException("Built-in personas cannot be deleted.")
         }

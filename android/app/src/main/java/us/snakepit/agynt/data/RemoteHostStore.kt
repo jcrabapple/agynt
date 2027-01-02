@@ -52,7 +52,9 @@ data class PinnedProjectRecord(
 class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
 
-    fun upsertHost(record: RemoteHostRecord) = synchronized(lock) {
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
+    fun upsertHost(record: RemoteHostRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val updateValues = ContentValues().apply {
             put("label", record.label.trim())
@@ -85,14 +87,14 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun getHost(hostId: String): RemoteHostRecord? = synchronized(lock) {
+    fun getHost(hostId: String): RemoteHostRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT * FROM remote_hosts WHERE host_id = ? LIMIT 1", arrayOf(hostId)).use { c ->
             if (c.moveToFirst()) c.toRemoteHostRecord() else null
         }
     }
 
-    fun listHosts(): List<RemoteHostRecord> = synchronized(lock) {
+    fun listHosts(): List<RemoteHostRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<RemoteHostRecord>()
         db.rawQuery("SELECT * FROM remote_hosts ORDER BY label COLLATE NOCASE ASC", emptyArray()).use { c ->
@@ -101,13 +103,13 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun updateHostFingerprint(hostId: String, sha256: String) = synchronized(lock) {
+    fun updateHostFingerprint(hostId: String, sha256: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("host_key_sha256", sha256) }
         db.update("remote_hosts", values, "host_id = ?", arrayOf(hostId))
     }
 
-    fun updateHostMemorySharing(hostId: String, enabled: Boolean) = synchronized(lock) {
+    fun updateHostMemorySharing(hostId: String, enabled: Boolean) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("share_memory_by_default", if (enabled) 1 else 0) }
         db.update("remote_hosts", values, "host_id = ?", arrayOf(hostId))
@@ -119,7 +121,7 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         agyBinPath: String?,
         agyVersion: String?,
         verifiedAt: String = ConversationStore.nowIso(),
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             if (!hostKeySha256.isNullOrBlank()) put("host_key_sha256", hostKeySha256)
@@ -130,12 +132,12 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         db.update("remote_hosts", values, "host_id = ?", arrayOf(hostId))
     }
 
-    fun deleteHost(hostId: String): Boolean = synchronized(lock) {
+    fun deleteHost(hostId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("remote_hosts", "host_id = ?", arrayOf(hostId)) > 0
     }
 
-    fun upsertProject(record: PinnedProjectRecord) = synchronized(lock) {
+    fun upsertProject(record: PinnedProjectRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val updateValues = ContentValues().apply {
             put("target_type", record.targetType)
@@ -162,14 +164,14 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun getProject(projectId: String): PinnedProjectRecord? = synchronized(lock) {
+    fun getProject(projectId: String): PinnedProjectRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT * FROM pinned_projects WHERE project_id = ? LIMIT 1", arrayOf(projectId)).use { c ->
             if (c.moveToFirst()) c.toPinnedProjectRecord() else null
         }
     }
 
-    fun listProjects(hostId: String? = null): List<PinnedProjectRecord> = synchronized(lock) {
+    fun listProjects(hostId: String? = null): List<PinnedProjectRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val sql = if (hostId != null) {
             "SELECT * FROM pinned_projects WHERE host_id = ? ORDER BY last_used_at DESC"
@@ -184,7 +186,7 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun listProjectsGroupedByHost(): Map<String, List<PinnedProjectRecord>> = synchronized(lock) {
+    fun listProjectsGroupedByHost(): Map<String, List<PinnedProjectRecord>> = withDbLock {
         val db = dbHelper.readableDatabase
         val grouped = linkedMapOf<String, MutableList<PinnedProjectRecord>>()
         db.rawQuery(
@@ -200,13 +202,13 @@ class RemoteHostStore(private val dbHelper: AgyntDbHelper) {
         grouped
     }
 
-    fun touchProject(projectId: String, nowIso: String = ConversationStore.nowIso()) = synchronized(lock) {
+    fun touchProject(projectId: String, nowIso: String = ConversationStore.nowIso()) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("last_used_at", nowIso) }
         db.update("pinned_projects", values, "project_id = ?", arrayOf(projectId))
     }
 
-    fun deleteProject(projectId: String): Boolean = synchronized(lock) {
+    fun deleteProject(projectId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("pinned_projects", "project_id = ?", arrayOf(projectId)) > 0
     }

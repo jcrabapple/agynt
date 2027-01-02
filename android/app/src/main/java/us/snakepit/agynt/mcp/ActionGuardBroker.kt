@@ -168,6 +168,7 @@ class ActionGuardBroker(
 
     companion object {
         private val MANDATORY_ONE_TIME_TOOLS = setOf(
+            "clipboard_read",
             "screen_tap",
             "screen_type",
             "screen_scroll",
@@ -177,10 +178,11 @@ class ActionGuardBroker(
         )
 
         /**
-         * Accessibility screen automation tools bind to ephemeral live UI node IDs or
-         * current screen state that are invalid after the screen changes.
+         * Ephemeral-state tools (clipboard contents and live accessibility UI nodes) cannot be
+         * meaningfully staged for delayed background Inbox approval.
          */
         private val EXCLUDED_FROM_BACKGROUND_STAGING_TOOLS = setOf(
+            "clipboard_read",
             "screen_tap",
             "screen_type",
             "screen_scroll",

@@ -4,6 +4,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * Local SQLite (WAL) database matching docs/SPEC.md D13.
@@ -18,8 +20,56 @@ class AgyntDbHelper(
     null,
     SCHEMA_VERSION,
 ) {
+    @PublishedApi
+    internal val accessLock = ReentrantReadWriteLock()
+    private val databaseRestoredListeners = CopyOnWriteArrayList<() -> Unit>()
+
     @Volatile
     internal var onDbAccess: ((Thread) -> Unit)? = null
+
+    /**
+     * Acquires a shared lock for normal repository database reads and writes.
+     * Multiple repository operations can run concurrently under WAL while blocking
+     * destructive database close/swap restores from closing handles mid-operation.
+     */
+    inline fun <T> withSharedLock(block: () -> T): T {
+        val readLock = accessLock.readLock()
+        readLock.lock()
+        return try {
+            block()
+        } finally {
+            readLock.unlock()
+        }
+    }
+
+    /**
+     * Acquires an exclusive lock for database file replacement or full-database merge restores,
+     * ensuring no repository holds an open handle across close/swap/reopen or observes
+     * partially applied security rules or stale store caches.
+     */
+    inline fun <T> withExclusiveLock(block: () -> T): T {
+        val writeLock = accessLock.writeLock()
+        writeLock.lock()
+        return try {
+            block()
+        } finally {
+            writeLock.unlock()
+        }
+    }
+
+    /**
+     * Registers a callback invoked whenever the underlying SQLite database is replaced or merged
+     * by a backup restore or rollback, allowing stores to clear in-memory caches atomically.
+     */
+    fun registerDatabaseRestoredListener(listener: () -> Unit) {
+        databaseRestoredListeners.addIfAbsent(listener)
+    }
+
+    internal fun notifyDatabaseRestored() {
+        for (listener in databaseRestoredListeners) {
+            runCatching { listener() }
+        }
+    }
 
     override fun getReadableDatabase(): SQLiteDatabase {
         onDbAccess?.invoke(Thread.currentThread())

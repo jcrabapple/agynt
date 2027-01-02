@@ -26,9 +26,11 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipEntry
@@ -575,23 +577,33 @@ class WorkspaceBackupManager(
             // 6. Apply database restore (never silently arm backup-only allow rules or widening MCP servers unless opted in)
             when (mode) {
                 RestoreMode.OVERWRITE -> {
-                    replaceLiveDatabaseLocked(stagedDbFile)
-                    if (!applySecurityWidening) {
-                        replacePermissionRulesLocked(dbHelper.writableDatabase, localAllowRuleRows)
-                        skipWideningMcpServersAfterOverwriteLocked(
-                            liveDb = dbHelper.writableDatabase,
-                            flaggedServerIds = computedDiff.flaggedMcpServerIds,
-                            flaggedLowerNames = computedDiff.flaggedMcpServerLowerNames,
-                            localServers = localMcpServers,
-                        )
+                    dbHelper.withExclusiveLock {
+                        replaceLiveDatabaseLocked(stagedDbFile)
+                        if (!applySecurityWidening) {
+                            replacePermissionRulesLocked(dbHelper.writableDatabase, localAllowRuleRows)
+                            skipWideningMcpServersAfterOverwriteLocked(
+                                liveDb = dbHelper.writableDatabase,
+                                flaggedServerIds = computedDiff.flaggedMcpServerIds,
+                                flaggedLowerNames = computedDiff.flaggedMcpServerLowerNames,
+                                localServers = localMcpServers,
+                            )
+                        }
+                        dbHelper.notifyDatabaseRestored()
                     }
                 }
-                RestoreMode.MERGE -> mergeDatabaseLocked(
-                    stagedDbFile = stagedDbFile,
-                    skipWideningPermissionRules = !applySecurityWidening,
-                    skipWideningMcpServerIds = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerIds,
-                    skipWideningMcpLowerNames = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerLowerNames,
-                )
+                RestoreMode.MERGE -> {
+                    dbHelper.withExclusiveLock {
+                        val committed = mergeDatabaseLocked(
+                            stagedDbFile = stagedDbFile,
+                            skipWideningPermissionRules = !applySecurityWidening,
+                            skipWideningMcpServerIds = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerIds,
+                            skipWideningMcpLowerNames = if (applySecurityWidening) emptySet() else computedDiff.flaggedMcpServerLowerNames,
+                        )
+                        if (committed) {
+                            dbHelper.notifyDatabaseRestored()
+                        }
+                    }
+                }
             }
 
             // 7. Apply workspace files restore
@@ -734,24 +746,44 @@ class WorkspaceBackupManager(
     private fun replaceLiveDatabaseLocked(stagedDbFile: File) {
         val liveDbFile = context.getDatabasePath(AgyntDbHelper.DB_NAME)
         liveDbFile.parentFile?.mkdirs()
-        dbHelper.close()
+
+        // Stage the replacement file in the target directory BEFORE closing the live DB or touching
+        // its WAL/SHM files, so an I/O or disk-full failure leaves the live database completely intact.
+        val tempTarget = File.createTempFile(".agynt_db_restore_", ".db", liveDbFile.parentFile)
+        try {
+            stagedDbFile.copyTo(tempTarget, overwrite = true)
+
+            // Best-effort WAL checkpoint so the original live file is self-contained before close.
+            runCatching {
+                dbHelper.writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { }
+            }
+            dbHelper.close()
+
+            // Atomically replace the live DB file rather than overwriting in-place.
+            try {
+                Files.move(
+                    tempTarget.toPath(),
+                    liveDbFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tempTarget.toPath(),
+                    liveDbFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (t: Throwable) {
+            tempTarget.delete()
+            throw t
+        }
 
         val walFile = File("${liveDbFile.absolutePath}-wal")
         val shmFile = File("${liveDbFile.absolutePath}-shm")
         if (walFile.exists()) walFile.delete()
         if (shmFile.exists()) shmFile.delete()
 
-        val tempTarget = File.createTempFile(".agynt_db_restore_", ".db", liveDbFile.parentFile)
-        try {
-            stagedDbFile.copyTo(tempTarget, overwrite = true)
-            if (!tempTarget.renameTo(liveDbFile)) {
-                tempTarget.copyTo(liveDbFile, overwrite = true)
-                tempTarget.delete()
-            }
-        } catch (t: Throwable) {
-            tempTarget.delete()
-            throw t
-        }
         // Reopen via dbHelper so onConfigure / onUpgrade run cleanly, then rebuild search index for this device.
         val reopened = dbHelper.writableDatabase
         reopened.execSQL("DROP TABLE IF EXISTS search_index")
@@ -766,7 +798,7 @@ class WorkspaceBackupManager(
         skipWideningPermissionRules: Boolean = true,
         skipWideningMcpServerIds: Set<String> = emptySet(),
         skipWideningMcpLowerNames: Set<String> = emptySet(),
-    ) {
+    ): Boolean {
         val liveDb = dbHelper.writableDatabase
         var committed = false
         SQLiteDatabase.openDatabase(
@@ -877,6 +909,7 @@ class WorkspaceBackupManager(
             dbHelper.createSearchIndexMapTable(liveDb)
             dbHelper.backfillSearchIndex(liveDb)
         }
+        return committed
     }
 
     private fun mergePersonas(liveDb: SQLiteDatabase, backupDb: SQLiteDatabase) {

@@ -21,6 +21,8 @@ data class ShareInboxRecord(
 
 class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
+
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
     private val json = Json { ignoreUnknownKeys = true }
 
     fun addShare(
@@ -30,7 +32,7 @@ class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
         sourceUri: String? = null,
         attachments: List<SharedAttachment> = emptyList(),
         shareId: String = newShareId(),
-    ): ShareInboxRecord = synchronized(lock) {
+    ): ShareInboxRecord = withDbLock {
         val db = dbHelper.writableDatabase
         val record = ShareInboxRecord(
             shareId = shareId,
@@ -58,7 +60,7 @@ class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
         record
     }
 
-    fun listRecent(limit: Int = 20, unconsumedOnly: Boolean = false): List<ShareInboxRecord> = synchronized(lock) {
+    fun listRecent(limit: Int = 20, unconsumedOnly: Boolean = false): List<ShareInboxRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val safeLimit = limit.coerceIn(1, 100)
         val out = mutableListOf<ShareInboxRecord>()
@@ -94,7 +96,7 @@ class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun markSavedToNote(shareId: String, notePath: String) = synchronized(lock) {
+    fun markSavedToNote(shareId: String, notePath: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("saved_note_path", notePath)
@@ -103,7 +105,7 @@ class ShareInboxStore(private val dbHelper: AgyntDbHelper) {
         db.update("share_inbox", values, "share_id = ?", arrayOf(shareId))
     }
 
-    fun markConsumed(shareId: String) = synchronized(lock) {
+    fun markConsumed(shareId: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("consumed", 1) }
         db.update("share_inbox", values, "share_id = ?", arrayOf(shareId))

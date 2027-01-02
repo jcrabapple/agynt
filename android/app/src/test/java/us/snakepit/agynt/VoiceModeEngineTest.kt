@@ -935,4 +935,26 @@ class VoiceModeEngineTest {
             assertEquals(0f, engine.rmsLevel.value, 0.0001f)
         }
     }
+
+    @Test
+    fun handleTtsInitResultConfiguresCreatedTtsEvenBeforeFieldAssignment() {
+        val engine = AndroidVoiceEngine(
+            context = context(),
+            onVoiceModeUtterance = {},
+        )
+        val createdTts = TextToSpeech(context()) { }
+        try {
+            // Simulate early/synchronous OnInitListener callback arriving while engine.tts is still null
+            engine.handleTtsInitResult(createdTts, TextToSpeech.SUCCESS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val ttsField = AndroidVoiceEngine::class.java.getDeclaredField("tts").apply { isAccessible = true }
+            val ttsReadyField = AndroidVoiceEngine::class.java.getDeclaredField("ttsReady").apply { isAccessible = true }
+            assertEquals(createdTts, ttsField.get(engine))
+            assertTrue(ttsReadyField.getBoolean(engine))
+        } finally {
+            engine.release()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
 }

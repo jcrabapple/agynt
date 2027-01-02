@@ -12,12 +12,14 @@ import java.util.UUID
 
 class UiRecipeStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
+
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    fun listRecipes(): List<UiRecipe> = synchronized(lock) {
+    fun listRecipes(): List<UiRecipe> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<UiRecipe>()
         db.rawQuery(
@@ -35,7 +37,7 @@ class UiRecipeStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun getRecipe(recipeId: String): UiRecipe? = synchronized(lock) {
+    fun getRecipe(recipeId: String): UiRecipe? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             """
@@ -50,11 +52,11 @@ class UiRecipeStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun findRecipeByIdOrName(idOrName: String): UiRecipe? = synchronized(lock) {
+    fun findRecipeByIdOrName(idOrName: String): UiRecipe? = withDbLock {
         val query = idOrName.trim()
-        if (query.isEmpty()) return@synchronized null
+        if (query.isEmpty()) return@withDbLock null
         val byId = getRecipe(query)
-        if (byId != null) return@synchronized byId
+        if (byId != null) return@withDbLock byId
         val db = dbHelper.readableDatabase
         db.rawQuery(
             """
@@ -69,7 +71,7 @@ class UiRecipeStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun upsertRecipe(recipe: UiRecipe): UiRecipe = synchronized(lock) {
+    fun upsertRecipe(recipe: UiRecipe): UiRecipe = withDbLock {
         val now = ConversationStore.nowIso()
         val withId = recipe.copy(
             recipeId = recipe.recipeId.trim().ifBlank { "rcp_${UUID.randomUUID().toString().take(8)}" },
@@ -96,7 +98,7 @@ class UiRecipeStore(private val dbHelper: AgyntDbHelper) {
         sanitized
     }
 
-    fun deleteRecipe(recipeId: String): Boolean = synchronized(lock) {
+    fun deleteRecipe(recipeId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("ui_recipes", "recipe_id = ?", arrayOf(recipeId.trim())) > 0
     }

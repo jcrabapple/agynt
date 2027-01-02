@@ -101,6 +101,12 @@ class ConversationStore(
     )
 
     private val lock = Any()
+
+    init {
+        dbHelper.registerDatabaseRestoredListener { clearCaches() }
+    }
+
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
     private val persistedMessageHashes = mutableMapOf<String, MutableList<MessageRowFingerprint>>()
     private val persistedHeaders = mutableMapOf<String, HeaderIndexState>()
 
@@ -109,7 +115,7 @@ class ConversationStore(
         persistedHeaders.clear()
     }
 
-    fun upsertConversation(record: ConversationRecord) = synchronized(lock) {
+    fun upsertConversation(record: ConversationRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val updateValues = ContentValues().apply {
             put("mode", record.mode)
@@ -166,7 +172,7 @@ class ConversationStore(
         }
     }
 
-    fun getConversation(conversationId: String): ConversationRecord? = synchronized(lock) {
+    fun getConversation(conversationId: String): ConversationRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM conversations WHERE conversation_id = ? LIMIT 1",
@@ -176,7 +182,7 @@ class ConversationStore(
         }
     }
 
-    fun listConversations(mode: String? = null): List<ConversationRecord> = synchronized(lock) {
+    fun listConversations(mode: String? = null): List<ConversationRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val sql = if (mode != null) {
             "SELECT * FROM conversations WHERE mode = ? ORDER BY is_pinned DESC, updated_at DESC"
@@ -193,7 +199,7 @@ class ConversationStore(
         out
     }
 
-    fun getWidgetSummary(maxRows: Int = 3): ConversationWidgetSummary = synchronized(lock) {
+    fun getWidgetSummary(maxRows: Int = 3): ConversationWidgetSummary = withDbLock {
         val db = dbHelper.readableDatabase
         var awaitingApprovalCount = 0
         var runningCount = 0
@@ -255,7 +261,7 @@ class ConversationStore(
         )
     }
 
-    fun updateTitle(conversationId: String, title: String) = synchronized(lock) {
+    fun updateTitle(conversationId: String, title: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val cleanTitle = title.trim().ifEmpty { "New Chat" }
         val values = ContentValues().apply {
@@ -289,7 +295,7 @@ class ConversationStore(
         }
     }
 
-    fun setPinned(conversationId: String, pinned: Boolean) = synchronized(lock) {
+    fun setPinned(conversationId: String, pinned: Boolean) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("is_pinned", if (pinned) 1 else 0)
@@ -297,7 +303,7 @@ class ConversationStore(
         db.update("conversations", values, "conversation_id = ?", arrayOf(conversationId))
     }
 
-    fun deleteConversation(conversationId: String): Unit = synchronized(lock) {
+    fun deleteConversation(conversationId: String): Unit = withDbLock {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -316,7 +322,7 @@ class ConversationStore(
         conversationId: String,
         items: List<TimelineItem>,
         preserveVersionGroups: Set<String> = emptySet(),
-    ): Unit = synchronized(lock) {
+    ): Unit = withDbLock {
         val db = dbHelper.writableDatabase
         val ts = nowIso()
         persistedMessageHashes.remove(conversationId)
@@ -361,7 +367,7 @@ class ConversationStore(
         conversationId: String,
         groupId: String,
         assistantMessage: TimelineItem.AssistantMessage,
-    ): AssistantVersionReservation = synchronized(lock) {
+    ): AssistantVersionReservation = withDbLock {
         val db = dbHelper.writableDatabase
         val ts = nowIso()
         db.beginTransaction()
@@ -454,7 +460,7 @@ class ConversationStore(
     fun listAssistantVersions(
         conversationId: String,
         groupId: String,
-    ): List<AssistantResponseVersion> = synchronized(lock) {
+    ): List<AssistantResponseVersion> = withDbLock {
         val db = dbHelper.readableDatabase
         val raw = mutableListOf<AssistantResponseVersion>()
         db.rawQuery(
@@ -488,7 +494,7 @@ class ConversationStore(
         conversationId: String,
         groupId: String,
         targetVersionIndex: Int,
-    ): AssistantResponseVersion? = synchronized(lock) {
+    ): AssistantResponseVersion? = withDbLock {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -516,7 +522,7 @@ class ConversationStore(
                     )
                 }
             }
-            val target = versions.firstOrNull { it.versionIndex == targetVersionIndex } ?: return@synchronized null
+            val target = versions.firstOrNull { it.versionIndex == targetVersionIndex } ?: return@withDbLock null
             val deactivateValues = ContentValues().apply { put("is_active", 0) }
             db.update(
                 "message_response_versions",
@@ -600,7 +606,7 @@ class ConversationStore(
         )
     }
 
-    fun syncMessages(conversationId: String, items: List<TimelineItem>): SyncMessagesResult = synchronized(lock) {
+    fun syncMessages(conversationId: String, items: List<TimelineItem>): SyncMessagesResult = withDbLock {
         val db = dbHelper.writableDatabase
         val searchableBodies = items.map { extractSearchableBody(it) }
         val newHashes = items.mapIndexed { idx, item ->
@@ -687,10 +693,10 @@ class ConversationStore(
             } finally {
                 db.endTransaction()
             }
-            return@synchronized SyncMessagesResult(inserted = inserted, updated = 0, deleted = deleted)
+            return@withDbLock SyncMessagesResult(inserted = inserted, updated = 0, deleted = deleted)
         }
 
-        val existing = cached ?: return@synchronized SyncMessagesResult(inserted = 0, updated = 0, deleted = 0)
+        val existing = cached ?: return@withDbLock SyncMessagesResult(inserted = 0, updated = 0, deleted = 0)
         val existingSize = existing.size
         val newSize = newHashes.size
         val commonSize = minOf(existingSize, newSize)
@@ -705,7 +711,7 @@ class ConversationStore(
         val hasTruncate = newSize < existingSize
 
         if (changedIndices.isEmpty() && !hasAppends && !hasTruncate) {
-            return@synchronized SyncMessagesResult(inserted = 0, updated = 0, deleted = 0)
+            return@withDbLock SyncMessagesResult(inserted = 0, updated = 0, deleted = 0)
         }
 
         val ts = nowIso()
@@ -822,7 +828,7 @@ class ConversationStore(
     fun searchConversations(
         query: String,
         modeFilter: ChatModeFilter = ChatModeFilter.ALL,
-    ): List<ConversationSearchHit> = synchronized(lock) {
+    ): List<ConversationSearchHit> = withDbLock {
         val terms = FtsQuerySanitizer.extractTerms(query)
         val ftsQuery = FtsQuerySanitizer.buildFtsMatchQuery(query)
         if (terms.isEmpty() || ftsQuery.isEmpty()) return emptyList()
@@ -1137,7 +1143,7 @@ class ConversationStore(
         .replace(Regex("""\s+"""), " ")
         .trim()
 
-    fun loadMessages(conversationId: String): List<TimelineItem> = synchronized(lock) {
+    fun loadMessages(conversationId: String): List<TimelineItem> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<TimelineItem>()
         val fingerprints = mutableListOf<MessageRowFingerprint>()
@@ -1222,7 +1228,7 @@ class ConversationStore(
         parentConversationId: String,
         targetConversationId: String,
         transform: (TimelineItem.HandoffCard) -> TimelineItem.HandoffCard,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val items = loadMessages(parentConversationId)
         var changed = false
         val updated = items.map { item ->
@@ -1240,7 +1246,7 @@ class ConversationStore(
         changed
     }
 
-    fun appendMessage(conversationId: String, item: TimelineItem) = synchronized(lock) {
+    fun appendMessage(conversationId: String, item: TimelineItem) = withDbLock {
         val items = loadMessages(conversationId)
         syncMessages(conversationId, items + item)
     }
@@ -1249,10 +1255,10 @@ class ConversationStore(
         conversationId: String,
         text: String,
         attachments: List<ComposerAttachment> = emptyList(),
-    ) = synchronized(lock) {
+    ) = withDbLock {
         if (text.isEmpty() && attachments.isEmpty()) {
             clearDraft(conversationId)
-            return@synchronized
+            return@withDbLock
         }
         val attachmentsJson = if (attachments.isEmpty()) {
             "[]"
@@ -1276,7 +1282,7 @@ class ConversationStore(
 
     fun loadDraft(conversationId: String): String = loadComposerDraft(conversationId).text
 
-    fun loadComposerDraft(conversationId: String): ComposerDraft = synchronized(lock) {
+    fun loadComposerDraft(conversationId: String): ComposerDraft = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT draft_text, attachments_json FROM composer_drafts WHERE conversation_id = ? LIMIT 1",
@@ -1293,7 +1299,7 @@ class ConversationStore(
         }
     }
 
-    fun listReferencedAttachmentPaths(): Set<String> = synchronized(lock) {
+    fun listReferencedAttachmentPaths(): Set<String> = withDbLock {
         val db = dbHelper.readableDatabase
         val paths = mutableSetOf<String>()
         db.rawQuery("SELECT attachments_json FROM composer_drafts", emptyArray()).use { c ->
@@ -1317,7 +1323,7 @@ class ConversationStore(
         paths
     }
 
-    fun clearDraft(conversationId: String) = synchronized(lock) {
+    fun clearDraft(conversationId: String) = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("composer_drafts", "conversation_id = ?", arrayOf(conversationId))
     }

@@ -257,8 +257,8 @@ class PhoneToolRegistry(
         PhoneToolDefinition(
             name = "clipboard_read",
             group = PhoneToolGroup.CLIPBOARD,
-            isTier2 = false,
-            description = "Read the current text on the Android clipboard.",
+            isTier2 = true,
+            description = "Read the current text on the Android clipboard (requires one-time user approval).",
             inputSchema = emptyObjectSchema(),
         ),
         PhoneToolDefinition(
@@ -569,7 +569,17 @@ class PhoneToolRegistry(
                         .coerceIn(WebResearchEngine.MIN_FETCH_CHARS, WebResearchEngine.MAX_FETCH_CHARS)
                     PhoneToolResult(backend.webFetch(url, maxChars))
                 }
-                "clipboard_read" -> PhoneToolResult(backend.clipboardRead())
+                "clipboard_read" -> {
+                    approve(
+                        toolName = "clipboard_read",
+                        headline = "Read clipboard",
+                        summary = "Allow assistant to read the current text on your device clipboard.",
+                        args = args,
+                        allowSavedRule = false,
+                        preApproved = preApproved,
+                    )?.let { return it }
+                    PhoneToolResult(backend.clipboardRead())
+                }
                 "clipboard_write" -> {
                     val text = args.reqString("text")
                     approve("clipboard_write", "Copy text to clipboard", text.take(220), args, preApproved = preApproved)?.let { return it }

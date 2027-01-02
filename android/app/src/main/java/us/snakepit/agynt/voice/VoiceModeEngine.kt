@@ -816,13 +816,21 @@ class AndroidVoiceEngine(
     fun initializeTtsIfNeeded() {
         if (isReleased || tts != null) return
         var createdTts: TextToSpeech? = null
+        var syncInitStatus: Int? = null
+        var constructorDone = false
         createdTts = TextToSpeech(appContext) { status ->
-            handleTtsInitResult(createdTts, status)
+            if (!constructorDone) {
+                syncInitStatus = status
+            } else {
+                handleTtsInitResult(createdTts, status)
+            }
         }
+        constructorDone = true
         if (isReleased) {
             runCatching { createdTts.shutdown() }
         } else {
             tts = createdTts
+            syncInitStatus?.let { handleTtsInitResult(createdTts, it) }
         }
     }
 
@@ -836,16 +844,20 @@ class AndroidVoiceEngine(
                 }
                 return@runOnMain
             }
+            if (tts == null && createdTts != null) {
+                tts = createdTts
+            }
+            val activeTts = createdTts ?: tts
             if (status == TextToSpeech.SUCCESS) {
                 ttsReady = true
-                tts?.language = Locale.getDefault()
-                tts?.setSpeechRate(_state.value.speed)
+                activeTts?.language = Locale.getDefault()
+                activeTts?.setSpeechRate(_state.value.speed)
                 _state.value.selectedVoiceId?.let { savedId ->
-                    runCatching { tts?.voices?.firstOrNull { it.name == savedId } }.getOrNull()?.let { match ->
-                        tts?.voice = match
+                    runCatching { activeTts?.voices?.firstOrNull { it.name == savedId } }.getOrNull()?.let { match ->
+                        activeTts?.voice = match
                     }
                 }
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                activeTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         handleTtsStart(utteranceId)
                     }

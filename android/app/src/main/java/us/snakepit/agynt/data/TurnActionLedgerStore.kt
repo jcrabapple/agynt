@@ -89,6 +89,8 @@ class TurnActionLedgerStore(
 ) {
     private val lock = Any()
 
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
     // ── Side-effect receipts ─────────────────────────────────────────────────
 
     fun recordSideEffect(
@@ -102,7 +104,7 @@ class TurnActionLedgerStore(
         inversePayloadJson: String = "{}",
         toolCallId: String? = null,
         createdAtMs: Long = clockMs(),
-    ): SideEffectReceipt = synchronized(lock) {
+    ): SideEffectReceipt = withDbLock {
         val db = dbHelper.writableDatabase
         val receipt = SideEffectReceipt(
             receiptId = "rcpt_${UUID.randomUUID().toString().replace("-", "").take(12)}",
@@ -136,7 +138,7 @@ class TurnActionLedgerStore(
         receipt
     }
 
-    fun getReceipt(receiptId: String): SideEffectReceipt? = synchronized(lock) {
+    fun getReceipt(receiptId: String): SideEffectReceipt? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             """
@@ -153,7 +155,7 @@ class TurnActionLedgerStore(
         }
     }
 
-    fun listReceiptsForConversation(conversationId: String): List<SideEffectReceipt> = synchronized(lock) {
+    fun listReceiptsForConversation(conversationId: String): List<SideEffectReceipt> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<SideEffectReceipt>()
         db.rawQuery(
@@ -178,8 +180,8 @@ class TurnActionLedgerStore(
         conversationId: String,
         turnMessageIds: Collection<String>,
         pendingOnly: Boolean = false,
-    ): List<SideEffectReceipt> = synchronized(lock) {
-        if (turnMessageIds.isEmpty()) return@synchronized emptyList()
+    ): List<SideEffectReceipt> = withDbLock {
+        if (turnMessageIds.isEmpty()) return@withDbLock emptyList()
         val db = dbHelper.readableDatabase
         val placeholders = turnMessageIds.joinToString(",") { "?" }
         val statusClause = if (pendingOnly) " AND status = '${SideEffectStatus.PENDING}'" else ""
@@ -208,7 +210,7 @@ class TurnActionLedgerStore(
         status: String,
         statusDetail: String? = null,
         revertedAtMs: Long? = if (status == SideEffectStatus.REVERTED) clockMs() else null,
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", status)
@@ -233,10 +235,10 @@ class TurnActionLedgerStore(
         relativePath: String,
         targetFile: File,
         createdAtMs: Long = clockMs(),
-    ): WorkspaceCheckpoint = synchronized(lock) {
+    ): WorkspaceCheckpoint = withDbLock {
         val existing = getCheckpointByTurnAndPathLocked(conversationId, turnMessageId, relativePath)
         if (existing != null) {
-            return@synchronized existing
+            return@withDbLock existing
         }
 
         val checkpointId = "chk_${UUID.randomUUID().toString().replace("-", "").take(12)}"
@@ -296,7 +298,7 @@ class TurnActionLedgerStore(
         turnMessageId: String,
         relativePath: String,
         targetFile: File,
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val postSha = if (targetFile.isFile) sha256Hex(targetFile.readBytes()) else null
         val postModifiedMs = if (targetFile.isFile) targetFile.lastModified() else null
@@ -312,7 +314,7 @@ class TurnActionLedgerStore(
         )
     }
 
-    fun getCheckpoint(checkpointId: String): WorkspaceCheckpoint? = synchronized(lock) {
+    fun getCheckpoint(checkpointId: String): WorkspaceCheckpoint? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             """
@@ -334,7 +336,7 @@ class TurnActionLedgerStore(
         conversationId: String,
         turnMessageId: String,
         relativePath: String,
-    ): WorkspaceCheckpoint? = synchronized(lock) {
+    ): WorkspaceCheckpoint? = withDbLock {
         getCheckpointByTurnAndPathLocked(conversationId, turnMessageId, relativePath)
     }
 
@@ -360,7 +362,7 @@ class TurnActionLedgerStore(
         }
     }
 
-    fun listCheckpointsForConversation(conversationId: String): List<WorkspaceCheckpoint> = synchronized(lock) {
+    fun listCheckpointsForConversation(conversationId: String): List<WorkspaceCheckpoint> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<WorkspaceCheckpoint>()
         db.rawQuery(
@@ -386,8 +388,8 @@ class TurnActionLedgerStore(
         conversationId: String,
         turnMessageIds: Collection<String>,
         pendingOnly: Boolean = false,
-    ): List<WorkspaceCheckpoint> = synchronized(lock) {
-        if (turnMessageIds.isEmpty()) return@synchronized emptyList()
+    ): List<WorkspaceCheckpoint> = withDbLock {
+        if (turnMessageIds.isEmpty()) return@withDbLock emptyList()
         val db = dbHelper.readableDatabase
         val placeholders = turnMessageIds.joinToString(",") { "?" }
         val statusClause = if (pendingOnly) " AND status = '${SideEffectStatus.PENDING}'" else ""
@@ -417,7 +419,7 @@ class TurnActionLedgerStore(
         status: String,
         statusDetail: String? = null,
         revertedAtMs: Long? = if (status == SideEffectStatus.REVERTED) clockMs() else null,
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", status)
@@ -440,7 +442,7 @@ class TurnActionLedgerStore(
         }
     }
 
-    fun totalSnapshotBytes(): Long = synchronized(lock) {
+    fun totalSnapshotBytes(): Long = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT COALESCE(SUM(snapshot_bytes), 0) FROM workspace_checkpoints", emptyArray()).use { c ->
             if (c.moveToFirst()) c.getLong(0) else 0L

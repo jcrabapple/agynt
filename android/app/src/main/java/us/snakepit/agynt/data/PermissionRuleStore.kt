@@ -15,7 +15,9 @@ data class PermissionRuleRecord(
 class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
 
-    fun listRules(scope: String? = null): List<PermissionRuleRecord> = synchronized(lock) {
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
+    fun listRules(scope: String? = null): List<PermissionRuleRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val sql = if (scope != null) {
             "SELECT rule_id, scope, tool_name, matcher_json, decision, created_at FROM permission_rules WHERE scope = ? ORDER BY created_at DESC"
@@ -41,7 +43,7 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun hasAllowRule(scope: String, toolName: String): Boolean = synchronized(lock) {
+    fun hasAllowRule(scope: String, toolName: String): Boolean = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT 1 FROM permission_rules WHERE scope = ? AND tool_name = ? AND decision = 'allow' LIMIT 1",
@@ -49,7 +51,7 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         ).use { it.moveToFirst() }
     }
 
-    fun hasAllowRule(scope: String, toolName: String, rawArgsJson: String): Boolean = synchronized(lock) {
+    fun hasAllowRule(scope: String, toolName: String, rawArgsJson: String): Boolean = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT matcher_json FROM permission_rules WHERE scope = ? AND tool_name = ? AND decision = 'allow'",
@@ -58,7 +60,7 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
             while (c.moveToNext()) {
                 val matcherJson = c.getString(0).orEmpty()
                 if (PermissionRuleMatcher.matches(toolName, matcherJson, rawArgsJson)) {
-                    return@synchronized true
+                    return@withDbLock true
                 }
             }
         }
@@ -66,7 +68,7 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
     }
 
     fun upsertAllowRule(scope: String, toolName: String, matcherJson: String = "{}"): PermissionRuleRecord =
-        synchronized(lock) {
+        withDbLock {
             val db = dbHelper.writableDatabase
             val now = ConversationStore.nowIso()
             db.beginTransaction()
@@ -110,7 +112,7 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         scope: String,
         toolName: String,
         matcherJson: String,
-    ): PermissionRuleRecord = synchronized(lock) {
+    ): PermissionRuleRecord = withDbLock {
         val canonicalMatcher = PermissionRuleMatcher.canonicalizeMatcherJson(matcherJson, allowEmpty = false)
             ?: throw IllegalArgumentException("Invalid or empty scoped matcher JSON")
         val db = dbHelper.writableDatabase
@@ -148,12 +150,12 @@ class PermissionRuleStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun deleteRule(ruleId: String): Boolean = synchronized(lock) {
+    fun deleteRule(ruleId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("permission_rules", "rule_id = ?", arrayOf(ruleId)) > 0
     }
 
-    fun deleteRulesForScope(scope: String): Int = synchronized(lock) {
+    fun deleteRulesForScope(scope: String): Int = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("permission_rules", "scope = ?", arrayOf(scope))
     }

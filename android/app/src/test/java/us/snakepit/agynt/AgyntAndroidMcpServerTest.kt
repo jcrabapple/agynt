@@ -58,7 +58,7 @@ class AgyntAndroidMcpServerTest {
             calls.add(if (unconsumedOnly) "share_inbox_list:$limit:unconsumed" else "share_inbox_list:$limit")
             return "item1"
         }
-        override fun clipboardRead(): String = "clip"
+        override fun clipboardRead(): String { calls.add("clipboard_read"); return "clip" }
         override fun clipboardWrite(text: String): String { calls.add("clipboard_write:$text"); return "copied" }
         override fun calendarListEvents(daysAhead: Int): String = "event1"
         override fun calendarCreateEvent(title: String, startMs: Long, endMs: Long, description: String): String { calls.add("calendar_create:$title"); return "event-created" }
@@ -1065,5 +1065,68 @@ class AgyntAndroidMcpServerTest {
         assertTrue("Expected paused batch error on STAGED checkpoint", checkpointResult.isError)
         assertTrue("Expected batch paused message, got: ${checkpointResult.text}", checkpointResult.text.contains("Batch paused"))
         assertTrue("Expected zero backend calls on staged checkpoint, got: ${backend.calls}", backend.calls.isEmpty())
+    }
+
+    @Test
+    fun clipboardReadRequiresMandatoryOneTimeApprovalAndRefusesBackgroundStaging() = runBlocking {
+        val backend = FakeBackend()
+        val savedRules = mutableSetOf("clipboard_read") // Even with a pre-existing saved allow rule
+        val broker = ActionGuardBroker(
+            hasAllowRule = { it in savedRules },
+            saveAllowRule = { savedRules.add(it) },
+            isInteractiveUiAvailable = { true },
+        )
+        val registry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.CLIPBOARD) },
+            actionGuardBroker = broker,
+        )
+
+        val def = registry.definitions.first { it.name == "clipboard_read" }
+        assertTrue("clipboard_read must be Tier 2", def.isTier2)
+
+        // Interactive denial blocks clipboard access even when a saved allow rule exists
+        val deniedJob = async(Dispatchers.IO) {
+            registry.callTool("clipboard_read", buildJsonObject {})
+        }
+        val denyGuard = waitForPending(broker)
+        assertEquals("clipboard_read", denyGuard.toolName)
+        assertFalse("clipboard_read must not allow saved rules", denyGuard.allowAlways)
+        assertTrue("clipboard_read must be marked sensitive", denyGuard.isSensitive)
+        broker.resolve(denyGuard.requestId, ActionGuardDecision.DENY)
+        val deniedResult = deniedJob.await()
+        assertTrue(deniedResult.isError)
+        assertFalse("clipboard_read" in backend.calls)
+
+        // Interactive one-time approval allows reading clipboard
+        val allowedJob = async(Dispatchers.IO) {
+            registry.callTool("clipboard_read", buildJsonObject {})
+        }
+        val allowGuard = waitForPending(broker)
+        broker.resolve(allowGuard.requestId, ActionGuardDecision.ALLOW_ONCE)
+        val allowedResult = allowedJob.await()
+        assertFalse(allowedResult.isError)
+        assertEquals("clip", allowedResult.text)
+        assertTrue("clipboard_read" in backend.calls)
+
+        // Background non-interactive execution denies clipboard_read instead of staging
+        var stagedCount = 0
+        val backgroundBroker = ActionGuardBroker(
+            hasAllowRuleForCall = { _, _ -> true },
+            saveAllowRuleForCall = { _, _ -> },
+            isInteractiveUiAvailable = { false },
+            onStageAction = {
+                stagedCount += 1
+                true
+            },
+        )
+        val backgroundRegistry = PhoneToolRegistry(
+            backend = backend,
+            enabledGroupsProvider = { setOf(PhoneToolGroup.CLIPBOARD) },
+            actionGuardBroker = backgroundBroker,
+        )
+        val bgResult = backgroundRegistry.callTool("clipboard_read", buildJsonObject {})
+        assertTrue("Background clipboard_read must be denied", bgResult.isError)
+        assertEquals(0, stagedCount)
     }
 }

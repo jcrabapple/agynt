@@ -146,7 +146,9 @@ sealed class StagedActionClaimResult {
 class RoutineStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
 
-    fun upsertRoutine(record: RoutineRecord) = synchronized(lock) {
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
+    fun upsertRoutine(record: RoutineRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("title", record.title.trim())
@@ -202,14 +204,14 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun getRoutine(routineId: String): RoutineRecord? = synchronized(lock) {
+    fun getRoutine(routineId: String): RoutineRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT * FROM routines WHERE routine_id = ? LIMIT 1", arrayOf(routineId)).use { c ->
             if (c.moveToFirst()) c.toRoutineRecord() else null
         }
     }
 
-    fun listRoutines(enabledOnly: Boolean = false): List<RoutineRecord> = synchronized(lock) {
+    fun listRoutines(enabledOnly: Boolean = false): List<RoutineRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val sql = if (enabledOnly) {
             "SELECT * FROM routines WHERE enabled = 1 ORDER BY created_at DESC"
@@ -223,7 +225,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun setRoutineEnabled(routineId: String, enabled: Boolean) = synchronized(lock) {
+    fun setRoutineEnabled(routineId: String, enabled: Boolean) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("enabled", if (enabled) 1 else 0)
@@ -235,7 +237,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
     }
 
-    fun listEnabledByTriggerKind(triggerKind: String): List<RoutineRecord> = synchronized(lock) {
+    fun listEnabledByTriggerKind(triggerKind: String): List<RoutineRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<RoutineRecord>()
         db.rawQuery(
@@ -247,7 +249,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun setRoutineQueuedConstraintsUntil(routineId: String, queuedUntilIso: String?) = synchronized(lock) {
+    fun setRoutineQueuedConstraintsUntil(routineId: String, queuedUntilIso: String?) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("queued_constraints_until_iso", queuedUntilIso)
@@ -255,7 +257,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
     }
 
-    fun recordEventTriggeredAt(routineId: String, triggeredAtMs: Long) = synchronized(lock) {
+    fun recordEventTriggeredAt(routineId: String, triggeredAtMs: Long) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("last_event_triggered_at_ms", triggeredAtMs)
@@ -263,7 +265,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
     }
 
-    fun setRoutineDeferredUntil(routineId: String, deferredUntilIso: String?) = synchronized(lock) {
+    fun setRoutineDeferredUntil(routineId: String, deferredUntilIso: String?) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("deferred_until_iso", deferredUntilIso)
@@ -271,7 +273,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.update("routines", values, "routine_id = ?", arrayOf(routineId))
     }
 
-    fun listDeferredRoutines(): List<RoutineRecord> = synchronized(lock) {
+    fun listDeferredRoutines(): List<RoutineRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<RoutineRecord>()
         db.rawQuery(
@@ -289,7 +291,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         status: String,
         summary: String,
         conversationId: String?,
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("last_run_at", runAtIso)
@@ -333,7 +335,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     fun listRoutineRuns(
         routineId: String,
         limit: Int = MAX_RUN_HISTORY_PER_ROUTINE,
-    ): List<RoutineRunRecord> = synchronized(lock) {
+    ): List<RoutineRunRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val safeLimit = limit.coerceIn(1, MAX_RUN_HISTORY_PER_ROUTINE)
         val out = mutableListOf<RoutineRunRecord>()
@@ -346,7 +348,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun listRoutineRunCounts(): Map<String, Int> = synchronized(lock) {
+    fun listRoutineRunCounts(): Map<String, Int> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableMapOf<String, Int>()
         db.rawQuery(
@@ -360,7 +362,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun incrementCompletedRuns(routineId: String): Int = synchronized(lock) {
+    fun incrementCompletedRuns(routineId: String): Int = withDbLock {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -381,12 +383,12 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun deleteRoutine(routineId: String): Boolean = synchronized(lock) {
+    fun deleteRoutine(routineId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("routines", "routine_id = ?", arrayOf(routineId)) > 0
     }
 
-    fun addInboxItem(record: InboxItemRecord) = synchronized(lock) {
+    fun addInboxItem(record: InboxItemRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("item_id", record.itemId)
@@ -400,7 +402,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.insertWithOnConflict("inbox_items", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun listInboxItems(unreadOnly: Boolean = false, limit: Int = 50): List<InboxItemRecord> = synchronized(lock) {
+    fun listInboxItems(unreadOnly: Boolean = false, limit: Int = 50): List<InboxItemRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val safeLimit = limit.coerceIn(1, 200)
         val sql = if (unreadOnly) {
@@ -415,26 +417,26 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun unreadCount(): Int = synchronized(lock) {
+    fun unreadCount(): Int = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT COUNT(*) FROM inbox_items WHERE is_read = 0", emptyArray()).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
     }
 
-    fun markInboxRead(itemId: String) = synchronized(lock) {
+    fun markInboxRead(itemId: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("is_read", 1) }
         db.update("inbox_items", values, "item_id = ?", arrayOf(itemId))
     }
 
-    fun markAllInboxRead() = synchronized(lock) {
+    fun markAllInboxRead() = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("is_read", 1) }
         db.update("inbox_items", values, "is_read = 0", emptyArray())
     }
 
-    fun getInboxItem(itemId: String): InboxItemRecord? = synchronized(lock) {
+    fun getInboxItem(itemId: String): InboxItemRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM inbox_items WHERE item_id = ? LIMIT 1",
@@ -444,12 +446,12 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun deleteInboxItem(itemId: String): Boolean = synchronized(lock) {
+    fun deleteInboxItem(itemId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("inbox_items", "item_id = ?", arrayOf(itemId)) > 0
     }
 
-    fun insertStagedAction(record: StagedActionRecord) = synchronized(lock) {
+    fun insertStagedAction(record: StagedActionRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("action_id", record.actionId)
@@ -470,8 +472,8 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         db.insertWithOnConflict("staged_actions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun linkStagedActionsToInboxItem(actionIds: List<String>, inboxItemId: String) = synchronized(lock) {
-        if (actionIds.isEmpty()) return@synchronized
+    fun linkStagedActionsToInboxItem(actionIds: List<String>, inboxItemId: String) = withDbLock {
+        if (actionIds.isEmpty()) return@withDbLock
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -485,8 +487,8 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun deleteUnlinkedStagedActions(actionIds: List<String>) = synchronized(lock) {
-        if (actionIds.isEmpty()) return@synchronized
+    fun deleteUnlinkedStagedActions(actionIds: List<String>) = withDbLock {
+        if (actionIds.isEmpty()) return@withDbLock
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -499,7 +501,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun getStagedAction(actionId: String): StagedActionRecord? = synchronized(lock) {
+    fun getStagedAction(actionId: String): StagedActionRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM staged_actions WHERE action_id = ? LIMIT 1",
@@ -509,7 +511,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun listStagedActionsForInboxItem(inboxItemId: String): List<StagedActionRecord> = synchronized(lock) {
+    fun listStagedActionsForInboxItem(inboxItemId: String): List<StagedActionRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<StagedActionRecord>()
         db.rawQuery(
@@ -522,8 +524,8 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     }
 
     fun listStagedActionsForInboxItems(inboxItemIds: Collection<String>): Map<String, List<StagedActionRecord>> =
-        synchronized(lock) {
-            if (inboxItemIds.isEmpty()) return@synchronized emptyMap()
+        withDbLock {
+            if (inboxItemIds.isEmpty()) return@withDbLock emptyMap()
             val ids = inboxItemIds.distinct()
             val placeholders = ids.joinToString(",") { "?" }
             val db = dbHelper.readableDatabase
@@ -544,7 +546,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     fun expireStaleStagedActions(
         nowMs: Long = System.currentTimeMillis(),
         resolvedAtIso: String = ConversationStore.nowIso(),
-    ): Int = synchronized(lock) {
+    ): Int = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", StagedActionRecord.STATUS_EXPIRED)
@@ -566,7 +568,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         actionId: String,
         nowMs: Long = System.currentTimeMillis(),
         nowIso: String = ConversationStore.nowIso(),
-    ): StagedActionClaimResult = synchronized(lock) {
+    ): StagedActionClaimResult = withDbLock {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -575,11 +577,11 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
                 arrayOf(actionId),
             ).use { c ->
                 if (c.moveToFirst()) c.toStagedActionRecord() else null
-            } ?: return@synchronized StagedActionClaimResult.NotFound
+            } ?: return@withDbLock StagedActionClaimResult.NotFound
 
             if (current.status != StagedActionRecord.STATUS_PENDING) {
                 db.setTransactionSuccessful()
-                return@synchronized StagedActionClaimResult.AlreadyResolved(current)
+                return@withDbLock StagedActionClaimResult.AlreadyResolved(current)
             }
 
             if (nowMs >= current.expiresAtMs) {
@@ -594,7 +596,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
                     arrayOf(actionId, StagedActionRecord.STATUS_PENDING),
                 )
                 db.setTransactionSuccessful()
-                return@synchronized StagedActionClaimResult.Expired(
+                return@withDbLock StagedActionClaimResult.Expired(
                     current.copy(status = StagedActionRecord.STATUS_EXPIRED, resolvedAt = nowIso),
                 )
             }
@@ -624,7 +626,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
         success: Boolean,
         resultMessage: String,
         resolvedAtIso: String = ConversationStore.nowIso(),
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put(
@@ -645,7 +647,7 @@ class RoutineStore(private val dbHelper: AgyntDbHelper) {
     fun dismissStagedAction(
         actionId: String,
         resolvedAtIso: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", StagedActionRecord.STATUS_DISMISSED)

@@ -68,9 +68,11 @@ data class McpServerRecord(
  */
 class McpServerStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
+
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun upsertServer(record: McpServerRecord) = synchronized(lock) {
+    fun upsertServer(record: McpServerRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("server_id", record.serverId)
@@ -96,14 +98,14 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun getServer(serverId: String): McpServerRecord? = synchronized(lock) {
+    fun getServer(serverId: String): McpServerRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT * FROM mcp_servers WHERE server_id = ? LIMIT 1", arrayOf(serverId)).use { c ->
             if (c.moveToFirst()) c.toMcpServerRecord() else null
         }
     }
 
-    fun getServerByName(name: String): McpServerRecord? = synchronized(lock) {
+    fun getServerByName(name: String): McpServerRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM mcp_servers WHERE LOWER(name) = LOWER(?) LIMIT 1",
@@ -113,7 +115,7 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun listServers(): List<McpServerRecord> = synchronized(lock) {
+    fun listServers(): List<McpServerRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<McpServerRecord>()
         db.rawQuery("SELECT * FROM mcp_servers ORDER BY name COLLATE NOCASE ASC", emptyArray()).use { c ->
@@ -126,7 +128,7 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         serverId: String,
         enabled: Boolean,
         updatedAt: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("enabled", if (enabled) 1 else 0)
@@ -141,7 +143,7 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         message: String?,
         toolCount: Int?,
         testedAt: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("last_test_status", status)
@@ -153,7 +155,7 @@ class McpServerStore(private val dbHelper: AgyntDbHelper) {
         db.update("mcp_servers", values, "server_id = ?", arrayOf(serverId)) > 0
     }
 
-    fun deleteServer(serverId: String): Boolean = synchronized(lock) {
+    fun deleteServer(serverId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("mcp_servers", "server_id = ?", arrayOf(serverId)) > 0
     }

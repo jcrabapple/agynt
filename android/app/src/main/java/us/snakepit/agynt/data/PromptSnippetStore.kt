@@ -66,7 +66,9 @@ class PromptSnippetStore(
 ) {
     private val lock = Any()
 
-    fun listSnippets(): List<PromptSnippetRecord> = synchronized(lock) {
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
+    fun listSnippets(): List<PromptSnippetRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<PromptSnippetRecord>()
         db.rawQuery(
@@ -87,7 +89,7 @@ class PromptSnippetStore(
         out
     }
 
-    fun listSnippetsForPersona(personaSlug: String): List<PromptSnippetRecord> = synchronized(lock) {
+    fun listSnippetsForPersona(personaSlug: String): List<PromptSnippetRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<PromptSnippetRecord>()
         db.rawQuery(
@@ -109,7 +111,7 @@ class PromptSnippetStore(
         out
     }
 
-    fun getSnippetById(snippetId: String): PromptSnippetRecord? = synchronized(lock) {
+    fun getSnippetById(snippetId: String): PromptSnippetRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT * FROM prompt_snippets WHERE snippet_id = ? LIMIT 1",
@@ -119,7 +121,7 @@ class PromptSnippetStore(
         }
     }
 
-    fun upsertSnippet(record: PromptSnippetRecord): PromptSnippetRecord = synchronized(lock) {
+    fun upsertSnippet(record: PromptSnippetRecord): PromptSnippetRecord = withDbLock {
         val cleanTitle = record.title.trim()
         if (cleanTitle.isEmpty()) {
             throw IllegalArgumentException("Snippet title cannot be blank.")
@@ -150,7 +152,7 @@ class PromptSnippetStore(
         normalized
     }
 
-    fun setSnippetEnabled(snippetId: String, enabled: Boolean): Boolean = synchronized(lock) {
+    fun setSnippetEnabled(snippetId: String, enabled: Boolean): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("enabled", if (enabled) 1 else 0)
@@ -159,7 +161,7 @@ class PromptSnippetStore(
         db.update("prompt_snippets", values, "snippet_id = ?", arrayOf(snippetId)) > 0
     }
 
-    fun deleteSnippet(snippetId: String): Boolean = synchronized(lock) {
+    fun deleteSnippet(snippetId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("prompt_snippets", "snippet_id = ?", arrayOf(snippetId)) > 0
     }

@@ -16,8 +16,10 @@ data class ReminderRecord(
 class ReminderStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
 
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
     fun createReminder(title: String, notes: String = "", triggerAtMs: Long): ReminderRecord =
-        synchronized(lock) {
+        withDbLock {
             val db = dbHelper.writableDatabase
             val record = ReminderRecord(
                 reminderId = "rem_${UUID.randomUUID().toString().take(8)}",
@@ -39,7 +41,7 @@ class ReminderStore(private val dbHelper: AgyntDbHelper) {
             record
         }
 
-    fun listReminders(includeFired: Boolean = false): List<ReminderRecord> = synchronized(lock) {
+    fun listReminders(includeFired: Boolean = false): List<ReminderRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val sql = if (includeFired) {
             "SELECT reminder_id, title, notes, trigger_at_ms, fired, created_at FROM reminders ORDER BY trigger_at_ms ASC"
@@ -64,7 +66,7 @@ class ReminderStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun getReminder(reminderId: String): ReminderRecord? = synchronized(lock) {
+    fun getReminder(reminderId: String): ReminderRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT reminder_id, title, notes, trigger_at_ms, fired, created_at FROM reminders WHERE reminder_id = ? LIMIT 1",
@@ -82,24 +84,24 @@ class ReminderStore(private val dbHelper: AgyntDbHelper) {
         }
     }
 
-    fun markFired(reminderId: String) = synchronized(lock) {
+    fun markFired(reminderId: String) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply { put("fired", 1) }
         db.update("reminders", values, "reminder_id = ?", arrayOf(reminderId))
     }
 
-    fun rescheduleReminder(reminderId: String, newTriggerAtMs: Long): ReminderRecord? = synchronized(lock) {
+    fun rescheduleReminder(reminderId: String, newTriggerAtMs: Long): ReminderRecord? = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("trigger_at_ms", newTriggerAtMs)
             put("fired", 0)
         }
         val updated = db.update("reminders", values, "reminder_id = ?", arrayOf(reminderId))
-        if (updated <= 0) return@synchronized null
+        if (updated <= 0) return@withDbLock null
         getReminder(reminderId)
     }
 
-    fun deleteReminder(reminderId: String): Boolean = synchronized(lock) {
+    fun deleteReminder(reminderId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("reminders", "reminder_id = ?", arrayOf(reminderId)) > 0
     }

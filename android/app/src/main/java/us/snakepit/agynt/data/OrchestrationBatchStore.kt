@@ -78,12 +78,14 @@ class OrchestrationBatchStore(
 ) {
     private val lock = Any()
 
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
     fun getOrCreateBatchForTurn(
         parentConversationId: String,
         parentTurnKey: String,
         autoSynthesize: Boolean = true,
         initialSynthesisDepth: Int = 0,
-    ): OrchestrationBatchRecord = synchronized(lock) {
+    ): OrchestrationBatchRecord = withDbLock {
         val db = dbHelper.writableDatabase
         val existingId = db.rawQuery(
             """
@@ -98,7 +100,7 @@ class OrchestrationBatchStore(
             if (c.moveToFirst()) c.getString(0) else null
         }
         if (existingId != null) {
-            return@synchronized getBatchLocked(existingId)!!
+            return@withDbLock getBatchLocked(existingId)!!
         }
 
         val batchId = "batch_${UUID.randomUUID().toString().take(10)}"
@@ -122,7 +124,7 @@ class OrchestrationBatchStore(
     fun addTaskToBatch(
         batchId: String,
         task: OrchestrationBatchTaskRecord,
-    ): OrchestrationBatchRecord? = synchronized(lock) {
+    ): OrchestrationBatchRecord? = withDbLock {
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
         val values = ContentValues().apply {
@@ -158,12 +160,12 @@ class OrchestrationBatchStore(
         pendingApprovalId: String? = null,
         pendingApprovalTitle: String? = null,
         clearPendingApproval: Boolean = false,
-    ): OrchestrationBatchRecord? = synchronized(lock) {
+    ): OrchestrationBatchRecord? = withDbLock {
         val db = dbHelper.writableDatabase
         val batchId = db.rawQuery(
             "SELECT batch_id FROM orchestration_batch_tasks WHERE child_conversation_id = ? LIMIT 1",
             arrayOf(childConversationId),
-        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@synchronized null
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withDbLock null
 
         val now = ConversationStore.nowIso()
         val values = ContentValues().apply {
@@ -196,7 +198,7 @@ class OrchestrationBatchStore(
         getBatchLocked(batchId)
     }
 
-    fun setAutoSynthesize(batchId: String, enabled: Boolean): OrchestrationBatchRecord? = synchronized(lock) {
+    fun setAutoSynthesize(batchId: String, enabled: Boolean): OrchestrationBatchRecord? = withDbLock {
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
         val values = ContentValues().apply {
@@ -204,7 +206,7 @@ class OrchestrationBatchStore(
             put("updated_at", now)
         }
         val updated = db.update("orchestration_batches", values, "batch_id = ?", arrayOf(batchId))
-        if (updated == 0) return@synchronized null
+        if (updated == 0) return@withDbLock null
         getBatchLocked(batchId)
     }
 
@@ -213,13 +215,13 @@ class OrchestrationBatchStore(
      * the parent twice. When [manual] is false, enforces [OrchestrationBatchRecord.MAX_SYNTHESIS_DEPTH]
      * and requires `autoSynthesize == true` and all tasks terminal.
      */
-    fun tryClaimSynthesis(batchId: String, manual: Boolean = false): OrchestrationBatchRecord? = synchronized(lock) {
-        val batch = getBatchLocked(batchId) ?: return@synchronized null
-        if (batch.status == OrchestrationBatchRecord.STATUS_SYNTHESIZING) return@synchronized null
+    fun tryClaimSynthesis(batchId: String, manual: Boolean = false): OrchestrationBatchRecord? = withDbLock {
+        val batch = getBatchLocked(batchId) ?: return@withDbLock null
+        if (batch.status == OrchestrationBatchRecord.STATUS_SYNTHESIZING) return@withDbLock null
         if (!manual) {
-            if (!batch.canAutoSynthesize) return@synchronized null
+            if (!batch.canAutoSynthesize) return@withDbLock null
         } else {
-            if (batch.tasks.isEmpty()) return@synchronized null
+            if (batch.tasks.isEmpty()) return@withDbLock null
         }
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
@@ -238,7 +240,7 @@ class OrchestrationBatchStore(
         batchId: String,
         synthesizedMessageId: String?,
         succeeded: Boolean,
-    ): OrchestrationBatchRecord? = synchronized(lock) {
+    ): OrchestrationBatchRecord? = withDbLock {
         val db = dbHelper.writableDatabase
         val now = ConversationStore.nowIso()
         val values = ContentValues().apply {
@@ -255,20 +257,20 @@ class OrchestrationBatchStore(
         getBatchLocked(batchId)
     }
 
-    fun getBatch(batchId: String): OrchestrationBatchRecord? = synchronized(lock) {
+    fun getBatch(batchId: String): OrchestrationBatchRecord? = withDbLock {
         getBatchLocked(batchId)
     }
 
-    fun getBatchByChildConversationId(childConversationId: String): OrchestrationBatchRecord? = synchronized(lock) {
+    fun getBatchByChildConversationId(childConversationId: String): OrchestrationBatchRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         val batchId = db.rawQuery(
             "SELECT batch_id FROM orchestration_batch_tasks WHERE child_conversation_id = ? LIMIT 1",
             arrayOf(childConversationId),
-        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@synchronized null
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withDbLock null
         getBatchLocked(batchId)
     }
 
-    fun listBatchesForParent(parentConversationId: String): List<OrchestrationBatchRecord> = synchronized(lock) {
+    fun listBatchesForParent(parentConversationId: String): List<OrchestrationBatchRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val ids = mutableListOf<String>()
         db.rawQuery(
@@ -280,7 +282,7 @@ class OrchestrationBatchStore(
         ids.mapNotNull { getBatchLocked(it) }
     }
 
-    fun listAllBatches(limit: Int = 50): List<OrchestrationBatchRecord> = synchronized(lock) {
+    fun listAllBatches(limit: Int = 50): List<OrchestrationBatchRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val ids = mutableListOf<String>()
         db.rawQuery(

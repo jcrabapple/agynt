@@ -9,6 +9,7 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -795,5 +796,168 @@ class RemoteOrchestrationCoordinatorTest {
             batch: OrchestrationBatchRecord,
             synthesisPrompt: String,
         ): String? = onInteractiveSynthesis(parentConversationId, batch, synthesisPrompt)
+    }
+
+    @Test
+    fun cancelledSynthesisReleasesClaimSoBatchCanBeRetried() = runBlocking {
+        val parentId = "parent_cancel_synth"
+        seedParentConversation(parentId)
+        val host = seedSshHost("host_cancel_1", "cancel-host")
+
+        val batch = app.orchestrationBatchStore.getOrCreateBatchForTurn(
+            parentConversationId = parentId,
+            parentTurnKey = "turn_cancel_1",
+            autoSynthesize = true,
+        )
+        app.orchestrationBatchStore.addTaskToBatch(
+            batchId = batch.batchId,
+            task = OrchestrationBatchTaskRecord(
+                batchId = batch.batchId,
+                childConversationId = "child_cancel_1",
+                targetType = PinnedProjectRecord.TARGET_REMOTE_SSH,
+                hostLabel = host.label,
+                workspacePath = host.defaultWorkspace,
+            ),
+        )
+        app.orchestrationBatchStore.updateTaskStatus(
+            childConversationId = "child_cancel_1",
+            status = OrchestrationBatchTaskRecord.STATUS_COMPLETED,
+            outcomeSummary = "Completed cleanly",
+            changedFiles = emptyList(),
+            errorMessage = null,
+        )
+
+        val synthesisStarted = CompletableDeferred<Unit>()
+        val neverCompletes = CompletableDeferred<String>()
+        app.remoteOrchestrationCoordinator.headlessSynthesizer = { _, _ ->
+            synthesisStarted.complete(Unit)
+            neverCompletes.await()
+        }
+
+        val synthJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            app.remoteOrchestrationCoordinator.executeSynthesisIfEligible(batch.batchId, manual = false)
+        }
+        synthesisStarted.await()
+        assertEquals(
+            OrchestrationBatchRecord.STATUS_SYNTHESIZING,
+            app.orchestrationBatchStore.getBatch(batch.batchId)?.status,
+        )
+
+        synthJob.cancel()
+        synthJob.join()
+
+        val afterCancel = app.orchestrationBatchStore.getBatch(batch.batchId)
+        assertNotNull(afterCancel)
+        assertFalse(
+            "Cancelled synthesis must release STATUS_SYNTHESIZING claim",
+            afterCancel!!.status == OrchestrationBatchRecord.STATUS_SYNTHESIZING,
+        )
+
+        // Manual retry must be able to claim and succeed cleanly.
+        app.remoteOrchestrationCoordinator.headlessSynthesizer = { _, _ -> "Recovered synthesis output" }
+        app.remoteOrchestrationCoordinator.executeSynthesisIfEligible(batch.batchId, manual = true)
+        val afterRetry = app.orchestrationBatchStore.getBatch(batch.batchId)
+        assertEquals(OrchestrationBatchRecord.STATUS_SYNTHESIZED, afterRetry?.status)
+    }
+
+    @Test
+    fun overlappingSynthesesUseRefCountBeforeClearingInSynthesisState() = runBlocking {
+        val parentId = "parent_overlap_synth"
+        seedParentConversation(parentId)
+        val host = seedSshHost("host_overlap_1", "overlap-host")
+        val cloudProj = seedCloudProject("proj_overlap_cloud", "Overlap Cloud")
+
+        fun createCompletedBatch(turnKey: String, childId: String): OrchestrationBatchRecord {
+            val b = app.orchestrationBatchStore.getOrCreateBatchForTurn(
+                parentConversationId = parentId,
+                parentTurnKey = turnKey,
+                autoSynthesize = true,
+            )
+            app.orchestrationBatchStore.addTaskToBatch(
+                batchId = b.batchId,
+                task = OrchestrationBatchTaskRecord(
+                    batchId = b.batchId,
+                    childConversationId = childId,
+                    targetType = PinnedProjectRecord.TARGET_REMOTE_SSH,
+                    hostLabel = host.label,
+                    workspacePath = host.defaultWorkspace,
+                ),
+            )
+            app.orchestrationBatchStore.updateTaskStatus(
+                childConversationId = childId,
+                status = OrchestrationBatchTaskRecord.STATUS_COMPLETED,
+                outcomeSummary = "Done $turnKey",
+                changedFiles = emptyList(),
+                errorMessage = null,
+            )
+            return b
+        }
+
+        val batch1 = createCompletedBatch("turn_overlap_1", "child_overlap_1")
+        val batch2 = createCompletedBatch("turn_overlap_2", "child_overlap_2")
+
+        val gate1Started = CompletableDeferred<Unit>()
+        val gate2Started = CompletableDeferred<Unit>()
+        val release1 = CompletableDeferred<String>()
+        val release2 = CompletableDeferred<String>()
+        val synthCalls = AtomicInteger(0)
+
+        app.remoteOrchestrationCoordinator.headlessSynthesizer = { _, _ ->
+            if (synthCalls.incrementAndGet() == 1) {
+                gate1Started.complete(Unit)
+                release1.await()
+            } else {
+                gate2Started.complete(Unit)
+                release2.await()
+            }
+        }
+        app.remoteOrchestrationCoordinator.cloudTransportFactory = { _, _ -> ControlledAcpTransport("ok") }
+
+        val scope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO)
+        val job1 = scope.launch { app.remoteOrchestrationCoordinator.executeSynthesisIfEligible(batch1.batchId, manual = false) }
+        gate1Started.await()
+        val job2 = scope.launch { app.remoteOrchestrationCoordinator.executeSynthesisIfEligible(batch2.batchId, manual = false) }
+        gate2Started.await()
+
+        // Complete batch 1 while batch 2 is still actively synthesizing under the same parent
+        release1.complete("Synthesis 1")
+        job1.join()
+
+        // Dispatching a new turn while batch 2 is still synthesizing must still see inSynthesis == true
+        app.remoteOrchestrationCoordinator.beginParentTurn(parentId, "turn_nested_while_2_active")
+        app.remoteOrchestrationCoordinator.dispatchRemoteTask(
+            hostId = null,
+            workspacePath = null,
+            projectId = cloudProj.projectId,
+            prompt = "Nested task",
+            background = true,
+            parentConversationIdOverride = parentId,
+        )
+        val nestedBatch = app.orchestrationBatchStore.listBatchesForParent(parentId)
+            .first { it.parentTurnKey == "turn_nested_while_2_active" }
+        assertFalse(
+            "Second synthesis is still running; nested dispatch must keep autoSynthesize=false",
+            nestedBatch.autoSynthesize,
+        )
+
+        // Now finish batch 2 — ref count reaches 0, so a subsequent dispatch gets autoSynthesize=true
+        release2.complete("Synthesis 2")
+        job2.join()
+
+        app.remoteOrchestrationCoordinator.beginParentTurn(parentId, "turn_after_all_synth_done")
+        app.remoteOrchestrationCoordinator.dispatchRemoteTask(
+            hostId = null,
+            workspacePath = null,
+            projectId = cloudProj.projectId,
+            prompt = "Post-synthesis task",
+            background = true,
+            parentConversationIdOverride = parentId,
+        )
+        val postBatch = app.orchestrationBatchStore.listBatchesForParent(parentId)
+            .first { it.parentTurnKey == "turn_after_all_synth_done" }
+        assertTrue(
+            "After all syntheses finish, new dispatch must have autoSynthesize=true",
+            postBatch.autoSynthesize,
+        )
     }
 }

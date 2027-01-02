@@ -52,6 +52,7 @@ import us.snakepit.agynt.ui.RemoteSessionHandle
 import us.snakepit.agynt.ui.RemoteSessionPool
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Optional UI bridge attached by [us.snakepit.agynt.ui.AgyntViewModel] while active.
@@ -136,8 +137,9 @@ internal class RemoteOrchestrationCoordinator(
     val runningCloudConversationId: StateFlow<String?> = _runningCloudConversationId.asStateFlow()
 
     private val activeTurnKeyByParent = ConcurrentHashMap<String, String>()
-    private val activeSynthesisParents = ConcurrentHashMap.newKeySet<String>()
-    private val pendingSynthesisBatchIds = ConcurrentHashMap<String, MutableList<String>>()
+    private val activeSynthesisCounts = ConcurrentHashMap<String, AtomicInteger>()
+    private val pendingSynthesisLock = Any()
+    private val pendingSynthesisBatchIds = mutableMapOf<String, LinkedHashSet<String>>()
     private val headlessParentTurnLock = Any()
 
     @Volatile
@@ -168,12 +170,29 @@ internal class RemoteOrchestrationCoordinator(
     }
 
     fun onParentTurnEnded(parentConversationId: String) {
-        val queued = pendingSynthesisBatchIds.remove(parentConversationId).orEmpty()
+        val queued = synchronized(pendingSynthesisLock) {
+            pendingSynthesisBatchIds.remove(parentConversationId)?.toList().orEmpty()
+        }
         if (queued.isEmpty()) return
-        queued.distinct().forEach { batchId ->
+        queued.forEach { batchId ->
             appScope.launch(ioDispatcher) {
                 executeSynthesisIfEligible(batchId, manual = false)
             }
+        }
+    }
+
+    private fun isParentInSynthesis(parentConvId: String): Boolean =
+        (activeSynthesisCounts[parentConvId]?.get() ?: 0) > 0
+
+    private fun acquireActiveSynthesis(parentConvId: String) {
+        activeSynthesisCounts.compute(parentConvId) { _, existing ->
+            if (existing == null) AtomicInteger(1) else existing.apply { incrementAndGet() }
+        }
+    }
+
+    private fun releaseActiveSynthesis(parentConvId: String) {
+        activeSynthesisCounts.compute(parentConvId) { _, existing ->
+            if (existing == null || existing.decrementAndGet() <= 0) null else existing
         }
     }
 
@@ -234,7 +253,7 @@ internal class RemoteOrchestrationCoordinator(
         val now = ConversationStore.nowIso()
 
         val batch = if (parentConvId != null) {
-            val inSynthesis = parentConvId in activeSynthesisParents
+            val inSynthesis = isParentInSynthesis(parentConvId)
             batchStore.getOrCreateBatchForTurn(
                 parentConversationId = parentConvId,
                 parentTurnKey = turnKey,
@@ -1409,12 +1428,21 @@ internal class RemoteOrchestrationCoordinator(
         uiBridge?.onRefreshConversationsAndInbox()
 
         if (isTerminal && updatedBatch != null && updatedBatch.canAutoSynthesize) {
-            if (uiBridge?.isParentConversationStreaming(parentConvId) == true) {
-                pendingSynthesisBatchIds.computeIfAbsent(parentConvId) { mutableListOf() }.add(updatedBatch.batchId)
-            } else {
+            var launchImmediately = false
+            synchronized(pendingSynthesisLock) {
+                if (uiBridge?.isParentConversationStreaming(parentConvId) == true) {
+                    pendingSynthesisBatchIds.getOrPut(parentConvId) { LinkedHashSet() }.add(updatedBatch.batchId)
+                } else {
+                    launchImmediately = true
+                }
+            }
+            if (launchImmediately) {
                 appScope.launch(ioDispatcher) {
                     executeSynthesisIfEligible(updatedBatch.batchId, manual = false)
                 }
+            } else if (uiBridge?.isParentConversationStreaming(parentConvId) != true) {
+                // Parent turn ended concurrently with queueing; drain immediately to prevent a lost wakeup.
+                onParentTurnEnded(parentConvId)
             }
         }
     }
@@ -1423,7 +1451,7 @@ internal class RemoteOrchestrationCoordinator(
         val claimed = batchStore.tryClaimSynthesis(batchId, manual = manual) ?: return
         publishBatch(claimed)
         val parentConvId = claimed.parentConversationId
-        activeSynthesisParents.add(parentConvId)
+        acquireActiveSynthesis(parentConvId)
         try {
             val taskContexts = claimed.tasks.map { task ->
                 val liveState = pool.get(task.childConversationId)?.controller?.state?.value
@@ -1498,12 +1526,19 @@ internal class RemoteOrchestrationCoordinator(
                 ?.let { publishBatch(it) }
             onInboxChanged()
             uiBridge?.onRefreshConversationsAndInbox()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching {
+                    batchStore.markSynthesisFinished(claimed.batchId, null, succeeded = false)
+                        ?.let { publishBatch(it) }
+                }
+            }
+            throw ce
         } catch (t: Throwable) {
-            if (t is CancellationException) throw t
             batchStore.markSynthesisFinished(claimed.batchId, null, succeeded = false)
                 ?.let { publishBatch(it) }
         } finally {
-            activeSynthesisParents.remove(parentConvId)
+            releaseActiveSynthesis(parentConvId)
         }
     }
 

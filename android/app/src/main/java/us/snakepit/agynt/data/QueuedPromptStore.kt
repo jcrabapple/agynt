@@ -43,7 +43,9 @@ data class QueuedPromptRecord(
 class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
     private val lock = Any()
 
-    fun enqueue(record: QueuedPromptRecord) = synchronized(lock) {
+    private inline fun <T> withDbLock(block: () -> T): T = dbHelper.withSharedLock { synchronized(lock, block) }
+
+    fun enqueue(record: QueuedPromptRecord) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("prompt_id", record.promptId)
@@ -68,14 +70,14 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         db.insertWithOnConflict("queued_prompts", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun getPrompt(promptId: String): QueuedPromptRecord? = synchronized(lock) {
+    fun getPrompt(promptId: String): QueuedPromptRecord? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery("SELECT * FROM queued_prompts WHERE prompt_id = ? LIMIT 1", arrayOf(promptId)).use { c ->
             if (c.moveToFirst()) c.toRecord() else null
         }
     }
 
-    fun listPending(queueReason: String? = null): List<QueuedPromptRecord> = synchronized(lock) {
+    fun listPending(queueReason: String? = null): List<QueuedPromptRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<QueuedPromptRecord>()
         val cursor = if (queueReason == null) {
@@ -104,7 +106,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
      * Lists all prompts that should remain visible in the Mind screen queue:
      * running first, then failed, then pending.
      */
-    fun listVisible(queueReason: String? = null): List<QueuedPromptRecord> = synchronized(lock) {
+    fun listVisible(queueReason: String? = null): List<QueuedPromptRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<QueuedPromptRecord>()
         val statusOrderSql = "CASE status WHEN '${QueuedPromptRecord.STATUS_RUNNING}' THEN 0 " +
@@ -138,7 +140,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
     fun listPendingForConversation(
         conversationId: String,
         queueReason: String = QueuedPromptRecord.REASON_OFFLINE,
-    ): List<QueuedPromptRecord> = synchronized(lock) {
+    ): List<QueuedPromptRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<QueuedPromptRecord>()
         db.rawQuery(
@@ -150,7 +152,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         out
     }
 
-    fun listDuePending(nowMs: Long): List<QueuedPromptRecord> = synchronized(lock) {
+    fun listDuePending(nowMs: Long): List<QueuedPromptRecord> = withDbLock {
         val db = dbHelper.readableDatabase
         val out = mutableListOf<QueuedPromptRecord>()
         db.rawQuery(
@@ -166,9 +168,9 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         promptId: String,
         newText: String,
         updatedAt: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val trimmed = newText.trim()
-        if (trimmed.isEmpty()) return@synchronized false
+        if (trimmed.isEmpty()) return@withDbLock false
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("prompt_text", trimmed)
@@ -185,7 +187,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
     fun resetRunningToPending(
         promptId: String,
         updatedAt: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_PENDING)
@@ -207,7 +209,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         queueReason: String? = QueuedPromptRecord.REASON_QUOTA_RESET,
         excludePromptIds: Set<String> = emptySet(),
         updatedAt: String = ConversationStore.nowIso(),
-    ): Int = synchronized(lock) {
+    ): Int = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_PENDING)
@@ -235,7 +237,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
     fun requeueFailedToPending(
         promptId: String,
         updatedAt: String = ConversationStore.nowIso(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_PENDING)
@@ -250,7 +252,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         ) > 0
     }
 
-    fun markRunning(promptId: String, updatedAt: String = ConversationStore.nowIso()): Boolean = synchronized(lock) {
+    fun markRunning(promptId: String, updatedAt: String = ConversationStore.nowIso()): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_RUNNING)
@@ -265,7 +267,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         ) > 0
     }
 
-    fun markCompleted(promptId: String, updatedAt: String = ConversationStore.nowIso()) = synchronized(lock) {
+    fun markCompleted(promptId: String, updatedAt: String = ConversationStore.nowIso()) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_COMPLETED)
@@ -279,7 +281,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         promptId: String,
         error: String,
         updatedAt: String = ConversationStore.nowIso(),
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_FAILED)
@@ -294,7 +296,7 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         scheduledForIso: String?,
         scheduledForMs: Long,
         updatedAt: String = ConversationStore.nowIso(),
-    ) = synchronized(lock) {
+    ) = withDbLock {
         val db = dbHelper.writableDatabase
         val values = ContentValues().apply {
             put("status", QueuedPromptRecord.STATUS_PENDING)
@@ -305,12 +307,12 @@ class QueuedPromptStore(private val dbHelper: AgyntDbHelper) {
         db.update("queued_prompts", values, "prompt_id = ?", arrayOf(promptId))
     }
 
-    fun deletePrompt(promptId: String): Boolean = synchronized(lock) {
+    fun deletePrompt(promptId: String): Boolean = withDbLock {
         val db = dbHelper.writableDatabase
         db.delete("queued_prompts", "prompt_id = ?", arrayOf(promptId)) > 0
     }
 
-    fun earliestPendingScheduledMs(): Long? = synchronized(lock) {
+    fun earliestPendingScheduledMs(): Long? = withDbLock {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT MIN(scheduled_for_ms) FROM queued_prompts WHERE queue_reason = ? AND status = ?",
