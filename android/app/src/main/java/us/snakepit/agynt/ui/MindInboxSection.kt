@@ -68,9 +68,6 @@ import us.snakepit.agynt.service.RoutineTriggerDispatcher
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -197,7 +194,7 @@ internal fun MindInboxSection(
                 } else {
                     state.inboxItems.forEach { item ->
                         val timestampLabel = remember(item.createdAt) {
-                            formatInboxTimestamp(item.createdAt)
+                            formatShortRelativeTimestamp(item.createdAt)
                         }
                         AgyntActionRow(
                             onClick = { actions.onOpenInboxItem(item) },
@@ -365,11 +362,20 @@ internal fun MindInboxSection(
                     }
                 }
                 if (state.routines.isEmpty()) {
-                    Text(
-                        text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.inkMuted,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumWell)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = "Schedule recurring check-ins like a Morning Briefing. Quiet runs skip notifications when nothing needs attention.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
+                    }
                 } else {
                     val projectsById = remember(state.pinnedProjects) { state.pinnedProjects.associateBy { it.projectId } }
                     state.routines.forEach { rt ->
@@ -723,21 +729,6 @@ internal fun MindInboxSection(
 }
 
 internal val mindClockTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
-private val inboxDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.US)
-
-private fun formatInboxTimestamp(iso: String): String {
-    if (iso.isBlank()) return ""
-    return runCatching {
-        val zone = ZoneId.systemDefault()
-        val zoned = Instant.parse(iso).atZone(zone)
-        val today = LocalDate.now(zone)
-        when (zoned.toLocalDate()) {
-            today -> zoned.format(mindClockTimeFormatter)
-            today.minusDays(1) -> "Yesterday"
-            else -> zoned.format(inboxDateFormatter)
-        }
-    }.getOrDefault("")
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

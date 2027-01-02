@@ -295,8 +295,9 @@ fun ExternalMcpServersCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(AgyntShapes.compactRow)
-                    .background(colors.stratumRaised)
-                    .padding(14.dp),
+                    .background(colors.stratumWell)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                    .padding(12.dp),
             ) {
                 Text(
                     text = "No external MCP servers configured. Add a Streamable HTTP, SSE, or STDIO server, or import a mcpServers JSON snippet.",

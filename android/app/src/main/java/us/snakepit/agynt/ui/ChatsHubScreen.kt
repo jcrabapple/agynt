@@ -524,8 +524,9 @@ fun ChatsHubScreen(
                 items(filteredConversations, key = { it.conversationId }) { convo ->
                     val badgePersona = if (convo.mode == ConversationRecord.MODE_ASSISTANT_LOCAL) {
                         val resolvedSlug = convo.agentId?.takeIf { it.isNotBlank() } ?: BuiltinPersonas.SLUG_AGYNT
-                        personas.firstOrNull { it.slug == resolvedSlug }
+                        val resolved = personas.firstOrNull { it.slug == resolvedSlug }
                             ?: personas.firstOrNull { it.isDefaultAgynt }
+                        resolved?.takeIf { !it.isDefaultAgynt }
                     } else {
                         null
                     }
@@ -627,11 +628,12 @@ private fun ConversationRowCard(
     val colors = AgyntTheme.colors
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val isProject = conversation.mode == ConversationRecord.MODE_PROJECT_SSH ||
-        conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
     val isCloud = conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD
     val projectModeTag = remember(conversation.mode, conversation.workspacePath) {
         formatProjectModeTag(conversation)
+    }
+    val timestampLabel = remember(conversation.updatedAt) {
+        formatShortRelativeTimestamp(conversation.updatedAt)
     }
 
     AgyntActionRow(
@@ -657,6 +659,7 @@ private fun ConversationRowCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -666,19 +669,6 @@ private fun ConversationRowCard(
                         contentDescription = "Pinned",
                         tint = colors.signalAmber,
                         modifier = Modifier.size(15.dp),
-                    )
-                } else if (isProject) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (conversation.mode == ConversationRecord.MODE_PROJECT_CLOUD) {
-                                    colors.signalViolet
-                                } else {
-                                    colors.signalEmerald
-                                },
-                            ),
                     )
                 }
                 Text(
@@ -696,17 +686,25 @@ private fun ConversationRowCard(
                     color = colors.inkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
-                if (persona != null) {
-                    PersonaBadgePill(persona = persona)
+                if (timestampLabel.isNotBlank()) {
+                    Text(
+                        text = timestampLabel,
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                    )
                 }
             }
-            if (projectModeTag != null || searchHit != null) {
+            if (persona != null || projectModeTag != null || searchHit != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (persona != null) {
+                        PersonaBadgePill(persona = persona)
+                    }
                     if (projectModeTag != null) {
                         Box(
                             modifier = Modifier

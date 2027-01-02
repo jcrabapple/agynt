@@ -1458,20 +1458,21 @@ fun PersonaSnippetsSection(
     onEditSnippet: (PromptSnippetRecord) -> Unit,
     onToggleEnabled: (snippetId: String, enabled: Boolean) -> Unit,
     onDeleteSnippet: ((snippetId: String) -> Unit)? = null,
+    isTopLevelCard: Boolean = false,
 ) {
     val colors = AgyntTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp),
+                .padding(horizontal = if (isTopLevelCard) 0.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Quick phrases & Instruction cards",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.inkSecondary,
+                text = if (isTopLevelCard) "Quick Phrases & Instructions" else "Quick phrases & Instruction cards",
+                style = if (isTopLevelCard) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
+                color = if (isTopLevelCard) colors.inkPrimary else colors.inkSecondary,
                 modifier = Modifier
                     .weight(1f)
                     .semantics { heading() },
@@ -1499,10 +1500,14 @@ fun PersonaSnippetsSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
-                    .padding(16.dp),
+                    .clip(if (isTopLevelCard) AgyntShapes.compactRow else AgyntShapes.cardExpressive)
+                    .background(if (isTopLevelCard) colors.stratumWell else colors.stratumBase)
+                    .border(
+                        1.dp,
+                        colors.hairline,
+                        if (isTopLevelCard) AgyntShapes.compactRow else AgyntShapes.cardExpressive,
+                    )
+                    .padding(if (isTopLevelCard) 12.dp else 16.dp),
             ) {
                 Text(
                     text = "No quick phrases or instruction cards yet. Tap + Add to create reusable slash prompts or auto-injected rules.",

@@ -1,5 +1,6 @@
 package us.snakepit.agynt.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -100,62 +101,18 @@ fun UiRecipesCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(
-                    text = "UI Recipes",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Text(
-                    text = "Record repeatable multi-step app workflows with one upfront batch approval.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.inkMuted,
-                )
-            }
-            if (isRecording) {
-                Button(
-                    onClick = onStopRecording,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalCrimson,
-                        contentColor = colors.inkInverse,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Stop,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Stop ($recordedStepCount)")
-                }
-            } else {
-                Button(
-                    onClick = onStartRecording,
-                    enabled = accessibilityReady,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.signalSky,
-                        contentColor = colors.inkInverse,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FiberManualRecord,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Start recording")
-                }
-            }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "UI Recipes",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = "Record repeatable multi-step app workflows with one upfront batch approval.",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.inkMuted,
+            )
         }
 
         if (!accessibilityReady && !isRecording) {
@@ -169,6 +126,52 @@ fun UiRecipesCard(
                     .background(colors.signalAmberDim)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
+        }
+
+        if (isRecording) {
+            Button(
+                onClick = onStopRecording,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = AgyntShapes.pill,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalCrimson,
+                    contentColor = colors.inkInverse,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Stop,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Stop ($recordedStepCount)")
+            }
+        } else {
+            Button(
+                onClick = onStartRecording,
+                enabled = accessibilityReady,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = AgyntShapes.pill,
+                border = if (!accessibilityReady) BorderStroke(1.dp, colors.hairline) else null,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.signalSky,
+                    contentColor = colors.inkInverse,
+                    disabledContainerColor = colors.stratumRaised,
+                    disabledContentColor = colors.inkMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FiberManualRecord,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Start recording")
+            }
         }
 
         if (recipes.isEmpty()) {

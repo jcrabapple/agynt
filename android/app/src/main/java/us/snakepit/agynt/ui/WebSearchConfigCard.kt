@@ -22,7 +22,6 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -120,22 +119,24 @@ internal fun WebSearchConfigCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             WebSearchProvider.entries.forEach { provider ->
-                FilterChip(
+                AgyntPillFilterChip(
                     selected = selectedProvider == provider,
                     onClick = {
                         selectedProvider = provider
                         onClearTestResult()
                     },
-                    label = { Text(provider.label) },
+                    label = provider.label,
                 )
             }
         }
 
-        Text(
-            text = selectedProvider.description,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.inkSecondary,
-        )
+        if (!(selectedProvider == WebSearchProvider.DEFAULT_KEYLESS && activeProvider == WebSearchProvider.DEFAULT_KEYLESS)) {
+            Text(
+                text = selectedProvider.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkSecondary,
+            )
+        }
 
         if (selectedProvider.requiresApiKey) {
             OutlinedSecureTextField(

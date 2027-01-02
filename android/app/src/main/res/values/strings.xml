@@ -115,7 +115,7 @@
 
     <!-- External MCP and Routines -->
     <string name="mcp_servers_title">External MCP Servers</string>
-    <string name="mcp_servers_subtitle">Keystore-encrypted · mirrored (0600) to runtime mcp_config.json only while enabled</string>
+    <string name="mcp_servers_subtitle">Keystore-encrypted · 0600 runtime sync only while enabled</string>
     <string name="mcp_add_server">Add MCP Server</string>
     <string name="mcp_import_json">Import JSON</string>
     <string name="mcp_reload_required">Config changed — reload runtime to apply</string>
@@ -224,7 +224,7 @@
     <string name="projects_field_username">Username</string>
     <string name="projects_latency_ms">%1$d ms</string>
     <string name="projects_probe_rtt_label">SSH handshake RTT: %1$d ms</string>
-    <string name="projects_remote_history_honest_note">Lists project chats started from this device. The remote agy CLI does not expose a host-side conversation list or remote quota endpoint.</string>
+    <string name="projects_remote_history_honest_note">Project chats started from this device. Remote host history isn\'t synced.</string>
 
     <!-- Chat handoff & workspace switching -->
     <string name="chat_menu_hand_off_to_project">Hand off to Project</string>

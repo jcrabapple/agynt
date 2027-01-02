@@ -90,6 +90,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.time.Instant
@@ -339,46 +341,50 @@ fun ProjectsScreen(
         }
 
         // Remote Hosts
-        item(key = "hosts_card") {
-            Column(
+        item(key = "hosts_header") {
+            Text(
+                text = "Remote Hosts",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(AgyntShapes.cardExpressive)
-                    .background(colors.stratumBase)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Remote Hosts",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
-                )
-                if (hosts.isEmpty()) {
+                    .padding(horizontal = 4.dp)
+                    .semantics { heading() },
+            )
+        }
+        if (hosts.isEmpty()) {
+            item(key = "hosts_empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(AgyntShapes.cardExpressive)
+                        .background(colors.stratumBase)
+                        .padding(16.dp),
+                ) {
                     Text(
                         text = "Connect any Linux or macOS machine over SSH (OpenSSH or Tailscale SSH). No extra server setup needed.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.inkMuted,
                     )
-                } else {
-                    hosts.forEach { host ->
-                        RemoteHostCard(
-                            host = host,
-                            latencyMs = hostLatenciesMs[host.hostId],
-                            onBrowse = { onOpenFolderBrowser(host, host.defaultWorkspace) },
-                            onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
-                            onEdit = {
-                                onClearProbeState()
-                                editingHostId = host.hostId
-                                showAddHostSheet = true
-                            },
-                            onReverify = { onReverifyHost(host) },
-                            onDelete = { deleteHostTargetId = host.hostId },
-                            onToggleShareMemory = { enabled ->
-                                onSetHostShareMemoryDefault(host.hostId, enabled)
-                            },
-                        )
-                    }
                 }
+            }
+        } else {
+            items(hosts, key = { "host_${it.hostId}" }) { host ->
+                RemoteHostCard(
+                    host = host,
+                    latencyMs = hostLatenciesMs[host.hostId],
+                    onBrowse = { onOpenFolderBrowser(host, host.defaultWorkspace) },
+                    onNewChat = { onStartHostChat(host, host.defaultWorkspace, RemoteAttachMode.ACP_DIRECT) },
+                    onEdit = {
+                        onClearProbeState()
+                        editingHostId = host.hostId
+                        showAddHostSheet = true
+                    },
+                    onReverify = { onReverifyHost(host) },
+                    onDelete = { deleteHostTargetId = host.hostId },
+                    onToggleShareMemory = { enabled ->
+                        onSetHostShareMemoryDefault(host.hostId, enabled)
+                    },
+                )
             }
         }
 
@@ -390,16 +396,34 @@ fun ProjectsScreen(
                     .clip(AgyntShapes.cardExpressive)
                     .background(colors.stratumBase)
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Rounded.CloudQueue, contentDescription = null, tint = colors.signalViolet, modifier = Modifier.size(20.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(AgyntShapes.iconBox)
+                            .background(colors.signalVioletDim),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudQueue,
+                            contentDescription = null,
+                            tint = colors.signalViolet,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Cloud Agents", style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                        Text(
+                            "Cloud Agents",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
+                        )
                         Text(
                             "Run Google-hosted cloud repositories without setting up an SSH host.",
                             style = MaterialTheme.typography.labelSmall,
@@ -422,12 +446,12 @@ fun ProjectsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Share memory brief by default",
+                            text = "Share memory brief",
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "Attach redacted USER.md & MEMORY.md on first turn",
+                            text = if (cloudShareMemoryByDefault) "Attached on first turn (redacted)" else "Off by default for cloud chats",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.inkMuted,
                         )
@@ -541,6 +565,7 @@ fun ProjectsScreen(
                         text = "Recent Project Chats",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.inkPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = stringResource(R.string.projects_remote_history_honest_note),
@@ -871,10 +896,10 @@ private fun RemoteHostCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(AgyntShapes.cardRow)
-            .background(colors.stratumRaised)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .clip(AgyntShapes.cardExpressive)
+            .background(colors.stratumBase)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         val isVerified = !host.lastVerifiedAt.isNullOrBlank()
         val verifiedAge = formatHostVerificationAge(host.lastVerifiedAt)
@@ -976,8 +1001,8 @@ private fun RemoteHostCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(AgyntShapes.compactRow)
-                .background(colors.stratumBase),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                .background(colors.stratumRaised),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             switchColors = SwitchDefaults.colors(
                 checkedThumbColor = colors.inkInverse,
                 checkedTrackColor = colors.signalSky,
@@ -986,11 +1011,11 @@ private fun RemoteHostCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Share memory brief",
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelLarge,
                     color = colors.inkPrimary,
                 )
                 Text(
-                    text = if (host.shareMemoryByDefault) "Attached on first turn" else "Off by default for this host",
+                    text = if (host.shareMemoryByDefault) "Attached on first turn (redacted)" else "Off by default for this host",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.inkMuted,
                 )

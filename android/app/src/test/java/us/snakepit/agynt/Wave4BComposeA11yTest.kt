@@ -715,8 +715,8 @@ class Wave4BComposeA11yTest {
         )
         assertTrue("Scheduled Routines must have heading() semantics", inboxHeadings.contains("Scheduled Routines"))
         assertFalse(
-            "Remote Push Alerts must be relocated out of Inbox tab",
-            inboxHeadings.contains("Remote Push Alerts (ntfy.sh)"),
+            "Push Alerts must be relocated out of Inbox tab",
+            inboxHeadings.contains("Push Alerts (ntfy)"),
         )
 
         sectionState.value = MindSection.TOOLS
@@ -745,7 +745,7 @@ class Wave4BComposeA11yTest {
         val expectedSettingsOrder = listOf(
             "Appearance & Behavior",
             "Backup & Sync",
-            "Remote Push Alerts (ntfy.sh)",
+            "Push Alerts (ntfy)",
             "Assistant & Storage",
             "Account Quota",
         )

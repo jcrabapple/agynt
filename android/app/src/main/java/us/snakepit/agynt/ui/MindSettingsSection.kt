@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -48,7 +49,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -230,11 +230,10 @@ internal fun MindSettingsSection(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AgyntThemePreset.entries.forEach { preset ->
-                        FilterChip(
+                        AgyntPillFilterChip(
                             selected = state.themePreset == preset,
                             onClick = { actions.onSelectTheme(preset) },
-                            label = { Text(preset.label) },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            label = preset.label,
                         )
                     }
                 }
@@ -379,11 +378,10 @@ internal fun MindSettingsSection(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         idleOptions.forEach { (mins, label) ->
-                            FilterChip(
+                            AgyntPillFilterChip(
                                 selected = state.idleTimeoutMinutes == mins,
                                 onClick = { actions.onSelectIdleTimeout(mins) },
-                                label = { Text(label) },
-                                modifier = Modifier.heightIn(min = 48.dp),
+                                label = label,
                             )
                         }
                     }
@@ -478,9 +476,11 @@ internal fun MindSettingsSection(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Remote Push Alerts (ntfy.sh)",
+                                    text = "Push Alerts (ntfy)",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.semantics { heading() },
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -531,9 +531,11 @@ internal fun MindSettingsSection(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Remote Push Alerts (ntfy.sh)",
+                                    text = "Push Alerts (ntfy)",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.semantics { heading() },
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -784,27 +786,6 @@ internal fun MindSettingsSection(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { showUpdateConfirm = true },
-                        enabled = !state.updatingAgyCli,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        if (state.updatingAgyCli) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.signalSky,
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Updating...")
-                        } else {
-                            Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Check for Updates")
-                        }
-                    }
-                    OutlinedButton(
                         onClick = { showPruneConfirm = true },
                         enabled = !state.pruningBackups,
                         modifier = Modifier
@@ -825,12 +806,6 @@ internal fun MindSettingsSection(
                             Text("Prune")
                         }
                     }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
                     OutlinedButton(
                         onClick = actions.onCompactConversations,
                         enabled = !state.compactingConversations,
@@ -852,20 +827,27 @@ internal fun MindSettingsSection(
                             Text("Compact")
                         }
                     }
-                    OutlinedButton(
-                        onClick = { showSignOutConfirm = true },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Logout,
-                            contentDescription = null,
-                            tint = colors.signalCrimson,
-                            modifier = Modifier.size(18.dp),
+                }
+
+                OutlinedButton(
+                    onClick = { showUpdateConfirm = true },
+                    enabled = !state.updatingAgyCli,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    if (state.updatingAgyCli) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.signalSky,
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Sign out", color = colors.signalCrimson)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Updating...")
+                    } else {
+                        Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Check for Updates")
                     }
                 }
 
@@ -910,6 +892,25 @@ internal fun MindSettingsSection(
                         title = "ACP stderr & bootstrap logs",
                         logLines = state.stderrTail + state.bootstrapLogs.takeLast(15),
                     )
+                }
+
+                HorizontalDivider(color = colors.hairline)
+
+                OutlinedButton(
+                    onClick = { showSignOutConfirm = true },
+                    border = BorderStroke(1.dp, colors.signalCrimson.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Logout,
+                        contentDescription = null,
+                        tint = colors.signalCrimson,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Sign out", color = colors.signalCrimson)
                 }
             }
         }
@@ -1407,7 +1408,12 @@ private fun QuotaRow(label: String, bucket: QuotaBucketSnapshot, nowMs: Long) {
             progress = { (bucket.remainingPercent / 100.0).toFloat().coerceIn(0f, 1f) },
             color = tint,
             trackColor = colors.stratumRaised,
-            modifier = Modifier.fillMaxWidth().height(6.dp),
+            gapSize = 0.dp,
+            drawStopIndicator = {},
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(CircleShape),
         )
     }
 }

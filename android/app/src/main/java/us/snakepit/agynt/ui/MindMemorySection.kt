@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
@@ -237,60 +236,33 @@ internal fun MindMemorySection(
                         text = "Personal Memory",
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.inkPrimary,
-                        modifier = Modifier.semantics { heading() },
+                        modifier = Modifier.weight(1f).semantics { heading() },
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    TextButton(
+                        onClick = {
+                            newNoteTitle = ""
+                            newNoteBody = ""
+                            saveCoordinator.onClearInlineError()
+                            showNewNoteDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        val isConsolidating = state.consolidationState is MemoryConsolidationState.Loading
-                        TextButton(
-                            onClick = actions.onStartMemoryConsolidation,
-                            enabled = !isConsolidating,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            if (isConsolidating) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Rounded.AutoAwesome,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Text("Consolidate", maxLines = 1)
-                        }
-                        TextButton(
-                            onClick = {
-                                newNoteTitle = ""
-                                newNoteBody = ""
-                                saveCoordinator.onClearInlineError()
-                                showNewNoteDialog = true
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("New Note", maxLines = 1)
-                        }
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New Note", maxLines = 1)
                     }
                 }
 
-                OutlinedTextField(
+                AgyntPillSearchField(
                     value = searchQuery,
                     onValueChange = {
                         searchQuery = it
                         actions.onSearchMemory(it)
                     },
-                    placeholder = { Text("Search memory & notes...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
+                    placeholder = "Search memory & notes...",
+                    containerColor = colors.stratumWell,
+                    clearContentDescription = "Clear memory search",
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -373,6 +345,33 @@ internal fun MindMemorySection(
                     }
                 }
 
+                val isConsolidating = state.consolidationState is MemoryConsolidationState.Loading
+                OutlinedButton(
+                    onClick = actions.onStartMemoryConsolidation,
+                    enabled = !isConsolidating,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = AgyntShapes.pill,
+                ) {
+                    if (isConsolidating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.signalSky,
+                        )
+                    } else {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = colors.signalSky,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Consolidate", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -392,7 +391,7 @@ internal fun MindMemorySection(
                             )
                             Spacer(Modifier.width(6.dp))
                         }
-                        Text("Export zip", style = MaterialTheme.typography.labelLarge)
+                        Text("Export ZIP", style = MaterialTheme.typography.labelLarge)
                     }
                     OutlinedButton(
                         onClick = {
@@ -417,7 +416,7 @@ internal fun MindMemorySection(
                             )
                             Spacer(Modifier.width(6.dp))
                         }
-                        Text("Import zip", style = MaterialTheme.typography.labelLarge)
+                        Text("Import ZIP", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -451,30 +450,20 @@ internal fun MindMemorySection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = colors.signalSky,
-                            modifier = Modifier.size(18.dp),
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Skills",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
                         )
-                        Column {
-                            Text(
-                                text = "Skills",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.inkPrimary,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Text(
-                                text = "$enabledCount enabled · ${state.skills.size} total · type / in chat",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.inkMuted,
-                            )
-                        }
+                        Text(
+                            text = "$enabledCount/${state.skills.size} enabled · type / in chat",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         TextButton(
@@ -507,12 +496,12 @@ internal fun MindMemorySection(
                     }
                 }
 
-                OutlinedTextField(
+                AgyntPillSearchField(
                     value = skillSearchQuery,
                     onValueChange = { skillSearchQuery = it },
-                    placeholder = { Text("Search skills...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
+                    placeholder = "Search skills...",
+                    containerColor = colors.stratumWell,
+                    clearContentDescription = "Clear skill search",
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -628,7 +617,7 @@ internal fun MindMemorySection(
                             modifier = Modifier.semantics { heading() },
                         )
                         Text(
-                            text = "Specialized agent profiles synced to agy --agent",
+                            text = "Specialized agent profiles for different tasks",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.inkSecondary,
                         )
@@ -719,7 +708,7 @@ internal fun MindMemorySection(
                                     text = formatPersonaSummary(persona, enabledToolGroups, state.modelCatalog),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.inkSecondary,
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -799,7 +788,6 @@ internal fun MindMemorySection(
                     .fillMaxWidth()
                     .clip(AgyntShapes.cardExpressive)
                     .background(colors.stratumBase)
-                    .border(1.dp, colors.hairline, AgyntShapes.cardExpressive)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -816,6 +804,7 @@ internal fun MindMemorySection(
                     },
                     onToggleEnabled = actions.onTogglePromptSnippetEnabled,
                     onDeleteSnippet = actions.onDeletePromptSnippet,
+                    isTopLevelCard = true,
                 )
             }
         }

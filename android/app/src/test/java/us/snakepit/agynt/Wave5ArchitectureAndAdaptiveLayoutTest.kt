@@ -1095,8 +1095,11 @@ class Wave5ArchitectureAndAdaptiveLayoutTest {
         val projectTexts = collectAllWindowSemanticsNodes(projectsActivity).flatMap { it.textsAndDescs() }
         assertTrue("Expected measured latency badge '42 ms'", projectTexts.contains("42 ms"))
         assertTrue(
-            "Expected honest remote history/quota message",
-            projectTexts.any { it.contains("does not expose a host-side conversation list or remote quota endpoint") },
+            "Expected honest local-only remote history message",
+            projectTexts.any {
+                it.contains("Project chats started from this device") &&
+                    it.contains("Remote host history")
+            },
         )
     }
 

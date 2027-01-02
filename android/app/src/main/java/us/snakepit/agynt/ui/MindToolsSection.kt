@@ -24,7 +24,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -341,17 +341,19 @@ internal fun MindToolsSection(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
+                        AgyntPillSearchField(
                             value = excludedPkgInput,
                             onValueChange = {
                                 excludedPkgInput = it
                                 excludedPkgError = null
                             },
-                            placeholder = { Text("com.example.app") },
-                            singleLine = true,
+                            placeholder = "com.example.app",
+                            showSearchIcon = false,
+                            containerColor = colors.stratumWell,
+                            clearContentDescription = "Clear package name",
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(
+                        OutlinedButton(
                             onClick = {
                                 val ok = actions.onAddAmbientExcludedPackage(excludedPkgInput)
                                 if (ok) {
@@ -362,9 +364,10 @@ internal fun MindToolsSection(
                                 }
                             },
                             enabled = excludedPkgInput.isNotBlank(),
+                            shape = AgyntShapes.pill,
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
-                            Text("Add", color = colors.signalSky)
+                            Text("Add")
                         }
                     }
                     excludedPkgError?.let { err ->

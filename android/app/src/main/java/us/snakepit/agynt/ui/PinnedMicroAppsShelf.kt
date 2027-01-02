@@ -16,7 +16,6 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -77,33 +76,21 @@ internal fun PinnedMicroAppsShelf(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Pinned Tools",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.inkPrimary,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Text(
-                    text = if (pinnedApps.isEmpty()) {
-                        "Pin HTML or SVG micro-apps from chat to launch them offline"
-                    } else {
-                        "${pinnedApps.size} offline micro-app${if (pinnedApps.size == 1) "" else "s"} ready"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (pinnedApps.isEmpty()) colors.inkMuted else colors.signalSky,
-                )
-            }
-            Icon(
-                imageVector = Icons.Rounded.PushPin,
-                contentDescription = null,
-                tint = colors.signalSky,
-                modifier = Modifier.size(18.dp),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Pinned Tools",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                text = if (pinnedApps.isEmpty()) {
+                    "Pin HTML or SVG micro-apps from chat to launch them offline"
+                } else {
+                    "${pinnedApps.size} offline micro-app${if (pinnedApps.size == 1) "" else "s"} ready"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (pinnedApps.isEmpty()) colors.inkMuted else colors.signalSky,
             )
         }
 
