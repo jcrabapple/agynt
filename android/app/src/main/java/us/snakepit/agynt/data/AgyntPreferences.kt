@@ -56,6 +56,8 @@ interface RuntimePreferences {
     val hasCompletedPersonalization: StateFlow<Boolean>
     val cloudShareMemoryByDefault: StateFlow<Boolean>
     val autoDistillProjectSessions: StateFlow<Boolean>
+    val autoConsolidateIdle: StateFlow<Boolean>
+    val lastIdleConsolidationWatermark: StateFlow<String?>
     val cachedQuotaJson: StateFlow<String?>
     val cachedQuotaFetchedAt: StateFlow<String?>
     val cachedModelOptionsJson: StateFlow<String?>
@@ -65,6 +67,8 @@ interface RuntimePreferences {
     fun setPersonalizationCompleted(completed: Boolean)
     fun setCloudShareMemoryByDefault(enabled: Boolean)
     fun setAutoDistillProjectSessions(enabled: Boolean)
+    fun setAutoConsolidateIdle(enabled: Boolean)
+    fun setLastIdleConsolidationWatermark(watermark: String?)
     fun saveQuotaSnapshot(rawJson: String, fetchedAtIso: String)
     fun saveCachedModelOptions(rawJson: String)
     fun markNotificationsPrompted()
@@ -467,6 +471,22 @@ class AgyntPreferences private constructor(
             return autoDistillProjectSessionsFlow
         }
 
+    private val _autoConsolidateIdle = MutableStateFlow(true)
+    private val autoConsolidateIdleFlow: StateFlow<Boolean> = _autoConsolidateIdle.asStateFlow()
+    override val autoConsolidateIdle: StateFlow<Boolean>
+        get() {
+            ensureHydratedIfBackground()
+            return autoConsolidateIdleFlow
+        }
+
+    private val _lastIdleConsolidationWatermark = MutableStateFlow<String?>(null)
+    private val lastIdleConsolidationWatermarkFlow: StateFlow<String?> = _lastIdleConsolidationWatermark.asStateFlow()
+    override val lastIdleConsolidationWatermark: StateFlow<String?>
+        get() {
+            ensureHydratedIfBackground()
+            return lastIdleConsolidationWatermarkFlow
+        }
+
     private val _webSearchProvider = MutableStateFlow(WebSearchProvider.DEFAULT_KEYLESS)
     private val webSearchProviderFlow: StateFlow<WebSearchProvider> = _webSearchProvider.asStateFlow()
     override val webSearchProvider: StateFlow<WebSearchProvider>
@@ -620,6 +640,13 @@ class AgyntPreferences private constructor(
                 }
                 if (KEY_AUTO_DISTILL_PROJECT_SESSIONS !in dirtyKeysBeforeHydrate) {
                     _autoDistillProjectSessions.value = sp.getBoolean(KEY_AUTO_DISTILL_PROJECT_SESSIONS, false)
+                }
+                if (KEY_AUTO_CONSOLIDATE_IDLE !in dirtyKeysBeforeHydrate) {
+                    _autoConsolidateIdle.value = sp.getBoolean(KEY_AUTO_CONSOLIDATE_IDLE, true)
+                }
+                if (KEY_LAST_IDLE_CONSOLIDATION_WATERMARK !in dirtyKeysBeforeHydrate) {
+                    _lastIdleConsolidationWatermark.value =
+                        sp.getString(KEY_LAST_IDLE_CONSOLIDATION_WATERMARK, null)?.takeIf { it.isNotBlank() }
                 }
                 if (KEY_WEB_SEARCH_PROVIDER !in dirtyKeysBeforeHydrate) {
                     _webSearchProvider.value = WebSearchProvider.fromStorage(sp.getString(KEY_WEB_SEARCH_PROVIDER, null))
@@ -1201,6 +1228,29 @@ class AgyntPreferences private constructor(
         )
     }
 
+    override fun setAutoConsolidateIdle(enabled: Boolean) {
+        editPrefs(
+            keys = listOf(KEY_AUTO_CONSOLIDATE_IDLE),
+            inMemoryUpdate = { _autoConsolidateIdle.value = enabled },
+            diskWrite = { it.putBoolean(KEY_AUTO_CONSOLIDATE_IDLE, enabled) },
+        )
+    }
+
+    override fun setLastIdleConsolidationWatermark(watermark: String?) {
+        val clean = watermark?.trim()?.takeIf { it.isNotEmpty() }
+        editPrefs(
+            keys = listOf(KEY_LAST_IDLE_CONSOLIDATION_WATERMARK),
+            inMemoryUpdate = { _lastIdleConsolidationWatermark.value = clean },
+            diskWrite = {
+                if (clean == null) {
+                    it.remove(KEY_LAST_IDLE_CONSOLIDATION_WATERMARK)
+                } else {
+                    it.putString(KEY_LAST_IDLE_CONSOLIDATION_WATERMARK, clean)
+                }
+            },
+        )
+    }
+
     override fun setWebSearchConfig(provider: WebSearchProvider, searxngUrl: String) {
         val cleanUrl = searxngUrl.trim().trimEnd('/')
         editPrefs(
@@ -1390,6 +1440,8 @@ class AgyntPreferences private constructor(
         private const val KEY_PENDING_DEFERRED_BACKUP = "webdav_pending_deferred_backup"
         private const val KEY_CLOUD_SHARE_MEMORY = "cloud_share_memory_by_default"
         private const val KEY_AUTO_DISTILL_PROJECT_SESSIONS = "auto_distill_project_sessions"
+        private const val KEY_AUTO_CONSOLIDATE_IDLE = "auto_consolidate_idle"
+        private const val KEY_LAST_IDLE_CONSOLIDATION_WATERMARK = "last_idle_consolidation_watermark"
         private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
         private const val KEY_WEB_SEARCH_SEARXNG_URL = "web_search_searxng_url"
         const val DEFAULT_IDLE_MINUTES = 10

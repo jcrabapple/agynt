@@ -3,6 +3,7 @@ package us.snakepit.agynt.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -398,8 +399,7 @@ fun ProjectMemoryContextSheet(
 }
 
 /**
- * Docked inline review card for durable facts suggested for `MEMORY.md` after session distillation.
- * Users can edit, approve (appends to `MEMORY.md`), or decline (leaves `MEMORY.md` unchanged).
+ * Backward-compatible overload for callers that do not pass scope selection.
  */
 @Composable
 fun SuggestedMemoryReviewCard(
@@ -408,9 +408,35 @@ fun SuggestedMemoryReviewCard(
     onDismiss: (factId: String) -> Unit,
     onDismissAll: () -> Unit,
 ) {
+    SuggestedMemoryReviewCard(
+        facts = facts,
+        onApprove = { factId, editedText, _ -> onApprove(factId, editedText) },
+        onDismiss = onDismiss,
+        onDismissAll = onDismissAll,
+    )
+}
+
+/**
+ * Docked inline review card for durable facts suggested for `MEMORY.md` or project memory after session distillation.
+ * Users can edit, toggle Project/Global scope, approve, or decline.
+ */
+@Composable
+fun SuggestedMemoryReviewCard(
+    facts: List<PendingMemoryFact>,
+    onApprove: (factId: String, editedText: String, useProjectScope: Boolean) -> Unit,
+    onDismiss: (factId: String) -> Unit,
+    onDismissAll: () -> Unit,
+) {
     val first = facts.firstOrNull() ?: return
     val colors = AgyntTheme.colors
     var draftText by remember(first.id) { mutableStateOf(first.text) }
+    val projectSlug = first.projectSlug
+    var useProjectScope by remember(first.id, projectSlug) { mutableStateOf(projectSlug != null) }
+    val targetPathLabel = if (useProjectScope && projectSlug != null) {
+        "projects/$projectSlug/MEMORY.md"
+    } else {
+        "MEMORY.md"
+    }
 
     Column(
         modifier = Modifier
@@ -433,9 +459,9 @@ fun SuggestedMemoryReviewCard(
                 modifier = Modifier.size(18.dp),
             )
             val headerTitle = if (facts.size > 1) {
-                "Suggested for MEMORY.md (1 of ${facts.size})"
+                "Suggested for $targetPathLabel (1 of ${facts.size})"
             } else {
-                "Suggested for MEMORY.md"
+                "Suggested for $targetPathLabel"
             }
             AccessibleGateAnnouncement(
                 announcement = "$headerTitle. Review or edit before saving to personal memory",
@@ -464,6 +490,50 @@ fun SuggestedMemoryReviewCard(
             }
         }
 
+        if (projectSlug != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val projectBg = if (useProjectScope) colors.signalEmerald.copy(alpha = 0.16f) else colors.stratumWell
+                val projectBorder = if (useProjectScope) colors.signalEmerald.copy(alpha = 0.45f) else colors.hairline
+                val projectText = if (useProjectScope) colors.signalEmerald else colors.inkSecondary
+                Box(
+                    modifier = Modifier
+                        .clip(AgyntShapes.pill)
+                        .background(projectBg)
+                        .border(1.dp, projectBorder, AgyntShapes.pill)
+                        .clickable { useProjectScope = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Project · $projectSlug",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = projectText,
+                    )
+                }
+
+                val globalBg = if (!useProjectScope) colors.signalAmber.copy(alpha = 0.16f) else colors.stratumWell
+                val globalBorder = if (!useProjectScope) colors.signalAmber.copy(alpha = 0.45f) else colors.hairline
+                val globalText = if (!useProjectScope) colors.signalAmber else colors.inkSecondary
+                Box(
+                    modifier = Modifier
+                        .clip(AgyntShapes.pill)
+                        .background(globalBg)
+                        .border(1.dp, globalBorder, AgyntShapes.pill)
+                        .clickable { useProjectScope = false }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Global · MEMORY.md",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = globalText,
+                    )
+                }
+            }
+        }
+
         OutlinedTextField(
             value = draftText,
             onValueChange = { draftText = it },
@@ -486,7 +556,7 @@ fun SuggestedMemoryReviewCard(
                 Text("Decline", color = colors.inkSecondary)
             }
             Button(
-                onClick = { onApprove(first.id, draftText) },
+                onClick = { onApprove(first.id, draftText, useProjectScope && projectSlug != null) },
                 enabled = draftText.isNotBlank(),
                 shape = AgyntShapes.pill,
                 modifier = Modifier
@@ -745,9 +815,11 @@ fun MemoryConsolidationReviewSheet(
                     }
                 } else {
                     if (proposal.merges.isNotEmpty() || proposal.prunes.isNotEmpty()) {
+                        val hasProjectTargets = proposal.merges.any { it.targetPath != "MEMORY.md" } ||
+                            proposal.prunes.any { it.targetPath != "MEMORY.md" }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "MEMORY.md updates",
+                                text = if (hasProjectTargets) "Memory file updates" else "MEMORY.md updates",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.inkSecondary,
                                 modifier = Modifier.padding(horizontal = 2.dp),
@@ -912,9 +984,9 @@ private fun ConsolidationMergeCard(
                     color = colors.signalSky,
                 )
                 Text(
-                    text = "MEMORY.md · ${merge.section}",
+                    text = "${merge.targetPath} · ${merge.section}",
                     style = AgyntTextStyles.monoMicro,
-                    color = colors.inkSecondary,
+                    color = if (merge.targetPath != "MEMORY.md") colors.signalEmerald else colors.inkSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -972,11 +1044,23 @@ private fun ConsolidationPruneCard(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = "Prune stale",
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.signalCrimson,
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Prune stale",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.signalCrimson,
+                )
+                Text(
+                    text = prune.targetPath,
+                    style = AgyntTextStyles.monoMicro,
+                    color = if (prune.targetPath != "MEMORY.md") colors.signalEmerald else colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
                 text = prune.targetBullet,
                 style = AgyntTextStyles.monoCode.copy(textDecoration = TextDecoration.LineThrough),

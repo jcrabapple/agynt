@@ -20,10 +20,11 @@ import java.util.zip.ZipOutputStream
 data class MemoryFileEntry(
     val relativePath: String,
     val displayName: String,
-    val category: String, // core | daily | notes | other
+    val category: String, // core | project | daily | notes | other
     val isCore: Boolean,
     val sizeBytes: Long,
     val lastModifiedMs: Long,
+    val projectSlug: String? = null,
 )
 
 data class MemorySearchHit(
@@ -136,6 +137,7 @@ class AssistantWorkspaceManager(
         workspaceDir.mkdirs()
         File(workspaceDir, "daily").mkdirs()
         File(workspaceDir, "notes").mkdirs()
+        File(workspaceDir, PROJECTS_DIR).mkdirs()
         val skillsDir = File(workspaceDir, SKILLS_DIR)
         skillsDir.mkdirs()
         File(workspaceDir, "personas").mkdirs()
@@ -560,9 +562,77 @@ class AssistantWorkspaceManager(
             )
         }
 
+        val projects = listProjectMemoryEntries(root)
         val daily = listSubdirMarkdown(File(root, "daily"), "daily")
         val notes = listSubdirMarkdown(File(root, "notes"), "notes")
-        return core + daily + notes
+        return projects + core + daily + notes
+    }
+
+    private fun listProjectMemoryEntries(root: File): List<MemoryFileEntry> {
+        val projectsDir = File(root, PROJECTS_DIR)
+        if (!projectsDir.isDirectory || Files.isSymbolicLink(projectsDir.toPath())) return emptyList()
+        return projectsDir.listFiles { f ->
+            f.isDirectory && !Files.isSymbolicLink(f.toPath()) && normalizeProjectSlug(f.name) == f.name
+        }
+            ?.sortedBy { it.name.lowercase(Locale.US) }
+            ?.mapNotNull { dir ->
+                val memFile = File(dir, PROJECT_MEMORY_FILENAME)
+                if (!memFile.isFile || Files.isSymbolicLink(memFile.toPath())) return@mapNotNull null
+                val slug = dir.name
+                val relPath = projectMemoryPath(slug)
+                MemoryFileEntry(
+                    relativePath = relPath,
+                    displayName = relPath,
+                    category = "project",
+                    isCore = false,
+                    sizeBytes = memFile.length(),
+                    lastModifiedMs = memFile.lastModified(),
+                    projectSlug = slug,
+                )
+            }
+            .orEmpty()
+    }
+
+    fun listProjectSlugs(): List<String> {
+        seedIfMissing()
+        return listProjectMemoryEntries(workspaceDir.canonicalFile)
+            .mapNotNull { it.projectSlug }
+    }
+
+    fun listProjectMemoryContents(): List<Pair<String, String>> {
+        seedIfMissing()
+        return listProjectMemoryEntries(workspaceDir.canonicalFile)
+            .mapNotNull { entry ->
+                val raw = runCatching { readFile(entry.relativePath) }.getOrNull()?.trim() ?: return@mapNotNull null
+                if (raw.isEmpty()) return@mapNotNull null
+                entry.relativePath to SecretRedactor.redact(raw)
+            }
+    }
+
+    fun readProjectMemory(projectSlug: String): String? {
+        val validSlug = normalizeProjectSlug(projectSlug) ?: return null
+        val relPath = projectMemoryPath(validSlug)
+        val file = runCatching { resolveSafeFile(relPath) }.getOrNull() ?: return null
+        if (!file.isFile) return null
+        return runCatching { readFile(relPath) }.getOrNull()
+    }
+
+    fun saveStagedConsolidationProposal(proposal: MemoryConsolidationProposal) {
+        seedIfMissing()
+        val encoded = MemoryConsolidationEngine.encodeProposal(proposal)
+        writeRawWorkspaceFile(STAGED_CONSOLIDATION_FILENAME, encoded, recordCheckpoint = false)
+    }
+
+    fun loadStagedConsolidationProposal(): MemoryConsolidationProposal? {
+        val target = runCatching { resolveSafeFile(STAGED_CONSOLIDATION_FILENAME) }.getOrNull() ?: return null
+        if (!target.isFile) return null
+        val raw = runCatching { readFile(STAGED_CONSOLIDATION_FILENAME) }.getOrNull() ?: return null
+        return MemoryConsolidationEngine.decodeProposal(raw)?.takeUnless { it.isEmpty }
+    }
+
+    fun clearStagedConsolidationProposal(): Boolean {
+        val target = runCatching { resolveSafeFile(STAGED_CONSOLIDATION_FILENAME) }.getOrNull() ?: return false
+        return target.isFile && target.delete()
     }
 
     @Volatile
@@ -731,10 +801,31 @@ class AssistantWorkspaceManager(
      * `USER.md`, `MEMORY.md`, user notes under `notes/`, and up to 3 most recent
      * `daily/YYYY-MM-DD.md` logs.
      */
-    fun listSelectableBriefFiles(): List<MemoryBriefFileSummary> {
+    fun listSelectableBriefFiles(activeProjectSlug: String? = null): List<MemoryBriefFileSummary> {
         seedIfMissing()
         val root = workspaceDir.canonicalFile
         val result = mutableListOf<MemoryBriefFileSummary>()
+
+        val validProjectSlug = activeProjectSlug?.let { normalizeProjectSlug(it) }
+        if (validProjectSlug != null) {
+            val relPath = projectMemoryPath(validProjectSlug)
+            val file = runCatching { resolveSafeFile(relPath) }.getOrNull()
+            if (file != null && file.isFile && !Files.isSymbolicLink(file.toPath())) {
+                val snippet = extractBriefSummaryLine(
+                    raw = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault(""),
+                    fallback = "Project memory for $validProjectSlug",
+                )
+                result.add(
+                    MemoryBriefFileSummary(
+                        relativePath = relPath,
+                        displayName = relPath,
+                        summary = snippet,
+                        sizeBytes = file.length(),
+                        isDefaultSelected = true,
+                    ),
+                )
+            }
+        }
 
         for (coreName in DEFAULT_BRIEF_FILES) {
             val file = File(root, coreName)
@@ -848,27 +939,43 @@ class AssistantWorkspaceManager(
     fun compileMemoryBrief(
         selectedRelativePaths: Collection<String> = DEFAULT_BRIEF_FILES,
         maxChars: Int = DEFAULT_MEMORY_BRIEF_MAX_CHARS,
+        projectSlug: String? = null,
     ): CompiledMemoryBrief {
         seedIfMissing()
         val budget = maxChars.coerceAtLeast(256)
+        val validProjectSlug = projectSlug?.let { normalizeProjectSlug(it) }
+        val activeProjectPath = validProjectSlug?.let { projectMemoryPath(it) }
+
         val allowedSelected = linkedSetOf<String>()
         for (raw in selectedRelativePaths) {
             val normalized = runCatching { normalizeRelativePath(raw) }.getOrNull() ?: continue
-            if (isAllowedBriefPath(normalized)) {
-                allowedSelected.add(normalized)
-            }
+            if (!isAllowedBriefPath(normalized)) continue
+            // Never allow another project's MEMORY.md to leak into this brief.
+            if (isProjectMemoryPath(normalized) && normalized != activeProjectPath) continue
+            allowedSelected.add(normalized)
         }
-        // Preserve USER.md -> MEMORY.md -> notes/*.md -> recent daily/*.md (newest first, capped at 3)
-        val coreAndNotes = mutableListOf<String>()
-        if ("USER.md" in allowedSelected) coreAndNotes.add("USER.md")
-        if ("MEMORY.md" in allowedSelected) coreAndNotes.add("MEMORY.md")
-        allowedSelected.filterTo(coreAndNotes) { it.startsWith("notes/") }
+
+        val corePaths = mutableListOf<String>()
+        if ("USER.md" in allowedSelected) corePaths.add("USER.md")
+        if ("MEMORY.md" in allowedSelected) corePaths.add("MEMORY.md")
+
+        val extraPaths = mutableListOf<String>()
+        allowedSelected.filterTo(extraPaths) { it.startsWith("notes/") }
         val dailyPaths = allowedSelected
             .filter { DAILY_BRIEF_PATH_REGEX.matches(it) }
             .sortedDescending()
             .take(MAX_RECENT_DAILY_BRIEF_FILES)
-        val orderedPaths = coreAndNotes + dailyPaths
-        if (orderedPaths.isEmpty()) {
+        extraPaths.addAll(dailyPaths)
+
+        fun loadRedacted(relPath: String): String? {
+            val file = runCatching { resolveSafeFile(relPath) }.getOrNull() ?: return null
+            if (!file.isFile) return null
+            val rawContent = runCatching { readFile(relPath) }.getOrNull() ?: return null
+            return SecretRedactor.redact(rawContent).trim().takeIf { it.isNotEmpty() }
+        }
+
+        val projectContent = activeProjectPath?.let { loadRedacted(it) }
+        if (corePaths.isEmpty() && projectContent == null && extraPaths.isEmpty()) {
             return CompiledMemoryBrief(
                 markdown = "",
                 includedFiles = emptyList(),
@@ -883,32 +990,56 @@ class AssistantWorkspaceManager(
         var truncated = false
         val truncSuffix = "\n… (truncated to memory brief budget)"
 
-        for (relPath in orderedPaths) {
-            val file = runCatching { resolveSafeFile(relPath) }.getOrNull() ?: continue
-            if (!file.isFile) continue
-            val rawContent = runCatching { readFile(relPath) }.getOrNull() ?: continue
-            val redacted = SecretRedactor.redact(rawContent).trim()
-            if (redacted.isEmpty()) continue
-
+        fun appendEntry(relPath: String, redacted: String, maxAllowedTotal: Int): Boolean {
             val header = if (builder.isEmpty()) "### $relPath\n" else "\n\n### $relPath\n"
-            val remaining = budget - builder.length
+            val remaining = maxAllowedTotal - builder.length
             if (remaining <= header.length + 16) {
                 truncated = true
-                break
+                return false
             }
             builder.append(header)
             included.add(relPath)
-            val bodySpace = budget - builder.length
+            val bodySpace = maxAllowedTotal - builder.length
             if (redacted.length <= bodySpace) {
                 builder.append(redacted)
-            } else {
-                val keep = (bodySpace - truncSuffix.length).coerceAtLeast(0)
-                builder.append(redacted.take(keep).trimEnd())
-                if (builder.length + truncSuffix.length <= budget) {
-                    builder.append(truncSuffix)
-                }
-                truncated = true
+                return true
+            }
+            val keep = (bodySpace - truncSuffix.length).coerceAtLeast(0)
+            builder.append(redacted.take(keep).trimEnd())
+            if (builder.length + truncSuffix.length <= maxAllowedTotal) {
+                builder.append(truncSuffix)
+            }
+            truncated = true
+            return false
+        }
+
+        // Reserve a bounded slice for the active project memory file so global core files
+        // cannot crowd it out (and vice versa) under DEFAULT_MEMORY_BRIEF_MAX_CHARS.
+        val reservedProjectChars = if (activeProjectPath != null && projectContent != null) {
+            val neededWithHeader = projectContent.length + "\n\n### $activeProjectPath\n".length
+            minOf(neededWithHeader, (budget * PROJECT_BRIEF_RESERVED_PERCENT) / 100)
+        } else {
+            0
+        }
+        val globalCoreLimit = (budget - reservedProjectChars).coerceAtLeast(128)
+
+        for (relPath in corePaths) {
+            val redacted = loadRedacted(relPath) ?: continue
+            if (!appendEntry(relPath, redacted, globalCoreLimit)) {
                 break
+            }
+        }
+
+        if (activeProjectPath != null && projectContent != null) {
+            appendEntry(activeProjectPath, projectContent, budget)
+        }
+
+        if (builder.length < budget) {
+            for (relPath in extraPaths) {
+                val redacted = loadRedacted(relPath) ?: continue
+                if (!appendEntry(relPath, redacted, budget)) {
+                    break
+                }
             }
         }
 
@@ -961,9 +1092,11 @@ class AssistantWorkspaceManager(
     }
 
     /**
-     * Appends a single user-approved durable fact to `MEMORY.md` without overwriting existing content.
+     * Appends a single user-approved durable fact to `projects/<projectSlug>/MEMORY.md`
+     * (when [projectSlug] is provided and valid) or global `MEMORY.md` without overwriting
+     * existing content.
      */
-    fun appendFactToMemory(factLine: String) {
+    fun appendFactToMemory(factLine: String, projectSlug: String? = null) {
         seedIfMissing()
         val cleanFact = SecretRedactor.redact(factLine)
             .replace('\n', ' ')
@@ -974,18 +1107,27 @@ class AssistantWorkspaceManager(
             .trim()
         if (cleanFact.isEmpty()) return
 
-        val existing = runCatching { readFile("MEMORY.md") }.getOrDefault(DEFAULT_MEMORY)
+        val validSlug = projectSlug?.let { normalizeProjectSlug(it) }
+        val targetPath = if (validSlug != null) projectMemoryPath(validSlug) else "MEMORY.md"
+        val defaultHeader = if (validSlug != null) {
+            "# Project Memory — $validSlug\n"
+        } else {
+            DEFAULT_MEMORY
+        }
+        val existing = runCatching { readFile(targetPath) }.getOrDefault(defaultHeader)
         val base = existing.trimEnd()
         val updated = if (base.isEmpty()) {
-            "# Memory\n\n- $cleanFact\n"
+            val heading = if (validSlug != null) "# Project Memory — $validSlug" else "# Memory"
+            "$heading\n\n- $cleanFact\n"
         } else {
             "$base\n- $cleanFact\n"
         }
-        writeRawWorkspaceFile("MEMORY.md", updated)
+        writeRawWorkspaceFile(targetPath, updated)
     }
 
     private fun isAllowedBriefPath(normalizedPath: String): Boolean {
         if (normalizedPath == "USER.md" || normalizedPath == "MEMORY.md") return true
+        if (isProjectMemoryPath(normalizedPath)) return true
         if (normalizedPath.startsWith("notes/") && normalizedPath.endsWith(".md")) return true
         return DAILY_BRIEF_PATH_REGEX.matches(normalizedPath)
     }
@@ -1056,7 +1198,12 @@ class AssistantWorkspaceManager(
                 .forEach { file ->
                     if (file == root || Files.isSymbolicLink(file.toPath())) return@forEach
                     val rel = rootPath.relativize(file.toPath()).toString().replace('\\', '/')
-                    if (rel == "shared" || rel.startsWith("shared/") || rel == "incoming" || rel.startsWith("incoming/")) {
+                    if (rel == "shared" ||
+                        rel.startsWith("shared/") ||
+                        rel == "incoming" ||
+                        rel.startsWith("incoming/") ||
+                        rel == STAGED_CONSOLIDATION_FILENAME
+                    ) {
                         return@forEach
                     }
                     if (file.isFile) {
@@ -1802,10 +1949,75 @@ class AssistantWorkspaceManager(
         val CORE_FILES = listOf("SOUL.md", "USER.md", "MEMORY.md")
         val DEFAULT_BRIEF_FILES = listOf("USER.md", "MEMORY.md")
         const val DEFAULT_MEMORY_BRIEF_MAX_CHARS = 4_096
+        private const val PROJECT_BRIEF_RESERVED_PERCENT = 40
         const val MAX_RECENT_DAILY_BRIEF_FILES = 3
+        const val PROJECTS_DIR = "projects"
+        const val PROJECT_MEMORY_FILENAME = "MEMORY.md"
+        const val STAGED_CONSOLIDATION_FILENAME = "staged_consolidation_proposal.json"
+        private val PROJECT_SLUG_REGEX = Regex("""^[a-z0-9][a-z0-9-]{0,47}$""")
+        private val PROJECT_MEMORY_PATH_REGEX = Regex("""^projects/([a-z0-9][a-z0-9-]{0,47})/MEMORY\.md$""")
         private val DAILY_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
         private val DAILY_BRIEF_FILENAME_REGEX = Regex("""^\d{4}-\d{2}-\d{2}\.md$""")
         private val DAILY_BRIEF_PATH_REGEX = Regex("""^daily/\d{4}-\d{2}-\d{2}\.md$""")
+
+        fun normalizeProjectSlug(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val slug = trimmed
+                .lowercase(Locale.US)
+                .removeSuffix(".git")
+                .replace(Regex("""[^a-z0-9]+"""), "-")
+                .trim('-')
+                .take(48)
+                .trimEnd('-')
+            return slug.takeIf { PROJECT_SLUG_REGEX.matches(it) }
+        }
+
+        fun resolveProjectSlug(
+            workspacePath: String? = null,
+            hostLabel: String? = null,
+            cloudProjectName: String? = null,
+        ): String? {
+            val cloudCandidate = cloudProjectName
+                ?.trim()
+                ?.removePrefix("cloud://")
+                ?.trimEnd('/')
+                ?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+                ?.substringAfterLast('/')
+            normalizeProjectSlug(cloudCandidate)?.let { return it }
+
+            val cleanWorkspace = workspacePath
+                ?.trim()
+                ?.removePrefix("cloud://")
+                ?.replace('\\', '/')
+                ?.trimEnd('/')
+            val workspaceSegment = cleanWorkspace
+                ?.takeIf {
+                    it.isNotEmpty() &&
+                        it != "~" &&
+                        it != "." &&
+                        it != "/" &&
+                        !it.equals("default", ignoreCase = true)
+                }
+                ?.substringAfterLast('/')
+                ?.takeIf { it.isNotEmpty() && it != "~" && it != "." }
+            normalizeProjectSlug(workspaceSegment)?.let { return it }
+
+            return normalizeProjectSlug(hostLabel)
+        }
+
+        fun projectMemoryPath(projectSlug: String): String {
+            val valid = normalizeProjectSlug(projectSlug)
+                ?: throw SecurityException("Invalid project memory slug: $projectSlug")
+            return "$PROJECTS_DIR/$valid/$PROJECT_MEMORY_FILENAME"
+        }
+
+        fun extractProjectSlugFromPath(relativePath: String): String? {
+            val cleaned = relativePath.replace('\\', '/').trim()
+            return PROJECT_MEMORY_PATH_REGEX.matchEntire(cleaned)?.groupValues?.getOrNull(1)
+        }
+
+        fun isProjectMemoryPath(relativePath: String): Boolean =
+            extractProjectSlugFromPath(relativePath) != null
         const val SKILLS_DIR = "skills"
         const val MICROAPPS_DIR = "microapps"
         const val SKILL_FILENAME = "SKILL.md"

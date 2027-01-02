@@ -1323,6 +1323,8 @@ private fun MindRoute(
     val isRecordingUiRecipe by vm.isRecordingUiRecipe.collectAsState()
     val recordedUiRecipeStepCount by vm.recordedUiRecipeStepCount.collectAsState()
     val editingUiRecipe by vm.editingUiRecipe.collectAsState()
+    val stagedConsolidationProposal by vm.stagedConsolidationProposal.collectAsState()
+    val autoConsolidateIdle by vm.autoConsolidateIdle.collectAsState()
 
     MindScreen(
         selectedSection = selectedMindSection,
@@ -1333,6 +1335,8 @@ private fun MindRoute(
             memoryEditorState = memoryEditorState,
             zipImportPreviewState = zipImportPreviewState,
             consolidationState = consolidationState,
+            stagedConsolidationProposal = stagedConsolidationProposal,
+            autoConsolidateIdle = autoConsolidateIdle,
             memoryZipExporting = memoryZipExporting,
             memoryZipImporting = memoryZipImporting,
             skills = skills,
@@ -1356,6 +1360,8 @@ private fun MindRoute(
             onConfirmMemoryZipImport = vm::confirmMemoryZipImport,
             onDismissMemoryZipPreview = vm::dismissMemoryZipPreview,
             onStartMemoryConsolidation = vm::startMemoryConsolidation,
+            onOpenStagedConsolidationReview = vm::openStagedConsolidationReview,
+            onToggleAutoConsolidateIdle = vm::setAutoConsolidateIdle,
             onDismissMemoryConsolidation = vm::dismissMemoryConsolidation,
             onApplyMemoryConsolidation = vm::applyMemoryConsolidation,
             onReadPersonaInstructions = vm::readPersonaInstructions,
