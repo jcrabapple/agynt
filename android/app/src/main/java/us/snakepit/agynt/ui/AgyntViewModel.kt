@@ -660,6 +660,13 @@ class AgyntViewModel internal constructor(
                 runtimeManager = runtimeManager,
                 workspaceManager = workspaceManager,
                 mcpServerProvider = { app.mcpServer },
+                context = app,
+                mcpServerStore = mcpServerStore,
+                mcpSecretVaultProvider = { mcpSecretVault },
+                mcpConnectionTester = mcpConnectionTester,
+                remoteHostStore = remoteHostStore,
+                sshKeyVaultProvider = sshKeyVaultProvider,
+                sshClientManager = app.sshClientManager,
             ),
         )
     }
@@ -1147,6 +1154,7 @@ class AgyntViewModel internal constructor(
     val mcpTestResult: StateFlow<McpTestResult?> = mcpDiagnosticsCoordinator.mcpTestResult
     val doctorReport: StateFlow<DoctorReport?> = mcpDiagnosticsCoordinator.doctorReport
     val doctorRunning: StateFlow<Boolean> = mcpDiagnosticsCoordinator.doctorRunning
+    val doctorLiveProbesEnabled: StateFlow<Boolean> = mcpDiagnosticsCoordinator.doctorLiveProbesEnabled
     val updatingAgyCli: StateFlow<Boolean> = mcpDiagnosticsCoordinator.updatingAgyCli
     val pruningBackups: StateFlow<Boolean> = mcpDiagnosticsCoordinator.pruningBackups
     val compactingConversations: StateFlow<Boolean> = mcpDiagnosticsCoordinator.compactingConversations
@@ -5273,7 +5281,11 @@ class AgyntViewModel internal constructor(
     fun refreshStorageUsageIfNeeded(force: Boolean = false) = mcpDiagnosticsCoordinator.refreshStorageUsageIfNeeded(force)
     fun updateAgyCli() = mcpDiagnosticsCoordinator.updateAgyCli()
     fun pruneOldBackups() = mcpDiagnosticsCoordinator.pruneOldBackups()
+    fun setDoctorLiveProbesEnabled(enabled: Boolean) = mcpDiagnosticsCoordinator.setDoctorLiveProbesEnabled(enabled)
     fun runSystemDoctor() = mcpDiagnosticsCoordinator.runSystemDoctor()
+    fun runSystemDoctorLocalOnly() = mcpDiagnosticsCoordinator.runSystemDoctor(includeLiveProbes = false)
+    fun cancelSystemDoctor() = mcpDiagnosticsCoordinator.cancelSystemDoctor()
+    fun retryDoctorEndpointProbe(checkId: String) = mcpDiagnosticsCoordinator.retryDoctorEndpointProbe(checkId)
     fun buildRedactedDiagnosticsBundle(): String = mcpDiagnosticsCoordinator.buildRedactedDiagnosticsBundle()
     fun compactConversations() = mcpDiagnosticsCoordinator.compactConversations()
 

@@ -1,10 +1,31 @@
 package us.snakepit.agynt.runtime
 
+import android.content.Context
+import android.os.PowerManager
+import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import us.snakepit.agynt.data.McpServerStore
+import us.snakepit.agynt.data.McpTransport
+import us.snakepit.agynt.data.RemoteHostRecord
+import us.snakepit.agynt.data.RemoteHostStore
 import us.snakepit.agynt.mcp.AgyntAndroidMcpServer
+import us.snakepit.agynt.mcp.ManagedMcpServerConfig
+import us.snakepit.agynt.mcp.McpConnectionTester
 import us.snakepit.agynt.memory.AssistantWorkspaceManager
 import us.snakepit.agynt.memory.MemoryFileEntry
+import us.snakepit.agynt.security.McpSecretVault
+import us.snakepit.agynt.security.SshKeyVault
+import us.snakepit.agynt.security.StoredMcpSecret
+import us.snakepit.agynt.service.AgyntNotifications
+import us.snakepit.agynt.service.ReminderScheduler
+import us.snakepit.agynt.ssh.SshAuthConfig
+import us.snakepit.agynt.ssh.SshClientManager
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.Proxy
@@ -21,12 +42,29 @@ enum class DoctorCheckStatus {
     SKIPPED,
 }
 
+enum class DoctorCheckCategory {
+    ANDROID_RELIABILITY,
+    RUNTIME,
+    EXTERNAL_ENDPOINTS,
+}
+
+sealed class DoctorFixAction(val label: String) {
+    data object OpenBatterySettings : DoctorFixAction("Fix")
+    data object OpenExactAlarmSettings : DoctorFixAction("Allow")
+    data object OpenNotificationSettings : DoctorFixAction("Allow")
+    data object PruneBackups : DoctorFixAction("Prune")
+    data object OpenGoogleSignIn : DoctorFixAction("Sign in")
+    data class RetryEndpointProbe(val checkId: String) : DoctorFixAction("Retry")
+}
+
 data class DoctorCheckResult(
     val id: String,
     val title: String,
     val status: DoctorCheckStatus,
     val summary: String,
     val detail: String? = null,
+    val category: DoctorCheckCategory = DoctorCheckCategory.RUNTIME,
+    val fixAction: DoctorFixAction? = null,
 )
 
 data class DoctorReport(
@@ -36,12 +74,19 @@ data class DoctorReport(
     val storage: StorageMetrics? = null,
     val freeSpaceBytes: Long = 0L,
     val promptBytes: Long = 0L,
+    val liveProbesIncluded: Boolean = false,
 ) {
     val hasFailures: Boolean
         get() = checks.any { it.status == DoctorCheckStatus.FAIL }
 
     val hasWarnings: Boolean
         get() = checks.any { it.status == DoctorCheckStatus.WARN }
+
+    val localCheckCount: Int
+        get() = checks.count { it.category != DoctorCheckCategory.EXTERNAL_ENDPOINTS }
+
+    val liveCheckCount: Int
+        get() = checks.count { it.category == DoctorCheckCategory.EXTERNAL_ENDPOINTS }
 }
 
 data class McpServerSnapshot(
@@ -49,6 +94,26 @@ data class McpServerSnapshot(
     val port: Int,
     val serverUrl: String,
     val bearerToken: String,
+)
+
+data class ExternalMcpEndpoint(
+    val serverId: String,
+    val name: String,
+    val transport: McpTransport,
+)
+
+data class ExternalSshEndpoint(
+    val hostId: String,
+    val label: String,
+    val hostname: String,
+    val port: Int,
+)
+
+data class ExternalProbeOutcome(
+    val success: Boolean,
+    val summary: String,
+    val detail: String? = null,
+    val timedOut: Boolean = false,
 )
 
 interface SystemDoctorProbe {
@@ -63,6 +128,27 @@ interface SystemDoctorProbe {
     fun measureStorageUsage(): StorageMetrics
     fun usableStorageBytes(): Long
     fun listWorkspaceFiles(): List<MemoryFileEntry>
+    fun isIgnoringBatteryOptimizations(): Boolean = true
+    fun canScheduleExactAlarms(): Boolean = true
+    fun hasNotificationPermission(): Boolean = true
+    suspend fun listExternalMcpServers(): List<ExternalMcpEndpoint> = emptyList()
+    suspend fun probeExternalMcpServer(
+        endpoint: ExternalMcpEndpoint,
+        timeoutMs: Long,
+    ): ExternalProbeOutcome = ExternalProbeOutcome(
+        success = false,
+        summary = "Unavailable",
+        detail = "External MCP probe is not configured.",
+    )
+    suspend fun listRemoteHosts(): List<ExternalSshEndpoint> = emptyList()
+    suspend fun probeRemoteHost(
+        endpoint: ExternalSshEndpoint,
+        timeoutMs: Long,
+    ): ExternalProbeOutcome = ExternalProbeOutcome(
+        success = false,
+        summary = "Unavailable",
+        detail = "SSH probe is not configured.",
+    )
     fun nowMs(): Long = System.currentTimeMillis()
 }
 
@@ -73,6 +159,13 @@ class AndroidSystemDoctorProbe(
     private val mcpServerProvider: () -> AgyntAndroidMcpServer = {
         requireNotNull(mcpServer) { "mcpServer or mcpServerProvider must be provided" }
     },
+    private val context: Context? = null,
+    private val mcpServerStore: McpServerStore? = null,
+    private val mcpSecretVaultProvider: (() -> McpSecretVault)? = null,
+    private val mcpConnectionTester: McpConnectionTester? = null,
+    private val remoteHostStore: RemoteHostStore? = null,
+    private val sshKeyVaultProvider: (() -> SshKeyVault)? = null,
+    private val sshClientManager: SshClientManager? = null,
 ) : SystemDoctorProbe {
     private val mcpServer: AgyntAndroidMcpServer
         get() = mcpServerProvider()
@@ -113,16 +206,166 @@ class AndroidSystemDoctorProbe(
         } else {
             emptyList()
         }
+
+    override fun isIgnoringBatteryOptimizations(): Boolean {
+        val ctx = context ?: return true
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isIgnoringBatteryOptimizations(ctx.packageName) }.getOrDefault(true)
+    }
+
+    override fun canScheduleExactAlarms(): Boolean {
+        val ctx = context ?: return true
+        return ReminderScheduler.canScheduleExactAlarms(ctx)
+    }
+
+    override fun hasNotificationPermission(): Boolean {
+        val ctx = context ?: return true
+        if (!AgyntNotifications.hasNotificationPermission(ctx)) return false
+        return runCatching { NotificationManagerCompat.from(ctx).areNotificationsEnabled() }.getOrDefault(true)
+    }
+
+    override suspend fun listExternalMcpServers(): List<ExternalMcpEndpoint> = withContext(Dispatchers.IO) {
+        mcpServerStore?.listServers()
+            .orEmpty()
+            .filter { it.enabled }
+            .map {
+                ExternalMcpEndpoint(
+                    serverId = it.serverId,
+                    name = it.name,
+                    transport = it.transport,
+                )
+            }
+    }
+
+    override suspend fun probeExternalMcpServer(
+        endpoint: ExternalMcpEndpoint,
+        timeoutMs: Long,
+    ): ExternalProbeOutcome = withContext(Dispatchers.IO) {
+        val store = mcpServerStore ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Unavailable",
+            detail = "External MCP store not available.",
+        )
+        val tester = mcpConnectionTester ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Unavailable",
+            detail = "MCP connection tester not available.",
+        )
+        val record = store.getServer(endpoint.serverId) ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Not found",
+            detail = "MCP server configuration was removed.",
+        )
+        val secret = record.vaultKeyRef?.let { keyRef ->
+            runCatching { mcpSecretVaultProvider?.invoke()?.loadSecret(keyRef) }.getOrNull()
+        } ?: StoredMcpSecret()
+        val config = ManagedMcpServerConfig(
+            name = record.name,
+            transport = record.transport,
+            enabled = record.enabled,
+            endpointUrl = record.endpointUrl,
+            command = record.command,
+            args = record.args,
+            bearerToken = secret.bearerToken,
+            headers = secret.headers,
+            env = secret.env,
+        )
+        val result = tester.withCallTimeout(timeoutMs).test(config)
+        val redactedMsg = SecretRedactor.redact(result.message)
+        if (result.success) {
+            ExternalProbeOutcome(
+                success = true,
+                summary = redactedMsg,
+            )
+        } else {
+            val isTimeout = redactedMsg.contains("timed out", ignoreCase = true) ||
+                redactedMsg.contains("timeout", ignoreCase = true)
+            val secs = (timeoutMs / 1_000L).coerceAtLeast(1L)
+            ExternalProbeOutcome(
+                success = false,
+                timedOut = isTimeout,
+                summary = if (isTimeout) "Timed out (${secs}s)" else "Unreachable",
+                detail = redactedMsg,
+            )
+        }
+    }
+
+    override suspend fun listRemoteHosts(): List<ExternalSshEndpoint> = withContext(Dispatchers.IO) {
+        remoteHostStore?.listHosts()
+            .orEmpty()
+            .map {
+                ExternalSshEndpoint(
+                    hostId = it.hostId,
+                    label = it.label.ifBlank { it.hostname },
+                    hostname = it.hostname,
+                    port = it.port,
+                )
+            }
+    }
+
+    override suspend fun probeRemoteHost(
+        endpoint: ExternalSshEndpoint,
+        timeoutMs: Long,
+    ): ExternalProbeOutcome = withContext(Dispatchers.IO) {
+        val store = remoteHostStore ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Unavailable",
+            detail = "Remote host store not available.",
+        )
+        val client = sshClientManager ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Unavailable",
+            detail = "SSH client manager not available.",
+        )
+        val host = store.getHost(endpoint.hostId) ?: return@withContext ExternalProbeOutcome(
+            success = false,
+            summary = "Not found",
+            detail = "Saved SSH host was removed.",
+        )
+        val auth = if (host.authType == RemoteHostRecord.AUTH_TAILSCALE_SSH) {
+            SshAuthConfig.TailscaleSsh
+        } else {
+            val ref = host.vaultKeyRef
+            val cred = ref?.let { runCatching { sshKeyVaultProvider?.invoke()?.loadKey(it) }.getOrNull() }
+            if (cred == null) {
+                return@withContext ExternalProbeOutcome(
+                    success = false,
+                    summary = "Missing key",
+                    detail = "Saved SSH key is unavailable in Android Keystore.",
+                )
+            }
+            SshAuthConfig.KeyAuth(cred.privateKeyPem, cred.passphrase)
+        }
+        val probeRes = client.probeHostConnectivity(
+            host = host,
+            auth = auth,
+            timeoutMs = timeoutMs.toInt().coerceAtLeast(500),
+        )
+        ExternalProbeOutcome(
+            success = probeRes.success,
+            timedOut = probeRes.timedOut,
+            summary = SecretRedactor.redact(probeRes.summary),
+            detail = probeRes.detail?.let { SecretRedactor.redact(it) },
+        )
+    }
 }
 
 /**
- * Runs five non-blocking runtime health checks off the main thread and builds
- * redacted plain-text diagnostic bundles safe for clipboard copy and ACTION_SEND.
+ * Runs non-blocking Android reliability, local runtime, and opt-in external
+ * live health checks off the main thread and builds redacted plain-text
+ * diagnostic bundles safe for clipboard copy and ACTION_SEND.
  */
 class SystemDoctor(
     private val probe: SystemDoctorProbe,
 ) {
-    suspend fun runChecks(): DoctorReport = withContext(Dispatchers.IO) {
+    suspend fun runChecks(
+        includeLiveProbes: Boolean = false,
+        liveProbeTimeoutMs: Long = LIVE_PROBE_TIMEOUT_MS,
+    ): DoctorReport = withContext(Dispatchers.IO) {
+        val batteryCheck = evaluateBatteryCheck()
+        val exactAlarmsCheck = evaluateExactAlarmsCheck()
+        val notificationsCheck = evaluateNotificationsCheck()
+
         val installState = runCatching { probe.probeInstallState() }
             .getOrDefault(InstallProbeResult.FRESH)
         val missingLibs = runCatching { probe.missingNativeLibs() }.getOrDefault(emptyList())
@@ -157,14 +400,249 @@ class SystemDoctor(
         val corePromptBytes = workspaceFiles.filter { it.isCore }.sumOf { it.sizeBytes }
         val promptCheck = evaluatePromptSizeCheck(workspaceFiles)
 
+        val externalChecks = if (includeLiveProbes) {
+            runExternalLiveProbes(liveProbeTimeoutMs)
+        } else {
+            emptyList()
+        }
+
         DoctorReport(
-            checks = listOf(rootfsCheck, authCheck, mcpCheck, storageCheck, promptCheck),
+            checks = listOf(
+                batteryCheck,
+                exactAlarmsCheck,
+                notificationsCheck,
+                rootfsCheck,
+                authCheck,
+                mcpCheck,
+                storageCheck,
+                promptCheck,
+            ) + externalChecks,
             generatedAtMs = probe.nowMs(),
             agyVersion = agyVersion,
             storage = storage,
             freeSpaceBytes = freeBytes,
             promptBytes = corePromptBytes,
+            liveProbesIncluded = includeLiveProbes,
         )
+    }
+
+    suspend fun retryExternalProbe(
+        currentReport: DoctorReport,
+        checkId: String,
+        liveProbeTimeoutMs: Long = LIVE_PROBE_TIMEOUT_MS,
+    ): DoctorReport = withContext(Dispatchers.IO) {
+        val updatedCheck = when {
+            checkId.startsWith(CHECK_ID_EXTERNAL_MCP_PREFIX) -> {
+                val serverId = checkId.removePrefix(CHECK_ID_EXTERNAL_MCP_PREFIX)
+                val endpoint = runCatching { probe.listExternalMcpServers() }
+                    .getOrDefault(emptyList())
+                    .firstOrNull { it.serverId == serverId }
+                if (endpoint != null) {
+                    evaluateExternalMcpEndpoint(endpoint, liveProbeTimeoutMs)
+                } else {
+                    null
+                }
+            }
+            checkId.startsWith(CHECK_ID_EXTERNAL_SSH_PREFIX) -> {
+                val hostId = checkId.removePrefix(CHECK_ID_EXTERNAL_SSH_PREFIX)
+                val endpoint = runCatching { probe.listRemoteHosts() }
+                    .getOrDefault(emptyList())
+                    .firstOrNull { it.hostId == hostId }
+                if (endpoint != null) {
+                    evaluateExternalSshEndpoint(endpoint, liveProbeTimeoutMs)
+                } else {
+                    null
+                }
+            }
+            else -> null
+        } ?: return@withContext currentReport
+
+        val replaced = currentReport.checks.map { existing ->
+            if (existing.id == checkId) updatedCheck else existing
+        }
+        currentReport.copy(
+            checks = replaced,
+            generatedAtMs = probe.nowMs(),
+            liveProbesIncluded = true,
+        )
+    }
+
+    private fun evaluateBatteryCheck(): DoctorCheckResult {
+        val exempt = runCatching { probe.isIgnoringBatteryOptimizations() }.getOrDefault(false)
+        return if (exempt) {
+            DoctorCheckResult(
+                id = CHECK_ID_BATTERY,
+                title = "Battery optimization",
+                status = DoctorCheckStatus.PASS,
+                summary = "Unrestricted",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+            )
+        } else {
+            DoctorCheckResult(
+                id = CHECK_ID_BATTERY,
+                title = "Battery optimization",
+                status = DoctorCheckStatus.WARN,
+                summary = "Restricted",
+                detail = "Background routines may pause in Doze.",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+                fixAction = DoctorFixAction.OpenBatterySettings,
+            )
+        }
+    }
+
+    private fun evaluateExactAlarmsCheck(): DoctorCheckResult {
+        val allowed = runCatching { probe.canScheduleExactAlarms() }.getOrDefault(false)
+        return if (allowed) {
+            DoctorCheckResult(
+                id = CHECK_ID_EXACT_ALARMS,
+                title = "Exact alarms",
+                status = DoctorCheckStatus.PASS,
+                summary = "Allowed",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+            )
+        } else {
+            DoctorCheckResult(
+                id = CHECK_ID_EXACT_ALARMS,
+                title = "Exact alarms",
+                status = DoctorCheckStatus.WARN,
+                summary = "Denied",
+                detail = "Scheduled reminders may fire late.",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+                fixAction = DoctorFixAction.OpenExactAlarmSettings,
+            )
+        }
+    }
+
+    private fun evaluateNotificationsCheck(): DoctorCheckResult {
+        val allowed = runCatching { probe.hasNotificationPermission() }.getOrDefault(false)
+        return if (allowed) {
+            DoctorCheckResult(
+                id = CHECK_ID_NOTIFICATIONS,
+                title = "Notifications",
+                status = DoctorCheckStatus.PASS,
+                summary = "Allowed",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+            )
+        } else {
+            DoctorCheckResult(
+                id = CHECK_ID_NOTIFICATIONS,
+                title = "Notifications",
+                status = DoctorCheckStatus.WARN,
+                summary = "Denied",
+                detail = "Reminder alerts and routine updates may be hidden.",
+                category = DoctorCheckCategory.ANDROID_RELIABILITY,
+                fixAction = DoctorFixAction.OpenNotificationSettings,
+            )
+        }
+    }
+
+    private suspend fun runExternalLiveProbes(timeoutMs: Long): List<DoctorCheckResult> = coroutineScope {
+        val mcpEndpoints = runCatching { probe.listExternalMcpServers() }.getOrDefault(emptyList())
+        val sshEndpoints = runCatching { probe.listRemoteHosts() }.getOrDefault(emptyList())
+
+        val mcpDeferred = mcpEndpoints.map { endpoint ->
+            async { evaluateExternalMcpEndpoint(endpoint, timeoutMs) }
+        }
+        val sshDeferred = sshEndpoints.map { endpoint ->
+            async { evaluateExternalSshEndpoint(endpoint, timeoutMs) }
+        }
+        (mcpDeferred + sshDeferred).awaitAll()
+    }
+
+    private suspend fun evaluateExternalMcpEndpoint(
+        endpoint: ExternalMcpEndpoint,
+        timeoutMs: Long,
+    ): DoctorCheckResult {
+        val checkId = "$CHECK_ID_EXTERNAL_MCP_PREFIX${endpoint.serverId}"
+        val title = "MCP · ${endpoint.name}"
+        val boundedMs = timeoutMs.coerceAtLeast(100L)
+        val outcome = try {
+            withTimeoutOrNull(boundedMs) {
+                probe.probeExternalMcpServer(endpoint, boundedMs)
+            } ?: ExternalProbeOutcome(
+                success = false,
+                timedOut = true,
+                summary = "Timed out (${formatTimeoutSeconds(boundedMs)})",
+                detail = "MCP server did not respond within ${formatTimeoutSeconds(boundedMs)}.",
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            ExternalProbeOutcome(
+                success = false,
+                summary = "Unreachable",
+                detail = SecretRedactor.redact(t.message ?: t::class.java.simpleName),
+            )
+        }
+        val redactedSummary = SecretRedactor.redact(outcome.summary)
+        val redactedDetail = outcome.detail?.let { SecretRedactor.redact(it) }
+        return if (outcome.success) {
+            DoctorCheckResult(
+                id = checkId,
+                title = title,
+                status = DoctorCheckStatus.PASS,
+                summary = redactedSummary,
+                category = DoctorCheckCategory.EXTERNAL_ENDPOINTS,
+            )
+        } else {
+            DoctorCheckResult(
+                id = checkId,
+                title = title,
+                status = DoctorCheckStatus.FAIL,
+                summary = redactedSummary,
+                detail = redactedDetail,
+                category = DoctorCheckCategory.EXTERNAL_ENDPOINTS,
+                fixAction = DoctorFixAction.RetryEndpointProbe(checkId),
+            )
+        }
+    }
+
+    private suspend fun evaluateExternalSshEndpoint(
+        endpoint: ExternalSshEndpoint,
+        timeoutMs: Long,
+    ): DoctorCheckResult {
+        val checkId = "$CHECK_ID_EXTERNAL_SSH_PREFIX${endpoint.hostId}"
+        val title = "SSH · ${endpoint.label}"
+        val boundedMs = timeoutMs.coerceAtLeast(100L)
+        val outcome = try {
+            withTimeoutOrNull(boundedMs) {
+                probe.probeRemoteHost(endpoint, boundedMs)
+            } ?: ExternalProbeOutcome(
+                success = false,
+                timedOut = true,
+                summary = "Timed out (${formatTimeoutSeconds(boundedMs)})",
+                detail = "Host unreachable on port ${endpoint.port}.",
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            ExternalProbeOutcome(
+                success = false,
+                summary = "Unreachable",
+                detail = SecretRedactor.redact(t.message ?: t::class.java.simpleName),
+            )
+        }
+        val redactedSummary = SecretRedactor.redact(outcome.summary)
+        val redactedDetail = outcome.detail?.let { SecretRedactor.redact(it) }
+        return if (outcome.success) {
+            DoctorCheckResult(
+                id = checkId,
+                title = title,
+                status = DoctorCheckStatus.PASS,
+                summary = redactedSummary,
+                category = DoctorCheckCategory.EXTERNAL_ENDPOINTS,
+            )
+        } else {
+            DoctorCheckResult(
+                id = checkId,
+                title = title,
+                status = DoctorCheckStatus.FAIL,
+                summary = redactedSummary,
+                detail = redactedDetail,
+                category = DoctorCheckCategory.EXTERNAL_ENDPOINTS,
+                fixAction = DoctorFixAction.RetryEndpointProbe(checkId),
+            )
+        }
     }
 
     private fun evaluateRootfsCheck(
@@ -180,6 +658,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.FAIL,
                 summary = "Missing native libs",
                 detail = "Missing: ${missingLibs.joinToString(", ")}",
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
         return when (installState) {
@@ -189,6 +668,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.FAIL,
                 summary = "Not installed",
                 detail = "Debian rootfs and agy binary have not been extracted yet.",
+                category = DoctorCheckCategory.RUNTIME,
             )
             InstallProbeResult.PARTIAL -> DoctorCheckResult(
                 id = CHECK_ID_ROOTFS,
@@ -196,6 +676,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.WARN,
                 summary = "Partial install",
                 detail = "Rootfs or agy binary is incomplete; resume setup to repair.",
+                category = DoctorCheckCategory.RUNTIME,
             )
             InstallProbeResult.READY_TO_RESUME -> {
                 if (missingSymlinks.isNotEmpty()) {
@@ -205,6 +686,7 @@ class SystemDoctor(
                         status = DoctorCheckStatus.WARN,
                         summary = "Symlinks pending",
                         detail = "Missing versioned symlinks: ${missingSymlinks.joinToString(", ")}",
+                        category = DoctorCheckCategory.RUNTIME,
                     )
                 } else {
                     val verLabel = agyVersion?.takeIf { it.isNotBlank() }?.let {
@@ -216,6 +698,7 @@ class SystemDoctor(
                         title = "Debian rootfs & proot",
                         status = DoctorCheckStatus.PASS,
                         summary = verLabel,
+                        category = DoctorCheckCategory.RUNTIME,
                     )
                 }
             }
@@ -233,6 +716,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.SKIPPED,
                 summary = "Skipped · agy absent",
                 detail = "Skipped until Debian rootfs and agy CLI finish installing.",
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
         val authResult = runCatching { probe.checkAuthStatus() }
@@ -244,6 +728,7 @@ class SystemDoctor(
                         title = "agy authentication",
                         status = DoctorCheckStatus.PASS,
                         summary = "Signed in",
+                        category = DoctorCheckCategory.RUNTIME,
                     )
                 } else {
                     DoctorCheckResult(
@@ -252,6 +737,8 @@ class SystemDoctor(
                         status = DoctorCheckStatus.FAIL,
                         summary = "Signed out",
                         detail = "Run Google sign-in to authenticate agy CLI.",
+                        category = DoctorCheckCategory.RUNTIME,
+                        fixAction = DoctorFixAction.OpenGoogleSignIn,
                     )
                 }
             },
@@ -262,6 +749,8 @@ class SystemDoctor(
                     status = DoctorCheckStatus.FAIL,
                     summary = "Check failed",
                     detail = SecretRedactor.redact(err.message ?: err::class.java.simpleName),
+                    category = DoctorCheckCategory.RUNTIME,
+                    fixAction = DoctorFixAction.OpenGoogleSignIn,
                 )
             },
         )
@@ -276,6 +765,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.FAIL,
                 summary = "Stopped",
                 detail = "Loopback Streamable-HTTP MCP server is not running.",
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
         val healthy = runCatching {
@@ -287,6 +777,7 @@ class SystemDoctor(
                 title = "Loopback MCP server",
                 status = DoctorCheckStatus.PASS,
                 summary = "127.0.0.1:${snapshot.port} · Healthy",
+                category = DoctorCheckCategory.RUNTIME,
             )
         } else {
             DoctorCheckResult(
@@ -295,6 +786,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.WARN,
                 summary = "127.0.0.1:${snapshot.port} · Unreachable",
                 detail = "Server is bound but did not respond to loopback ping within ${MCP_PROBE_TIMEOUT_MS}ms.",
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
     }
@@ -306,6 +798,7 @@ class SystemDoctor(
         val usedBytes = storage?.totalBytes ?: 0L
         val oldBackupsBytes = storage?.oldBackupsBytes ?: 0L
         val summary = "${formatBytesCompact(usedBytes)} used · ${formatBytesCompact(freeSpaceBytes)} free"
+        val pruneFix = if (oldBackupsBytes > 0L) DoctorFixAction.PruneBackups else null
         return when {
             freeSpaceBytes < STORAGE_FAIL_FREE_BYTES -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,
@@ -313,6 +806,8 @@ class SystemDoctor(
                 status = DoctorCheckStatus.FAIL,
                 summary = summary,
                 detail = "Less than ${formatBytesCompact(STORAGE_FAIL_FREE_BYTES)} free; rootfs operations may fail.",
+                category = DoctorCheckCategory.RUNTIME,
+                fixAction = pruneFix,
             )
             freeSpaceBytes < STORAGE_WARN_FREE_BYTES -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,
@@ -320,19 +815,24 @@ class SystemDoctor(
                 status = DoctorCheckStatus.WARN,
                 summary = summary,
                 detail = "Free space is below ${formatBytesCompact(STORAGE_WARN_FREE_BYTES)}.",
+                category = DoctorCheckCategory.RUNTIME,
+                fixAction = pruneFix,
             )
             oldBackupsBytes >= OLD_BACKUPS_WARN_BYTES -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,
                 title = "Storage & free space",
                 status = DoctorCheckStatus.WARN,
                 summary = summary,
-                detail = "Old agy backups occupy ${formatBytesCompact(oldBackupsBytes)}; prune backups to reclaim space.",
+                detail = "Old backups use ${formatBytesCompact(oldBackupsBytes)}.",
+                category = DoctorCheckCategory.RUNTIME,
+                fixAction = DoctorFixAction.PruneBackups,
             )
             else -> DoctorCheckResult(
                 id = CHECK_ID_STORAGE,
                 title = "Storage & free space",
                 status = DoctorCheckStatus.PASS,
                 summary = summary,
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
     }
@@ -346,6 +846,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.PASS,
                 summary = "0.0 KB (unseeded)",
                 detail = "Core prompt files will be seeded when setup completes.",
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
         val coreBytes = coreFiles.sumOf { it.sizeBytes }
@@ -358,6 +859,7 @@ class SystemDoctor(
                 status = DoctorCheckStatus.FAIL,
                 summary = summary,
                 detail = "Core prompt files exceed ${formatKb(PROMPT_FAIL_BYTES)}; trim SOUL/USER/MEMORY to avoid context bloat.",
+                category = DoctorCheckCategory.RUNTIME,
             )
             coreBytes > PROMPT_WARN_BYTES -> DoctorCheckResult(
                 id = CHECK_ID_PROMPT,
@@ -365,24 +867,32 @@ class SystemDoctor(
                 status = DoctorCheckStatus.WARN,
                 summary = summary,
                 detail = "Core prompt files exceed ${formatKb(PROMPT_WARN_BYTES)}.",
+                category = DoctorCheckCategory.RUNTIME,
             )
             else -> DoctorCheckResult(
                 id = CHECK_ID_PROMPT,
                 title = "Prompt size",
                 status = DoctorCheckStatus.PASS,
                 summary = summary,
+                category = DoctorCheckCategory.RUNTIME,
             )
         }
     }
 
     companion object {
+        const val CHECK_ID_BATTERY = "battery_optimization"
+        const val CHECK_ID_EXACT_ALARMS = "exact_alarms"
+        const val CHECK_ID_NOTIFICATIONS = "notifications"
         const val CHECK_ID_ROOTFS = "rootfs"
         const val CHECK_ID_AUTH = "auth"
         const val CHECK_ID_MCP = "mcp"
         const val CHECK_ID_STORAGE = "storage"
         const val CHECK_ID_PROMPT = "prompt_size"
+        const val CHECK_ID_EXTERNAL_MCP_PREFIX = "ext_mcp_"
+        const val CHECK_ID_EXTERNAL_SSH_PREFIX = "ext_ssh_"
 
         const val MCP_PROBE_TIMEOUT_MS = 2_000
+        const val LIVE_PROBE_TIMEOUT_MS = 5_000L
         const val MAX_EXPORTED_LOG_LINES = 120
 
         const val STORAGE_FAIL_FREE_BYTES = 256L * 1024L * 1024L
@@ -391,6 +901,11 @@ class SystemDoctor(
 
         const val PROMPT_WARN_BYTES = 12L * 1024L
         const val PROMPT_FAIL_BYTES = 64L * 1024L
+
+        private fun formatTimeoutSeconds(timeoutMs: Long): String {
+            val secs = (timeoutMs / 1_000L).coerceAtLeast(1L)
+            return "${secs}s"
+        }
 
         fun probeLoopbackMcp(
             serverUrl: String,
@@ -446,13 +961,24 @@ class SystemDoctor(
             sb.appendLine("ACP server: ${acpServerVersion ?: "sleeping"}")
             if (report != null) {
                 sb.appendLine("Generated: ${formatUtcIso(report.generatedAtMs)}")
+                sb.appendLine("Live probes: ${if (report.liveProbesIncluded) "enabled" else "off"}")
                 sb.appendLine()
                 sb.appendLine("-- Health Checks --")
-                for (check in report.checks) {
-                    val badge = check.status.name
-                    sb.appendLine("[$badge] ${check.title}: ${check.summary}")
-                    if (!check.detail.isNullOrBlank()) {
-                        sb.appendLine("    ${check.detail}")
+                val grouped = listOf(
+                    DoctorCheckCategory.ANDROID_RELIABILITY to "Android reliability",
+                    DoctorCheckCategory.RUNTIME to "Runtime",
+                    DoctorCheckCategory.EXTERNAL_ENDPOINTS to "External endpoints",
+                )
+                for ((category, heading) in grouped) {
+                    val items = report.checks.filter { it.category == category }
+                    if (items.isEmpty()) continue
+                    sb.appendLine("[$heading]")
+                    for (check in items) {
+                        val badge = check.status.name
+                        sb.appendLine("[$badge] ${check.title}: ${check.summary}")
+                        if (!check.detail.isNullOrBlank()) {
+                            sb.appendLine("    ${check.detail}")
+                        }
                     }
                 }
                 report.storage?.let { s ->

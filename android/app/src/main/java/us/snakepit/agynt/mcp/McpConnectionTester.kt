@@ -47,6 +47,22 @@ class McpConnectionTester(
 ) {
     private val json = SharedClients.json
 
+    fun withCallTimeout(timeoutMs: Long): McpConnectionTester {
+        val boundedMs = timeoutMs.coerceAtLeast(500L)
+        val boundedClient = httpClient.newBuilder()
+            .connectTimeout(boundedMs, TimeUnit.MILLISECONDS)
+            .readTimeout(boundedMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(boundedMs, TimeUnit.MILLISECONDS)
+            .callTimeout(boundedMs, TimeUnit.MILLISECONDS)
+            .build()
+        return McpConnectionTester(
+            httpClient = boundedClient,
+            clientVersion = clientVersion,
+            allowInsecureHttpForTest = allowInsecureHttpForTest,
+            prootExecutableChecker = prootExecutableChecker,
+        )
+    }
+
     fun test(config: ManagedMcpServerConfig): McpTestResult = when (config.transport) {
         McpTransport.STREAMABLE_HTTP -> testStreamableHttp(config)
         McpTransport.SSE -> testSse(config)

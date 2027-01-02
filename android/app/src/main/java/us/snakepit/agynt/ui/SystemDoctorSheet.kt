@@ -1,9 +1,13 @@
 package us.snakepit.agynt.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +45,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,16 +60,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import us.snakepit.agynt.runtime.DoctorCheckCategory
 import us.snakepit.agynt.runtime.DoctorCheckResult
 import us.snakepit.agynt.runtime.DoctorCheckStatus
+import us.snakepit.agynt.runtime.DoctorFixAction
 import us.snakepit.agynt.runtime.DoctorReport
 import us.snakepit.agynt.runtime.SecretRedactor
+import us.snakepit.agynt.runtime.SystemDoctor
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTextStyles
 import us.snakepit.agynt.theme.AgyntTheme
@@ -83,6 +99,68 @@ internal fun shareRedactedDiagnostics(context: Context, subject: String, text: S
     runCatching {
         context.startActivity(Intent.createChooser(intent, "Share redacted diagnostics"))
     }
+}
+
+internal fun buildBatteryOptimizationFixIntents(context: Context): List<Intent> {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    return listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = packageUri
+        },
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = packageUri
+        },
+    )
+}
+
+internal fun buildExactAlarmFixIntents(context: Context): List<Intent> {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    return buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(
+                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                    data = packageUri
+                },
+            )
+        }
+        add(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = packageUri
+            },
+        )
+    }
+}
+
+internal fun buildNotificationFixIntents(context: Context): List<Intent> {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    return listOf(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        },
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = packageUri
+        },
+    )
+}
+
+internal fun launchFirstResolvableIntent(context: Context, intents: List<Intent>): Boolean {
+    val pm = context.packageManager
+    for (candidate in intents) {
+        val intent = Intent(candidate).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        val resolvable = runCatching { intent.resolveActivity(pm) != null }.getOrDefault(false)
+        if (!resolvable) continue
+        val launched = runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (launched) return true
+    }
+    return false
 }
 
 @Composable
@@ -275,13 +353,22 @@ fun SystemDoctorSheet(
     logLines: List<String>,
     onRunDoctor: () -> Unit,
     onBuildRedactedBundle: () -> String,
+    liveProbesEnabled: Boolean = false,
+    onToggleLiveProbes: (Boolean) -> Unit = {},
+    onRefreshLocalChecks: () -> Unit = onRunDoctor,
+    onCancelDoctor: () -> Unit = {},
+    onRetryEndpointProbe: (String) -> Unit = { onRunDoctor() },
+    onPruneBackupsInline: (() -> Unit)? = null,
     onPruneBackups: (() -> Unit)? = null,
+    onSignIn: (() -> Unit)? = null,
     onSignOut: (() -> Unit)? = null,
     extraContent: (@Composable () -> Unit)? = null,
 ) {
     val colors = AgyntTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var reportCopied by remember { mutableStateOf(false) }
+    var awaitingSettingsReturn by remember { mutableStateOf(false) }
 
     LaunchedEffect(reportCopied) {
         if (reportCopied) {
@@ -290,9 +377,61 @@ fun SystemDoctorSheet(
         }
     }
 
+    // Automatically re-run local checks when returning to Agynt from Android Settings
+    DisposableEffect(lifecycleOwner, onRefreshLocalChecks) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && awaitingSettingsReturn) {
+                awaitingSettingsReturn = false
+                onRefreshLocalChecks()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Cancel any in-flight live probes cleanly if the sheet is dismissed
+    DisposableEffect(Unit) {
+        onDispose { onCancelDoctor() }
+    }
+
+    fun handleFixAction(action: DoctorFixAction) {
+        when (action) {
+            DoctorFixAction.OpenBatterySettings -> {
+                if (launchFirstResolvableIntent(context, buildBatteryOptimizationFixIntents(context))) {
+                    awaitingSettingsReturn = true
+                }
+            }
+            DoctorFixAction.OpenExactAlarmSettings -> {
+                if (launchFirstResolvableIntent(context, buildExactAlarmFixIntents(context))) {
+                    awaitingSettingsReturn = true
+                }
+            }
+            DoctorFixAction.OpenNotificationSettings -> {
+                if (launchFirstResolvableIntent(context, buildNotificationFixIntents(context))) {
+                    awaitingSettingsReturn = true
+                }
+            }
+            DoctorFixAction.PruneBackups -> {
+                (onPruneBackupsInline ?: onPruneBackups)?.invoke()
+            }
+            DoctorFixAction.OpenGoogleSignIn -> {
+                onSignIn?.invoke()
+            }
+            is DoctorFixAction.RetryEndpointProbe -> {
+                onRetryEndpointProbe(action.checkId)
+            }
+        }
+    }
+
     val subtitle = when {
-        isRunning -> "Running diagnostics · Verifying runtime..."
-        report != null -> "All checks completed · Tokens and keys redacted"
+        isRunning -> "Running diagnostics · Verifying health..."
+        report != null -> {
+            if (report.liveCheckCount > 0) {
+                "${report.localCheckCount} local + ${report.liveCheckCount} live checks · Tokens redacted"
+            } else {
+                "${report.localCheckCount} local checks · Tokens redacted"
+            }
+        }
         else -> "Run checks to verify runtime health · Tokens redacted"
     }
     val debouncedSubtitle = rememberDebouncedStatusAnnouncement(
@@ -366,16 +505,56 @@ fun SystemDoctorSheet(
             }
         }
 
-        // Health Checks Card
-        Column(
+        // Opt-in Live Probes Control Strip
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(AgyntShapes.compactRow)
                 .background(colors.stratumRaised)
-                .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                .border(1.dp, colors.hairline, AgyntShapes.compactRow)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val checks = report?.checks.orEmpty()
-            if (checks.isEmpty()) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Live probes",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.inkPrimary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "Test external MCP servers and SSH hosts",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
+            }
+            Switch(
+                checked = liveProbesEnabled,
+                onCheckedChange = onToggleLiveProbes,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = colors.inkInverse,
+                    checkedTrackColor = colors.signalSky,
+                    uncheckedThumbColor = colors.inkSecondary,
+                    uncheckedTrackColor = colors.stratumWell,
+                    uncheckedBorderColor = colors.hairline,
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .semantics { contentDescription = "Live probes" },
+            )
+        }
+
+        // Health Checks Sections
+        val checks = report?.checks.orEmpty()
+        if (checks.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(AgyntShapes.compactRow)
+                    .background(colors.stratumRaised)
+                    .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -385,7 +564,7 @@ fun SystemDoctorSheet(
                 ) {
                     if (isRunning) {
                         val checkingAnnouncement = rememberDebouncedStatusAnnouncement(
-                            rawStatus = "Checking rootfs, auth, MCP server, storage, and prompt size...",
+                            rawStatus = "Checking Android reliability, rootfs, auth, MCP server, storage, and prompt size...",
                         )
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
@@ -393,24 +572,104 @@ fun SystemDoctorSheet(
                             color = colors.signalSky,
                         )
                         Text(
-                            text = "Checking rootfs, auth, MCP server, storage, and prompt size...",
+                            text = "Checking Android reliability, rootfs, auth, MCP server, storage, and prompt size...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                             modifier = Modifier.statusLiveRegion(announcement = checkingAnnouncement),
                         )
                     } else {
                         Text(
-                            text = "Tap Run to inspect rootfs, agy auth, MCP server, storage, and prompt size.",
+                            text = "Tap Run to inspect Android reliability, rootfs, agy auth, MCP server, storage, and prompt size.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.inkSecondary,
                         )
                     }
                 }
-            } else {
-                checks.forEachIndexed { idx, check ->
-                    DoctorCheckRow(check = check)
-                    if (idx < checks.lastIndex) {
-                        HorizontalDivider(color = colors.hairline, thickness = 1.dp)
+            }
+        } else {
+            val androidChecks = checks.filter { it.category == DoctorCheckCategory.ANDROID_RELIABILITY }
+            val runtimeChecks = checks.filter { it.category == DoctorCheckCategory.RUNTIME }
+            val externalChecks = checks.filter { it.category == DoctorCheckCategory.EXTERNAL_ENDPOINTS }
+
+            if (androidChecks.isNotEmpty()) {
+                DoctorSectionCard(
+                    title = "Android reliability",
+                    checks = androidChecks,
+                    isActionEnabled = { action -> isFixActionAvailable(action, onPruneBackupsInline ?: onPruneBackups, onSignIn) },
+                    onFixAction = ::handleFixAction,
+                )
+            }
+
+            if (runtimeChecks.isNotEmpty()) {
+                DoctorSectionCard(
+                    title = "Runtime",
+                    checks = runtimeChecks,
+                    isActionEnabled = { action -> isFixActionAvailable(action, onPruneBackupsInline ?: onPruneBackups, onSignIn) },
+                    onFixAction = ::handleFixAction,
+                )
+            }
+
+            if (liveProbesEnabled || externalChecks.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "External endpoints",
+                        style = AgyntTextStyles.monoMicro,
+                        color = colors.inkSecondary,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(AgyntShapes.compactRow)
+                            .background(colors.stratumRaised)
+                            .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+                    ) {
+                        if (externalChecks.isNotEmpty()) {
+                            externalChecks.forEachIndexed { idx, check ->
+                                DoctorCheckRow(
+                                    check = check,
+                                    fixEnabled = check.fixAction?.let {
+                                        isFixActionAvailable(it, onPruneBackupsInline ?: onPruneBackups, onSignIn)
+                                    } ?: false,
+                                    onFixClick = { check.fixAction?.let(::handleFixAction) },
+                                )
+                                if (idx < externalChecks.lastIndex) {
+                                    HorizontalDivider(color = colors.hairline, thickness = 1.dp)
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.signalSky,
+                                    )
+                                    Text(
+                                        text = "Probing configured MCP servers and SSH hosts...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkSecondary,
+                                    )
+                                } else {
+                                    val hint = if (report?.liveProbesIncluded == true) {
+                                        "No enabled external MCP servers or saved SSH hosts configured."
+                                    } else {
+                                        "Tap Re-run to probe configured MCP servers and SSH hosts."
+                                    }
+                                    Text(
+                                        text = hint,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -544,19 +803,79 @@ fun SystemDoctorSheet(
     }
 }
 
+private fun isFixActionAvailable(
+    action: DoctorFixAction,
+    onPruneBackups: (() -> Unit)?,
+    onSignIn: (() -> Unit)?,
+): Boolean = when (action) {
+    DoctorFixAction.OpenBatterySettings,
+    DoctorFixAction.OpenExactAlarmSettings,
+    DoctorFixAction.OpenNotificationSettings,
+    is DoctorFixAction.RetryEndpointProbe,
+    -> true
+    DoctorFixAction.PruneBackups -> onPruneBackups != null
+    DoctorFixAction.OpenGoogleSignIn -> onSignIn != null
+}
+
 @Composable
-private fun DoctorCheckRow(check: DoctorCheckResult) {
+private fun DoctorSectionCard(
+    title: String,
+    checks: List<DoctorCheckResult>,
+    isActionEnabled: (DoctorFixAction) -> Boolean,
+    onFixAction: (DoctorFixAction) -> Unit,
+) {
     val colors = AgyntTheme.colors
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = title,
+            style = AgyntTextStyles.monoMicro,
+            color = colors.inkSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(AgyntShapes.compactRow)
+                .background(colors.stratumRaised)
+                .border(1.dp, colors.hairline, AgyntShapes.compactRow),
+        ) {
+            checks.forEachIndexed { idx, check ->
+                DoctorCheckRow(
+                    check = check,
+                    fixEnabled = check.fixAction?.let(isActionEnabled) ?: false,
+                    onFixClick = { check.fixAction?.let(onFixAction) },
+                )
+                if (idx < checks.lastIndex) {
+                    HorizontalDivider(color = colors.hairline, thickness = 1.dp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DoctorCheckRow(
+    check: DoctorCheckResult,
+    fixEnabled: Boolean = false,
+    onFixClick: () -> Unit = {},
+) {
+    val colors = AgyntTheme.colors
+    val emeraldPassIds = setOf(
+        SystemDoctor.CHECK_ID_AUTH,
+        SystemDoctor.CHECK_ID_BATTERY,
+        SystemDoctor.CHECK_ID_EXACT_ALARMS,
+        SystemDoctor.CHECK_ID_NOTIFICATIONS,
+    )
     val (icon, iconTint, summaryColor) = when (check.status) {
         DoctorCheckStatus.PASS -> Triple(
             Icons.Rounded.CheckCircle,
             colors.signalEmerald,
-            if (check.id == us.snakepit.agynt.runtime.SystemDoctor.CHECK_ID_AUTH) colors.signalEmerald else colors.inkSecondary,
+            if (check.id in emeraldPassIds) colors.signalEmerald else colors.inkSecondary,
         )
         DoctorCheckStatus.WARN -> Triple(
             Icons.Rounded.Warning,
             colors.signalAmber,
-            colors.signalAmber,
+            if (check.id == SystemDoctor.CHECK_ID_STORAGE) colors.inkSecondary else colors.signalAmber,
         )
         DoctorCheckStatus.FAIL -> Triple(
             Icons.Rounded.ErrorOutline,
@@ -570,11 +889,15 @@ private fun DoctorCheckRow(check: DoctorCheckResult) {
         )
     }
 
+    val fixAction = check.fixAction
+    val showFixButton = check.status != DoctorCheckStatus.PASS && fixAction != null && fixEnabled
+    val showDetailRow = check.status != DoctorCheckStatus.PASS && (!check.detail.isNullOrBlank() || showFixButton)
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -603,13 +926,43 @@ private fun DoctorCheckRow(check: DoctorCheckResult) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (!check.detail.isNullOrBlank() && check.status != DoctorCheckStatus.PASS) {
-            Text(
-                text = check.detail,
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.inkMuted,
-                modifier = Modifier.padding(start = 26.dp),
-            )
+        if (showDetailRow) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 26.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!check.detail.isNullOrBlank()) {
+                    Text(
+                        text = check.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (showFixButton) {
+                    TextButton(
+                        onClick = onFixClick,
+                        shape = AgyntShapes.pill,
+                        colors = ButtonDefaults.textButtonColors(
+                            containerColor = colors.signalSkyDim,
+                            contentColor = colors.signalSky,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = fixAction.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }

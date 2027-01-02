@@ -150,6 +150,7 @@ fun OnboardingRoute(
     val disableSeccomp by vm.disableSeccomp.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val doctorLiveProbesEnabled by vm.doctorLiveProbesEnabled.collectAsState()
 
     if (bootstrapState is BootstrapState.Ready) {
         val enabledToolGroups by vm.enabledToolGroups.collectAsState()
@@ -171,6 +172,7 @@ fun OnboardingRoute(
             bootstrapLogs = bootstrapLogs,
             doctorReport = doctorReport,
             doctorRunning = doctorRunning,
+            doctorLiveProbesEnabled = doctorLiveProbesEnabled,
             disableSeccomp = disableSeccomp,
             enabledToolGroups = enabledToolGroups,
             backupSoulRestoreCount = backupSoulRestoreCount,
@@ -188,7 +190,11 @@ fun OnboardingRoute(
             onStartSignIn = vm::startSignIn,
             onSubmitAuthCode = vm::submitAuthCode,
             onCancelSignIn = vm::cancelSignIn,
+            onToggleDoctorLiveProbes = vm::setDoctorLiveProbesEnabled,
             onRunSystemDoctor = vm::runSystemDoctor,
+            onRefreshLocalSystemDoctor = vm::runSystemDoctorLocalOnly,
+            onCancelSystemDoctor = vm::cancelSystemDoctor,
+            onRetryDoctorEndpointProbe = vm::retryDoctorEndpointProbe,
             onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onToggleToolGroup = vm::setToolGroupEnabled,
             onImportMemoryZip = vm::importMemoryZip,
@@ -218,6 +224,7 @@ fun OnboardingRoute(
             bootstrapLogs = bootstrapLogs,
             doctorReport = doctorReport,
             doctorRunning = doctorRunning,
+            doctorLiveProbesEnabled = doctorLiveProbesEnabled,
             disableSeccomp = disableSeccomp,
             enabledToolGroups = emptySet(),
             backupSoulRestoreCount = 0,
@@ -232,7 +239,11 @@ fun OnboardingRoute(
             onStartSignIn = vm::startSignIn,
             onSubmitAuthCode = vm::submitAuthCode,
             onCancelSignIn = vm::cancelSignIn,
+            onToggleDoctorLiveProbes = vm::setDoctorLiveProbesEnabled,
             onRunSystemDoctor = vm::runSystemDoctor,
+            onRefreshLocalSystemDoctor = vm::runSystemDoctorLocalOnly,
+            onCancelSystemDoctor = vm::cancelSystemDoctor,
+            onRetryDoctorEndpointProbe = vm::retryDoctorEndpointProbe,
             onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onToggleToolGroup = vm::setToolGroupEnabled,
             onImportMemoryZip = vm::importMemoryZip,
@@ -768,6 +779,7 @@ private fun ChatConsoleRoute(
     val statusMessage = chatNotice?.message
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val doctorLiveProbesEnabled by vm.doctorLiveProbesEnabled.collectAsState()
     val storageMetrics by vm.storageMetrics.collectAsState()
     val personas by vm.personas.collectAsState()
     val activePersonaSlug by vm.activePersonaSlug.collectAsState()
@@ -846,6 +858,7 @@ private fun ChatConsoleRoute(
         bootstrapLogs = bootstrapLogs,
         doctorReport = doctorReport,
         doctorRunning = doctorRunning,
+        doctorLiveProbesEnabled = doctorLiveProbesEnabled,
         storageMetrics = storageMetrics,
         personas = personas,
         activePersonaSlug = activePersonaSlug,
@@ -935,7 +948,12 @@ private fun ChatConsoleRoute(
         onSwitchVoiceSessionFocus = vm::switchVoiceSessionFocus,
         onVoiceRecoveryAction = onVoiceRecoveryAction,
         onDismissVoiceRecoveryBanner = vm::dismissVoiceRecoveryBanner,
+        onToggleDoctorLiveProbes = vm::setDoctorLiveProbesEnabled,
         onRunSystemDoctor = vm::runSystemDoctor,
+        onRefreshLocalSystemDoctor = vm::runSystemDoctorLocalOnly,
+        onCancelSystemDoctor = vm::cancelSystemDoctor,
+        onRetryDoctorEndpointProbe = vm::retryDoctorEndpointProbe,
+        onStartGoogleSignIn = vm::startSignIn,
         onRefreshStorage = onRefreshStorage,
         onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
         onPruneBackups = vm::pruneOldBackups,
@@ -1267,6 +1285,7 @@ private fun MindRoute(
     val bootstrapLogs by vm.bootstrapLogs.collectAsState()
     val doctorReport by vm.doctorReport.collectAsState()
     val doctorRunning by vm.doctorRunning.collectAsState()
+    val doctorLiveProbesEnabled by vm.doctorLiveProbesEnabled.collectAsState()
     val storageMetrics by vm.storageMetrics.collectAsState()
     val initialStderrTail = remember(vm) { vm.sessionState.value.stderrTail }
     val stderrTailFlow = remember(vm) { vm.sessionState.map { it.stderrTail }.distinctUntilChanged() }
@@ -1489,6 +1508,7 @@ private fun MindRoute(
             stderrTail = stderrTail,
             doctorReport = doctorReport,
             doctorRunning = doctorRunning,
+            doctorLiveProbesEnabled = doctorLiveProbesEnabled,
             quotaSnapshot = quotaSnapshot,
             quotaRefreshing = quotaRefreshing,
             quotaAutoSyncEnabled = quotaAutoSyncEnabled,
@@ -1523,7 +1543,12 @@ private fun MindRoute(
             onDisconnectUnifiedPush = vm::disconnectUnifiedPush,
             onUpdateAgy = vm::updateAgyCli,
             onPruneBackups = vm::pruneOldBackups,
+            onToggleDoctorLiveProbes = vm::setDoctorLiveProbesEnabled,
             onRunSystemDoctor = vm::runSystemDoctor,
+            onRefreshLocalSystemDoctor = vm::runSystemDoctorLocalOnly,
+            onCancelSystemDoctor = vm::cancelSystemDoctor,
+            onRetryDoctorEndpointProbe = vm::retryDoctorEndpointProbe,
+            onStartGoogleSignIn = vm::startSignIn,
             onBuildRedactedBundle = vm::buildRedactedDiagnosticsBundle,
             onCompactConversations = vm::compactConversations,
             onSignOut = vm::signOut,
