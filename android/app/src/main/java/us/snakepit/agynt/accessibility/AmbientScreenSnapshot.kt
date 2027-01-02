@@ -19,7 +19,14 @@ data class PriorScreenSnapshot(
     val formattedTree: String,
     val nodeCount: Int,
     val capturedAtElapsedMs: Long,
+    val screenshotJpeg: ByteArray? = null,
+    val screenshotWidth: Int = 0,
+    val screenshotHeight: Int = 0,
+    val visualOnly: Boolean = false,
 ) {
+    val hasScreenshot: Boolean
+        get() = screenshotJpeg != null && screenshotJpeg.isNotEmpty()
+
     fun ageMs(nowElapsedMs: Long): Long = (nowElapsedMs - capturedAtElapsedMs).coerceAtLeast(0L)
 
     fun ageSeconds(nowElapsedMs: Long): Long = ageMs(nowElapsedMs) / 1000L
@@ -32,14 +39,56 @@ data class PriorScreenSnapshot(
         return elapsed in 0L..ttlMs
     }
 
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PriorScreenSnapshot) return false
+        if (packageName != other.packageName) return false
+        if (appLabel != other.appLabel) return false
+        if (formattedTree != other.formattedTree) return false
+        if (nodeCount != other.nodeCount) return false
+        if (capturedAtElapsedMs != other.capturedAtElapsedMs) return false
+        if (screenshotWidth != other.screenshotWidth) return false
+        if (screenshotHeight != other.screenshotHeight) return false
+        if (visualOnly != other.visualOnly) return false
+        val a = screenshotJpeg
+        val b = other.screenshotJpeg
+        if (a != null) {
+            if (b == null || !a.contentEquals(b)) return false
+        } else if (b != null) {
+            return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = packageName.hashCode()
+        result = 31 * result + appLabel.hashCode()
+        result = 31 * result + formattedTree.hashCode()
+        result = 31 * result + nodeCount
+        result = 31 * result + capturedAtElapsedMs.hashCode()
+        result = 31 * result + (screenshotJpeg?.contentHashCode() ?: 0)
+        result = 31 * result + screenshotWidth
+        result = 31 * result + screenshotHeight
+        result = 31 * result + visualOnly.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "PriorScreenSnapshot(packageName=$packageName, appLabel=$appLabel, nodeCount=$nodeCount, " +
+            "capturedAtElapsedMs=$capturedAtElapsedMs, hasScreenshot=$hasScreenshot, " +
+            "screenshotSize=${screenshotWidth}x${screenshotHeight}, visualOnly=$visualOnly)"
+
     companion object {
         const val DEFAULT_TTL_MS = 30_000L
         const val MAX_AMBIENT_NODES = 60
+        const val MAX_SCREENSHOT_DIM_PX = 1024
+        const val MAX_SCREENSHOT_BYTES = 250 * 1024
     }
 }
 
 data class AmbientCaptureConfig(
     val enabled: Boolean = true,
+    val visualCaptureEnabled: Boolean = true,
     val excludedPackages: Set<String> = emptySet(),
 )
 
@@ -280,7 +329,11 @@ object AmbientScreenContextFormatter {
         return buildString {
             appendLine("[Prior Screen Context (read-only, passwords & secrets redacted)]")
             appendLine("App: ${snapshot.appLabel} (${snapshot.packageName})")
-            appendLine(clippedTree.trimEnd())
+            if (snapshot.visualOnly || clippedTree.isBlank()) {
+                appendLine("(Visual-only screen: no accessibility text nodes detected)")
+            } else {
+                appendLine(clippedTree.trimEnd())
+            }
             appendLine("[/Prior Screen Context]")
             appendLine()
             append(prompt)

@@ -181,6 +181,30 @@ class AttachmentStagingManager(
         return deleted
     }
 
+    data class EncodedJpeg(
+        val bytes: ByteArray,
+        val width: Int,
+        val height: Int,
+        val mimeType: String = "image/jpeg",
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is EncodedJpeg) return false
+            return width == other.width &&
+                height == other.height &&
+                mimeType == other.mimeType &&
+                bytes.contentEquals(other.bytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = bytes.contentHashCode()
+            result = 31 * result + width
+            result = 31 * result + height
+            result = 31 * result + mimeType.hashCode()
+            return result
+        }
+    }
+
     companion object {
         const val INCOMING_DIR_NAME = "incoming"
         const val MAX_ATTACHMENT_BYTES = 25L * 1024L * 1024L // 25 MB
@@ -257,6 +281,109 @@ class AttachmentStagingManager(
                 low.startsWith("text/") -> "note.txt"
                 else -> "attachment.bin"
             }
+        }
+
+        /**
+         * Downscales an in-memory [Bitmap] to at most [maxDimensionPx] on its longest edge
+         * and compresses to JPEG under [maxBytes] (stepping down quality if needed).
+         * Never writes to disk.
+         */
+        fun encodeBitmapToJpegBytes(
+            bitmap: Bitmap,
+            maxDimensionPx: Int = 1024,
+            jpegQuality: Int = DEFAULT_JPEG_QUALITY,
+            maxBytes: Int = 250 * 1024,
+        ): EncodedJpeg? {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+            return runCatching {
+                val scaled = scaleDownIfNeeded(bitmap, maxDimensionPx)
+                try {
+                    val out = ByteArrayOutputStream()
+                    val qualities = intArrayOf(jpegQuality, 65, 50, 35, 25)
+                    var bestBytes: ByteArray? = null
+                    for (q in qualities) {
+                        out.reset()
+                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, q.coerceIn(15, 95), out)) {
+                            continue
+                        }
+                        val candidate = out.toByteArray()
+                        bestBytes = candidate
+                        if (candidate.size <= maxBytes) {
+                            return@runCatching EncodedJpeg(
+                                bytes = candidate,
+                                width = scaled.width,
+                                height = scaled.height,
+                            )
+                        }
+                    }
+                    // If still over maxBytes, downscale by half once more at low quality.
+                    if (bestBytes != null && bestBytes.size > maxBytes && maxOf(scaled.width, scaled.height) > 320) {
+                        val smaller = scaleDownIfNeeded(scaled, maxOf(320, maxDimensionPx / 2))
+                        try {
+                            out.reset()
+                            if (smaller.compress(Bitmap.CompressFormat.JPEG, 40, out)) {
+                                val shrunk = out.toByteArray()
+                                if (shrunk.size <= maxBytes) {
+                                    return@runCatching EncodedJpeg(
+                                        bytes = shrunk,
+                                        width = smaller.width,
+                                        height = smaller.height,
+                                    )
+                                }
+                            }
+                        } finally {
+                            if (smaller !== scaled) smaller.recycle()
+                        }
+                    }
+                    bestBytes?.takeIf { it.size <= maxBytes }?.let {
+                        EncodedJpeg(bytes = it, width = scaled.width, height = scaled.height)
+                    }
+                } finally {
+                    if (scaled !== bitmap) scaled.recycle()
+                }
+            }.getOrNull()
+        }
+
+        /**
+         * Encodes already-compressed JPEG bytes into `(base64Data, mimeType)` for ACP/MCP image blocks.
+         */
+        fun encodeJpegBytesToBase64(
+            jpegBytes: ByteArray,
+            mimeType: String = "image/jpeg",
+        ): Pair<String, String>? {
+            if (jpegBytes.isEmpty()) return null
+            return runCatching {
+                Base64.encodeToString(jpegBytes, Base64.NO_WRAP) to mimeType
+            }.getOrNull()
+        }
+
+        /**
+         * Detects blank/all-black screenshots (commonly returned on `FLAG_SECURE` surfaces).
+         */
+        fun isBlankScreenshot(bitmap: Bitmap): Boolean {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return true
+            return runCatching {
+                val samplesX = minOf(12, bitmap.width)
+                val samplesY = minOf(12, bitmap.height)
+                val stepX = (bitmap.width / samplesX).coerceAtLeast(1)
+                val stepY = (bitmap.height / samplesY).coerceAtLeast(1)
+                var y = stepY / 2
+                while (y < bitmap.height) {
+                    var x = stepX / 2
+                    while (x < bitmap.width) {
+                        val pixel = bitmap.getPixel(x, y)
+                        val r = (pixel shr 16) and 0xFF
+                        val g = (pixel shr 8) and 0xFF
+                        val b = pixel and 0xFF
+                        if (r > 4 || g > 4 || b > 4) {
+                            return@runCatching false
+                        }
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                true
+            }.getOrDefault(true)
         }
 
         /**

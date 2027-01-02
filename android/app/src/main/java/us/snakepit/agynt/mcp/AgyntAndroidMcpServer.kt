@@ -292,6 +292,15 @@ class AgyntAndroidMcpServer(
                                             put("text", result.text)
                                         },
                                     )
+                                    result.images.forEach { img ->
+                                        add(
+                                            buildJsonObject {
+                                                put("type", "image")
+                                                put("data", img.base64Data)
+                                                put("mimeType", img.mimeType)
+                                            },
+                                        )
+                                    }
                                 },
                             )
                             put("isError", result.isError)

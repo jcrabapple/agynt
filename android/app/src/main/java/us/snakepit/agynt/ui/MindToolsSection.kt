@@ -318,7 +318,27 @@ internal fun MindToolsSection(
                             color = colors.inkPrimary,
                         )
                         Text(
-                            text = "Attach a 30-second redacted snapshot of your prior app when launching Ask Agynt from Quick Settings or widgets",
+                            text = "Attach a 30-second redacted snapshot of your prior app when switching to Agynt or launching from Quick Settings and widgets",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkMuted,
+                        )
+                    }
+                }
+
+                AgyntToggleRow(
+                    checked = state.ambientScreenCaptureEnabled && state.ambientVisualCaptureEnabled,
+                    onCheckedChange = actions.onToggleAmbientVisualCapture,
+                    enabled = state.ambientScreenCaptureEnabled,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Include screen visuals",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (state.ambientScreenCaptureEnabled) colors.inkPrimary else colors.inkMuted,
+                        )
+                        Text(
+                            text = "Capture an ephemeral in-memory screenshot on Android 11+ alongside text (never saved to disk; excluded apps and secure screens are skipped)",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.inkMuted,
                         )

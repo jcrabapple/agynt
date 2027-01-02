@@ -267,6 +267,7 @@ class MainActivity : ComponentActivity() {
                         LAUNCH_ACTION_NEW_CHAT -> {
                             vm.selectTab(AgyntTab.CHAT)
                             vm.startNewConversation()
+                            vm.attachPriorScreenIfFresh(forceReplace = true)
                         }
                         LAUNCH_ACTION_VOICE,
                         LAUNCH_ACTION_AMBIENT_VOICE -> {
@@ -398,6 +399,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onAppForegrounded()
     }
 
     override fun onStop() {

@@ -537,6 +537,27 @@ class AndroidPhoneToolBackend(
     override fun screenReadTree(maxNodes: Int): String =
         requireAccessibilityService().readScreenTree(maxNodes).formattedTree
 
+    override suspend fun screenReadTreeWithScreenshot(
+        maxNodes: Int,
+        includeScreenshot: Boolean,
+    ): PhoneToolResult {
+        val service = requireAccessibilityService()
+        val tree = service.readScreenTree(maxNodes)
+        if (!includeScreenshot) {
+            return PhoneToolResult(tree.formattedTree)
+        }
+        val encoded = service.captureActiveScreenScreenshot(targetPackage = tree.packageName)
+        val imageBlock = encoded?.let {
+            us.snakepit.agynt.data.AttachmentStagingManager.encodeJpegBytesToBase64(it.bytes, it.mimeType)
+        }?.let { (b64, mime) ->
+            PhoneToolImageBlock(base64Data = b64, mimeType = mime)
+        }
+        return PhoneToolResult(
+            text = tree.formattedTree,
+            images = listOfNotNull(imageBlock),
+        )
+    }
+
     override fun screenDescribeNode(nodeId: String): UiNodeSummary? =
         AgyntAccessibilityService.instance?.describeNode(nodeId)
 
