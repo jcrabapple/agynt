@@ -1,6 +1,8 @@
 package us.snakepit.agynt
 
+import android.app.Activity
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
@@ -23,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -38,26 +41,32 @@ import us.snakepit.agynt.data.PinnedProjectRecord
 import us.snakepit.agynt.data.ShareInboxStore
 import us.snakepit.agynt.runtime.BootstrapState
 import us.snakepit.agynt.runtime.InstallProbeResult
+import us.snakepit.agynt.service.InlineProcessTextPhase
+import us.snakepit.agynt.service.InlineProcessTextRunner
+import us.snakepit.agynt.service.InlineProcessTextUiState
 import us.snakepit.agynt.service.PendingSharePayload
 import us.snakepit.agynt.service.ShareAttachmentIngestor
 import us.snakepit.agynt.service.ShareIntentParser
 import us.snakepit.agynt.service.SharePromptFormatter
+import us.snakepit.agynt.service.ShareQuickPrompt
 import us.snakepit.agynt.theme.AgyntShapes
 import us.snakepit.agynt.theme.AgyntTheme
 import us.snakepit.agynt.theme.AgyntThemePreset
 import us.snakepit.agynt.ui.AccessibleStatusBanner
 import us.snakepit.agynt.ui.AgyntOverlayScrim
+import us.snakepit.agynt.ui.ProcessTextOverlaySheetContent
 import us.snakepit.agynt.ui.ShareDestination
 import us.snakepit.agynt.ui.ShareIntakeSheetContent
 import us.snakepit.agynt.ui.controllers.NoticeSeverity
 import java.io.File
 
 /**
- * Translucent share capture overlay activity (`excludeFromRecents="true"`).
- * Renders a compact bottom sheet over the source app so engineers can:
- * - Queue items quietly for routine triage (`consumed = 0`) and return in one tap
- * - Save a clipping to local Mind notes and return to the source app
- * - Route a shared link, stack trace, or text directly to Local Chat or a pinned SSH/Cloud project
+ * Translucent share & text-selection capture overlay activity (`excludeFromRecents="true"`).
+ * Renders a compact bottom sheet over the source app so users can:
+ * - For `ACTION_PROCESS_TEXT`: stream a scoped inline reply, replace editable selections in
+ *   one tap via `EXTRA_PROCESS_TEXT`, copy, save to notes, or escalate to Agynt
+ * - For `ACTION_SEND` / `ACTION_SEND_MULTIPLE`: queue items for routine triage, save a
+ *   clipping to local Mind notes, or route directly to Local Chat or a pinned project
  */
 class ShareOverlayActivity : ComponentActivity() {
     private var pendingPayload by mutableStateOf<PendingSharePayload?>(null)
@@ -66,13 +75,13 @@ class ShareOverlayActivity : ComponentActivity() {
     private var workspaceDir by mutableStateOf<File?>(null)
     private var isSubmitting by mutableStateOf(false)
     private var confirmationMessage by mutableStateOf<String?>(null)
+    private var inlineRunner by mutableStateOf<InlineProcessTextRunner?>(null)
+    private var lastProcessTextPreset by mutableStateOf<ShareQuickPrompt?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val ownAuthority = "$packageName.fileprovider"
-        val extracted = ShareIntentParser.extract(intent, ownAuthority = ownAuthority)
-        if (extracted == null) {
+        if (!ShareIntentParser.isSupportedAction(intent?.action)) {
             finish()
             return
         }
@@ -82,6 +91,9 @@ class ShareOverlayActivity : ComponentActivity() {
             finish()
             return
         }
+
+        val ownAuthority = "$packageName.fileprovider"
+        val incomingIntent = intent
 
         setContent {
             val currentPreset = themePreset
@@ -107,6 +119,7 @@ class ShareOverlayActivity : ComponentActivity() {
                     val payload = pendingPayload
                     val wsDir = workspaceDir
                     val activeConfirmation = confirmationMessage
+                    val runner = inlineRunner
                     if (payload != null && wsDir != null) {
                         Surface(
                             shape = AgyntShapes.sheetTop,
@@ -144,6 +157,40 @@ class ShareOverlayActivity : ComponentActivity() {
                                         },
                                     )
                                 }
+                            } else if (payload.isProcessText && runner != null) {
+                                val inlineState by runner.uiState.collectAsState(
+                                    initial = InlineProcessTextUiState(),
+                                )
+                                ProcessTextOverlaySheetContent(
+                                    payload = payload,
+                                    uiState = inlineState,
+                                    pinnedProjects = pinnedProjects,
+                                    showDragHandle = true,
+                                    enabled = !isSubmitting,
+                                    onSelectPreset = { preset ->
+                                        startInlinePreset(payload, preset)
+                                    },
+                                    onCancelTurn = { runner.cancelActiveTurn() },
+                                    onRetry = {
+                                        val preset = lastProcessTextPreset
+                                            ?: SharePromptFormatter.quickPromptsFor(payload).firstOrNull()
+                                        if (preset != null) {
+                                            startInlinePreset(payload, preset)
+                                        }
+                                    },
+                                    onCopy = { textToCopy ->
+                                        handleCopyToClipboard(textToCopy)
+                                    },
+                                    onSaveNote = { responseText ->
+                                        handleSaveProcessTextNote(app, payload, responseText)
+                                    },
+                                    onOpenInAgynt = { destination ->
+                                        handleOpenProcessTextInAgynt(payload, destination, inlineState)
+                                    },
+                                    onReplaceSelection = { replacement ->
+                                        handleReplaceSelection(replacement)
+                                    },
+                                )
                             } else {
                                 ShareIntakeSheetContent(
                                     payload = payload,
@@ -166,9 +213,60 @@ class ShareOverlayActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
+            val extracted = withContext(Dispatchers.IO) {
+                val parsed = ShareIntentParser.extract(incomingIntent, ownAuthority = ownAuthority)
+                    ?: return@withContext null
+                if (parsed.isProcessText) {
+                    ShareIntentParser.redactIfNeeded(parsed)
+                } else {
+                    parsed
+                }
+            }
+            if (extracted == null) {
+                finishOverlay()
+                return@launch
+            }
+
             val ready = withContext(Dispatchers.IO) { isReadyForOverlay(app) }
             if (!ready) {
-                handOffToMainActivity(extracted, intent)
+                handOffToMainActivity(extracted, incomingIntent)
+                return@launch
+            }
+
+            if (extracted.isProcessText) {
+                val loaded = withContext(Dispatchers.IO) {
+                    app.workspaceManager.seedIfMissing()
+                    val projects = app.remoteHostStore.listProjects()
+                    val preset = app.preferences.themePreset.value
+                    OverlayLoadResult(
+                        payload = extracted,
+                        projects = projects,
+                        preset = preset,
+                        workspaceDir = app.workspaceManager.workspaceDir,
+                    )
+                }
+                val initialPhase = if (loaded.payload.redactionApplied) {
+                    InlineProcessTextPhase.AWAITING_CONFIRMATION
+                } else {
+                    InlineProcessTextPhase.CONNECTING
+                }
+                val runner = testInlineRunnerFactory?.invoke(initialPhase)
+                    ?: InlineProcessTextRunner.createLocalRunner(
+                        runtimeManager = app.runtimeManager,
+                        initialPhase = initialPhase,
+                    )
+                inlineRunner = runner
+                workspaceDir = loaded.workspaceDir
+                themePreset = loaded.preset
+                pinnedProjects = loaded.projects
+                pendingPayload = loaded.payload
+
+                if (!loaded.payload.redactionApplied) {
+                    val defaultPreset = SharePromptFormatter.quickPromptsFor(loaded.payload).firstOrNull()
+                    if (defaultPreset != null) {
+                        startInlinePreset(loaded.payload, defaultPreset)
+                    }
+                }
                 return@launch
             }
 
@@ -213,6 +311,83 @@ class ShareOverlayActivity : ComponentActivity() {
             pinnedProjects = loaded.projects
             pendingPayload = loaded.payload
         }
+    }
+
+    override fun onDestroy() {
+        inlineRunner?.close()
+        super.onDestroy()
+    }
+
+    private fun startInlinePreset(payload: PendingSharePayload, preset: ShareQuickPrompt) {
+        val runner = inlineRunner ?: return
+        lastProcessTextPreset = preset
+        val prompt = SharePromptFormatter.buildAskPrompt(payload, preset.prompt)
+        if (prompt.isBlank()) return
+        runner.runPrompt(
+            presetLabel = preset.label,
+            instruction = preset.prompt,
+            promptText = prompt,
+        )
+    }
+
+    private fun handleCopyToClipboard(text: String) {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("Agynt", text))
+    }
+
+    private fun handleSaveProcessTextNote(
+        app: AgyntApp,
+        payload: PendingSharePayload,
+        responseText: String?,
+    ) {
+        if (isSubmitting) return
+        isSubmitting = true
+        lifecycleScope.launch {
+            val notePath = withContext(Dispatchers.IO) {
+                val body = SharePromptFormatter.buildProcessTextNoteMarkdown(payload, responseText)
+                val created = app.workspaceManager.createNote("Selected Text Note", body)
+                created.relativePath
+            }
+            showAccessibleConfirmationAndFinish("Saved to $notePath")
+        }
+    }
+
+    private fun handleOpenProcessTextInAgynt(
+        payload: PendingSharePayload,
+        destination: ShareDestination,
+        inlineState: InlineProcessTextUiState,
+    ) {
+        if (isSubmitting) return
+        val instruction = inlineState.activeInstruction.ifBlank {
+            SharePromptFormatter.defaultInstructionFor(payload)
+        }
+        val prompt = SharePromptFormatter.buildEscalationPrompt(
+            payload = payload,
+            instruction = instruction,
+            responseText = inlineState.responseText,
+        )
+        if (prompt.isBlank()) return
+        isSubmitting = true
+        inlineRunner?.close()
+
+        val routeIntent = MainActivity.createRoutedShareIntent(
+            context = this,
+            shareId = null,
+            prompt = prompt,
+            projectId = destination.projectId,
+            useCurrentChat = false,
+        )
+        startActivity(routeIntent)
+        finishOverlay()
+    }
+
+    private fun handleReplaceSelection(replacementText: String) {
+        if (isSubmitting) return
+        val clean = replacementText.trim()
+        if (clean.isEmpty()) return
+        isSubmitting = true
+        setResult(Activity.RESULT_OK, buildReplaceSelectionResultIntent(clean))
+        finishOverlay()
     }
 
     private fun handleQueueForLater() {
@@ -284,6 +459,7 @@ class ShareOverlayActivity : ComponentActivity() {
     }
 
     private fun finishOverlay() {
+        inlineRunner?.close()
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
@@ -299,6 +475,12 @@ class ShareOverlayActivity : ComponentActivity() {
     companion object {
         private const val A11Y_CONFIRMATION_HOLD_MS = 1600L
         private const val VISUAL_CONFIRMATION_HOLD_MS = 650L
+
+        @Volatile
+        internal var testInlineRunnerFactory: ((InlineProcessTextPhase) -> InlineProcessTextRunner)? = null
+
+        internal fun buildReplaceSelectionResultIntent(replacementText: String): Intent =
+            Intent().putExtra(Intent.EXTRA_PROCESS_TEXT, replacementText)
 
         internal fun isReadyForOverlay(app: AgyntApp): Boolean {
             if (!app.preferences.hasCompletedPersonalization.value) return false

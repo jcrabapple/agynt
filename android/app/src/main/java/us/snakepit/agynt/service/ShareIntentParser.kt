@@ -3,6 +3,7 @@ package us.snakepit.agynt.service
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import us.snakepit.agynt.runtime.SecretRedactor
 import java.util.Locale
 
 enum class ShareContentCategory(val badgeLabel: String) {
@@ -20,6 +21,11 @@ data class PendingSharePayload(
     val attachments: List<SharedAttachment> = emptyList(),
     val ingestionWarnings: List<String> = emptyList(),
     val category: ShareContentCategory = ShareIntentParser.classify(text, subject),
+    val isProcessText: Boolean = false,
+    val isReadOnly: Boolean = false,
+    val wasTruncated: Boolean = false,
+    val originalCharCount: Int = text.length,
+    val redactionApplied: Boolean = false,
 ) {
     val hasContent: Boolean
         get() = text.isNotBlank() || !subject.isNullOrBlank() || uris.isNotEmpty() || attachments.isNotEmpty()
@@ -38,11 +44,14 @@ data class PendingSharePayload(
 }
 
 /**
- * Security-hardened parser for incoming Android ACTION_SEND / ACTION_SEND_MULTIPLE intents.
+ * Security-hardened parser for incoming Android ACTION_SEND, ACTION_SEND_MULTIPLE,
+ * and ACTION_PROCESS_TEXT intents.
  * Accepts external `content://` URIs only; rejects `file://`, userInfo/port spoofing,
  * and Agynt's own authority.
  */
 object ShareIntentParser {
+    const val MAX_PROCESS_TEXT_CHARS = 8_000
+
     private val OWN_AUTHORITIES = setOf(
         "us.snakepit.agynt.fileprovider",
         "us.snakepit.agynt.debug.fileprovider",
@@ -142,11 +151,48 @@ object ShareIntentParser {
         return true
     }
 
+    fun isSupportedAction(action: String?): Boolean =
+        action == Intent.ACTION_SEND ||
+            action == Intent.ACTION_SEND_MULTIPLE ||
+            action == Intent.ACTION_PROCESS_TEXT
+
+    fun redactIfNeeded(payload: PendingSharePayload): PendingSharePayload {
+        val redactedText = SecretRedactor.redact(payload.text)
+        val redactedSubject = payload.subject?.let { SecretRedactor.redact(it) }
+        val changed = redactedText != payload.text || redactedSubject != payload.subject
+        return if (changed) {
+            payload.copy(
+                text = redactedText,
+                subject = redactedSubject,
+                redactionApplied = true,
+            )
+        } else {
+            payload
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun extract(intent: Intent?, ownAuthority: String? = null): PendingSharePayload? {
         if (intent == null) return null
         val action = intent.action
-        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
+        if (!isSupportedAction(action)) return null
+
+        if (action == Intent.ACTION_PROCESS_TEXT) {
+            val rawText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty().trim()
+            if (rawText.isEmpty()) return null
+            val wasTruncated = rawText.length > MAX_PROCESS_TEXT_CHARS
+            val cappedText = if (wasTruncated) rawText.take(MAX_PROCESS_TEXT_CHARS) else rawText
+            val readOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, false)
+            return PendingSharePayload(
+                text = cappedText,
+                mimeType = intent.type ?: "text/plain",
+                category = classify(cappedText),
+                isProcessText = true,
+                isReadOnly = readOnly,
+                wasTruncated = wasTruncated,
+                originalCharCount = rawText.length,
+            )
+        }
 
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty().trim()
         val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.ifEmpty { null }

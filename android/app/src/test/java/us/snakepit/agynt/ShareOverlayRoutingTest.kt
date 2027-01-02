@@ -64,6 +64,42 @@ class ShareOverlayRoutingTest {
             "ShareOverlayActivity must handle ACTION_SEND_MULTIPLE",
             multiMatches.any { it.activityInfo.name == ShareOverlayActivity::class.java.name },
         )
+
+        val processTextIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+            type = "text/plain"
+            setPackage(context.packageName)
+        }
+        val processTextMatches = pm.queryIntentActivities(processTextIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val processTextMatch = processTextMatches.firstOrNull { it.activityInfo.name == ShareOverlayActivity::class.java.name }
+        assertNotNull("ShareOverlayActivity must handle ACTION_PROCESS_TEXT", processTextMatch)
+        assertTrue(
+            "ShareOverlayActivity must set excludeFromRecents=true for ACTION_PROCESS_TEXT",
+            (processTextMatch!!.activityInfo.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS) != 0,
+        )
+        assertEquals("Ask Agynt", processTextMatch.loadLabel(pm).toString())
+    }
+
+    @Test
+    fun processTextIncompleteOnboardingHandoffAndReplaceResultIntent() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val payload = PendingSharePayload(
+            text = "Draft text needing setup first",
+            mimeType = "text/plain",
+            isProcessText = true,
+            isReadOnly = false,
+        )
+        val handoff = ShareOverlayActivity.buildIncompleteOnboardingHandoffIntent(
+            context = context,
+            payload = payload,
+            sourceAction = Intent.ACTION_PROCESS_TEXT,
+            sourceType = "text/plain",
+        )
+        assertEquals(MainActivity::class.java.name, handoff.component?.className)
+        assertEquals(Intent.ACTION_SEND, handoff.action)
+        assertEquals("Draft text needing setup first", handoff.getStringExtra(Intent.EXTRA_TEXT))
+
+        val replaceResult = ShareOverlayActivity.buildReplaceSelectionResultIntent("Polished replacement text")
+        assertEquals("Polished replacement text", replaceResult.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString())
     }
 
     @Test

@@ -368,6 +368,49 @@ class ShareAttachmentIngestorTest {
         assertEquals(listOf("Summarize", "Extract action items", "Draft reply"), textChips.map { it.label })
     }
 
+    @Test
+    fun adaptsQuickPromptsForEditableAndReadOnlyProcessTextPayloads() {
+        val editablePayload = PendingSharePayload(
+            text = "hey team just wanted to check if deploy went thru ok",
+            isProcessText = true,
+            isReadOnly = false,
+        )
+        val editableChips = SharePromptFormatter.quickPromptsFor(editablePayload)
+        assertEquals(listOf("Polish", "Shorten", "Fix grammar", "Translate"), editableChips.map { it.label })
+
+        val readOnlyTracePayload = PendingSharePayload(
+            text = "FATAL EXCEPTION: main\njava.lang.NullPointerException: missing\n\tat us.snakepit.agynt.App.run(App.kt:10)",
+            isProcessText = true,
+            isReadOnly = true,
+        )
+        val readOnlyTraceChips = SharePromptFormatter.quickPromptsFor(readOnlyTracePayload)
+        assertEquals(listOf("Debug trace", "Explain root cause", "Summarize"), readOnlyTraceChips.map { it.label })
+
+        val readOnlyTextPayload = PendingSharePayload(
+            text = "Quarterly infrastructure migration summary and risk matrix.",
+            isProcessText = true,
+            isReadOnly = true,
+        )
+        val readOnlyTextChips = SharePromptFormatter.quickPromptsFor(readOnlyTextPayload)
+        assertEquals(listOf("Explain", "Summarize", "Extract action items"), readOnlyTextChips.map { it.label })
+
+        val noteMd = SharePromptFormatter.buildProcessTextNoteMarkdown(
+            payload = editablePayload,
+            responseText = "Hi team, checking in to confirm whether tonight's deploy succeeded.",
+        )
+        assertTrue(noteMd.contains("## Original Selection"))
+        assertTrue(noteMd.contains("## Agynt Response"))
+        assertTrue(noteMd.contains("tonight's deploy succeeded"))
+
+        val escalation = SharePromptFormatter.buildEscalationPrompt(
+            payload = editablePayload,
+            instruction = editableChips.first().prompt,
+            responseText = "Hi team, checking in to confirm whether tonight's deploy succeeded.",
+        )
+        assertTrue(escalation.contains("Previous inline response:"))
+        assertTrue(escalation.contains("tonight's deploy succeeded"))
+    }
+
     class FakeShareContentProvider : ContentProvider() {
         override fun onCreate(): Boolean = true
 

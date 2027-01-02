@@ -545,6 +545,26 @@ class ShareAttachmentIngestor(
 object SharePromptFormatter {
 
     fun quickPromptsFor(payload: PendingSharePayload): List<ShareQuickPrompt> {
+        if (payload.isProcessText && !payload.isReadOnly) {
+            return listOf(
+                ShareQuickPrompt(
+                    label = "Polish",
+                    prompt = "Rewrite the selected text so it is clear, polished, and natural. Return only the rewritten text with no preamble or surrounding quotes.",
+                ),
+                ShareQuickPrompt(
+                    label = "Shorten",
+                    prompt = "Rewrite the selected text to be shorter and more concise while preserving its meaning. Return only the rewritten text with no preamble or surrounding quotes.",
+                ),
+                ShareQuickPrompt(
+                    label = "Fix grammar",
+                    prompt = "Fix grammar, spelling, and punctuation in the selected text without changing its tone or meaning. Return only the rewritten text with no preamble or surrounding quotes.",
+                ),
+                ShareQuickPrompt(
+                    label = "Translate",
+                    prompt = "Translate the selected text into clear, natural English (or into Spanish if it is already in English). Return only the translated text with no preamble or surrounding quotes.",
+                ),
+            )
+        }
         when (payload.category) {
             ShareContentCategory.STACK_TRACE_OR_CODE -> return listOf(
                 ShareQuickPrompt(
@@ -575,6 +595,22 @@ object SharePromptFormatter {
                 ),
             )
             ShareContentCategory.GENERAL_TEXT -> Unit
+        }
+        if (payload.isProcessText && payload.isReadOnly) {
+            return listOf(
+                ShareQuickPrompt(
+                    label = "Explain",
+                    prompt = "Explain this selected text clearly and concisely.",
+                ),
+                ShareQuickPrompt(
+                    label = "Summarize",
+                    prompt = "Summarize this and pull out key takeaways.",
+                ),
+                ShareQuickPrompt(
+                    label = "Extract action items",
+                    prompt = "Pull out any action items or next steps from this text.",
+                ),
+            )
         }
         val hasImages = payload.attachments.any { it.isImage }
         val hasDocs = payload.attachments.any { !it.isImage }
@@ -689,5 +725,41 @@ object SharePromptFormatter {
                 }
             }
         }.trimEnd() + "\n"
+    }
+
+    fun buildProcessTextNoteMarkdown(payload: PendingSharePayload, responseText: String?): String {
+        val cleanOriginal = payload.formattedText()
+        val cleanResponse = responseText?.trim().orEmpty()
+        return buildString {
+            appendLine("# Selected Text Note")
+            if (cleanOriginal.isNotEmpty()) {
+                appendLine()
+                appendLine("## Original Selection")
+                appendLine()
+                appendLine(cleanOriginal)
+            }
+            if (cleanResponse.isNotEmpty()) {
+                appendLine()
+                appendLine("## Agynt Response")
+                appendLine()
+                appendLine(cleanResponse)
+            }
+        }.trimEnd() + "\n"
+    }
+
+    fun buildEscalationPrompt(
+        payload: PendingSharePayload,
+        instruction: String,
+        responseText: String?,
+    ): String {
+        val basePrompt = buildAskPrompt(payload, instruction)
+        val cleanResponse = responseText?.trim().orEmpty()
+        if (cleanResponse.isEmpty()) return basePrompt
+        return buildString {
+            append(basePrompt)
+            append("\n\nPrevious inline response:\n")
+            append(cleanResponse)
+            append("\n\nLet's continue working on this.")
+        }.trim()
     }
 }
