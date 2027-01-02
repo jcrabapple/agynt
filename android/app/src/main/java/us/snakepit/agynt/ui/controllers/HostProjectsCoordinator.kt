@@ -44,6 +44,15 @@ class HostProjectsCoordinator(
     private val remoteHostStore: RemoteHostStore,
     sshKeyVault: SshKeyVault? = null,
     private val remoteDiffFetcher: suspend (RemoteHostRecord, SshAuthConfig, String) -> String,
+    private val remoteStageFile: suspend (RemoteHostRecord, SshAuthConfig, String, String) -> Unit = { host, auth, workspace, path ->
+        sshClient.stageFile(host, auth, workspace, path)
+    },
+    private val remoteUnstageFile: suspend (RemoteHostRecord, SshAuthConfig, String, String) -> Unit = { host, auth, workspace, path ->
+        sshClient.unstageFile(host, auth, workspace, path)
+    },
+    private val remoteRevertFile: suspend (RemoteHostRecord, SshAuthConfig, String, String) -> Unit = { host, auth, workspace, path ->
+        sshClient.revertFile(host, auth, workspace, path)
+    },
     private val activeHostIdProvider: () -> String?,
     private val activeWorkspaceProvider: () -> String?,
     private val onStartHostChat: (RemoteHostRecord, String, RemoteAttachMode, String?) -> Unit,
@@ -519,6 +528,71 @@ class HostProjectsCoordinator(
             } finally {
                 _remoteDiffActionBusyPath.value = null
             }
+        }
+    }
+
+    suspend fun fetchDiffForHost(
+        hostId: String,
+        workspacePath: String,
+    ): Result<String> {
+        val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
+        val auth = host?.let { loadAuthForHost(it) }
+        if (host == null || auth == null) {
+            return Result.failure(IllegalStateException("Host or SSH key unavailable."))
+        }
+        return runCatching { remoteDiffFetcher(host, auth, workspacePath) }
+            .recoverCatching { t ->
+                if (t is CancellationException) throw t
+                if (t is MissingSshCredentialsException) {
+                    throw IllegalStateException("Host or SSH key unavailable.", t)
+                }
+                throw t
+            }
+    }
+
+    suspend fun stageFileForHost(
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ): Result<String> = runGitFileActionForHost(hostId, workspacePath) { host, auth, workspace ->
+        remoteStageFile(host, auth, workspace, relativePath)
+    }
+
+    suspend fun unstageFileForHost(
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ): Result<String> = runGitFileActionForHost(hostId, workspacePath) { host, auth, workspace ->
+        remoteUnstageFile(host, auth, workspace, relativePath)
+    }
+
+    suspend fun revertFileForHost(
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ): Result<String> = runGitFileActionForHost(hostId, workspacePath) { host, auth, workspace ->
+        remoteRevertFile(host, auth, workspace, relativePath)
+    }
+
+    private suspend fun runGitFileActionForHost(
+        hostId: String,
+        workspacePath: String,
+        action: suspend (RemoteHostRecord, SshAuthConfig, String) -> Unit,
+    ): Result<String> {
+        val host = withContext(ioDispatcher) { remoteHostStore.getHost(hostId) }
+        val auth = host?.let { loadAuthForHost(it) }
+        if (host == null || auth == null) {
+            return Result.failure(IllegalStateException("Host or SSH key unavailable."))
+        }
+        return runCatching {
+            action(host, auth, workspacePath)
+            remoteDiffFetcher(host, auth, workspacePath)
+        }.recoverCatching { t ->
+            if (t is CancellationException) throw t
+            if (t is MissingSshCredentialsException) {
+                throw IllegalStateException("Host or SSH key unavailable.", t)
+            }
+            throw t
         }
     }
 

@@ -19,6 +19,7 @@ data class OrchestrationBatchTaskRecord(
     val changedFiles: List<String> = emptyList(),
     val pendingApprovalId: String? = null,
     val pendingApprovalTitle: String? = null,
+    val stageIndex: Int = 1,
     val updatedAt: String = ConversationStore.nowIso(),
 ) {
     val isTerminal: Boolean
@@ -65,7 +66,7 @@ data class OrchestrationBatchRecord(
         const val STATUS_SYNTHESIZED = "synthesized"
         const val STATUS_COMPLETED = "completed"
         const val STATUS_ERROR = "error"
-        const val MAX_SYNTHESIS_DEPTH = 1
+        const val MAX_SYNTHESIS_DEPTH = 2
     }
 }
 
@@ -139,6 +140,7 @@ class OrchestrationBatchStore(
             put("changed_files_json", encodeFiles(task.changedFiles))
             put("pending_approval_id", task.pendingApprovalId)
             put("pending_approval_title", task.pendingApprovalTitle)
+            put("stage_index", task.stageIndex.coerceAtLeast(1))
             put("updated_at", now)
         }
         db.insertWithOnConflict(
@@ -147,6 +149,14 @@ class OrchestrationBatchStore(
             values,
             android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE,
         )
+        if (task.stageIndex > 1) {
+            val resetValues = ContentValues().apply {
+                put("status", OrchestrationBatchRecord.STATUS_RUNNING)
+                put("synthesis_triggered", 0)
+                put("updated_at", now)
+            }
+            db.update("orchestration_batches", resetValues, "batch_id = ?", arrayOf(batchId))
+        }
         recomputeBatchStatusLocked(batchId, now)
         getBatchLocked(batchId)
     }
@@ -327,10 +337,10 @@ class OrchestrationBatchStore(
             """
             SELECT batch_id, child_conversation_id, target_type, host_label, workspace_path,
                    status, outcome_summary, error_message, changed_files_json,
-                   pending_approval_id, pending_approval_title, updated_at
+                   pending_approval_id, pending_approval_title, stage_index, updated_at
             FROM orchestration_batch_tasks
             WHERE batch_id = ?
-            ORDER BY rowid ASC
+            ORDER BY stage_index ASC, rowid ASC
             """.trimIndent(),
             arrayOf(batchId),
         ).use { tc ->
@@ -378,7 +388,8 @@ class OrchestrationBatchStore(
         changedFiles = decodeFiles(getString(8).orEmpty()),
         pendingApprovalId = if (isNull(9)) null else getString(9),
         pendingApprovalTitle = if (isNull(10)) null else getString(10),
-        updatedAt = getString(11),
+        stageIndex = if (isNull(11)) 1 else getInt(11).coerceAtLeast(1),
+        updatedAt = getString(12),
     )
 
     private fun encodeFiles(files: List<String>): String =

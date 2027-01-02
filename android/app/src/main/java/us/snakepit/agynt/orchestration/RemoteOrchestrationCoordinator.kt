@@ -243,16 +243,21 @@ internal class RemoteOrchestrationCoordinator(
         prompt: String,
         background: Boolean,
         parentConversationIdOverride: String? = null,
+        existingBatchId: String? = null,
+        stageIndex: Int = 1,
     ): String {
         val cleanProjectId = projectId?.trim()?.takeIf { it.isNotEmpty() }
         val pinnedProject = cleanProjectId?.let {
             remoteHostStore.getProject(it) ?: throw IllegalArgumentException("Unknown project_id: $it")
         }
         val isCloudTarget = pinnedProject?.targetType == PinnedProjectRecord.TARGET_CLOUD_REMOTE_AGENT
-        val (parentConvId, turnKey) = resolveParentTurnContext(parentConversationIdOverride)
+        val existingBatch = existingBatchId?.trim()?.takeIf { it.isNotEmpty() }?.let { batchStore.getBatch(it) }
+        val (resolvedParentConvId, turnKey) = resolveParentTurnContext(parentConversationIdOverride ?: existingBatch?.parentConversationId)
+        val parentConvId = existingBatch?.parentConversationId ?: resolvedParentConvId
+        val resolvedStageIndex = stageIndex.coerceAtLeast(1)
         val now = ConversationStore.nowIso()
 
-        val batch = if (parentConvId != null) {
+        val batch = existingBatch ?: if (parentConvId != null) {
             val inSynthesis = isParentInSynthesis(parentConvId)
             batchStore.getOrCreateBatchForTurn(
                 parentConversationId = parentConvId,
@@ -302,6 +307,7 @@ internal class RemoteOrchestrationCoordinator(
                         hostLabel = title,
                         workspacePath = displayPath,
                         status = OrchestrationBatchTaskRecord.STATUS_STARTING,
+                        stageIndex = resolvedStageIndex,
                         updatedAt = now,
                     ),
                 )?.let { publishBatch(it) }
@@ -317,6 +323,7 @@ internal class RemoteOrchestrationCoordinator(
                     status = initialCardStatus,
                     targetType = TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT,
                     batchId = batch?.batchId,
+                    stageIndex = resolvedStageIndex,
                 )
                 uiBridge?.onParentTimelineAppend(parentConvId, card)
                 conversationStore.appendMessage(parentConvId, card)
@@ -417,6 +424,7 @@ internal class RemoteOrchestrationCoordinator(
                     hostLabel = host.label,
                     workspacePath = resolvedWorkspace,
                     status = OrchestrationBatchTaskRecord.STATUS_STARTING,
+                    stageIndex = resolvedStageIndex,
                     updatedAt = now,
                 ),
             )?.let { publishBatch(it) }
@@ -432,6 +440,7 @@ internal class RemoteOrchestrationCoordinator(
                 status = if (background) "running (detached)" else "starting",
                 targetType = TimelineItem.HandoffCard.TARGET_REMOTE_SSH,
                 batchId = batch?.batchId,
+                stageIndex = resolvedStageIndex,
             )
             uiBridge?.onParentTimelineAppend(parentConvId, card)
             conversationStore.appendMessage(parentConvId, card)
@@ -593,6 +602,12 @@ internal class RemoteOrchestrationCoordinator(
                 appendLine("updated_at: ${rec.updatedAt}")
             }.trimEnd()
         }
+    }
+
+    fun loadChildTimelineItems(childConversationId: String): List<TimelineItem> {
+        val liveItems = pool.get(childConversationId)?.controller?.state?.value?.items
+        if (!liveItems.isNullOrEmpty()) return liveItems
+        return conversationStore.loadMessages(childConversationId)
     }
 
     fun getRemoteTaskStatus(conversationId: String): String {

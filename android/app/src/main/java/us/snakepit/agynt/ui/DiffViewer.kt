@@ -111,6 +111,10 @@ data class DiffFileBlock(
     val statusCode: String? = null,
     val isBinary: Boolean = false,
     val isTruncated: Boolean = false,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val workspacePath: String? = null,
+    val childConversationId: String? = null,
 )
 
 @Immutable
@@ -125,11 +129,46 @@ data class ParsedDiffWorkspace(
     val isEmpty: Boolean
         get() = totalFiles == 0
 
+    val allBlocks: List<DiffFileBlock>
+        get() = unstaged + staged + untracked
+
     fun blocksFor(section: DiffSection): List<DiffFileBlock> = when (section) {
         DiffSection.UNSTAGED -> unstaged
         DiffSection.STAGED -> staged
         DiffSection.UNTRACKED -> untracked
     }
+
+    fun withHostMetadata(
+        hostId: String?,
+        hostLabel: String?,
+        workspacePath: String?,
+        childConversationId: String?,
+    ): ParsedDiffWorkspace = copy(
+        unstaged = unstaged.map {
+            it.copy(
+                hostId = hostId,
+                hostLabel = hostLabel,
+                workspacePath = workspacePath,
+                childConversationId = childConversationId,
+            )
+        },
+        staged = staged.map {
+            it.copy(
+                hostId = hostId,
+                hostLabel = hostLabel,
+                workspacePath = workspacePath,
+                childConversationId = childConversationId,
+            )
+        },
+        untracked = untracked.map {
+            it.copy(
+                hostId = hostId,
+                hostLabel = hostLabel,
+                workspacePath = workspacePath,
+                childConversationId = childConversationId,
+            )
+        },
+    )
 }
 
 @Immutable
@@ -138,6 +177,10 @@ data class DiffCommentTarget(
     val filePath: String,
     val startLine: Int?,
     val endLine: Int?,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val workspacePath: String? = null,
+    val childConversationId: String? = null,
 ) {
     val shortFileName: String
         get() = filePath.substringAfterLast('/')
@@ -164,6 +207,10 @@ data class DiffReviewComment(
     val startLine: Int?,
     val endLine: Int?,
     val note: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val workspacePath: String? = null,
+    val childConversationId: String? = null,
 ) {
     val anchorReference: String
         get() = when {
@@ -185,6 +232,25 @@ object DiffReviewFormatter {
                 appendLine(comment.note.trim())
             }
         }.trimEnd()
+    }
+
+    fun groupByConversation(comments: List<DiffReviewComment>): Map<String, String> {
+        if (comments.isEmpty()) return emptyMap()
+        val grouped = LinkedHashMap<String, MutableList<DiffReviewComment>>()
+        comments.forEach { comment ->
+            val convId = comment.childConversationId?.trim().orEmpty()
+            if (convId.isNotEmpty() && comment.note.isNotBlank()) {
+                grouped.getOrPut(convId) { mutableListOf() }.add(comment)
+            }
+        }
+        val formatted = LinkedHashMap<String, String>(grouped.size)
+        grouped.forEach { (convId, convComments) ->
+            val body = formatComments(convComments)
+            if (body.isNotBlank()) {
+                formatted[convId] = body
+            }
+        }
+        return formatted
     }
 
     fun mergeIntoDraft(currentDraft: String, reviewText: String): String {
@@ -286,6 +352,10 @@ sealed interface DiffRow {
         val isTruncated: Boolean = false,
         val firstLineNum: Int? = null,
         val lastLineNum: Int? = null,
+        val hostId: String? = null,
+        val hostLabel: String? = null,
+        val workspacePath: String? = null,
+        val childConversationId: String? = null,
     ) : DiffRow {
         override val contentType: String get() = CONTENT_TYPE
 
@@ -311,6 +381,10 @@ sealed interface DiffRow {
         val hunkOldCount: Int? = null,
         val hunkNewStart: Int? = null,
         val hunkNewCount: Int? = null,
+        val hostId: String? = null,
+        val hostLabel: String? = null,
+        val workspacePath: String? = null,
+        val childConversationId: String? = null,
     ) : DiffRow {
         override val contentType: String get() = CONTENT_TYPE
 
@@ -442,6 +516,10 @@ object DiffParser {
                     isTruncated = block.isTruncated,
                     firstLineNum = firstLineNum,
                     lastLineNum = lastLineNum ?: firstLineNum,
+                    hostId = block.hostId,
+                    hostLabel = block.hostLabel,
+                    workspacePath = block.workspacePath,
+                    childConversationId = block.childConversationId,
                 ),
             )
             block.lines.forEachIndexed { lineIndex, entry ->
@@ -462,6 +540,10 @@ object DiffParser {
                         hunkOldCount = entry.hunkOldCount,
                         hunkNewStart = entry.hunkNewStart,
                         hunkNewCount = entry.hunkNewCount,
+                        hostId = block.hostId,
+                        hostLabel = block.hostLabel,
+                        workspacePath = block.workspacePath,
+                        childConversationId = block.childConversationId,
                     ),
                 )
             }
@@ -475,7 +557,13 @@ object DiffParser {
         return rows
     }
 
-    fun parseToState(rawDiff: String): ParsedDiffState {
+    fun parseToState(
+        rawDiff: String,
+        hostId: String? = null,
+        hostLabel: String? = null,
+        workspacePath: String? = null,
+        childConversationId: String? = null,
+    ): ParsedDiffState {
         if (rawDiff.isBlank()) {
             return ParsedDiffState(
                 rows = emptyList(),
@@ -489,7 +577,17 @@ object DiffParser {
             rawDiff.contains(SshGitCommandBuilder.STAGED_MARKER) ||
             rawDiff.contains(SshGitCommandBuilder.UNTRACKED_MARKER)
 
-        val workspace = parseWorkspace(rawDiff)
+        val rawWorkspace = parseWorkspace(rawDiff)
+        val workspace = if (hostId != null || hostLabel != null || workspacePath != null || childConversationId != null) {
+            rawWorkspace.withHostMetadata(
+                hostId = hostId,
+                hostLabel = hostLabel,
+                workspacePath = workspacePath,
+                childConversationId = childConversationId,
+            )
+        } else {
+            rawWorkspace
+        }
         if (workspace.isEmpty) {
             return ParsedDiffState(
                 rows = emptyList(),
@@ -951,6 +1049,10 @@ private fun resolveTargetForFileHeader(header: DiffRow.FileHeader): DiffCommentT
         filePath = header.filePath,
         startLine = header.firstLineNum,
         endLine = header.lastLineNum ?: header.firstLineNum,
+        hostId = header.hostId,
+        hostLabel = header.hostLabel,
+        workspacePath = header.workspacePath,
+        childConversationId = header.childConversationId,
     )
 
 private fun resolveTargetForLine(line: DiffRow.DiffLine): DiffCommentTarget {
@@ -963,6 +1065,10 @@ private fun resolveTargetForLine(line: DiffRow.DiffLine): DiffCommentTarget {
             filePath = line.filePath,
             startLine = start,
             endLine = end,
+            hostId = line.hostId,
+            hostLabel = line.hostLabel,
+            workspacePath = line.workspacePath,
+            childConversationId = line.childConversationId,
         )
     }
     val lineNum = line.newLineNumber ?: line.oldLineNumber
@@ -971,6 +1077,10 @@ private fun resolveTargetForLine(line: DiffRow.DiffLine): DiffCommentTarget {
         filePath = line.filePath,
         startLine = lineNum,
         endLine = lineNum,
+        hostId = line.hostId,
+        hostLabel = line.hostLabel,
+        workspacePath = line.workspacePath,
+        childConversationId = line.childConversationId,
     )
 }
 
@@ -1399,6 +1509,10 @@ internal fun DiffViewerContent(
                                             startLine = target.startLine,
                                             endLine = target.endLine,
                                             note = note,
+                                            hostId = target.hostId,
+                                            hostLabel = target.hostLabel,
+                                            workspacePath = target.workspacePath,
+                                            childConversationId = target.childConversationId,
                                         ),
                                     )
                                     commentDraftText = ""

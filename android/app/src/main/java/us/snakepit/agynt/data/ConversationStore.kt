@@ -1512,6 +1512,7 @@ class ConversationStore(
                 item.pendingApprovalId?.let { put("pendingApprovalId", it) }
                 item.pendingApprovalTitle?.let { put("pendingApprovalTitle", it) }
                 item.batchId?.let { put("batchId", it) }
+                if (item.stageIndex > 1) put("stageIndex", item.stageIndex)
             },
         )
     }
@@ -1566,6 +1567,7 @@ class ConversationStore(
                 pendingApprovalId = meta["pendingApprovalId"]?.jsonPrimitive?.contentOrNull,
                 pendingApprovalTitle = meta["pendingApprovalTitle"]?.jsonPrimitive?.contentOrNull,
                 batchId = meta["batchId"]?.jsonPrimitive?.contentOrNull,
+                stageIndex = meta["stageIndex"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(1) ?: 1,
             )
             else -> TimelineItem.SystemNotice(
                 id = id,

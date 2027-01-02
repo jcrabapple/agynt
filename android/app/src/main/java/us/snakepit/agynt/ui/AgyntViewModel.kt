@@ -15,6 +15,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -32,6 +35,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import us.snakepit.agynt.AgyntApp
 import us.snakepit.agynt.BuildConfig
 import us.snakepit.agynt.accessibility.AgyntAccessibilityService
@@ -75,6 +80,9 @@ import us.snakepit.agynt.data.InboxItemRecord
 import us.snakepit.agynt.data.McpServerRecord
 import us.snakepit.agynt.data.McpTransport
 import us.snakepit.agynt.data.OrchestrationBatchRecord
+import us.snakepit.agynt.data.OrchestrationBatchTaskRecord
+import us.snakepit.agynt.orchestration.StageHandoffPromptBuilder
+import us.snakepit.agynt.orchestration.StageHandoffSourceContext
 import us.snakepit.agynt.data.PermissionRuleRecord
 import us.snakepit.agynt.data.PersonaModelCatalogState
 import us.snakepit.agynt.data.PersonaModelWarning
@@ -1045,6 +1053,10 @@ class AgyntViewModel internal constructor(
     val browsingError: StateFlow<String?> = hostProjectsCoordinator.browsingError
     val remoteDiffState: StateFlow<DiffUiState> = hostProjectsCoordinator.remoteDiffState
     val remoteDiffActionBusyPath: StateFlow<String?> = hostProjectsCoordinator.remoteDiffActionBusyPath
+
+    private val _batchDiffReviewState = MutableStateFlow<BatchDiffReviewUiState?>(null)
+    val batchDiffReviewState: StateFlow<BatchDiffReviewUiState?> = _batchDiffReviewState.asStateFlow()
+    private var batchDiffFetchJob: Job? = null
     val remoteFiles: StateFlow<List<String>> = hostProjectsCoordinator.remoteFiles
     val remoteFilesLoading: StateFlow<Boolean> = hostProjectsCoordinator.remoteFilesLoading
     val remoteFilesError: StateFlow<String?> = hostProjectsCoordinator.remoteFilesError
@@ -4581,6 +4593,431 @@ class AgyntViewModel internal constructor(
     fun revertRemoteFile(relativePath: String) = hostProjectsCoordinator.revertRemoteFile(relativePath)
     fun fetchRemoteFiles(query: String) = hostProjectsCoordinator.fetchRemoteFiles(query, forceRefresh = false)
     fun fetchRemoteFiles(query: String, forceRefresh: Boolean) = hostProjectsCoordinator.fetchRemoteFiles(query, forceRefresh)
+
+    fun openBatchDiffReview(batchId: String) {
+        refreshBatchDiffReview(batchId)
+    }
+
+    fun closeBatchDiffReview() {
+        batchDiffFetchJob?.cancel()
+        _batchDiffReviewState.value = null
+    }
+
+    fun refreshBatchDiffReview(batchId: String) {
+        batchDiffFetchJob?.cancel()
+        val cachedBatch = orchestrationBatches.value[batchId]
+        val initialHosts = cachedBatch?.tasks?.map { task ->
+            val isCloud = task.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT
+            BatchHostDiffState(
+                childConversationId = task.childConversationId,
+                hostId = null,
+                hostLabel = task.hostLabel,
+                workspacePath = task.workspacePath,
+                isCloud = isCloud,
+                stageIndex = task.stageIndex,
+                status = task.status,
+                outcomeSummary = task.outcomeSummary,
+                changedFiles = task.changedFiles,
+                diffState = DiffUiState(isLoading = true),
+            )
+        }.orEmpty()
+        _batchDiffReviewState.value = BatchDiffReviewUiState(
+            batchId = batchId,
+            isLoading = true,
+            hosts = initialHosts,
+        )
+        batchDiffFetchJob = viewModelScope.launch {
+            val batch = withContext(ioDispatcher) {
+                orchestrationBatches.value[batchId] ?: app.orchestrationBatchStore.getBatch(batchId)
+            }
+            if (batch == null) {
+                _batchDiffReviewState.value = BatchDiffReviewUiState(
+                    batchId = batchId,
+                    isLoading = false,
+                    hosts = emptyList(),
+                )
+                return@launch
+            }
+            val resolvedTasks = withContext(ioDispatcher) {
+                batch.tasks.map { task ->
+                    task to conversationStore.getConversation(task.childConversationId)
+                }
+            }
+            _batchDiffReviewState.value = BatchDiffReviewUiState(
+                batchId = batchId,
+                isLoading = true,
+                hosts = resolvedTasks.map { (task, conv) ->
+                    val isCloud = task.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT ||
+                        conv?.mode == ConversationRecord.MODE_PROJECT_CLOUD
+                    BatchHostDiffState(
+                        childConversationId = task.childConversationId,
+                        hostId = conv?.hostId,
+                        hostLabel = task.hostLabel,
+                        workspacePath = conv?.workspacePath?.takeIf { it.isNotBlank() } ?: task.workspacePath,
+                        isCloud = isCloud,
+                        stageIndex = task.stageIndex,
+                        status = task.status,
+                        outcomeSummary = task.outcomeSummary,
+                        changedFiles = task.changedFiles,
+                        diffState = DiffUiState(isLoading = true),
+                    )
+                },
+            )
+            val fetchedHosts = coroutineScope {
+                resolvedTasks.map { (task, conv) ->
+                    async(ioDispatcher) {
+                        fetchSingleBatchHostDiff(task, conv)
+                    }
+                }.awaitAll()
+            }
+            _batchDiffReviewState.value = BatchDiffReviewUiState(
+                batchId = batchId,
+                isLoading = false,
+                hosts = fetchedHosts,
+            )
+        }
+    }
+
+    private suspend fun fetchSingleBatchHostDiff(
+        task: OrchestrationBatchTaskRecord,
+        conv: ConversationRecord?,
+    ): BatchHostDiffState {
+        val isCloud = task.targetType == TimelineItem.HandoffCard.TARGET_CLOUD_REMOTE_AGENT ||
+            conv?.mode == ConversationRecord.MODE_PROJECT_CLOUD
+        val workspacePath = conv?.workspacePath?.takeIf { it.isNotBlank() } ?: task.workspacePath
+        val hostId = conv?.hostId
+
+        if (isCloud) {
+            return runCatching {
+                val timeline = orchestrationCoordinator.loadChildTimelineItems(task.childConversationId)
+                val extracted = CloudDiffExtractor.extractFromTimeline(timeline)
+                val parsed = withContext(defaultDispatcher) {
+                    DiffParser.parseToState(
+                        rawDiff = extracted,
+                        hostId = null,
+                        hostLabel = task.hostLabel,
+                        workspacePath = workspacePath,
+                        childConversationId = task.childConversationId,
+                    )
+                }
+                BatchHostDiffState(
+                    childConversationId = task.childConversationId,
+                    hostId = null,
+                    hostLabel = task.hostLabel,
+                    workspacePath = workspacePath,
+                    isCloud = true,
+                    stageIndex = task.stageIndex,
+                    status = task.status,
+                    outcomeSummary = task.outcomeSummary,
+                    changedFiles = task.changedFiles,
+                    diffState = DiffUiState(parsed = parsed, isLoading = false, errorMessage = null),
+                    rawDiff = extracted,
+                )
+            }.getOrElse { t ->
+                if (t is CancellationException) throw t
+                BatchHostDiffState(
+                    childConversationId = task.childConversationId,
+                    hostId = null,
+                    hostLabel = task.hostLabel,
+                    workspacePath = workspacePath,
+                    isCloud = true,
+                    stageIndex = task.stageIndex,
+                    status = task.status,
+                    outcomeSummary = task.outcomeSummary,
+                    changedFiles = task.changedFiles,
+                    diffState = DiffUiState(
+                        isLoading = false,
+                        errorMessage = t.message ?: "Could not extract Cloud diff.",
+                    ),
+                )
+            }
+        }
+
+        if (hostId.isNullOrBlank()) {
+            return BatchHostDiffState(
+                childConversationId = task.childConversationId,
+                hostId = null,
+                hostLabel = task.hostLabel,
+                workspacePath = workspacePath,
+                isCloud = false,
+                stageIndex = task.stageIndex,
+                status = task.status,
+                outcomeSummary = task.outcomeSummary,
+                changedFiles = task.changedFiles,
+                diffState = DiffUiState(
+                    isLoading = false,
+                    errorMessage = "Host or SSH key unavailable.",
+                ),
+            )
+        }
+
+        val result = hostProjectsCoordinator.fetchDiffForHost(hostId, workspacePath)
+        return result.fold(
+            onSuccess = { rawDiff ->
+                val parsed = withContext(defaultDispatcher) {
+                    DiffParser.parseToState(
+                        rawDiff = rawDiff,
+                        hostId = hostId,
+                        hostLabel = task.hostLabel,
+                        workspacePath = workspacePath,
+                        childConversationId = task.childConversationId,
+                    )
+                }
+                BatchHostDiffState(
+                    childConversationId = task.childConversationId,
+                    hostId = hostId,
+                    hostLabel = task.hostLabel,
+                    workspacePath = workspacePath,
+                    isCloud = false,
+                    stageIndex = task.stageIndex,
+                    status = task.status,
+                    outcomeSummary = task.outcomeSummary,
+                    changedFiles = task.changedFiles,
+                    diffState = DiffUiState(parsed = parsed, isLoading = false, errorMessage = null),
+                    rawDiff = rawDiff,
+                )
+            },
+            onFailure = { t ->
+                BatchHostDiffState(
+                    childConversationId = task.childConversationId,
+                    hostId = hostId,
+                    hostLabel = task.hostLabel,
+                    workspacePath = workspacePath,
+                    isCloud = false,
+                    stageIndex = task.stageIndex,
+                    status = task.status,
+                    outcomeSummary = task.outcomeSummary,
+                    changedFiles = task.changedFiles,
+                    diffState = DiffUiState(
+                        isLoading = false,
+                        errorMessage = t.message ?: "Failed to fetch diff over SSH.",
+                    ),
+                )
+            },
+        )
+    }
+
+    fun stageBatchDiffFile(
+        childConversationId: String,
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ) = runBatchDiffGitAction(childConversationId, hostId, workspacePath, relativePath) {
+        hostProjectsCoordinator.stageFileForHost(hostId, workspacePath, relativePath)
+    }
+
+    fun unstageBatchDiffFile(
+        childConversationId: String,
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ) = runBatchDiffGitAction(childConversationId, hostId, workspacePath, relativePath) {
+        hostProjectsCoordinator.unstageFileForHost(hostId, workspacePath, relativePath)
+    }
+
+    fun revertBatchDiffFile(
+        childConversationId: String,
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+    ) = runBatchDiffGitAction(childConversationId, hostId, workspacePath, relativePath) {
+        hostProjectsCoordinator.revertFileForHost(hostId, workspacePath, relativePath)
+    }
+
+    private fun runBatchDiffGitAction(
+        childConversationId: String,
+        hostId: String,
+        workspacePath: String,
+        relativePath: String,
+        action: suspend () -> Result<String>,
+    ) {
+        val current = _batchDiffReviewState.value ?: return
+        val targetHost = current.hosts.firstOrNull { it.childConversationId == childConversationId } ?: return
+        if (targetHost.busyFilePath != null) return
+
+        updateBatchHostState(childConversationId) { host ->
+            host.copy(
+                busyFilePath = relativePath,
+                diffState = host.diffState.copy(errorMessage = null),
+            )
+        }
+        viewModelScope.launch {
+            val outcome = action()
+            outcome.fold(
+                onSuccess = { refreshedDiff ->
+                    val parsed = withContext(defaultDispatcher) {
+                        DiffParser.parseToState(
+                            rawDiff = refreshedDiff,
+                            hostId = hostId,
+                            hostLabel = targetHost.hostLabel,
+                            workspacePath = workspacePath,
+                            childConversationId = childConversationId,
+                        )
+                    }
+                    updateBatchHostState(childConversationId) { host ->
+                        host.copy(
+                            busyFilePath = null,
+                            rawDiff = refreshedDiff,
+                            diffState = DiffUiState(parsed = parsed, isLoading = false, errorMessage = null),
+                        )
+                    }
+                },
+                onFailure = { t ->
+                    updateBatchHostState(childConversationId) { host ->
+                        host.copy(
+                            busyFilePath = null,
+                            diffState = host.diffState.copy(
+                                errorMessage = t.message ?: "Git action failed.",
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private fun updateBatchHostState(
+        childConversationId: String,
+        transform: (BatchHostDiffState) -> BatchHostDiffState,
+    ) {
+        _batchDiffReviewState.update { state ->
+            state?.copy(
+                hosts = state.hosts.map { host ->
+                    if (host.childConversationId == childConversationId) transform(host) else host
+                },
+            )
+        }
+    }
+
+    fun submitBatchDiffReview(comments: List<DiffReviewComment>) {
+        val grouped = DiffReviewFormatter.groupByConversation(comments)
+        if (grouped.isEmpty()) return
+        _batchDiffReviewState.update { it?.copy(isSendingReview = true) }
+        viewModelScope.launch(ioDispatcher) {
+            var dispatched = 0
+            val errors = mutableListOf<String>()
+            grouped.forEach { (childConvId, formattedPrompt) ->
+                runCatching {
+                    orchestrationCoordinator.sendRemoteTaskFollowup(
+                        conversationId = childConvId,
+                        prompt = formattedPrompt,
+                        background = false,
+                    )
+                }.onSuccess {
+                    dispatched++
+                }.onFailure { t ->
+                    if (t is CancellationException) throw t
+                    errors.add(t.message ?: "Failed to send review to $childConvId")
+                }
+            }
+            _batchDiffReviewState.update { it?.copy(isSendingReview = false) }
+            if (errors.isEmpty()) {
+                val hostWord = if (dispatched == 1) "host" else "hosts"
+                noticeChannel.emit(NoticeScope.CHAT, "Sent review to $dispatched $hostWord.", NoticeSeverity.SUCCESS)
+                _batchDiffReviewState.value = null
+            } else {
+                noticeChannel.emit(NoticeScope.CHAT, errors.first(), NoticeSeverity.ERROR)
+            }
+        }
+    }
+
+    fun dispatchChainedStage2Task(
+        batchId: String,
+        selectedSourceConversationIds: Set<String>,
+        targetHostId: String?,
+        targetProjectId: String?,
+        targetWorkspacePath: String?,
+        instruction: String,
+    ) {
+        val cleanInstruction = instruction.trim()
+        if (cleanInstruction.isEmpty()) {
+            noticeChannel.emit(NoticeScope.CHAT, "Enter a Stage 2 instruction first.", NoticeSeverity.ERROR)
+            return
+        }
+        viewModelScope.launch(ioDispatcher) {
+            val batch = orchestrationBatches.value[batchId] ?: app.orchestrationBatchStore.getBatch(batchId)
+            if (batch == null) {
+                noticeChannel.emit(NoticeScope.CHAT, "Orchestration batch not found.", NoticeSeverity.ERROR)
+                return@launch
+            }
+            val selectedTasks = batch.tasks.filter { it.childConversationId in selectedSourceConversationIds }
+            val cachedHostsById = _batchDiffReviewState.value
+                ?.takeIf { it.batchId == batchId }
+                ?.hosts
+                ?.associateBy { it.childConversationId }
+                .orEmpty()
+
+            val sourceContexts = coroutineScope {
+                selectedTasks.map { task ->
+                    async(ioDispatcher) {
+                        val cached = cachedHostsById[task.childConversationId]
+                        val rawDiff = cached?.rawDiff?.takeIf { it.isNotBlank() } ?: run {
+                            val conv = conversationStore.getConversation(task.childConversationId)
+                            fetchSingleBatchHostDiff(task, conv).rawDiff
+                        }
+                        StageHandoffSourceContext(
+                            childConversationId = task.childConversationId,
+                            hostLabel = task.hostLabel,
+                            workspacePath = task.workspacePath,
+                            outcomeSummary = task.outcomeSummary,
+                            changedFiles = task.changedFiles,
+                            rawDiffExcerpt = rawDiff,
+                        )
+                    }
+                }.awaitAll()
+            }
+
+            val stage2Prompt = StageHandoffPromptBuilder.buildStage2Prompt(
+                instruction = cleanInstruction,
+                selectedSources = sourceContexts,
+            )
+
+            val targetLabel = targetProjectId?.let { pid ->
+                remoteHostStore.getProject(pid)?.label
+            } ?: targetHostId?.let { hid ->
+                remoteHostStore.getHost(hid)?.label
+            } ?: "remote host"
+
+            val rawArgsJson = buildJsonObject {
+                targetHostId?.let { put("host_id", it) }
+                targetProjectId?.let { put("project_id", it) }
+                targetWorkspacePath?.let { put("workspace_path", it) }
+                put("batch_id", batchId)
+                put("stage_index", 2)
+                put("prompt", stage2Prompt.take(500))
+            }.toString()
+
+            val decision = actionGuardBroker.requestApproval(
+                toolName = "dispatch_remote_task",
+                headline = "Launch Stage 2 on $targetLabel",
+                summary = "Carry ${sourceContexts.size} Stage 1 host(s) into $targetLabel: ${cleanInstruction.take(140)}",
+                rawArgsJson = rawArgsJson,
+                allowSavedRule = false,
+            )
+            if (decision != ActionGuardDecision.ALLOW_ONCE && decision != ActionGuardDecision.ALLOW_ALWAYS) {
+                noticeChannel.emit(NoticeScope.CHAT, "Stage 2 handoff cancelled.", NoticeSeverity.INFO)
+                return@launch
+            }
+
+            runCatching {
+                orchestrationCoordinator.dispatchRemoteTask(
+                    hostId = targetHostId,
+                    workspacePath = targetWorkspacePath,
+                    projectId = targetProjectId,
+                    prompt = stage2Prompt,
+                    background = false,
+                    parentConversationIdOverride = batch.parentConversationId,
+                    existingBatchId = batchId,
+                    stageIndex = 2,
+                )
+            }.onSuccess {
+                noticeChannel.emit(NoticeScope.CHAT, "Launched Stage 2 on $targetLabel.", NoticeSeverity.SUCCESS)
+            }.onFailure { t ->
+                if (t is CancellationException) throw t
+                noticeChannel.emit(NoticeScope.CHAT, t.message ?: "Could not launch Stage 2.", NoticeSeverity.ERROR)
+            }
+        }
+    }
 
     private fun refreshRunningCloudConversationId() {
         _runningCloudConversationId.value = remoteSessionPool.snapshot()

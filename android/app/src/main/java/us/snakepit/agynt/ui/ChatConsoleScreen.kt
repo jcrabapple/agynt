@@ -803,6 +803,15 @@ internal fun ChatConsoleScreenContent(
     orchestrationBatches: Map<String, OrchestrationBatchRecord> = emptyMap(),
     onToggleBatchAutoSynthesize: (String, Boolean) -> Unit = { _, _ -> },
     onSynthesizeBatchNow: (String) -> Unit = {},
+    batchDiffReviewState: BatchDiffReviewUiState? = null,
+    onOpenBatchDiffReview: (String) -> Unit = {},
+    onRefreshBatchDiffReview: (String) -> Unit = {},
+    onCloseBatchDiffReview: () -> Unit = {},
+    onStageBatchDiffFile: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onUnstageBatchDiffFile: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onRevertBatchDiffFile: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onSendBatchDiffReview: (List<DiffReviewComment>) -> Unit = {},
+    onLaunchChainedStage2: (String, Set<String>, String?, String?, String?, String) -> Unit = { _, _, _, _, _, _ -> },
     onResolveQuestion: (String, String, Map<String, JsonElement>) -> Unit,
     onResolveActionGuard: (String, ActionGuardDecision) -> Unit,
     onStopVoiceMode: () -> Unit,
@@ -885,6 +894,7 @@ internal fun ChatConsoleScreenContent(
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
     var showDiffSheet by rememberSaveable { mutableStateOf(false) }
+    var chainNextStageBatchId by rememberSaveable(conversationId) { mutableStateOf<String?>(null) }
     var showFilePickerSheet by rememberSaveable { mutableStateOf(false) }
     var showMemoryContextSheet by rememberSaveable { mutableStateOf(false) }
     var showHandOffSheet by rememberSaveable { mutableStateOf(false) }
@@ -1654,6 +1664,8 @@ internal fun ChatConsoleScreenContent(
                                         onResolveApproval = onResolveHandoffPermission,
                                         onToggleAutoSynthesize = onToggleBatchAutoSynthesize,
                                         onSynthesizeNow = onSynthesizeBatchNow,
+                                        onReviewDiffs = { onOpenBatchDiffReview(entry.batchId) },
+                                        onChainNextStage = { chainNextStageBatchId = entry.batchId },
                                     )
                                     is ChatDisplayEntry.Single -> when (val item = entry.item) {
                                         is TimelineItem.UserMessage -> ChatUserBubble(
@@ -2386,6 +2398,34 @@ internal fun ChatConsoleScreenContent(
                 showSignOutConfirm = false
                 onSignOut()
             },
+        )
+    }
+
+    batchDiffReviewState?.let { batchDiff ->
+        BatchDiffReviewSheet(
+            state = batchDiff,
+            onDismiss = onCloseBatchDiffReview,
+            onRefresh = { onRefreshBatchDiffReview(batchDiff.batchId) },
+            onStageFile = onStageBatchDiffFile,
+            onUnstageFile = onUnstageBatchDiffFile,
+            onRevertFile = onRevertBatchDiffFile,
+            onSendReview = onSendBatchDiffReview,
+            onChainNextStage = {
+                val targetBatchId = batchDiff.batchId
+                onCloseBatchDiffReview()
+                chainNextStageBatchId = targetBatchId
+            },
+        )
+    }
+
+    chainNextStageBatchId?.let { targetBatchId ->
+        ChainNextStageSheet(
+            batchId = targetBatchId,
+            batchRecord = orchestrationBatches[targetBatchId],
+            remoteHosts = remoteHosts,
+            pinnedProjects = pinnedProjects,
+            onDismiss = { chainNextStageBatchId = null },
+            onLaunchStage2 = onLaunchChainedStage2,
         )
     }
 
@@ -4777,6 +4817,8 @@ private fun OrchestrationBatchCard(
     onResolveApproval: (String, String, PermissionDecision) -> Unit,
     onToggleAutoSynthesize: (String, Boolean) -> Unit,
     onSynthesizeNow: (String) -> Unit,
+    onReviewDiffs: () -> Unit = {},
+    onChainNextStage: () -> Unit = {},
 ) {
     val colors = AgyntTheme.colors
     val hostWord = if (cards.size == 1) "host" else "hosts"
@@ -4932,6 +4974,10 @@ private fun OrchestrationBatchCard(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        val taskStageIndex = batchRecord?.tasks
+                            ?.firstOrNull { it.childConversationId == card.targetConversationId }
+                            ?.stageIndex
+                            ?: card.stageIndex
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -4945,6 +4991,22 @@ private fun OrchestrationBatchCard(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (taskStageIndex > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(AgyntShapes.pill)
+                                        .background(colors.signalVioletDim.copy(alpha = 0.75f))
+                                        .border(1.dp, colors.signalViolet.copy(alpha = 0.45f), AgyntShapes.pill)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        text = "Stage $taskStageIndex",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.signalViolet,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(AgyntShapes.pill)
@@ -5016,74 +5078,126 @@ private fun OrchestrationBatchCard(
             }
         }
 
-        // Footer actions
+        // Footer actions (primary: Review diffs + Chain next stage; secondary: Inspect, Synthesize, Follow-up)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
                 .background(colors.hairline),
         )
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (cards.isNotEmpty()) {
-                TextButton(
-                    onClick = { onOpenHost(cards.first().targetConversationId) },
-                    modifier = Modifier.heightIn(min = 40.dp),
-                ) {
-                    Text(
-                        text = "Inspect hosts",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.inkPrimary,
-                    )
-                }
-            }
-            if (isSynthesizing) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 8.dp),
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.signalEmerald,
-                        trackColor = colors.signalEmeraldDim,
-                    )
-                    Text(
-                        text = "Synthesizing…",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.signalEmerald,
-                    )
-                }
-            } else if (!isSynthesized) {
-                TextButton(
-                    onClick = { onSynthesizeNow(batchId) },
-                    enabled = hasCompletedAny || !allTerminal,
-                    modifier = Modifier.heightIn(min = 40.dp),
-                ) {
-                    Text(
-                        text = "Synthesize now",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.signalEmerald,
-                    )
+                    Button(
+                        onClick = onReviewDiffs,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.signalSky,
+                            contentColor = colors.inkInverse,
+                        ),
+                    ) {
+                        Text(
+                            text = "Review diffs",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onChainNextStage,
+                        shape = AgyntShapes.pill,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        border = BorderStroke(1.dp, colors.hairline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.stratumElevated,
+                            contentColor = colors.inkPrimary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Chain next stage",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
-            Spacer(Modifier.weight(1f))
-            if (cards.isNotEmpty()) {
-                TextButton(
-                    onClick = { onFollowUp(cards.last()) },
-                    modifier = Modifier.heightIn(min = 40.dp),
-                ) {
-                    Text(
-                        text = "Run follow-up",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.inkSecondary,
-                    )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (cards.isNotEmpty()) {
+                    TextButton(
+                        onClick = { onOpenHost(cards.first().targetConversationId) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Inspect hosts",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                }
+                if (isSynthesizing) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.signalEmerald,
+                            trackColor = colors.signalEmeraldDim,
+                        )
+                        Text(
+                            text = "Synthesizing…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalEmerald,
+                        )
+                    }
+                } else if (!isSynthesized) {
+                    TextButton(
+                        onClick = { onSynthesizeNow(batchId) },
+                        enabled = hasCompletedAny || !allTerminal,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Synthesize now",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.signalEmerald,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (cards.isNotEmpty()) {
+                    TextButton(
+                        onClick = { onFollowUp(cards.last()) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = "Run follow-up",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary,
+                        )
+                    }
                 }
             }
         }

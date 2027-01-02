@@ -88,6 +88,13 @@ class AgyntDbHelper(
         db.rawQuery("PRAGMA synchronous=NORMAL", null).use { }
     }
 
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            ensureOrchestrationBatchStageColumn(db)
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -739,12 +746,14 @@ class AgyntDbHelper(
                 changed_files_json     TEXT NOT NULL DEFAULT '[]',
                 pending_approval_id    TEXT,
                 pending_approval_title TEXT,
+                stage_index            INTEGER NOT NULL DEFAULT 1,
                 updated_at             TEXT NOT NULL,
                 PRIMARY KEY (batch_id, child_conversation_id),
                 FOREIGN KEY (batch_id) REFERENCES orchestration_batches(batch_id) ON DELETE CASCADE
             )
             """.trimIndent(),
         )
+        ensureOrchestrationBatchStageColumn(db)
         db.execSQL(
             """
             CREATE INDEX IF NOT EXISTS idx_orch_batch_tasks_child
@@ -988,6 +997,14 @@ class AgyntDbHelper(
             if (!hasColumn(db, "routines", "delivery_conversation_id")) {
                 db.execSQL("ALTER TABLE routines ADD COLUMN delivery_conversation_id TEXT")
             }
+        }
+    }
+
+    internal fun ensureOrchestrationBatchStageColumn(db: SQLiteDatabase) {
+        if (tableExists(db, "orchestration_batch_tasks") && !hasColumn(db, "orchestration_batch_tasks", "stage_index")) {
+            db.execSQL(
+                "ALTER TABLE orchestration_batch_tasks ADD COLUMN stage_index INTEGER NOT NULL DEFAULT 1",
+            )
         }
     }
 
